@@ -10,7 +10,8 @@
  *      eliminating separate nemo_gdp_clamp_a launches).
  *   2. nemo_gdp_scan_v16_kernel<HN> (GVS=16, HN in {2,3,4}, V in {32,64,96,128}) and
  *      nemo_gdp_scan_v8_kernel<3> (GVS=8, HN=3, V=64) selected per launch via
- *      RADIANCE_NEMO_GDP_CHUNK_GVS ("8" / "16"; default GVS=16, which wins 1.26x..1.59x on gfx1201).
+ *      RADIANCE_NEMO_GDP_CHUNK_GVS ("8" / "16" / "auto"; default GVS=16, which wins 1.26x..1.59x
+ *      over GVS=8 on gfx1201 at H=10 M=2K..8K; "auto" picks GVS=8 for H <= 12, N == 1, V == 64).
  */
 
 #include <hip/hip_runtime.h>
@@ -1909,9 +1910,14 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
         rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<4>), dim3(nblk_launch, (unsigned)H), dim3(256), 0, g, sc);
     if (rc != RAD_OK) return rc;
 
+    /* Default stays GVS=16 because gfx1201 silicon A/B proved GVS=16 beats GVS=8 by 1.53x..1.59x
+     * on Flash TP4 H=10 (693.6 us vs 1102.9 us at M=4096) and 1.26x on TP8 H=5. Support explicit
+     * "8", "16", and "auto" (GVS=8 for H <= 12, N == 1, V == 64, n == 3) for A/B benching. */
     bool use_gvs8 = false;
     if (const char* env_gvs = std::getenv("RADIANCE_NEMO_GDP_CHUNK_GVS")) {
         if (!std::strcmp(env_gvs, "8") && V == 64 && n == 3) {
+            use_gvs8 = true;
+        } else if (!std::strcmp(env_gvs, "auto") && H <= 12 && N == 1 && V == 64 && n == 3) {
             use_gvs8 = true;
         } else if (!std::strcmp(env_gvs, "16")) {
             use_gvs8 = false;

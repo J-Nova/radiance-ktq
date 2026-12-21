@@ -687,7 +687,7 @@ void nemo_gemm_i8_kpar2_dyn_kernel(
     uint32_t n_rows, uint32_t c_ld, uint32_t cols, uint32_t M,
     uint32_t b_ld, uint32_t sb_ld)
 {
-    static_assert(KW == 3u || KW == 4u || KW == 6u, "KW must be 3, 4, or 6");
+    static_assert(KW == 2u || KW == 3u || KW == 4u || KW == 6u, "KW must be 2, 3, 4, or 6");
     static_assert(!PRELOAD || CH::on, "PRELOAD requires chained launch");
     if constexpr (CH::on) {
         if constexpr (PRELOAD) NEMO_CHAIN_PREWAIT_FLUSH();
@@ -1330,6 +1330,13 @@ int env_kpar2_blocks() {
     return (n == 64 || n == 128) ? n : 0;
 }
 
+int env_kpar2_kw() {
+    const char* e = std::getenv("RADIANCE_NEMO_KPAR2_KW");
+    if (!e || !*e) return 0;
+    const int k = std::atoi(e);
+    return (k == 2 || k == 3 || k == 4 || k == 6) ? k : 0;
+}
+
 bool env_kpar2_preload() {
     const char* e = std::getenv("RADIANCE_NEMO_I8KPAR2_PRELOAD");
     return !(e && e[0] == '0' && !e[1]);
@@ -1351,7 +1358,7 @@ int nemo_kpar2_pick_local(long long N, long long K, long long group,
         if (K < kmin || K > 12288 || (K % group) != 0) return 0;
         const long long ngrp = K / group;
         const int grid = (int)(N / 16); /* 32 (N=512) or 48 (N=768), zero idle blocks */
-        const int kw   = ((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3);
+        const int kw   = (ngrp == 22) ? 2 : (((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3));
         if (grid * kw > 384 || ngrp < (long long)kw) return 0;
         if (out_np)   *out_np   = 1;
         if (out_kw)   *out_kw   = kw;
@@ -1433,8 +1440,13 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
     }();
     const bool ch       = allow_chain && (r4d_geti_or(a, "chain", 0) != 0);
     const bool preload  = ch && env_kpar2_preload();
-    const bool is_sgl   = (grp == 128) && (K / grp == (long long)kw);
     const uint32_t nt   = (M <= 16) ? 1u : 2u;
+    const int kw_env    = env_kpar2_kw();
+    if (kw_env > 0 && nkb >= (long long)kw_env && (long long)grid_n * kw_env <= 384 &&
+        (nt == 1u || kw_env == 3 || kw_env == 6)) {
+        kw = kw_env;
+    }
+    const bool is_sgl   = (grp == 128) && (K / grp == (long long)kw);
     const dim3 grid((uint32_t)grid_n);
     const dim3 blk((uint32_t)kw * kWave);
     const hipStream_t st = (hipStream_t)stream;
@@ -1462,6 +1474,7 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
     if (grp == 256) {
         if (kw == 6) NEMO_I8D_NT1(6u, 256u, false);
         if (kw == 4) NEMO_I8D_NT1(4u, 256u, false);
+        if (kw == 2) NEMO_I8D_NT1(2u, 256u, false);
         NEMO_I8D_NT1(3u, 256u, false);
     }
     if (is_sgl) {
@@ -1470,6 +1483,7 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
     }
     if (kw == 6) NEMO_I8D_NT(6u, 128u, false);
     if (kw == 4) NEMO_I8D_NT1(4u, 128u, false);
+    if (kw == 2) NEMO_I8D_NT1(2u, 128u, false);
     NEMO_I8D_NT(3u, 128u, false);
 #undef NEMO_I8D_NT
 #undef NEMO_I8D_NT1

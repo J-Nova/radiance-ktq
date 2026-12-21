@@ -28,6 +28,12 @@ static inline int64_t ktqi_moe_max_units(int64_t T, int64_t n_expert, int64_t rw
 static inline int64_t ktqi_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t rw) {
     return ((KTQI_MOE_UNIT_HEAD + 4 * ktqi_moe_max_units(T, n_expert, rw)) * 4 + 255) / 256 * 256;
 }
+/* Ragged up_ragged prefill unit table plus worst-case compact (unit, cb_idx) tile worklist. */
+static inline int64_t ktqi_moe_rk_unit_bytes(int64_t T, int64_t n_expert, int64_t rw, int64_t ncb) {
+    const int64_t max_u = ktqi_moe_max_units(T, n_expert, rw);
+    if (max_u <= 0 || ncb <= 0) return ktqi_moe_unit_bytes(T, n_expert, rw);
+    return ((KTQI_MOE_UNIT_HEAD + 4 * max_u + max_u * ncb) * 4 + 255) / 256 * 256;
+}
 /* rows a unit: the decode form (one 16-row tile a workgroup, direct LDS run resolution without a units launch) up to
  * KTQI_MOE_DEC_TOK tokens a pass (or KTQI_MOE_DEC_TOK_SPARSE for high-expert-count MoEs with n_expert >=
  * KTQI_MOE_SPARSE_EXPERTS where average rows per expert stays low across verify batches), the prefill form past it.
@@ -78,9 +84,6 @@ static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert
 #endif
 #ifndef KTQI_MOE_BM128_MULT_DEFAULT
 #define KTQI_MOE_BM128_MULT_DEFAULT 64
-#endif
-#ifndef KTQI_MOE_UP_RW_DEFAULT_MIN_T
-#define KTQI_MOE_UP_RW_DEFAULT_MIN_T 32768
 #endif
 static inline int ktqi_moe_rw_i8(int gate_up) { return 16 * (gate_up ? KTQI_MOE_I8_GU_MT : KTQI_MOE_I8_MT); }
 static inline int ktqi_moe_rw_i8_up_mt6(void) { return 16 * KTQI_MOE_I8_UP_MT6; }
@@ -161,7 +164,7 @@ typedef struct KtqiMoe {
     uint8_t     rot;        /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
     uint8_t     chain;      /* kernel chaining (1: emit r4dchain forms at decode/verify heights) */
     uint8_t     moe_mode;   /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
-    uint8_t     h_a8;       /* 1: down reads fused a8g128 (aq + sa + mad bs) directly from h and skips moe_prep */
+    uint8_t     h_a8;       /* 1: down reads fused compact a8g128 directly from h and skips moe_prep */
     uint8_t     acc_gather; /* 1: moe_ktq_down_gather deterministic int32 fixed-point gather mode */
     uint8_t     ew_f32;     /* down_gather: 1=f32 ew, 0=bf16; gate_up/up prefill (M > KTQI_CHAIN_MAX_M): 1=allow SSUH */
     const void* ew;         /* down_gather: routing weights [M, top_k]; gate_up/up prefill: ssuh_flag device slot */

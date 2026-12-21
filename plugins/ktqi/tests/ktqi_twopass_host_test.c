@@ -2579,8 +2579,9 @@ static void test_issue_257_opts_ksplit_validation(void) {
                 free(dx); free(dy); free(ds); free(doff); free(drec); free(dsu); free(dsv);
             }
 
-            /* 3d. Ragged TP4 decode/prefill dispatch: down_ragged zero-prep F16,
-             * up_ragged default UP_RW=64 + KTQI_MOE_UP_RW=96/128 override + SSUH, and down_ragged_gather BM=128 + schema/shape. */
+            /* 3d. Ragged TP4 decode/prefill dispatch: down_ragged zero-prep F16 + decode ksn=2 (M=1),
+             * up_ragged default UP_RW=64 + KTQI_MOE_UP_RW=96/128 override + h_rot=3 + compact tile scratch + SSUH,
+             * and down_ragged_gather BM=128 + h_a8=1. */
             const RadKernelInfo* rur = row_named("ktqi_moe_up_ragged");
             const RadKernelInfo* rdr = row_named("ktqi_moe_down_ragged");
             const RadKernelInfo* rdg = row_named("ktqi_moe_down_ragged_gather");
@@ -2595,7 +2596,58 @@ static void test_issue_257_opts_ksplit_validation(void) {
                 tb.shape[0] = 32; tb.shape[1] = W_rk / 128; tb.shape[2] = 16;
                 tb.stride[2] = 1; tb.stride[1] = 16; tb.stride[0] = (W_rk / 128) * 16;
 
-                /* down_ragged M=5 (T=50 <= 80, h_rot=1): zero-prep F16 reads hx in place. */
+                /* down_ragged M=1 (T=10, base_wgs=120): zero-prep F16 + decode K-split ksn=2,
+                 * plus KTQI_MOE_KSN=1 override and M=4/M=5 ksn=1 checks. */
+                {
+                    const int64_t Md1 = 1, Td1 = Md1 * top_k_rk;
+                    void* hx1 = amalloc((size_t)(Td1 * W_rk * 2));
+                    void* hy1 = amalloc((size_t)(Td1 * D_rk * 2));
+                    void* hs1 = amalloc((size_t)(Td1 * 4));
+                    void* ho1 = amalloc((size_t)((ne_rk + 1) * 4));
+                    RadTensor tdr1[KTQI_DNRK_N_OPD];
+                    memset(tdr1, 0, sizeof tdr1);
+                    tdr1[KTQI_DNRK_H].data = hx1; tdr1[KTQI_DNRK_H].dtype = RAD_F16; tdr1[KTQI_DNRK_H].rank = 2;
+                    tdr1[KTQI_DNRK_H].shape[0] = Td1; tdr1[KTQI_DNRK_H].shape[1] = W_rk;
+                    tdr1[KTQI_DNRK_H].stride[0] = W_rk; tdr1[KTQI_DNRK_H].stride[1] = 1;
+                    tdr1[KTQI_DNRK_SORTED].data = hs1; tdr1[KTQI_DNRK_SORTED].dtype = RAD_I32; tdr1[KTQI_DNRK_SORTED].rank = 1;
+                    tdr1[KTQI_DNRK_SORTED].shape[0] = Td1; tdr1[KTQI_DNRK_SORTED].stride[0] = 1;
+                    tdr1[KTQI_DNRK_OFFSET].data = ho1; tdr1[KTQI_DNRK_OFFSET].dtype = RAD_I32; tdr1[KTQI_DNRK_OFFSET].rank = 1;
+                    tdr1[KTQI_DNRK_OFFSET].shape[0] = ne_rk + 1; tdr1[KTQI_DNRK_OFFSET].stride[0] = 1;
+                    tdr1[KTQI_DNRK_DN0] = tb; tdr1[KTQI_DNRK_DN1] = tb;
+                    tdr1[KTQI_DNRK_Y].data = hy1; tdr1[KTQI_DNRK_Y].dtype = RAD_BF16; tdr1[KTQI_DNRK_Y].rank = 2;
+                    tdr1[KTQI_DNRK_Y].shape[0] = Td1; tdr1[KTQI_DNRK_Y].shape[1] = D_rk;
+                    tdr1[KTQI_DNRK_Y].stride[0] = D_rk; tdr1[KTQI_DNRK_Y].stride[1] = 1;
+                    RadParam pdr1[] = {
+                        RAD_RANGE("M", 1, Md1), RAD_INT("N", D_rk), RAD_INT("K", W_rk),
+                        RAD_INT("n_expert", ne_rk), RAD_INT("top_k", top_k_rk), RAD_INT("chunk_exp", ce_rk),
+                        RAD_STR("dtype", "2"), RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+                    };
+                    RadArgs adr1;
+                    memset(&adr1, 0, sizeof adr1);
+                    adr1.p = pdr1; adr1.n_p = 9; adr1.t = tdr1; adr1.n_t = KTQI_DNRK_N_OPD; adr1.world_size = 1;
+                    const int64_t scdr1 = rdr->scratch(&adr1);
+                    check(scdr1 >= KTQI_MOE_F16_KS_PART_BYTES(1, KTQI_MOE_KS_MAX_WGS),
+                          "T: down_ragged M=1 reserves F16 decode K-split scratch");
+                    adr1.scratch = amalloc((size_t)(scdr1 > 0 ? scdr1 : 256));
+                    adr1.scratch_bytes = scdr1;
+                    n_moe = 0;
+                    check(rdr->launch(&adr1, NULL) == RAD_OK && n_moe == 1 &&
+                          last_moe.moe_mode == KTQI_MOE_MODE_F16 && last_moe.rot == 0 &&
+                          last_moe.q.g.xr == hx1 && last_moe.q.ksn == 2 && last_moe.q.part != NULL,
+                          "T: down_ragged M=1 h_rot=1 selects zero-prep F16 with ksn=2");
+                    setenv("KTQI_MOE_KSN", "1", 1);
+                    ktqi_moe_env_reload();
+                    n_moe = 0;
+                    check(rdr->launch(&adr1, NULL) == RAD_OK && n_moe == 1 &&
+                          last_moe.q.ksn == 1 && last_moe.q.part == NULL,
+                          "T: KTQI_MOE_KSN=1 disables down_ragged decode K-split");
+                    unsetenv("KTQI_MOE_KSN");
+                    ktqi_moe_env_reload();
+                    free(adr1.scratch);
+                    free(hx1); free(hy1); free(hs1); free(ho1);
+                }
+
+                /* down_ragged M=5 (T=50 <= 80, h_rot=1): zero-prep F16 reads hx in place with ksn=1. */
                 const int64_t Md = 5, Td = Md * top_k_rk;
                 void* hx = amalloc((size_t)(Td * W_rk * 2));
                 void* hy = amalloc((size_t)(Td * D_rk * 2));
@@ -2628,12 +2680,13 @@ static void test_issue_257_opts_ksplit_validation(void) {
                 n_moe = 0;
                 check(rdr->launch(&adr, NULL) == RAD_OK && n_moe == 1 &&
                       last_moe.moe_mode == KTQI_MOE_MODE_F16 && last_moe.rot == 0 &&
-                      last_moe.q.g.xr == hx,
-                      "T: down_ragged M=5 h_rot=1 selects zero-prep F16");
+                      last_moe.q.g.xr == hx && last_moe.q.ksn == 1,
+                      "T: down_ragged M=5 h_rot=1 selects zero-prep F16 with ksn=1");
                 free(adr.scratch);
                 free(hx); free(hy); free(hs); free(ho);
 
-                /* up_ragged M=4096 (T=40960 >= 32768): default UP_RW=64 + SSUH enabled, KTQI_MOE_UP_RW=96/128 overrides. */
+                /* up_ragged M=4096 (T=40960): default UP_RW=64 + SSUH + h_rot=3 + compact tile scratch,
+                 * plus KTQI_MOE_UP_RW=64/96/128 and KTQI_MOE_H_A8=0 overrides. */
                 {
                     const int64_t Mu = 4096, Tu = Mu * top_k_rk;
                     void* ux = amalloc(256);
@@ -2665,13 +2718,17 @@ static void test_issue_257_opts_ksplit_validation(void) {
                     memset(&aur, 0, sizeof aur);
                     aur.p = pur; aur.n_p = 11; aur.t = tur; aur.n_t = KTQI_UPRK_N_OPD; aur.world_size = 1;
                     const int64_t scur = rur->scratch(&aur);
+                    const int64_t min_wl_b = ktqi_moe_rk_unit_bytes(Tu, ne_rk, ktqi_moe_rw_i8(0), W_rk / 128);
+                    check(scur >= min_wl_b,
+                          "T: up_ragged scratch includes worst-case compact tile worklist bytes");
                     void* dummy_sc = amalloc(256);
                     aur.scratch = dummy_sc;
                     aur.scratch_bytes = scur;
                     n_moe = 0;
                     check(rur->launch(&aur, NULL) == RAD_OK && n_moe == 1 &&
-                          last_moe.rw == ktqi_moe_rw_i8(0) && last_moe.ew_f32 == 1,
-                          "T: up_ragged M=4096 (T=40960) defaults to UP_RW=64 and enables SSUH");
+                          last_moe.rw == ktqi_moe_rw_i8(0) && last_moe.ew_f32 == 1 &&
+                          last_moe.q.g.h_rot == 3,
+                          "T: up_ragged M=4096 defaults to UP_RW=64 with SSUH and h_rot=3 (h_a8)");
                     setenv("KTQI_MOE_UP_RW", "96", 1);
                     ktqi_moe_env_reload();
                     n_moe = 0;
@@ -2684,12 +2741,84 @@ static void test_issue_257_opts_ksplit_validation(void) {
                     check(rur->launch(&aur, NULL) == RAD_OK && n_moe == 1 &&
                           last_moe.rw == ktqi_moe_rw_i8_bm128(),
                           "T: KTQI_MOE_UP_RW=128 overrides default UP_RW=64 on up_ragged");
+                    setenv("KTQI_MOE_UP_RW", "64", 1);
+                    ktqi_moe_env_reload();
+                    n_moe = 0;
+                    check(rur->launch(&aur, NULL) == RAD_OK && n_moe == 1 &&
+                          last_moe.rw == ktqi_moe_rw_i8(0),
+                          "T: KTQI_MOE_UP_RW=64 keeps rw=64 on up_ragged");
                     unsetenv("KTQI_MOE_UP_RW");
+                    setenv("KTQI_MOE_H_A8", "0", 1);
+                    ktqi_moe_env_reload();
+                    n_moe = 0;
+                    check(rur->launch(&aur, NULL) == RAD_OK && n_moe == 1 &&
+                          last_moe.q.g.h_rot == 1,
+                          "T: KTQI_MOE_H_A8=0 opts out of h_rot=3 on up_ragged");
+                    unsetenv("KTQI_MOE_H_A8");
                     ktqi_moe_env_reload();
                     free(dummy_sc); free(ux); free(uy); free(us); free(uo);
                 }
 
-                /* down_ragged_gather M=2048 (T=20480 >= 64*128): BM=128 + acc_gather=1 + ungated sout. */
+                /* down_ragged M=2048 (T=20480): default h_a8=1 skips prep scratch and reads h in place,
+                 * while YAML moe-h-a8: off disables h_a8. */
+                {
+                    const int64_t Mp = 2048, Tp = Mp * top_k_rk;
+                    void* px = amalloc(256);
+                    void* py = amalloc(256);
+                    void* ps = amalloc(256);
+                    void* po = amalloc(256);
+                    RadTensor tdp[KTQI_DNRK_N_OPD];
+                    memset(tdp, 0, sizeof tdp);
+                    tdp[KTQI_DNRK_H].data = px; tdp[KTQI_DNRK_H].dtype = RAD_F16; tdp[KTQI_DNRK_H].rank = 2;
+                    tdp[KTQI_DNRK_H].shape[0] = Tp; tdp[KTQI_DNRK_H].shape[1] = W_rk;
+                    tdp[KTQI_DNRK_H].stride[0] = W_rk; tdp[KTQI_DNRK_H].stride[1] = 1;
+                    tdp[KTQI_DNRK_SORTED].data = ps; tdp[KTQI_DNRK_SORTED].dtype = RAD_I32; tdp[KTQI_DNRK_SORTED].rank = 1;
+                    tdp[KTQI_DNRK_SORTED].shape[0] = Tp; tdp[KTQI_DNRK_SORTED].stride[0] = 1;
+                    tdp[KTQI_DNRK_OFFSET].data = po; tdp[KTQI_DNRK_OFFSET].dtype = RAD_I32; tdp[KTQI_DNRK_OFFSET].rank = 1;
+                    tdp[KTQI_DNRK_OFFSET].shape[0] = ne_rk + 1; tdp[KTQI_DNRK_OFFSET].stride[0] = 1;
+                    tdp[KTQI_DNRK_DN0] = tb; tdp[KTQI_DNRK_DN1] = tb;
+                    tdp[KTQI_DNRK_Y].data = py; tdp[KTQI_DNRK_Y].dtype = RAD_BF16; tdp[KTQI_DNRK_Y].rank = 2;
+                    tdp[KTQI_DNRK_Y].shape[0] = Tp; tdp[KTQI_DNRK_Y].shape[1] = D_rk;
+                    tdp[KTQI_DNRK_Y].stride[0] = D_rk; tdp[KTQI_DNRK_Y].stride[1] = 1;
+                    RadParam pdp[] = {
+                        RAD_RANGE("M", 1, Mp), RAD_INT("N", D_rk), RAD_INT("K", W_rk),
+                        RAD_INT("n_expert", ne_rk), RAD_INT("top_k", top_k_rk), RAD_INT("chunk_exp", ce_rk),
+                        RAD_STR("dtype", "2"), RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+                    };
+                    RadArgs adp;
+                    memset(&adp, 0, sizeof adp);
+                    adp.p = pdp; adp.n_p = 9; adp.t = tdp; adp.n_t = KTQI_DNRK_N_OPD; adp.world_size = 1;
+                    const int64_t sc_on = rdr->scratch(&adp);
+                    setenv("KTQI_MOE_H_A8", "0", 1);
+                    ktqi_moe_env_reload();
+                    const int64_t sc_off = rdr->scratch(&adp);
+                    unsetenv("KTQI_MOE_H_A8");
+                    ktqi_moe_env_reload();
+                    check(sc_on < sc_off,
+                          "T: down_ragged default h_a8=1 cuts prefill scratch vs KTQI_MOE_H_A8=0");
+                    void* dummy_sc = amalloc(256);
+                    adp.scratch = dummy_sc;
+                    adp.scratch_bytes = sc_on;
+                    n_moe = 0;
+                    check(rdr->launch(&adp, NULL) == RAD_OK && n_moe == 1 &&
+                          last_moe.h_a8 == 1 && last_moe.q.g.xr == px &&
+                          last_moe.rw == ktqi_moe_rw_i8_bm128(),
+                          "T: down_ragged M=2048 default enables h_a8=1 + BM=128 in place");
+                    RadParam opt_off[] = { RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-h-a8", "off") };
+                    void* inst_off = NULL;
+                    check(ktqi_moe_init(opt_off, 1, 0, 1, &inst_off) == RAD_OK && inst_off != NULL,
+                          "T: init moe-h-a8=off for down_ragged");
+                    adp.instance = inst_off;
+                    adp.scratch_bytes = sc_off;
+                    n_moe = 0;
+                    check(rdr->launch(&adp, NULL) == RAD_OK && n_moe == 1 &&
+                          last_moe.h_a8 == 0 && last_moe.q.g.xr != px,
+                          "T: YAML moe-h-a8=off disables h_a8 on down_ragged");
+                    ktqi_moe_fini(inst_off);
+                    free(dummy_sc); free(px); free(py); free(ps); free(po);
+                }
+
+                /* down_ragged_gather M=2048 (T=20480 >= 64*128): BM=128 + acc_gather=1 + h_a8=1 + ungated sout. */
                 {
                     const int64_t Mg = 2048, Tg = Mg * top_k_rk;
                     void* gx = amalloc(256);
@@ -2727,14 +2856,31 @@ static void test_issue_257_opts_ksplit_validation(void) {
                     memset(&adg, 0, sizeof adg);
                     adg.p = pdg; adg.n_p = 12; adg.t = tdg; adg.n_t = KTQI_DNRKG_N_OPD; adg.world_size = 1;
                     const int64_t scdg = rdg->scratch(&adg);
+                    setenv("KTQI_MOE_H_A8", "0", 1);
+                    ktqi_moe_env_reload();
+                    const int64_t scdg_off = rdg->scratch(&adg);
+                    unsetenv("KTQI_MOE_H_A8");
+                    ktqi_moe_env_reload();
+                    check(scdg > 0 && scdg < scdg_off,
+                          "T: down_ragged_gather default h_a8=1 cuts prefill scratch vs KTQI_MOE_H_A8=0");
                     void* dummy_sc = amalloc(256);
                     adg.scratch = dummy_sc;
                     adg.scratch_bytes = scdg;
                     n_moe = 0;
-                    check(scdg > 0 && rdg->launch(&adg, NULL) == RAD_OK && n_moe == 1 &&
+                    check(rdg->launch(&adg, NULL) == RAD_OK && n_moe == 1 &&
                           last_moe.acc_gather == 1 && last_moe.rw == ktqi_moe_rw_i8_bm128() &&
+                          last_moe.h_a8 == 1 && last_moe.q.g.xr == gx &&
                           last_moe.chain == 0 && last_moe.q.g.n_class == -2,
-                          "T: down_ragged_gather M=2048 selects BM=128 + acc_gather=1 + ungated sout");
+                          "T: down_ragged_gather M=2048 selects BM=128 + acc_gather=1 + h_a8=1 + ungated sout");
+                    setenv("KTQI_MOE_H_A8", "0", 1);
+                    ktqi_moe_env_reload();
+                    adg.scratch_bytes = scdg_off;
+                    n_moe = 0;
+                    check(rdg->launch(&adg, NULL) == RAD_OK && n_moe == 1 &&
+                          last_moe.h_a8 == 0 && last_moe.q.g.xr != gx,
+                          "T: KTQI_MOE_H_A8=0 disables h_a8 on down_ragged_gather");
+                    unsetenv("KTQI_MOE_H_A8");
+                    ktqi_moe_env_reload();
                     RadOpdDesc odg;
                     check(rdg->opd_shape(pdg, 12, KTQI_DNRKG_Y, &odg) == RAD_OK &&
                           odg.dtype == RAD_BF16 && odg.shape[0] == Mg && odg.shape[1] == D_rk,
@@ -3301,6 +3447,13 @@ static void test_nano_p0_1_ha8_prefill_only_and_w4096(void) {
 
         unsetenv("KTQI_MOE_MODE");
         unsetenv("KTQI_MOE_FORM");
+        unsetenv("KTQI_MOE_H_A8");
+        ktqi_moe_env_reload();
+        a_max.p = pdn_max; a_max.n_p = 8;
+        const int64_t sc_dn_def = rdn->scratch(&a_max);
+        a_max.p = pdng_max; a_max.n_p = 10;
+        const int64_t sc_dng_def = rdng->scratch(&a_max);
+
         setenv("KTQI_MOE_H_A8", "0", 1);
         ktqi_moe_env_reload();
         a_max.p = pdn_max; a_max.n_p = 8;
@@ -3317,8 +3470,9 @@ static void test_nano_p0_1_ha8_prefill_only_and_w4096(void) {
         a_max.p = pdng_max; a_max.n_p = 10;
         const int64_t sc_dng_on = rdng->scratch(&a_max);
 
-        check(sc_dn_on < sc_dn_off && sc_dng_on < sc_dng_off,
-              "W: H_A8=1 cuts M=2048 down & down_gather scratch while keeping decode headroom");
+        check(sc_dn_def == sc_dn_on && sc_dng_def == sc_dng_on &&
+              sc_dn_on < sc_dn_off && sc_dng_on < sc_dng_off,
+              "W: default H_A8=1 cuts M=2048 down & down_gather scratch while keeping decode headroom");
 
         const struct {
             int64_t M;
@@ -3436,6 +3590,25 @@ static void test_nano_p0_1_ha8_prefill_only_and_w4096(void) {
             check(rcg == RAD_OK && n_moe == 1 && last_moe.h_a8 == steps[si].expect_dng_ha8 &&
                   ((got_up_hrot == 3) == (last_moe.h_a8 != 0)),
                   "W: up h_rot and down_gather down_h_a8 agree on h buffer dtype");
+            if (steps[si].M == 256) {
+                /* WS moe_ktq_up keeps rw=64 by default (even at M=1024), while explicit KTQI_MOE_UP_RW=128 opts in. */
+                check(got_up_hrot == 3, "W: WS up M=256 engages h_rot=3");
+                tu[atu->x].shape[0] = 1024;
+                tu[atu->y].shape[0] = 1024 * top_k;
+                tu[atu->sorted].shape[0] = 1024 * top_k;
+                n_moe = 0;
+                check(rup->launch(&au, NULL) == RAD_OK && n_moe == 1 &&
+                      last_moe.rw == ktqi_moe_rw_i8(0) && last_moe.q.g.h_rot == 3,
+                      "W: WS up M=1024 keeps default UP_RW=64 + h_rot=3");
+                setenv("KTQI_MOE_UP_RW", "128", 1);
+                ktqi_moe_env_reload();
+                n_moe = 0;
+                check(rup->launch(&au, NULL) == RAD_OK && n_moe == 1 &&
+                      last_moe.rw == ktqi_moe_rw_i8_bm128() && last_moe.q.g.h_rot == 3,
+                      "W: KTQI_MOE_UP_RW=128 opts in to rw=128 + h_rot=3 on WS up");
+                unsetenv("KTQI_MOE_UP_RW");
+                ktqi_moe_env_reload();
+            }
         }
     }
 

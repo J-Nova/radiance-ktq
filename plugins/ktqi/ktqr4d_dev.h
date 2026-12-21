@@ -57,7 +57,7 @@ typedef struct Ktqr4dRk {
     int32_t     fixed_dim;  /* hidden / latent width (e.g. 1536) */
     int32_t     max_W;      /* max W_e across local chunks */
     int32_t     is_up_rk;   /* 1 = up_ragged, 0 = down_ragged */
-    int32_t     pad_rk;
+    int32_t     cb_step;    /* 0 = 2D (cb, unit) grid; 1 or 2 = 1D compact tile worklist step */
 } Ktqr4dRk;
 
 /* Routed MoE header (up to 4 classes for _mod4 ETP, or ragged chunk table when n_class < 0). */
