@@ -14,8 +14,9 @@ Stock Radiance (`v2.9.0+`, including `v2.11.0`) `libr4d.so` ships the BF16 WMMA 
 | Kernel Row | Op | Priority | Role |
 |---|---|---|---|
 | `router_sigmoid_group_topk_scatter_f32` | `router_sigmoid_group_topk_scatter` | `200` | Fuses group-limited sigmoid routing (`router_sigmoid_group_topk`), single-workgroup stable counting sort (`moe_scatter` / `moe_scatter_inv`), and optional ungated shared-arm gate fill (`1.0` bf16) into one chained launch for `M * top_k <= 1024`, `n_expert <= 512`, `n_group <= 32`. |
+| `bailing_router_sigmoid_gemm_group_topk_scatter_bf16` | `bailing_router_sigmoid_gemm_group_topk_scatter` | `200` | Fuses the BF16/F32 router GEMM, group-limited sigmoid correction-bias routing, single-workgroup stable counting sort, and optional gate fill and inverse slot map into one chained launch for `M <= 64`, `K % 16 == 0`, `n_expert <= 512`, `n_group <= 32`, `M * top_k <= 1024`. |
 
-All exported rows are stateless (`rad_kernel_concurrent == 1`) and non-collective (`rad_kernel_collective == 0`).
+All exported rows are concurrent-safe (`rad_kernel_concurrent == 1`, with per-instance arrival counter slots for the fused GEMM kernel) and non-collective (`rad_kernel_collective == 0`).
 
 ## Usage
 

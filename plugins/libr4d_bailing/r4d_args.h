@@ -57,6 +57,20 @@ static inline long long r4d_numel(const RadTensor* t) {
     return n;
 }
 
+/* [rows..., K] flattened to (M, K). */
+static inline int r4d_rows_of(const RadTensor* t, long long* M, long long* K) {
+    if (!t || t->rank < 1) return RAD_E_SHAPE;
+    *K = t->shape[t->rank - 1];
+    *M = 1;
+    for (uint32_t i = 0; i + 1 < t->rank; ++i) *M *= t->shape[i];
+    return (*M >= 1 && *K >= 1) ? RAD_OK : RAD_E_SHAPE;
+}
+
+/* Pointer alignment check for 16-byte vector loads. */
+static inline int r4d_aligned(const void* p, unsigned bytes) {
+    return p ? (((uintptr_t)p & (uintptr_t)(bytes - 1u)) == 0u) : 1;
+}
+
 /* Row pitch for a 1-D or 2-D tensor with logical row width `cols`; returns < 0 on bad stride. */
 static inline long long r4d_rows_pitch(const RadTensor* t, long long cols, long long* out_rows) {
     if (!t || cols <= 0) return -1;
