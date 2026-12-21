@@ -33,6 +33,8 @@ struct TestWeight {
     int64_t     rows = 0, cols = 0;
     int         r16 = 0;
     int         i8 = 0;
+    bool        has_enc = false;
+    RadEncoding enc{};
 };
 
 static std::vector<TestWeight> g_weights;
@@ -70,6 +72,10 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
         if (source && w.name == source) {
             if (shape) { shape[0] = w.rows; shape[1] = w.cols; }
             if (rank) *rank = 2;
+            if (w.has_enc) {
+                *out = w.enc;
+                return RAD_OK;
+            }
             if (w.i8 == 1) {
                 rad_enc_clear(out);
                 rad_enc_copy_str(out->scheme, "affine");
@@ -1229,12 +1235,13 @@ void test_tp4_uneven_ffn_and_rowf_two_scale() {
         }
     }
 
-    /* 2. DFlash-2 TP4 uneven linear_w8h_rowf (scale,scale.col, group=128, draft.intermediate_size=1280
-     * -> 384/384/256/256): two_scale must be true so scale view uses element span, not span/128. */
+    /* 2. DFlash-2 TP4 uneven linear_w8h_rowf (trellis scale,scale.col, group=128, IQR kFK=256,
+     * draft.intermediate_size=1280 -> 512/256/256/256): two_scale must be true so scale view uses
+     * element span, not span/128. */
     {
         const int64_t df_ff = 1280;
-        const int64_t want_lo[4] = { 0, 384, 768, 1024 };
-        const int64_t want_hi[4] = { 384, 768, 1024, 1280 };
+        const int64_t want_lo[4] = { 0, 512, 768, 1024 };
+        const int64_t want_hi[4] = { 512, 768, 1024, 1280 };
         MetaKV mk = with_dflash2(muse_meta());
         mk.set("draft.intermediate_size", "1280");
         for (int rank = 0; rank < 4; ++rank) {
@@ -1558,6 +1565,383 @@ void test_mixed_iq8r_bf16_attn_and_act_mul_fallback() {
     std::printf("  -> OK\n");
 }
 
+RadEncoding make_u4_tcq_enc(int64_t tcq_rows = 256, bool rowf = true) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+    const int tp = rad_enc_add_table(&e, "trellis", RAD_I8, 65536, 1);
+    e.plane[tp].block[0] = tcq_rows;
+    e.plane[tp].block[1] = 1;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    if (rowf) {
+        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    } else {
+        rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+    }
+    return e;
+}
+
+RadEncoding make_iqr_table_head_enc(uint32_t codes_dt, int64_t entries, const char* tr = "") {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    if (tr && *tr) rad_enc_copy_str(e.transform, tr);
+    rad_enc_add_plane(&e, "codes", codes_dt, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+    rad_enc_add_table(&e, "table", RAD_I8, 1, entries);
+    return e;
+}
+
+void test_dflash2_u4_tcq_tp4_and_iqr_rerank() {
+    std::printf("[TEST] DFlash-2 u4 TCQ TP2/TP4 w_fc + uneven FFN (256) and IQR table logit_rerank...\n");
+
+    /* 0. Direct helper alignment checks. */
+    {
+        const RadEncoding tcq256 = make_u4_tcq_enc(256, true);
+        const RadEncoding tcq128 = make_u4_tcq_enc(128, true);
+        const RadEncoding tcq512 = make_u4_tcq_enc(512, true);
+        assert(rad::ktq::dflash_w8h_row_align(tcq256) == 256);
+        assert(rad::ktq::dflash_w8h_row_align(tcq128) == 128);
+        assert(rad::ktq::dflash_w8h_row_align(tcq512) == 512);
+        assert(rad::ktq::dflash_w8h_col_align(tcq256) == 256);
+        assert(rad::ktq::dflash_w8h_col_align(tcq128) == 256);
+    }
+
+    /* 1. Muse Glimmer 1.5 geometry (n_embd=6656, n_ff=19968, draft n_head=32 / kv=8) with u4 TCQ:
+     *    - TP2 (share=3328): w_fc stays RAD_SHARD_ROW, FFN stays even 9984/rank.
+     *    - TP4 (share=1664): tcq_rows=256 falls back to RAD_SHARD_NONE on w_fc and splits FFN
+     *      unevenly at 256-column alignment (5120/5120/4864/4864).
+     *    - TP4 (tcq_rows=128): w_fc still row-shards (1664 % 128 == 0), while FFN still splits
+     *      at 256-column alignment because w_dn requires K % 256 == 0. */
+    {
+        const int64_t kE15 = 6656, kH15 = 32, kKv15 = 2, kDfKv15 = 8, kFf15 = 19968;
+        MetaKV mk15 = with_dflash2(muse_meta());
+        mk15.m.n_embd = kE15;
+        mk15.m.n_head = kH15;
+        mk15.m.n_head_kv = kKv15;
+        mk15.m.n_ff = kFf15;
+        mk15.set("draft.hidden_size", "6656")
+            .set("draft.intermediate_size", "19968")
+            .set("draft.num_attention_heads", "32")
+            .set("draft.num_key_value_heads", "8");
+
+        auto fill_muse15_u4_tcq = [&](const RadEncoding& fc_enc, const RadEncoding& l0_enc,
+                                      const RadEncoding& l1_enc) {
+            g_weights.clear();
+            g_tok_form = 0;
+            const int64_t qd = kH15 * kHd, kvd = kKv15 * kHd;
+            for (int l = 0; l < kLayers; ++l) {
+                auto add_t = [&](const char* suf, int stacked, int64_t r, int64_t c) {
+                    g_weights.push_back({ "blk." + std::to_string(l) + "." + suf + ".weight",
+                                          48, KTQI_CB_MAD, stacked, r, c, 0, 0 });
+                };
+                add_t("attn_q",      0, qd,        kE15);
+                add_t("attn_gate",   0, qd,        kE15);
+                add_t("attn_k",      0, kvd,       kE15);
+                add_t("attn_v",      0, kvd,       kE15);
+                add_t("attn_output", 0, kE15,      qd);
+                add_t("ffn_gate_up", 1, 2 * kFf15, kE15);
+                add_t("ffn_down",    0, kE15,      kFf15);
+            }
+            auto add_df = [&](const std::string& name, int stacked, int64_t r, int64_t c,
+                              const RadEncoding& enc) {
+                TestWeight tw{};
+                tw.name = name;
+                tw.stacked = stacked;
+                tw.rows = r;
+                tw.cols = c;
+                tw.has_enc = true;
+                tw.enc = enc;
+                g_weights.push_back(tw);
+            };
+            const int64_t df_kvd = kDfKv15 * kHd;
+            add_df("dflash.fc.weight", 0, kE15, 2 * kE15, fc_enc);
+            for (int l = 0; l < 2; ++l) {
+                const RadEncoding& le = (l == 0) ? l0_enc : l1_enc;
+                const std::string pfx = "dflash.blk." + std::to_string(l) + ".";
+                add_df(pfx + "attn_q.weight",      0, qd,        kE15,  le);
+                add_df(pfx + "attn_k.weight",      0, df_kvd,    kE15,  le);
+                add_df(pfx + "attn_v.weight",      0, df_kvd,    kE15,  le);
+                add_df(pfx + "attn_output.weight", 0, kE15,      qd,    le);
+                add_df(pfx + "ffn_gate_up.weight", 1, 2 * kFf15, kE15,  le);
+                add_df(pfx + "ffn_down.weight",    0, kE15,      kFf15, le);
+            }
+        };
+
+        auto check_single_dflash_ff_maps = [&](const RadBuilder& b) {
+            for (int l = 0; l < 2; ++l) {
+                for (const char* suf : { "ffn_gate_up", "ffn_down" }) {
+                    const std::string dn = "dflash.blk." + std::to_string(l) + "." + suf + ".weight";
+                    int n_map = 0;
+                    for (const auto& mp : b.maps)
+                        if (mp.declared == dn) ++n_map;
+                    assert(n_map == 1);
+                }
+            }
+        };
+
+        const RadEncoding tcq256 = make_u4_tcq_enc(256, true);
+        const RadEncoding tcq128 = make_u4_tcq_enc(128, true);
+        const RadEncoding tcq256_bf16s = make_u4_tcq_enc(256, false);
+
+        /* 1a. TP2 (share=3328): w_fc stays row-sharded, FFN stays even (9984/rank). */
+        for (int rank = 0; rank < 2; ++rank) {
+            fill_muse15_u4_tcq(tcq256, tcq256, tcq256);
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(rank, 2);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk15.meta(), &ctx) == RAD_OK);
+            check_single_dflash_ff_maps(b);
+            const RecWeight* wfc = find_w(b, "dflash.fc.weight");
+            assert(wfc && wfc->d.shard == RAD_SHARD_ROW && wfc->d.shape[0] == 3328);
+            assert(find_b(b, "df_cpart") != nullptr);
+            const RecBuf* bgu = find_b(b, "df_gate_up");
+            const RecBuf* bff = find_b(b, "df_ffn");
+            assert(bgu && bgu->d.shape[1] == 2 * 9984);
+            assert(bff && bff->d.shape[1] == 9984);
+            const RecWeight* wgu = find_w(b, "dflash.blk.0.ffn_gate_up.weight");
+            const RecWeight* wdn = find_w(b, "dflash.blk.0.ffn_down.weight");
+            assert(wgu && !wgu->span_set && wdn && !wdn->span_set);
+            if (rank == 0) {
+                auto ver = kit(b, { 16 }, {});
+                auto cx  = context_pass(b, *ver);
+                auto qp  = query_pass(b, 1, 16, 15);
+                auto passes = run_passes(b, museglimmer_ktq::step,
+                                         { ver.get(), cx.get(), qp.get() }, rank, 2);
+                assert(steps_ok(passes));
+                assert(report_lint(lint_step(b, view(passes))) == 0);
+                assert(count_issued(b, *passes[1], "all_gather") == 1);
+                assert(count_issued(b, *passes[2], "gemm_nt_q_gated") == 2);
+            }
+        }
+
+        /* 1b. TP4 (share=1664, tcq_rows=256): w_fc falls back to RAD_SHARD_NONE; FFN splits
+         * unevenly at 256-column alignment (5120/5120/4864/4864). */
+        const int64_t want_lo[4] = { 0, 5120, 10240, 15104 };
+        const int64_t want_hi[4] = { 5120, 10240, 15104, 19968 };
+        for (int rank = 0; rank < 4; ++rank) {
+            fill_muse15_u4_tcq(tcq256, tcq256, tcq256);
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk15.meta(), &ctx) == RAD_OK);
+            check_single_dflash_ff_maps(b);
+            const RecWeight* wfc = find_w(b, "dflash.fc.weight");
+            assert(wfc && wfc->d.shard == RAD_SHARD_NONE && wfc->d.shape[0] == kE15);
+            assert(find_b(b, "df_cpart") == nullptr);
+            const int64_t want_w = want_hi[rank] - want_lo[rank];
+            const RecBuf* bgu  = find_b(b, "df_gate_up");
+            const RecBuf* bff  = find_b(b, "df_ffn");
+            const RecBuf* bffq = find_b(b, "df_ffq");
+            const RecBuf* bffs = find_b(b, "df_ffs");
+            assert(bgu  && bgu->d.shape[1]  == 2 * want_w);
+            assert(bff  && bff->d.shape[1]  == want_w);
+            assert(bffq && bffq->d.shape[1] == want_w);
+            assert(bffs && bffs->d.shape[1] == want_w / 128);
+            for (int l = 0; l < 2; ++l) {
+                const std::string pfx = "dflash.blk." + std::to_string(l) + ".";
+                const RecWeight* wgu  = find_w(b, (pfx + "ffn_gate_up.weight").c_str());
+                const RecWeight* wgus = find_w(b, (pfx + "ffn_gate_up.scale").c_str());
+                const RecWeight* wdn  = find_w(b, (pfx + "ffn_down.weight").c_str());
+                const RecWeight* wdns = find_w(b, (pfx + "ffn_down.scale").c_str());
+                assert(wgu  && wgu->span_set  && wgu->span_lo  == want_lo[rank] && wgu->span_hi  == want_hi[rank]);
+                assert(wgus && wgus->span_set && wgus->span_lo == want_lo[rank] && wgus->span_hi == want_hi[rank]);
+                assert(wdn  && wdn->span_set  && wdn->span_lo  == want_lo[rank] && wdn->span_hi  == want_hi[rank]);
+                assert(wdns && wdns->span_set && wdns->span_lo == want_lo[rank] && wdns->span_hi == want_hi[rank]);
+            }
+            if (rank == 0 || rank == 2) {
+                auto ver = kit(b, { 16 }, {});
+                auto cx  = context_pass(b, *ver);
+                auto qp  = query_pass(b, 1, 16, 15);
+                auto passes = run_passes(b, museglimmer_ktq::step,
+                                         { ver.get(), cx.get(), qp.get() }, rank, 4);
+                assert(steps_ok(passes));
+                assert(report_lint(lint_step(b, view(passes))) == 0);
+                assert(count_issued(b, *passes[1], "all_gather") == 0);
+                assert(count_issued(b, *passes[2], "gemm_nt_q_gated") == 2);
+            }
+        }
+
+        /* 1c. TP4 with tcq_rows=128: w_fc row-shards cleanly (1664 % 128 == 0), while FFN still
+         * uses 256-column alignment for w_dn (kFK=256). */
+        {
+            fill_muse15_u4_tcq(tcq128, tcq128, tcq128);
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, 4);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk15.meta(), &ctx) == RAD_OK);
+            check_single_dflash_ff_maps(b);
+            const RecWeight* wfc = find_w(b, "dflash.fc.weight");
+            assert(wfc && wfc->d.shard == RAD_SHARD_ROW && wfc->d.shape[0] == 1664);
+            assert(find_b(b, "df_cpart") != nullptr);
+            const RecWeight* wdn = find_w(b, "dflash.blk.0.ffn_down.weight");
+            assert(wdn && wdn->span_set && wdn->span_lo == 0 && wdn->span_hi == 5120);
+        }
+
+        /* 1d. TP4 u4 TCQ with group=128 BF16 scale (!rowf): w_dn.scale uses group span (/128). */
+        {
+            fill_muse15_u4_tcq(tcq256_bf16s, tcq256_bf16s, tcq256_bf16s);
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(2, 4);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk15.meta(), &ctx) == RAD_OK);
+            const RecWeight* wdn  = find_w(b, "dflash.blk.0.ffn_down.weight");
+            const RecWeight* wdns = find_w(b, "dflash.blk.0.ffn_down.scale");
+            assert(wdn  && wdn->span_set  && wdn->span_lo  == 10240 && wdn->span_hi  == 15104);
+            assert(wdns && wdns->span_set && wdns->span_lo == 10240 / 128 &&
+                   wdns->span_hi == 15104 / 128);
+        }
+
+        /* 1e. Mixed DFlash-2 on TP4: plain rotated i8 (g128) on fc + layer 0, u4 TCQ on layer 1.
+         * w_fc stays row-sharded (1664) and layer 1 triggers 256-aligned uneven FFN split. */
+        {
+            RadEncoding plain_i8{};
+            rad_enc_clear(&plain_i8);
+            rad_enc_copy_str(plain_i8.scheme, "affine");
+            rad_enc_copy_str(plain_i8.transform, "fwht128");
+            rad_enc_add_plane(&plain_i8, "codes", RAD_I8, 1, 1);
+            rad_enc_add_plane(&plain_i8, "scale", RAD_BF16, 1, 128);
+            fill_muse15_u4_tcq(plain_i8, plain_i8, tcq256);
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, 4);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk15.meta(), &ctx) == RAD_OK);
+            check_single_dflash_ff_maps(b);
+            const RecWeight* wfc = find_w(b, "dflash.fc.weight");
+            assert(wfc && wfc->d.shard == RAD_SHARD_ROW && wfc->d.shape[0] == 1664);
+            const RecWeight* wdn1 = find_w(b, "dflash.blk.1.ffn_down.weight");
+            assert(wdn1 && wdn1->span_set && wdn1->span_lo == 0 && wdn1->span_hi == 5120);
+        }
+    }
+
+    /* 2. logit_rerank gating for unrotated affine u2..u6 IQR scalar-table output.weight. */
+    {
+        MetaKV mk = with_dflash2(muse_meta());
+        struct IqrHeadCase { uint32_t dt; int bits; };
+        const IqrHeadCase ok_cases[] = {
+            { RAD_U2, 2 },
+            { RAD_U3, 3 },
+            { RAD_U4, 4 },
+            { RAD_U5, 5 },
+            { RAD_U6, 6 },
+        };
+        for (const IqrHeadCase& tc : ok_cases) {
+            const RadEncoding he = make_iqr_table_head_enc(tc.dt, (int64_t)1 << tc.bits);
+            assert(rad::ktq::dflash_head_is_iqr_table(he));
+            for (int world : { 1, 2, 4 }) {
+                fill_ktq_trunk(48);
+                add_dflash2_i8_weights();
+                TestWeight hw{};
+                hw.name = "output.weight";
+                hw.rows = kVocab;
+                hw.cols = kEmbd;
+                hw.has_enc = true;
+                hw.enc = he;
+                g_weights.push_back(hw);
+
+                RadBuilder b;
+                RadBuildCtx ctx = build_ctx(0, world);
+                ctx.max_spec = 15;
+                assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+                assert(count_op(b, "logits_gemm") == 1);
+                assert(count_op(b, "muse_logits_gemm_softcap") == 0);
+                assert(count_op(b, "logit_softcap") == 1);
+                assert(count_op(b, "logit_rerank") == 1);
+                assert(count_op(b, "ktqi_rerank") == 0);
+                for (const auto& op : b.ops) {
+                    if (op.op == "logit_rerank") assert(param_i(op, "R", -1) == 32);
+                }
+                const RecBuf* bcand = find_b(b, "df_cand");
+                const RecBuf* bunary = find_b(b, "df_unary");
+                assert(bcand && bcand->d.shape[1] == 32);
+                assert(bunary && bunary->d.shape[1] == 32);
+
+                if (tc.dt == RAD_U4 && (world == 1 || world == 2)) {
+                    auto ver = kit(b, { 16 }, {});
+                    auto cx  = context_pass(b, *ver);
+                    auto qp  = query_pass(b, 1, 16, 15);
+                    auto passes = run_passes(b, museglimmer_ktq::step,
+                                             { ver.get(), cx.get(), qp.get() }, 0, world);
+                    assert(steps_ok(passes));
+                    assert(report_lint(lint_step(b, view(passes))) == 0);
+                    assert(count_issued(b, *passes[2], "logit_rerank") == 1);
+                }
+            }
+        }
+
+        /* Invalid heads for logit_rerank_iqr must keep logit_rerank disabled (df_cand width 16). */
+        std::vector<RadEncoding> bad_heads;
+        bad_heads.push_back(make_iqr_table_head_enc(RAD_U4, 16, "fwht128"));   /* rotated */
+        bad_heads.push_back(make_u4_tcq_enc(256, true));                       /* trellis */
+        bad_heads.push_back(make_iqr_table_head_enc(RAD_U7, 128));             /* > u6 */
+        bad_heads.push_back(make_iqr_table_head_enc(RAD_U1, 2));               /* < u2 */
+        bad_heads.push_back(make_iqr_table_head_enc(RAD_U2, 5));               /* entries > 2^B */
+        bad_heads.push_back(make_iqr_table_head_enc(RAD_U2, 1));               /* entries < 2 */
+        {   /* affine u4 with zero plane instead of table */
+            RadEncoding e{};
+            rad_enc_clear(&e);
+            rad_enc_copy_str(e.scheme, "affine");
+            rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+            rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+            rad_enc_add_plane(&e, "zero", RAD_U8, 1, 128);
+            bad_heads.push_back(e);
+        }
+        {   /* affine u4 with F32 table (embed_tq), not I8 */
+            RadEncoding e{};
+            rad_enc_clear(&e);
+            rad_enc_copy_str(e.scheme, "affine");
+            rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+            rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+            rad_enc_add_table(&e, "table", RAD_F32, 1, 16);
+            bad_heads.push_back(e);
+        }
+        {   /* affine u4 scalar table with wrong scale group (256 != 128) */
+            RadEncoding e{};
+            rad_enc_clear(&e);
+            rad_enc_copy_str(e.scheme, "affine");
+            rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+            rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 256);
+            rad_enc_add_table(&e, "table", RAD_I8, 1, 16);
+            bad_heads.push_back(e);
+        }
+        {   /* affine u4 vector grid (codes.block[1] = 4, grid table) */
+            RadEncoding e{};
+            rad_enc_clear(&e);
+            rad_enc_copy_str(e.scheme, "affine");
+            rad_enc_add_plane(&e, "codes", RAD_U4, 1, 4);
+            rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+            rad_enc_add_table(&e, "grid", RAD_I8, 16, 4);
+            bad_heads.push_back(e);
+        }
+        for (const RadEncoding& bad : bad_heads) {
+            assert(!rad::ktq::dflash_head_is_iqr_table(bad));
+            fill_ktq_trunk(48);
+            add_dflash2_i8_weights();
+            TestWeight hw{};
+            hw.name = "output.weight";
+            hw.rows = kVocab;
+            hw.cols = kEmbd;
+            hw.has_enc = true;
+            hw.enc = bad;
+            g_weights.push_back(hw);
+
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, 1);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            assert(count_op(b, "logit_rerank") == 0);
+            assert(count_op(b, "ktqi_rerank") == 0);
+            const RecBuf* bcand = find_b(b, "df_cand");
+            assert(bcand && bcand->d.shape[1] == 16);
+        }
+    }
+
+    std::printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -1575,6 +1959,7 @@ int main() {
     test_vcr_boundaries_and_probe_clamp();
     test_tp4_uneven_ffn_and_rowf_two_scale();
     test_mixed_iq8r_bf16_attn_and_act_mul_fallback();
+    test_dflash2_u4_tcq_tp4_and_iqr_rerank();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }
