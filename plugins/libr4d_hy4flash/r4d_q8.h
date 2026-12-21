@@ -45,37 +45,8 @@ __device__ __forceinline__ uint32_t q8_pack4(float a, float b, float c, float d,
     }
 }
 
-// The int8 codes of a whole bf16 row as quant_act_i8g writes them, for a producer whose row is
-// staged in LDS (`row`, n values, n % 128 == 0) because it crossed threads on the way: the norm and
-// gelu junctions of a Gemma trunk on an int8-per-(row, 128) grid (rmsnorm_quant_i8g,
-// gelu_mul_quant_i8g). A wave takes a 128-column group and a lane four consecutive columns, as
-// r4d_quant_act_fp8.hip's I8 form maps them; the absmax is a max, which any partition gives, and
-// the scale (1 for an all-zero group), rounding and clamp are that form's. Codes row-major into `q`,
-// the n / 128 scales into `s`. The caller publishes `row` behind a barrier first.
-template <uint32_t THR>
-__device__ __forceinline__ void q8_row_i8g(const uint16_t* row, signed char* __restrict__ q,
-                                           float* __restrict__ s, uint32_t n) {
-    const uint32_t lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
-    for (uint32_t kb = wave; kb < n / 128u; kb += THR / 32u) {
-        const uint32_t c0 = kb * 128u + lane * 4u;
-        float v[4];
-        float m = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            v[j] = __uint_as_float((uint32_t)row[c0 + j] << 16);
-            m = fmaxf(m, fabsf(v[j]));
-        }
-        m = r4d_wave_max(m);
-        const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
-        if (lane == 0) s[kb] = sc;
-        *(uint32_t*)(q + c0) = q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
-    }
-}
-
-// q8_row_i8g with the 128-wide Hadamard between the staged values and the absmax: the codes
-// had_quant_act_i8g writes over the same bf16 row (r4d_fwht_wave's mapping is this one's, a wave a
-// group and four consecutive columns a lane), for a producer whose row crossed threads on the way
-// (norm_add_norm_route_i8g). The caller publishes `row` behind a barrier first.
+// 128-wide Hadamard followed by per-(row, 128) symmetric int8 quantization over a bf16 row staged
+// in LDS (r4d_ihc.h). The caller publishes `row` behind a barrier first.
 template <uint32_t THR>
 __device__ __forceinline__ void q8_row_had_i8g(const uint16_t* row, signed char* __restrict__ q,
                                                float* __restrict__ s, uint32_t n) {

@@ -54,23 +54,33 @@ void claims(const std::string& so) {
               "rad_plugin_open returns RAD_OK or RAD_E_UNSUPPORTED");
     }
 
-    check(sc_fn != nullptr && sc_fn() == 1, "rad_kernel_schema_count == 1");
-    check(sa_fn != nullptr && sa_fn(0) != nullptr && sa_fn(1) == nullptr,
+    check(sc_fn != nullptr && sc_fn() == 2, "rad_kernel_schema_count == 2");
+    check(sa_fn != nullptr && sa_fn(0) != nullptr && sa_fn(1) != nullptr && sa_fn(2) == nullptr,
           "rad_kernel_schema_at bounds");
 
-    check(kc_fn != nullptr && kc_fn() == 1, "rad_kernel_count == 1");
-    if (ka_fn && kc_fn && kc_fn() == 1) {
+    check(kc_fn != nullptr && kc_fn() == 2, "rad_kernel_count == 2");
+    if (ka_fn && kc_fn && kc_fn() == 2) {
         const RadKernelInfo* k0 = ka_fn(0);
         check(k0 != nullptr && k0->name != nullptr &&
                   std::strcmp(k0->name, "router_sigmoid_group_topk_scatter_f32") == 0 &&
                   std::strcmp(k0->op, "router_sigmoid_group_topk_scatter") == 0 &&
                   k0->priority == 200 && k0->launch != nullptr && k0->opd_shape != nullptr,
               "kernel 0 router_sigmoid_group_topk_scatter_f32 row valid");
+        const RadKernelInfo* k1 = ka_fn(1);
+        check(k1 != nullptr && k1->name != nullptr &&
+                  std::strcmp(k1->name, "bailing_router_sigmoid_gemm_group_topk_scatter_bf16") == 0 &&
+                  std::strcmp(k1->op, "bailing_router_sigmoid_gemm_group_topk_scatter") == 0 &&
+                  k1->priority == 200 && k1->init != nullptr && k1->fini != nullptr &&
+                  k1->launch != nullptr && k1->opd_shape != nullptr,
+              "kernel 1 bailing_router_sigmoid_gemm_group_topk_scatter_bf16 row valid");
     }
 
-    check(con_fn != nullptr && con_fn(0) == 1 && con_fn(1) == 0, "rad_kernel_concurrent == 1");
-    check(chn_fn != nullptr && chn_fn(0) == 2 && chn_fn(1) == 0, "rad_kernel_chain == 2");
-    check(col_fn != nullptr && col_fn(0) == 0, "rad_kernel_collective == 0");
+    check(con_fn != nullptr && con_fn(0) == 1 && con_fn(1) == 1 && con_fn(2) == 0,
+          "rad_kernel_concurrent == 1");
+    check(chn_fn != nullptr && chn_fn(0) == 2 && chn_fn(1) == 2 && chn_fn(2) == 0,
+          "rad_kernel_chain == 2");
+    check(col_fn != nullptr && col_fn(0) == 0 && col_fn(1) == 0,
+          "rad_kernel_collective == 0");
     dlclose(h);
 }
 

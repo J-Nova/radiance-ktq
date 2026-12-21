@@ -12,6 +12,9 @@
  *   3. dsa_query_i8 (standard [M, 128] + multi-head [T, 64*128] flatten).
  *   4. quant_act_fp8_grp (group=16/64) + dequant_fp8_bf16 + had_quant_act_fp8 chain parity.
  *   5. cast_rowtopk_f32 (R=8/24, chain=0 == chain=1 bit-exact + CPU top-k reference).
+ *   6. hy4_qsa_select_bf16 (signed/unsigned, own=0/1, chain parity, wide M=65 prefill path).
+ *   7. hy4_kv_store_i8 + hy4_kv_store_streamed_i8 (chain parity, negative slots, ring residency).
+ *   8. dsa_score_fp8_h16, dsa_score_i8_h16, dsa_score_i8 (NT=1/2, CPU ref, H=32 FP8 refusal).
  */
 #include <hip/hip_runtime.h>
 #include <rad_abi.h>
@@ -194,16 +197,12 @@ Hy4Kernels load_plugin(const char* path) {
 
     const char* const ar_chained_names[] = {
         "ar_rmsnorm_ihc_junction",
-        "ar_rmsnorm_ihc_junction_4rank",
-        "ar_rmsnorm_ihc_junction_4rank_lane",
         "ar_rmsnorm_ihc_junction_host",
-        "ar_rmsnorm_ihc_junction_4rank_host",
-        "ar_rmsnorm_ihc_junction_4rank_lane_host",
     };
     int ar_chained_found = 0;
 
     const int n = kc ? kc() : 0;
-    check(n == 19, "libr4d_hy4flash exposes exact 19 delta rows (16 base + 3 host twins)");
+    check(n == 15, "libr4d_hy4flash exposes exact 15 delta rows (14 base + 1 host twin)");
     int shadow_stock = 0;
     for (int i = 0; i < n; ++i) {
         const RadKernelInfo* row = ka(i);
@@ -214,7 +213,9 @@ Hy4Kernels load_plugin(const char* path) {
             std::strcmp(row->name, "engram_ids_i32") == 0 ||
             std::strcmp(row->name, "ihc_pre_bf16") == 0 ||
             std::strcmp(row->name, "hy4_host_embed_lookup_q") == 0 ||
-            std::strcmp(row->name, "embed_lookup_q_bf16") == 0) {
+            std::strcmp(row->name, "embed_lookup_q_bf16") == 0 ||
+            std::strcmp(row->name, "ar_rmsnorm_ihc_junction_4rank") == 0 ||
+            std::strcmp(row->name, "ar_rmsnorm_ihc_junction_4rank_lane") == 0) {
             ++shadow_stock;
         }
         check_bind(row, i, "dsa_score_fp8_h16", k.dsa_score_fp8_h16, 0);
@@ -238,7 +239,7 @@ Hy4Kernels load_plugin(const char* path) {
         }
     }
 
-    check(ar_chained_found == 6, "all 6 ar_rmsnorm_ihc_junction rows (P2P + host twins) report chain == 2");
+    check(ar_chained_found == 2, "both 2-rank ar_rmsnorm_ihc_junction rows (P2P + host twin) report chain == 2");
     check(shadow_stock == 0, "zero stock v2.11.0 duplicate rows present");
     check(k.dsa_score_fp8_h16 && k.dsa_score_i8 && k.dsa_score_i8_h16 && k.dsa_query_i8 &&
               k.hy4_kv_store_i8 && k.hy4_kv_store_streamed_i8 && k.hy4_qsa_select_bf16 &&
@@ -764,6 +765,439 @@ void test_cast_rowtopk_suite(const Hy4Kernels& hk) {
     }
 }
 
+uint32_t host_qsa_key(float v, int page, bool sgn) {
+    if (!sgn) {
+        if (page < 0 || !(v > -1e30f)) return 0u;
+        const float clamped = v > 0.0f ? v : 0.0f;
+        uint32_t u = 0;
+        std::memcpy(&u, &clamped, sizeof(u));
+        return u + 1u;
+    }
+    if (page < 0 || !std::isfinite(v)) return 0u;
+    uint32_t bits = 0;
+    if (v != 0.0f) std::memcpy(&bits, &v, sizeof(bits));
+    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+void ref_qsa_select(
+    const float* score, const int32_t* bt, const int32_t* nc, const int32_t* pos,
+    const int32_t* cu, int M, int nb, int topk, int ratio, int nseq, bool sgn, int ownq,
+    std::vector<int32_t>& sel_out, std::vector<int32_t>& nsel_out, std::vector<int32_t>& su_out)
+{
+    sel_out.assign((size_t)M * (topk + 1), -1);
+    nsel_out.assign((size_t)M, 0);
+    su_out.assign((size_t)M, 0);
+    for (int m = 0; m < M; ++m) {
+        int seq = 0;
+        for (int s = 0; s < nseq; ++s) {
+            if (m >= cu[s] && m < cu[s + 1]) { seq = s; break; }
+        }
+        const int p = pos[m];
+        const int own_lim = (p + 1 - ownq) / ratio;
+        const int n = std::min(std::min(nc[seq], nb), own_lim);
+        const float* sc = score + (size_t)m * nb;
+        const int32_t* tb = bt + (size_t)seq * nb;
+        int32_t* ou = sel_out.data() + (size_t)m * (topk + 1);
+
+        struct Entry { uint32_t key; int b; int32_t page; };
+        std::vector<Entry> live;
+        for (int b = 0; b < n; ++b) {
+            const uint32_t k = host_qsa_key(sc[b], tb[b], sgn);
+            if (k != 0u) live.push_back({ k, b, tb[b] });
+        }
+        int out = 0;
+        if (n <= topk || (int)live.size() <= topk) {
+            for (const auto& e : live) ou[out++] = e.page;
+        } else {
+            std::vector<Entry> sorted = live;
+            std::sort(sorted.begin(), sorted.end(), [](const Entry& a, const Entry& b) {
+                if (a.key != b.key) return a.key > b.key;
+                return a.b < b.b;
+            });
+            const uint32_t T = sorted[(size_t)topk - 1].key;
+            int n_hi = 0;
+            for (const auto& e : live) {
+                if (e.key > T) ou[n_hi++] = e.page;
+            }
+            const int need = topk - n_hi;
+            int taken_eq = 0;
+            for (const auto& e : live) {
+                if (e.key == T && taken_eq < need) ou[n_hi + taken_eq++] = e.page;
+            }
+            out = topk;
+        }
+        const int32_t part = ownq ? (p / ratio < nb ? tb[p / ratio] : -1)
+                                  : (n < nb && (p + 1) % ratio != 0 ? tb[n] : -1);
+        if (part >= 0) ou[out++] = part;
+        nsel_out[(size_t)m] = out;
+        su_out[(size_t)m] = (out == 0) ? 0 : (out - 1) * ratio + (p % ratio) + 1;
+    }
+}
+
+void test_qsa_select_suite(const Hy4Kernels& hk) {
+    std::printf("[GPU] hy4_qsa_select_bf16 (signed/unsigned, own=0/1, chain parity, wide M=65)...\n");
+    struct Case { int M, nseq, nb, topk, ratio, sgn, own; };
+    const Case cases[] = {
+        { 4,  2, 24, 6, 4, 1, 1 },
+        { 4,  2, 24, 6, 4, 0, 0 },
+        { 65, 1, 40, 8, 4, 1, 1 },
+    };
+    for (const Case& c : cases) {
+        std::vector<float> score((size_t)c.M * c.nb);
+        for (int m = 0; m < c.M; ++m) {
+            for (int b = 0; b < c.nb; ++b) {
+                score[(size_t)m * c.nb + b] = c.sgn ? rndf(-3.0f, 3.0f) : rndf(0.0f, 4.0f);
+            }
+            /* Inject exact ties and -inf sentinel to exercise deterministic tie-breaking. */
+            if (c.nb >= 10) {
+                score[(size_t)m * c.nb + 2] = 1.5f;
+                score[(size_t)m * c.nb + 5] = 1.5f;
+                score[(size_t)m * c.nb + 8] = 1.5f;
+                score[(size_t)m * c.nb + 3] = -INFINITY;
+            }
+        }
+        std::vector<int32_t> bt((size_t)c.nseq * c.nb);
+        for (int s = 0; s < c.nseq; ++s) {
+            for (int b = 0; b < c.nb; ++b) {
+                bt[(size_t)s * c.nb + b] = (b == 6) ? -1 : (100 * s + b + 1);
+            }
+        }
+        std::vector<int32_t> nc(c.nseq, c.nb);
+        std::vector<int32_t> cu(c.nseq + 1, 0);
+        if (c.nseq == 2) {
+            cu = { 0, 2, c.M };
+            nc = { 20, 22 };
+        } else {
+            cu = { 0, c.M };
+            nc = { c.nb };
+        }
+        std::vector<int32_t> pos(c.M);
+        for (int m = 0; m < c.M; ++m) {
+            if (c.M == 4) {
+                /* Mix block boundary ((p+1)%4 == 0 -> p=31, 63) and mid-block (p=30, 50). */
+                const int preset[4] = { 31, 30, 63, 50 };
+                pos[m] = preset[m];
+            } else {
+                pos[m] = (m < 4) ? (4 * m + 2) : (c.nb * c.ratio - 1 - (m % 8));
+            }
+        }
+
+        std::vector<int32_t> ref_sel, ref_nsel, ref_su;
+        ref_qsa_select(score.data(), bt.data(), nc.data(), pos.data(), cu.data(),
+                       c.M, c.nb, c.topk, c.ratio, c.nseq, c.sgn != 0, c.own,
+                       ref_sel, ref_nsel, ref_su);
+
+        DevBuf<float> d_sc(score);
+        DevBuf<int32_t> d_bt(bt), d_nc(nc), d_pos(pos), d_cu(cu);
+        DevBuf<int32_t> d_sel0((size_t)c.M * (c.topk + 1)), d_sel1((size_t)c.M * (c.topk + 1));
+        DevBuf<int32_t> d_ns0(c.M), d_ns1(c.M), d_su0(c.M), d_su1(c.M);
+
+        for (int ch : { 0, 1 }) {
+            RadTensor ts[8] = {
+                mk_t(d_sc.ptr, RAD_F32, { c.M, c.nb }),
+                mk_t(d_bt.ptr, RAD_I32, { c.nseq, c.nb }),
+                mk_t(d_nc.ptr, RAD_I32, { c.nseq }),
+                mk_t(d_pos.ptr, RAD_I32, { c.M }),
+                mk_t(d_cu.ptr, RAD_I32, { c.nseq + 1 }),
+                mk_t(ch ? d_sel1.ptr : d_sel0.ptr, RAD_I32, { c.M, c.topk + 1 }),
+                mk_t(ch ? d_ns1.ptr : d_ns0.ptr, RAD_I32, { c.M }),
+                mk_t(ch ? d_su1.ptr : d_su0.ptr, RAD_I32, { c.M }),
+            };
+            RadParam ps[] = {
+                RAD_INT("M", c.M), RAD_INT("blocks", c.nb), RAD_INT("topk", c.topk),
+                RAD_INT("ratio", c.ratio), RAD_INT("seqs", c.nseq),
+                RAD_INT("signed", c.sgn), RAD_INT("own", c.own), RAD_INT("chain", ch),
+            };
+            RadArgs a{ ts, 8, ps, (int)(sizeof(ps) / sizeof(ps[0])), nullptr, 0 };
+            check(hk.hy4_qsa_select_bf16->launch(&a, nullptr) == RAD_OK,
+                  "hy4_qsa_select_bf16 launch ok");
+        }
+        HIPCHECK(hipDeviceSynchronize());
+
+        const auto sel0 = d_sel0.to_host(), sel1 = d_sel1.to_host();
+        const auto ns0 = d_ns0.to_host(), ns1 = d_ns1.to_host();
+        const auto su0 = d_su0.to_host(), su1 = d_su1.to_host();
+        check(sel0 == sel1 && ns0 == ns1 && su0 == su1,
+              "hy4_qsa_select_bf16 chain=0 == chain=1 bit-exact");
+        check(sel0 == ref_sel && ns0 == ref_nsel && su0 == ref_su,
+              "hy4_qsa_select_bf16 matches CPU reference");
+        std::printf("  ok hy4_qsa_select_bf16 M=%d nb=%d topk=%d sgn=%d own=%d\n",
+                    c.M, c.nb, c.topk, c.sgn, c.own);
+    }
+}
+
+void ref_row_i8_encode(const uint16_t* k_row, const uint16_t* v_row, int hd, int L, int R,
+                       uint8_t* dst) {
+    float* scs = (float*)(dst + r4d_row_i8::scales_offset(L));
+    auto col_bf = [&](int c) -> uint16_t { return c < hd ? k_row[c] : v_row[c - hd]; };
+    for (int b = 0; b < L / 128; ++b) {
+        float v[128];
+        for (int j = 0; j < 128; ++j) v[j] = bf2f(col_bf(b * 128 + j));
+        host_fwht_128(v);
+        float amax = 0.0f;
+        for (int j = 0; j < 128; ++j) amax = std::max(amax, std::fabs(v[j]));
+        if (amax > 0.0f) {
+            const float qsc = amax * (1.0f / 127.0f);
+            scs[b] = qsc * r4d_row_i8::kRotScale;
+            for (int j = 0; j < 128; ++j) {
+                const float q = std::min(std::max(v[j] / qsc, -127.0f), 127.0f);
+                dst[b * 128 + j] = (uint8_t)(int8_t)(int)std::nearbyintf(q);
+            }
+        } else {
+            scs[b] = 1.0f;
+            std::memset(dst + b * 128, 0, 128);
+        }
+    }
+    uint16_t* rope = (uint16_t*)(dst + r4d_row_i8::rope_offset(L));
+    for (int i = 0; i < R; ++i) rope[i] = col_bf(L + i);
+}
+
+void test_hy4_kv_store_suite(const Hy4Kernels& hk) {
+    std::printf("[GPU] hy4_kv_store_i8 + hy4_kv_store_streamed_i8 (chain parity + ref)...\n");
+    constexpr int M = 5, hd = 288, R = 64, L = 2 * hd - R, bs = 16, n_blocks = 3;
+    const int rb = r4d_row_i8::row_bytes(L, R);
+    std::vector<uint16_t> h_k((size_t)M * hd), h_v((size_t)M * hd);
+    for (auto& x : h_k) x = f2bf(rndf(-1.2f, 1.2f));
+    for (auto& x : h_v) x = f2bf(rndf(-1.2f, 1.2f));
+    const std::vector<int32_t> slots = { 0, 17, -1, 31, 32 };
+
+    std::vector<uint8_t> ref_kv((size_t)n_blocks * bs * rb, 0);
+    for (int t = 0; t < M; ++t) {
+        if (slots[t] < 0) continue;
+        const size_t dst_off = (size_t)slots[t] * rb;
+        ref_row_i8_encode(h_k.data() + (size_t)t * hd, h_v.data() + (size_t)t * hd,
+                          hd, L, R, ref_kv.data() + dst_off);
+    }
+
+    DevBuf<uint16_t> d_k(h_k), d_v(h_v);
+    DevBuf<int32_t> d_sl(slots);
+    DevBuf<uint8_t> d_kv0((size_t)n_blocks * bs * rb), d_kv1((size_t)n_blocks * bs * rb);
+
+    for (int ch : { 0, 1 }) {
+        RadTensor ts[4] = {
+            mk_t(d_k.ptr, RAD_BF16, { M, 1, hd }),
+            mk_t(d_v.ptr, RAD_BF16, { M, 1, hd }),
+            mk_t(d_sl.ptr, RAD_I32, { M }),
+            mk_t(ch ? d_kv1.ptr : d_kv0.ptr, RAD_I8, { n_blocks, 1, bs, rb }),
+        };
+        RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("head_dim", hd), RAD_INT("n_head_kv", 1),
+            RAD_INT("block_size", bs), RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R),
+            RAD_INT("chain", ch),
+        };
+        RadArgs a{ ts, 4, ps, (int)(sizeof(ps) / sizeof(ps[0])), nullptr, 0 };
+        check(hk.hy4_kv_store_i8->launch(&a, nullptr) == RAD_OK, "hy4_kv_store_i8 launch ok");
+    }
+    HIPCHECK(hipDeviceSynchronize());
+
+    const auto kv0 = d_kv0.to_host(), kv1 = d_kv1.to_host();
+    check(kv0 == kv1, "hy4_kv_store_i8 chain=0 == chain=1 bit-exact");
+    int max_cdiff = 0;
+    float max_sdiff = 0.0f;
+    bool rope_exact = true;
+    for (int t = 0; t < M; ++t) {
+        if (slots[t] < 0) continue;
+        const size_t base = (size_t)slots[t] * rb;
+        for (int d = 0; d < L; ++d) {
+            max_cdiff = std::max(max_cdiff, std::abs((int)(int8_t)kv0[base + d] -
+                                                     (int)(int8_t)ref_kv[base + d]));
+        }
+        const float* got_s = (const float*)(kv0.data() + base + r4d_row_i8::scales_offset(L));
+        const float* ref_s = (const float*)(ref_kv.data() + base + r4d_row_i8::scales_offset(L));
+        for (int b = 0; b < L / 128; ++b)
+            max_sdiff = std::max(max_sdiff, std::fabs(got_s[b] - ref_s[b]));
+        if (std::memcmp(kv0.data() + base + r4d_row_i8::rope_offset(L),
+                        ref_kv.data() + base + r4d_row_i8::rope_offset(L),
+                        (size_t)R * sizeof(uint16_t)) != 0) {
+            rope_exact = false;
+        }
+    }
+    check(max_cdiff <= 2 && max_sdiff <= 1e-4f && rope_exact,
+          "hy4_kv_store_i8 matches CPU FWHT+i8+rope reference");
+    std::printf("  ok hy4_kv_store_i8 M=%d cdiff=%d sdiff=%.2e\n", M, max_cdiff, max_sdiff);
+
+    /* Streamed twin: 3 logical host blocks, 2 device ring slots (blk 0 -> ring 1, blk 1 -> -1, blk 2 -> ring 0). */
+    constexpr int ring_slots = 2;
+    const std::vector<int32_t> res = { 1, -1, 0 };
+    const size_t brow = (size_t)bs * rb;
+    DevBuf<int32_t> d_res(res);
+    DevBuf<uint8_t> d_rk0((size_t)ring_slots * brow), d_rk1((size_t)ring_slots * brow);
+    DevBuf<uint8_t> d_hm0((size_t)n_blocks * brow), d_hm1((size_t)n_blocks * brow);
+
+    for (int ch : { 0, 1 }) {
+        RadTensor ts[6] = {
+            mk_t(d_k.ptr, RAD_BF16, { M, 1, hd }),
+            mk_t(d_v.ptr, RAD_BF16, { M, 1, hd }),
+            mk_t(d_sl.ptr, RAD_I32, { M }),
+            mk_t(ch ? d_rk1.ptr : d_rk0.ptr, RAD_I8, { ring_slots, 1, bs, rb }),
+            mk_t(d_res.ptr, RAD_I32, { n_blocks }),
+            mk_t(ch ? d_hm1.ptr : d_hm0.ptr, RAD_U8, { n_blocks, (int64_t)brow }),
+        };
+        RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("head_dim", hd), RAD_INT("n_head_kv", 1),
+            RAD_INT("block_size", bs), RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R),
+            RAD_INT("chain", ch),
+        };
+        RadArgs a{ ts, 6, ps, (int)(sizeof(ps) / sizeof(ps[0])), nullptr, 0 };
+        check(hk.hy4_kv_store_streamed_i8->launch(&a, nullptr) == RAD_OK,
+              "hy4_kv_store_streamed_i8 launch ok");
+    }
+    HIPCHECK(hipDeviceSynchronize());
+
+    const auto rk0 = d_rk0.to_host(), rk1 = d_rk1.to_host();
+    const auto hm0 = d_hm0.to_host(), hm1 = d_hm1.to_host();
+    check(rk0 == rk1 && hm0 == hm1, "hy4_kv_store_streamed_i8 chain=0 == chain=1 bit-exact");
+    check(hm0 == kv0, "hy4_kv_store_streamed_i8 host mirror matches non-streamed bit-for-bit");
+    check(std::memcmp(rk0.data() + 1 * brow, kv0.data() + 0 * brow, brow) == 0 &&
+          std::memcmp(rk0.data() + 0 * brow, kv0.data() + 2 * brow, brow) == 0,
+          "hy4_kv_store_streamed_i8 ring slots match resident blocks");
+    std::printf("  ok hy4_kv_store_streamed_i8 host mirror + ring residency parity\n");
+}
+
+float host_e4m3_to_f32(uint8_t b) {
+    const int sign = (b >> 7) & 1;
+    const int exp = (b >> 3) & 15;
+    const int mant = b & 7;
+    if (exp == 0) return sign ? -std::ldexp((float)mant / 8.0f, -6) : std::ldexp((float)mant / 8.0f, -6);
+    const float v = std::ldexp(1.0f + (float)mant / 8.0f, exp - 7);
+    return sign ? -v : v;
+}
+
+uint8_t rnd_e4m3_normal() {
+    const uint32_t r = rnd();
+    const uint8_t sign = (uint8_t)((r & 1u) << 7);
+    const uint8_t exp = (uint8_t)(5u + ((r >> 1) % 5u)); /* exponents 5..9: 0.25 .. 7.5 */
+    const uint8_t mant = (uint8_t)((r >> 8) & 7u);
+    return (uint8_t)(sign | (exp << 3) | mant);
+}
+
+void test_dsa_score_suite(const Hy4Kernels& hk) {
+    std::printf("[GPU] dsa_score (fp8_h16 NT=1/2, i8_h16, i8 H=32, H=32 FP8 refusal)...\n");
+    struct Case {
+        const RadKernelInfo* kinfo;
+        const char* tag;
+        const char* dtype;
+        int H, M, seqs, blocks;
+        bool i8;
+    };
+    const Case cases[] = {
+        { hk.dsa_score_fp8_h16, "dsa_score_fp8_h16_nt1", "fp8_e4m3", 16, 3, 2, 24, false },
+        { hk.dsa_score_fp8_h16, "dsa_score_fp8_h16_nt2", "fp8_e4m3", 16, 2, 1, 48, false },
+        { hk.dsa_score_i8_h16,  "dsa_score_i8_h16",      "int8",     16, 3, 2, 40, true  },
+        { hk.dsa_score_i8,      "dsa_score_i8_h32",      "int8",     32, 2, 1, 40, true  },
+    };
+    for (const Case& c : cases) {
+        const int pages = c.seqs * c.blocks;
+        std::vector<uint8_t> h_q((size_t)c.M * c.H * 128), h_k((size_t)pages * 128);
+        for (auto& x : h_q) x = c.i8 ? (uint8_t)(int8_t)((int)(rnd() % 61) - 30) : rnd_e4m3_normal();
+        for (auto& x : h_k) x = c.i8 ? (uint8_t)(int8_t)((int)(rnd() % 61) - 30) : rnd_e4m3_normal();
+
+        std::vector<float> h_qs((size_t)c.M * c.H), h_g((size_t)c.M * c.H), h_ks((size_t)pages);
+        for (auto& x : h_qs) x = rndf(0.05f, 0.5f);
+        for (auto& x : h_g) x = rndf(-1.0f, 1.0f);
+        for (auto& x : h_ks) x = rndf(0.05f, 0.5f);
+
+        std::vector<int32_t> h_bt((size_t)c.seqs * c.blocks);
+        for (int s = 0; s < c.seqs; ++s) {
+            for (int b = 0; b < c.blocks; ++b) {
+                h_bt[(size_t)s * c.blocks + b] = (b == 5) ? -1 : (s * c.blocks + b);
+            }
+        }
+        std::vector<int32_t> h_cu = (c.seqs == 2) ? std::vector<int32_t>{ 0, 2, c.M }
+                                                  : std::vector<int32_t>{ 0, c.M };
+        std::vector<int32_t> h_nc = (c.seqs == 2) ? std::vector<int32_t>{ c.blocks - 6, c.blocks - 2 }
+                                                  : std::vector<int32_t>{ c.blocks - 4 };
+
+        const float norm = 1.0f / std::sqrt((float)(c.H * 128));
+        std::vector<float> ref_o((size_t)c.M * c.blocks, -INFINITY);
+        for (int r = 0; r < c.M; ++r) {
+            int seq = 0;
+            for (int s = 0; s < c.seqs; ++s) {
+                if (r >= h_cu[s] && r < h_cu[s + 1]) { seq = s; break; }
+            }
+            for (int b = 0; b < c.blocks; ++b) {
+                if (b >= h_nc[seq]) continue;
+                const int p = h_bt[(size_t)seq * c.blocks + b];
+                if (p < 0 || p >= pages) continue;
+                float sum = 0.0f;
+                for (int h = 0; h < c.H; ++h) {
+                    float dot = 0.0f;
+                    const uint8_t* qp = h_q.data() + ((size_t)r * c.H + h) * 128;
+                    const uint8_t* kp = h_k.data() + (size_t)p * 128;
+                    for (int d = 0; d < 128; ++d) {
+                        const float qv = c.i8 ? (float)(int8_t)qp[d] : host_e4m3_to_f32(qp[d]);
+                        const float kv = c.i8 ? (float)(int8_t)kp[d] : host_e4m3_to_f32(kp[d]);
+                        dot += qv * kv;
+                    }
+                    sum += std::max(dot, 0.0f) * h_qs[(size_t)r * c.H + h] * h_g[(size_t)r * c.H + h];
+                }
+                ref_o[(size_t)r * c.blocks + b] = sum * h_ks[(size_t)p] * norm;
+            }
+        }
+
+        DevBuf<uint8_t> d_q(h_q), d_k(h_k);
+        DevBuf<float> d_qs(h_qs), d_g(h_g), d_ks(h_ks), d_o((size_t)c.M * c.blocks);
+        DevBuf<int32_t> d_bt(h_bt), d_cu(h_cu), d_nc(h_nc);
+        const uint32_t qk_dt = c.i8 ? RAD_I8 : RAD_F8E4M3;
+        RadTensor ts[9] = {
+            mk_t(d_q.ptr, qk_dt, { c.M, c.H, 128 }),
+            mk_t(d_qs.ptr, RAD_F32, { c.M, c.H }),
+            mk_t(d_g.ptr, RAD_F32, { c.M, c.H }),
+            mk_t(d_k.ptr, qk_dt, { pages, 128 }),
+            mk_t(d_ks.ptr, RAD_F32, { pages }),
+            mk_t(d_bt.ptr, RAD_I32, { c.seqs, c.blocks }),
+            mk_t(d_cu.ptr, RAD_I32, { c.seqs + 1 }),
+            mk_t(d_nc.ptr, RAD_I32, { c.seqs }),
+            mk_t(d_o.ptr, RAD_F32, { c.M, c.blocks }),
+        };
+        RadParam ps[] = {
+            RAD_INT("M", c.M), RAD_INT("n", 128), RAD_INT("heads", c.H),
+            RAD_INT("blocks", c.blocks), RAD_INT("seqs", c.seqs), RAD_STR("dtype", c.dtype),
+        };
+        RadArgs a{ ts, 9, ps, (int)(sizeof(ps) / sizeof(ps[0])), nullptr, 0 };
+        check(c.kinfo->launch(&a, nullptr) == RAD_OK, "dsa_score launch ok");
+        HIPCHECK(hipDeviceSynchronize());
+
+        const auto got = d_o.to_host();
+        float max_diff = 0.0f;
+        bool inf_ok = true;
+        for (size_t i = 0; i < ref_o.size(); ++i) {
+            if (std::isinf(ref_o[i]) && ref_o[i] < 0.0f) {
+                if (!(std::isinf(got[i]) && got[i] < 0.0f)) inf_ok = false;
+            } else {
+                max_diff = std::max(max_diff, std::fabs(got[i] - ref_o[i]));
+            }
+        }
+        check(inf_ok && max_diff <= 1e-2f, "dsa_score matches CPU reference");
+        std::printf("  ok %-22s max_diff=%.5f\n", c.tag, max_diff);
+    }
+
+    /* Verify stock 32-head FP8 band returns RAD_E_UNSUPPORTED (never shadows stock libr4d.so). */
+    {
+        DevBuf<uint8_t> d_q(32 * 128), d_k(16 * 128);
+        DevBuf<float> d_qs(32), d_g(32), d_ks(16), d_o(16);
+        DevBuf<int32_t> d_bt(16), d_cu(2), d_nc(1);
+        RadTensor ts[9] = {
+            mk_t(d_q.ptr, RAD_F8E4M3, { 1, 32, 128 }),
+            mk_t(d_qs.ptr, RAD_F32, { 1, 32 }),
+            mk_t(d_g.ptr, RAD_F32, { 1, 32 }),
+            mk_t(d_k.ptr, RAD_F8E4M3, { 16, 128 }),
+            mk_t(d_ks.ptr, RAD_F32, { 16 }),
+            mk_t(d_bt.ptr, RAD_I32, { 1, 16 }),
+            mk_t(d_cu.ptr, RAD_I32, { 2 }),
+            mk_t(d_nc.ptr, RAD_I32, { 1 }),
+            mk_t(d_o.ptr, RAD_F32, { 1, 16 }),
+        };
+        RadParam ps[] = {
+            RAD_INT("M", 1), RAD_INT("n", 128), RAD_INT("heads", 32),
+            RAD_INT("blocks", 16), RAD_INT("seqs", 1), RAD_STR("dtype", "fp8_e4m3"),
+        };
+        RadArgs a{ ts, 9, ps, 6, nullptr, 0 };
+        check(hk.dsa_score_fp8_h16->launch(&a, nullptr) == RAD_E_UNSUPPORTED,
+              "dsa_score refuses stock (heads=32, fp8_e4m3) band");
+    }
+}
+
 void test_refusals(const Hy4Kernels& hk) {
     std::printf("[GPU] libr4d_hy4flash launch-shim refusals...\n");
     RadArgs empty{};
@@ -807,6 +1241,9 @@ int main(int argc, char** argv) {
     test_dsa_query_i8_suite(hk);
     test_quant_dequant_suite(hk);
     test_cast_rowtopk_suite(hk);
+    test_qsa_select_suite(hk);
+    test_hy4_kv_store_suite(hk);
+    test_dsa_score_suite(hk);
     test_refusals(hk);
 
     dlclose(hk.handle);

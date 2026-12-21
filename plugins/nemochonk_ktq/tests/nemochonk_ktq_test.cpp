@@ -3809,6 +3809,561 @@ void test_no_router_row_split_and_calib_dne_guard() {
     std::printf("  -> no_router_row_split (overlap T=1024 zero router all_gather) + b_gram_dne >4 GiB guard OK\n");
 }
 
+void test_wide_write_pre_add_u2_prefill_wiring() {
+    auto has_buf = [](const std::vector<rad_buf>& v, rad_buf id) {
+        for (rad_buf b : v) if (b == id) return true;
+        return false;
+    };
+    WideResid::Config wc{};
+    wc.streams = 3;
+    wc.max_forget = 0.1;
+
+    auto mk_geom = [](bool wire_exact, int world) {
+        Geom g{};
+        g.n_embd = 3072;
+        g.n_head_all = 16;
+        g.head_dim = 256;
+        g.max_tok = 512;
+        g.max_seqs = 8;
+        g.world = world;
+        g.rank = 0;
+        g.dtype = "bf16";
+        g.act_dtype = RAD_BF16;
+        g.eps = 1e-5;
+        g.i8_group = 256;
+        g.wire_exact = wire_exact;
+        return g;
+    };
+
+    auto mk_nr = [](RadBuilder& b, WideWrite::NextRead& nr) {
+        ActQ o1{};
+        o1.x  = decl_b(&b, "o1x", RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        o1.q8 = decl_b(&b, "o1q", RAD_I8,   { 512, 3072 }, RAD_BUF_PERSIST);
+        o1.s8 = decl_b(&b, "o1s", RAD_F32,  { 512, 12   }, RAD_BUF_PERSIST);
+        o1.g8 = 256; o1.q8_fed = true; o1.q8_rot = true;
+        nr = WideWrite::NextRead{};
+        nr.ports = 1;
+        nr.r1 = decl_w(&b, "r1", RAD_F32, { 3 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        nr.w1 = decl_w(&b, "w1", RAD_F32, { 3072 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        nr.out1 = o1;
+        nr.want_x1 = false;
+    };
+
+    unsetenv("RADIANCE_NEMO_FUSE_AR_READ");
+    unsetenv("RADIANCE_NEMO_WHT6_WRES_FUSE");
+    const WideWrite::Src ws{ "w.wl", "w.rl" };
+
+    /* 1a. Enabled (dual partial u2, fuse_ar=true, reduce_u2=true, TP4 exact fallback + op_write_read):
+     *     T=1 runs 1-launch fused collective; T=128 runs add(u,u2)->all_reduce(u)->wres_write_read(u,NONE). */
+    {
+        RadBuilder b{};
+        Names nm{};
+        const Geom g = mk_geom(true, 4);
+        const rad_buf S  = decl_b(&b, "S",  RAD_BF16, { 512, 9216 }, RAD_BUF_PERSIST);
+        const rad_buf u  = decl_b(&b, "u",  RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        const rad_buf u2 = decl_b(&b, "u2", RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        WideWrite::NextRead nr{};
+        mk_nr(b, nr);
+
+        WideWrite ww{};
+        assert(ww.declare(&b, nm, g, wc, 0, "blk.0.w", ws, u, u2, S, true, &nr, true) == RAD_OK);
+        assert(ww.op_ar_write_read != 0 && ww.ar_write_max_rows == 64);
+        assert(ww.op_ar_write_read_pf == 0 && ww.op_ar_write_read_wht6_pf == 0);
+        assert(ww.op_ar_fallback != 0 && ww.op_write_read != 0);
+        assert(ww.op_pre_add_u2 != 0);
+
+        const auto* padd = b.op_of(ww.op_pre_add_u2);
+        assert(padd && padd->op == "add");
+        assert(op_param_i(*padd, "n") == 3072 && op_param_s(*padd, "dtype") == "bf16");
+        assert(has_buf(padd->reads, u) && has_buf(padd->reads, u2) && has_buf(padd->writes, u));
+        assert(!has_buf(b.op_of(ww.op_write_read)->reads, u2));
+        assert(!has_buf(b.op_of(ww.op)->reads, u2));
+
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 1);
+            assert(ctx.issues.size() == 1);
+            assert(ctx.issues[0].op == ww.op_ar_write_read && ctx.issues[0].n == 1);
+            assert(ctx.issues[0].opd[0].kind == RAD_OPK_BUF && ctx.issues[0].opd[0].handle == u);
+            assert(ctx.issues[0].opd[1].kind == RAD_OPK_BUF && ctx.issues[0].opd[1].handle == u2);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 128);
+            assert(ctx.issues.size() == 3);
+            assert(ctx.issues[0].op == ww.op_pre_add_u2 && ctx.issues[0].n == 128);
+            assert(ctx.issues[0].opd[0].handle == u && ctx.issues[0].opd[1].handle == u2 &&
+                   ctx.issues[0].opd[2].handle == u);
+            assert(ctx.issues[1].op == ww.op_ar_fallback && ctx.issues[1].n == 128 * 3072);
+            assert(ctx.issues[1].opd[0].handle == u && ctx.issues[1].opd[1].kind == RAD_OPK_NONE);
+            assert(ctx.issues[2].op == ww.op_write_read && ctx.issues[2].n == 128);
+            assert(ctx.issues[2].opd[0].handle == u && ctx.issues[2].opd[1].kind == RAD_OPK_NONE);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+    }
+
+    /* 1b. Enabled without NextRead (plain ar_wres_write at T=1 vs add + all_reduce + wres_write at T=128). */
+    {
+        RadBuilder b{};
+        Names nm{};
+        const Geom g = mk_geom(true, 2);
+        const rad_buf S  = decl_b(&b, "S",  RAD_BF16, { 512, 9216 }, RAD_BUF_PERSIST);
+        const rad_buf u  = decl_b(&b, "u",  RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        const rad_buf u2 = decl_b(&b, "u2", RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+
+        WideWrite ww{};
+        assert(ww.declare(&b, nm, g, wc, 0, "blk.0.w", ws, u, u2, S, true, nullptr, true) == RAD_OK);
+        assert(ww.op_ar_write != 0 && ww.op_ar_fallback != 0 && ww.op_pre_add_u2 != 0 &&
+               ww.op_write_read == 0);
+        assert(!has_buf(b.op_of(ww.op)->reads, u2));
+
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 1);
+            assert(ctx.issues.size() == 1 && ctx.issues[0].op == ww.op_ar_write);
+            assert(ctx.issues[0].opd[1].kind == RAD_OPK_BUF && ctx.issues[0].opd[1].handle == u2);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 128);
+            assert(ctx.issues.size() == 3);
+            assert(ctx.issues[0].op == ww.op_pre_add_u2);
+            assert(ctx.issues[1].op == ww.op_ar_fallback);
+            assert(ctx.issues[2].op == ww.op && ctx.issues[2].opd[1].kind == RAD_OPK_NONE);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+    }
+
+    /* 2. Disabled (dual replicated u2: reduce_u2=false): u2 stays after all_reduce on prefill. */
+    {
+        RadBuilder b{};
+        Names nm{};
+        const Geom g = mk_geom(true, 4);
+        const rad_buf S  = decl_b(&b, "S",  RAD_BF16, { 512, 9216 }, RAD_BUF_PERSIST);
+        const rad_buf u  = decl_b(&b, "u",  RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        const rad_buf u2 = decl_b(&b, "u2", RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        WideWrite::NextRead nr{};
+        mk_nr(b, nr);
+
+        WideWrite ww{};
+        assert(ww.declare(&b, nm, g, wc, 0, "blk.0.w", ws, u, u2, S, true, &nr, false) == RAD_OK);
+        assert(ww.op_ar_fallback != 0 && ww.op_pre_add_u2 == 0 && ww.op_write_read != 0);
+        assert(op_param_i(*b.op_of(ww.op_ar_write_read), "reduce_u2") == 0);
+        assert(has_buf(b.op_of(ww.op_write_read)->reads, u2));
+        assert(has_buf(b.op_of(ww.op)->reads, u2));
+
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 1);
+            assert(ctx.issues.size() == 1 && ctx.issues[0].op == ww.op_ar_write_read);
+            assert(ctx.issues[0].opd[1].kind == RAD_OPK_BUF && ctx.issues[0].opd[1].handle == u2);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 128);
+            assert(ctx.issues.size() == 2);
+            assert(ctx.issues[0].op == ww.op_ar_fallback);
+            assert(ctx.issues[1].op == ww.op_write_read);
+            assert(ctx.issues[1].opd[1].kind == RAD_OPK_BUF && ctx.issues[1].opd[1].handle == u2);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+    }
+
+    /* 3. Disabled (single-input u2 == 0, even when reduce_u2=true). */
+    {
+        RadBuilder b{};
+        Names nm{};
+        const Geom g = mk_geom(true, 4);
+        const rad_buf S = decl_b(&b, "S", RAD_BF16, { 512, 9216 }, RAD_BUF_PERSIST);
+        const rad_buf u = decl_b(&b, "u", RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        WideWrite::NextRead nr{};
+        mk_nr(b, nr);
+
+        WideWrite ww{};
+        assert(ww.declare(&b, nm, g, wc, 0, "blk.0.w", ws, u, 0, S, true, &nr, true) == RAD_OK);
+        assert(ww.op_ar_fallback != 0 && ww.op_pre_add_u2 == 0 && ww.op_write_read != 0);
+
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 1);
+            assert(ctx.issues.size() == 1 && ctx.issues[0].op == ww.op_ar_write_read);
+            assert(ctx.issues[0].opd[1].kind == RAD_OPK_NONE);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 128);
+            assert(ctx.issues.size() == 2);
+            assert(ctx.issues[0].op == ww.op_ar_fallback);
+            assert(ctx.issues[1].op == ww.op_write_read && ctx.issues[1].opd[1].kind == RAD_OPK_NONE);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+    }
+
+    /* 4. Disabled (TP1 / fuse_ar=false with dual u2): local fused write_read consumes u2 directly. */
+    {
+        RadBuilder b{};
+        Names nm{};
+        const Geom g = mk_geom(true, 1);
+        const rad_buf S  = decl_b(&b, "S",  RAD_BF16, { 512, 9216 }, RAD_BUF_PERSIST);
+        const rad_buf u  = decl_b(&b, "u",  RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        const rad_buf u2 = decl_b(&b, "u2", RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        WideWrite::NextRead nr{};
+        mk_nr(b, nr);
+
+        WideWrite ww{};
+        assert(ww.declare(&b, nm, g, wc, 0, "blk.0.w", ws, u, u2, S, false, &nr, true) == RAD_OK);
+        assert(ww.op_ar_fallback == 0 && ww.op_pre_add_u2 == 0 && ww.op_write_read != 0);
+        assert(has_buf(b.op_of(ww.op_write_read)->reads, u2));
+
+        for (int64_t T : { (int64_t)1, (int64_t)128 }) {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, T);
+            assert(ctx.issues.size() == 1 && ctx.issues[0].op == ww.op_write_read);
+            assert(ctx.issues[0].opd[1].kind == RAD_OPK_BUF && ctx.issues[0].opd[1].handle == u2);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+    }
+
+    /* 5. Disabled (wht6_full covers all rows at TP2 lossy wire): no fallback AR or pre_add_u2. */
+    {
+        RadBuilder b{};
+        Names nm{};
+        const Geom g = mk_geom(false, 2);
+        const rad_buf S  = decl_b(&b, "S",  RAD_BF16, { 512, 9216 }, RAD_BUF_PERSIST);
+        const rad_buf u  = decl_b(&b, "u",  RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        const rad_buf u2 = decl_b(&b, "u2", RAD_BF16, { 512, 3072 }, RAD_BUF_PERSIST);
+        WideWrite::NextRead nr{};
+        mk_nr(b, nr);
+
+        WideWrite ww{};
+        assert(ww.declare(&b, nm, g, wc, 0, "blk.0.w", ws, u, u2, S, true, &nr, true) == RAD_OK);
+        assert(ww.op_ar_write_read != 0 && ww.op_ar_write_read_wht6_pf != 0);
+        assert(ww.op_ar_fallback == 0 && ww.op_pre_add_u2 == 0);
+
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 1);
+            assert(ctx.issues.size() == 1 && ctx.issues[0].op == ww.op_ar_write_read);
+            assert(ctx.issues[0].opd[1].handle == u2);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 128);
+            assert(ctx.issues.size() == 1 && ctx.issues[0].op == ww.op_ar_write_read_wht6_pf);
+            assert(ctx.issues[0].opd[1].handle == u2);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+    }
+    std::printf("  -> WideWrite op_pre_add_u2 prefill wiring (on/off, single/dual u2, T=1/128) OK\n");
+}
+
+void test_gdp_fused22_declaration_gating() {
+    auto has_buf = [](const std::vector<rad_buf>& v, rad_buf id) {
+        for (rad_buf b : v) if (b == id) return true;
+        return false;
+    };
+    struct GdpCase {
+        int     world        = 2;
+        int64_t n_embd       = 3072;
+        int64_t n_head_all   = 24;
+        int64_t head_k       = 128;
+        int64_t head_v       = 64;
+        int64_t conv_width   = 4;
+        int     max_spec     = 3;
+        double  dlb          = -INFINITY;
+        bool    in_i8        = true;
+        bool    out_i8       = true;
+        int64_t g8           = 256;
+        std::vector<std::string> undecl;
+    };
+
+    auto declare_case = [](const GdpCase& cs, RadBuilder& b, GdpQ& gdp,
+                           rad_kvgroup& kvs, rad_kvgroup& kvc) {
+        for (const std::string& u : cs.undecl) b.undeclared.insert(u);
+        const RadEncoding ein  = cs.in_i8  ? mk_iq8r(cs.g8) : mk_bf16();
+        const RadEncoding eout = cs.out_i8 ? mk_iq8r(cs.g8) : mk_bf16();
+        b.encs = {
+            { "blk.0.gdp_in.weight", ein },
+            { "layers.0.attention.wq.weight", ein },
+            { "layers.0.attention.wk.weight", ein },
+            { "layers.0.attention.wv.weight", ein },
+            { "layers.0.attention.wo_gate.weight", ein },
+            { "layers.0.attention.w_decay.weight", mk_bf16() },
+            { "layers.0.attention.w_beta.weight", mk_bf16() },
+            { "blk.0.gdp_out.weight", eout },
+            { "layers.0.attention.wo.weight", eout },
+        };
+        Geom g{};
+        g.n_embd = cs.n_embd;
+        g.max_tok = 64;
+        g.max_seqs = 4;
+        g.max_spec = cs.max_spec;
+        g.world = cs.world;
+        g.rank = 0;
+        g.dtype = "bf16";
+        g.act_dtype = RAD_BF16;
+        g.eps = 1e-5;
+        g.i8_group = cs.g8;
+
+        GdpQ::Config cfg{};
+        cfg.n_head_all = cs.n_head_all;
+        cfg.n_head = cs.n_head_all / cs.world;
+        cfg.head_k = cs.head_k;
+        cfg.head_v = cs.head_v;
+        cfg.conv_width = cs.conv_width;
+        cfg.householder = 3;
+        cfg.norm_eps = 1e-5;
+        cfg.decay_lower_bound = cs.dlb;
+
+        Names nm{};
+        GdpQ::Wire w{};
+        w.h.x = decl_b(&b, "act_x", RAD_BF16, { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
+        if (cs.in_i8) {
+            w.h.q8 = decl_b(&b, "act_q8", RAD_I8,  { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
+            w.h.s8 = decl_b(&b, "act_s8", RAD_F32, { g.max_tok, g.n_embd / cs.g8 }, RAD_BUF_PERSIST);
+            w.h.g8 = cs.g8;
+            w.h.q8_fed = true;
+            w.h.q8_rot = true;
+        }
+        w.out = decl_b(&b, "branch", RAD_BF16, { g.max_tok, g.n_embd });
+
+        RadKVGroupDecl sdecl{};
+        sdecl.kind = RAD_KV_LINEAR;
+        sdecl.dtype = RAD_F32;
+        sdecl.n_head_kv = cfg.n_head;
+        sdecl.state_dim[0] = cfg.head_v;
+        sdecl.state_dim[1] = cfg.head_k;
+        RadKVGroupDecl cdecl{};
+        cdecl.kind = RAD_KV_CONV;
+        cdecl.dtype = RAD_BF16;
+        cdecl.n_head_kv = 1;
+        cdecl.head_dim = cfg.conv_dim();
+        cdecl.conv_width = cfg.conv_width;
+        kvs = rad_decl_kv_group(&b, "gdp_s", &sdecl);
+        kvc = rad_decl_kv_group(&b, "gdp_c", &cdecl);
+        const bool alloc_o_i8 = cs.out_i8 && ((cfg.z_dim() % cs.g8) == 0);
+        assert(GdpQ::buffers(&b, nm, g, cfg, &w, alloc_o_i8, cs.g8) == RAD_OK);
+        assert(gdp.declare(&b, nm, g, cfg, 0, kvs, kvc, w,
+                           GdpQ::Src::from(nm, "layers.0.attention")) == RAD_OK);
+    };
+
+    auto step_gdp = [](RadBuilder& b, const GdpQ& gdp, rad_kvgroup kvs, rad_kvgroup kvc,
+                       int32_t T, int phase) {
+        int32_t st_idx[8] = {}, ctx_len[1] = { phase == RAD_PHASE_DECODE ? 64 : 0 };
+        int32_t n_acc[1] = { 0 }, cu[2] = { 0, T };
+        RadKVGroupBatch kvb[2]{};
+        kvb[0].group = kvs; kvb[0].state_index = st_idx; kvb[0].state_index_pitch = 4;
+        kvb[1].group = kvc; kvb[1].state_index = st_idx; kvb[1].state_index_pitch = 1;
+        RadBatch batch{};
+        batch.n_tok = T;
+        batch.n_seq = 1;
+        batch.phase = phase;
+        batch.max_q_len = T;
+        batch.cu_seqlens = cu;
+        batch.ctx_lens = ctx_len;
+        batch.num_accepted = n_acc;
+        batch.kv = kvb;
+        batch.n_kv_groups = 2;
+        RadCtx ctx{ &b, &batch };
+        gdp.step(&ctx, &batch);
+        assert(ctx.step_fail.empty());
+        assert(report_lint(lint_step(b, { &ctx })) == 0);
+        return ctx;
+    };
+
+    unsetenv("RADIANCE_NEMO_GDP_FUSED22");
+    unsetenv("RADIANCE_NEMO_GDP_FUSED22_MIN_SEQS");
+
+    /* 1. Positive: Nano TP2 IQ8R g8=256 (unbounded, anchor) -> fused22 declared + step gating at T=4/49/64. */
+    {
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(GdpCase{}, b, gdp, kvs, kvc);
+        assert(gdp.op_post_i8 != 0 && gdp.op_update_fused22 != 0);
+        const auto* f22 = b.op_of(gdp.op_update_fused22);
+        assert(f22 && f22->op == "nemo_gdp_update_rsplit" && f22->w.size() == 5);
+        assert(op_param_s(*f22, "state_form") == "anchor");
+        assert(op_param_f(*f22, "decay_lower_bound", 999.0) == 999.0);
+        assert(std::fabs(op_param_f(*f22, "norm_eps") - 1e-5) < 1e-9);
+        assert(has_buf(f22->reads, gdp.w.in) && has_buf(f22->reads, gdp.w.h.x));
+        assert(has_buf(f22->writes, gdp.w.o.x) && has_buf(f22->writes, gdp.w.o.q8) &&
+               has_buf(f22->writes, gdp.w.o.s8));
+
+        /* Decode T=4 (<= 48): invokes 22-operand fused22, skips op_ab / op_conv / op_post_i8. */
+        RadCtx c4 = step_gdp(b, gdp, kvs, kvc, 4, RAD_PHASE_DECODE);
+        int n_f22 = 0, n_ab = 0, n_conv = 0, n_post = 0;
+        for (const auto& is : c4.issues) {
+            if (is.op == gdp.op_update_fused22 && is.opd.size() == 22) ++n_f22;
+            if (is.op == gdp.op_ab) ++n_ab;
+            if (is.op == gdp.op_conv) ++n_conv;
+            if (is.op == gdp.op_post_i8) ++n_post;
+        }
+        assert(n_f22 == 1 && n_ab == 0 && n_conv == 0 && n_post == 0);
+
+        /* Decode T=49 (> 48 cap): skips fused22 and runs unfused ab + conv + update + post_i8. */
+        RadCtx c49 = step_gdp(b, gdp, kvs, kvc, 49, RAD_PHASE_DECODE);
+        n_f22 = n_ab = n_conv = n_post = 0;
+        int n_upd = 0;
+        for (const auto& is : c49.issues) {
+            if (is.op == gdp.op_update_fused22) ++n_f22;
+            if (is.op == gdp.op_ab) ++n_ab;
+            if (is.op == gdp.op_conv) ++n_conv;
+            if (is.op == gdp.op_update) ++n_upd;
+            if (is.op == gdp.op_post_i8) ++n_post;
+        }
+        assert(n_f22 == 0 && n_ab == 1 && n_conv == 1 && n_upd == 1 && n_post == 1);
+
+        /* Prefill T=64: skips fused22 and runs ab + conv + chunk + post_i8. */
+        RadCtx c64 = step_gdp(b, gdp, kvs, kvc, 64, RAD_PHASE_PREFILL);
+        n_f22 = n_ab = n_conv = n_post = 0;
+        int n_chk = 0;
+        for (const auto& is : c64.issues) {
+            if (is.op == gdp.op_update_fused22) ++n_f22;
+            if (is.op == gdp.op_ab) ++n_ab;
+            if (is.op == gdp.op_conv) ++n_conv;
+            if (is.op == gdp.op_chunk) ++n_chk;
+            if (is.op == gdp.op_post_i8) ++n_post;
+        }
+        assert(n_f22 == 0 && n_ab == 1 && n_conv == 1 && n_chk == 1 && n_post == 1);
+    }
+
+    /* 2. Positive: Flash TP4 IQ8R g8=128 (bounded_decay=-20, max_spec=0 -> per_candidate). */
+    {
+        GdpCase cs{};
+        cs.world = 4; cs.n_embd = 5632; cs.n_head_all = 40;
+        cs.max_spec = 0; cs.dlb = -20.0; cs.g8 = 128;
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(cs, b, gdp, kvs, kvc);
+        assert(gdp.op_post_i8 != 0 && gdp.op_update_fused22 != 0);
+        const auto* f22 = b.op_of(gdp.op_update_fused22);
+        assert(f22 && f22->op == "nemo_gdp_update_rsplit" && f22->w.size() == 5);
+        assert(op_param_s(*f22, "state_form") == "per_candidate");
+        assert(op_param_f(*f22, "decay_lower_bound") == -20.0);
+    }
+
+    /* 3. Negative: BF16 gdp_out -> no op_post_i8 and no fused22; runs unfused gate/norm/gain. */
+    {
+        GdpCase cs{};
+        cs.out_i8 = false;
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(cs, b, gdp, kvs, kvc);
+        assert(!gdp.out.probed_i8 && gdp.op_post_i8 == 0 && gdp.op_update_fused22 == 0);
+        assert(gdp.op_gate != 0 && gdp.op_norm != 0 && gdp.op_gain != 0);
+        RadCtx c4 = step_gdp(b, gdp, kvs, kvc, 4, RAD_PHASE_DECODE);
+        int n_gate = 0, n_upd = 0;
+        for (const auto& is : c4.issues) {
+            if (is.op == gdp.op_gate) ++n_gate;
+            if (is.op == gdp.op_update) ++n_upd;
+        }
+        assert(n_gate == 1 && n_upd == 1);
+    }
+
+    /* 4. Negative: unsupported head_k=64 (!= 128) keeps op_post_i8 but disables fused22. */
+    {
+        GdpCase cs{};
+        cs.head_k = 64; cs.g8 = 128;
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(cs, b, gdp, kvs, kvc);
+        assert(gdp.op_post_i8 != 0 && gdp.op_update_fused22 == 0);
+    }
+
+    /* 5. Negative: unsupported head_v=128 (!= 64) disables both op_post_i8 and fused22. */
+    {
+        GdpCase cs{};
+        cs.head_v = 128; cs.g8 = 128;
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(cs, b, gdp, kvs, kvc);
+        assert(gdp.op_post_i8 == 0 && gdp.op_update_fused22 == 0);
+    }
+
+    /* 6. Negative: unsupported conv_width=3 (!= 4) keeps op_post_i8 but disables fused22. */
+    {
+        GdpCase cs{};
+        cs.conv_width = 3; cs.g8 = 128;
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(cs, b, gdp, kvs, kvc);
+        assert(gdp.op_post_i8 != 0 && gdp.op_update_fused22 == 0);
+    }
+
+    /* 7. Negative: odd local H=5 (Flash TP8, zd=320) disables both op_post_i8 and fused22. */
+    {
+        GdpCase cs{};
+        cs.world = 8; cs.n_embd = 5632; cs.n_head_all = 40;
+        cs.out_i8 = false; cs.g8 = 128;
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(cs, b, gdp, kvs, kvc);
+        assert(gdp.cfg.n_head == 5 && gdp.op_post_i8 == 0 && gdp.op_update_fused22 == 0);
+    }
+
+    /* 8. Negative & stock fallback: without nemo_gdp_update_rsplit, g8=256 disables fused22,
+     * while !bounded_decay + g8=128 falls back to stock gdp_update. */
+    {
+        GdpCase cs{};
+        cs.g8 = 256;
+        cs.undecl = { "nemo_gdp_update_rsplit" };
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(cs, b, gdp, kvs, kvc);
+        assert(gdp.op_post_i8 != 0 && gdp.op_update_fused22 == 0);
+    }
+    {
+        GdpCase cs{};
+        cs.g8 = 128;
+        cs.undecl = { "nemo_gdp_update_rsplit" };
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(cs, b, gdp, kvs, kvc);
+        assert(gdp.op_post_i8 != 0 && gdp.op_update_fused22 != 0);
+        const auto* f22 = b.op_of(gdp.op_update_fused22);
+        assert(f22 && f22->op == "gdp_update" && f22->w.size() == 5);
+    }
+
+    /* 9. Negative: missing post-quant ops (fallback to gate+norm+gain+q_o) disables fused22. */
+    {
+        GdpCase cs{};
+        cs.g8 = 128;
+        cs.undecl = { "gdp_post_had_quant_i8g", "gdp_gate_norm_had_quant_i8g" };
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(cs, b, gdp, kvs, kvc);
+        assert(gdp.out.probed_i8 && gdp.op_post_i8 == 0 && gdp.op_update_fused22 == 0);
+        assert(gdp.op_gate != 0 && gdp.op_norm != 0 && gdp.op_gain != 0);
+    }
+
+    /* 10. Negative: RADIANCE_NEMO_GDP_FUSED22=0 disables fused22 even on a matching shape. */
+    {
+        setenv("RADIANCE_NEMO_GDP_FUSED22", "0", 1);
+        RadBuilder b{};
+        GdpQ gdp{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        declare_case(GdpCase{}, b, gdp, kvs, kvc);
+        unsetenv("RADIANCE_NEMO_GDP_FUSED22");
+        assert(gdp.op_post_i8 != 0 && gdp.op_update_fused22 == 0);
+    }
+    std::printf("  -> GdpQ op_update_fused22 declaration gating (positive + all negative gates) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3836,6 +4391,8 @@ int main() {
     test_nano_gdp_fused22_g128_g256_and_min_seqs_cache();
     test_nano_tp4_collectives_and_tp2_wht6_ov();
     test_no_router_row_split_and_calib_dne_guard();
+    test_wide_write_pre_add_u2_prefill_wiring();
+    test_gdp_fused22_declaration_gating();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

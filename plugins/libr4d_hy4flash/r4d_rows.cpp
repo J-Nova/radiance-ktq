@@ -6,10 +6,11 @@
 /* r4d_rows.cpp -- libr4d_hy4flash delta row table and op schemas (Plugin ABI 52).
  *
  * Stock Radiance v2.11.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock
- * Hy4-flash trunk, MLA, Engram, iHC, DFly2, indexer, vision, and disk-backed embed_lookup_q ops.
- * This pure OOT delta plugin declares only the 12 ops / 16 base device rows (+ 3 synthesized
- * host-mailbox collective twins = 19 total rows) not served by stock v2.11.0 on gfx1201, with
- * zero band overlap against stock libr4d.so, libgeneric.so, and libavx.so.
+ * Hy4-flash trunk, MLA, Engram, iHC, DFly2, indexer, vision, 4-rank AR iHC junction, and
+ * disk-backed embed_lookup_q ops. This pure OOT delta plugin declares only the 12 ops / 14 base
+ * device rows (+ 1 synthesized host-mailbox collective twin = 15 total rows) not served by stock
+ * v2.11.0 on gfx1201, with zero band overlap against stock libr4d.so, libgeneric.so, and
+ * libavx.so.
  */
 
 #include "r4d_plugin.h"
@@ -261,16 +262,6 @@ static const RadConstraint cArIhcJunction2[] = {
     C_GE("hc", 2), C_LE("hc", 8), C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2), C_P2P,
 };
-static const RadConstraint cArIhcJunction4[] = {
-    C_GE("M", 1), C_LE("M", 65535), C_GE("n", 8), C_LE("n", 16384), C_DIV("n", 8),
-    C_GE("hc", 2), C_LE("hc", 8), C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 4), C_P2P,
-};
-static const RadConstraint cArIhcJunction4Lane[] = {
-    C_GE("M", 1), C_LE("M", 65535), C_GE("n", 8), C_LE("n", 16384), C_DIV("n", 8),
-    C_GE("hc", 2), C_LE("hc", 8), C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 4), C_EQ("overlap", 1), C_P2P,
-};
 
 /* =================================================================================== tunables */
 
@@ -413,22 +404,6 @@ static const RadKernelInfo kKernels[] = {
       ROW(cArIhcJunction2), ROW(tArIhc), nullptr,
       r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_ihc_junction, nullptr, nullptr, nullptr,
       r4d_shape_rmsnorm_ihc_junction, nullptr, r4d_fuse_ar_rmsnorm_ihc_junction },
-    { "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_ihc_junction", "norm",
-      "four-rank exact one-shot all-reduce over P2P IPC scratch fused with rmsnorm_ihc_junction",
-      "4 ranks, all peer-accessible; a unpitched; hc 2..8, rows 2..16, n multiple of 8",
-      "bf16 activations, f32 gains and tables; byte-identical to four-rank all_reduce + rmsnorm_ihc_junction",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-      ROW(cArIhcJunction4), ROW(tArIhc), nullptr,
-      r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_ihc_junction_4rank, nullptr, nullptr, nullptr,
-      r4d_shape_rmsnorm_ihc_junction, nullptr, r4d_fuse_ar_rmsnorm_ihc_junction },
-    { "ar_rmsnorm_ihc_junction_4rank_lane", "ar_rmsnorm_ihc_junction", "norm",
-      "four-rank exact one-shot all-reduce over P2P IPC scratch beside compute fused with rmsnorm_ihc_junction",
-      "4 ranks, all peer-accessible, overlap 1; a unpitched; hc 2..8, rows 2..16, n multiple of 8",
-      "bf16 activations, f32 gains and tables; byte-identical to four-rank all_reduce + rmsnorm_ihc_junction",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 1,
-      ROW(cArIhcJunction4Lane), ROW(tArIhc), nullptr,
-      r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_ihc_junction_4rank, nullptr, nullptr, nullptr,
-      r4d_shape_rmsnorm_ihc_junction, nullptr, r4d_fuse_ar_rmsnorm_ihc_junction },
 };
 
 /* =================================================================================== exports */
@@ -439,21 +414,9 @@ static const RadPluginInfo kInfo = {
     "0.6.0",
     "RDNA 4 (gfx1201) OOT delta kernel library for Hy4-flash: 16-head/INT8 DSA indexer, "
     "Hy4 i8 latent KV store and QSA select, MLA row front, moe_gather_inv_i8g, cast_row_topk, "
-    "Engram dequant/small-group FP8 quant, had_quant_act_fp8, and 2/4-rank AR iHC junctions",
+    "Engram dequant/small-group FP8 quant, had_quant_act_fp8, and 2-rank AR iHC junctions",
     "gfx1201",
 };
-
-const void** r4d_dispatch_log = nullptr;
-int          r4d_dispatch_cap = 0;
-int          r4d_dispatch_n   = 0;
-
-extern "C" int r4d_record_dispatches(const void** fns, int cap) {
-    const int n = r4d_dispatch_n;
-    r4d_dispatch_log = fns;
-    r4d_dispatch_cap = fns ? cap : 0;
-    r4d_dispatch_n   = 0;
-    return n;
-}
 
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
@@ -509,8 +472,7 @@ struct HostTwin {
 };
 
 RadInitFn host_init_for(RadInitFn f) {
-    if (f == r4d_rad_ar_ln_init)      return r4d_rad_ar_ln_host_init;
-    if (f == r4d_rad_ar_hc_wide_init) return r4d_rad_ar_hc_wide_host_init;
+    if (f == r4d_rad_ar_ln_init) return r4d_rad_ar_ln_host_init;
     return nullptr;
 }
 
@@ -594,11 +556,7 @@ extern "C" int rad_kernel_chain(int i) {
         "quant_act_fp8_grp",
         "had_quant_act_fp8",
         "ar_rmsnorm_ihc_junction",
-        "ar_rmsnorm_ihc_junction_4rank",
-        "ar_rmsnorm_ihc_junction_4rank_lane",
         "ar_rmsnorm_ihc_junction_host",
-        "ar_rmsnorm_ihc_junction_4rank_host",
-        "ar_rmsnorm_ihc_junction_4rank_lane_host",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -609,8 +567,7 @@ extern "C" int rad_kernel_collective(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k || !k->init) return 0;
     const bool coll = host_init_for(k->init) != nullptr ||
-                      k->init == r4d_rad_ar_ln_host_init ||
-                      k->init == r4d_rad_ar_hc_wide_host_init;
+                      k->init == r4d_rad_ar_ln_host_init;
     return coll ? 1 : 0;
 }
 
@@ -625,17 +582,12 @@ static int64_t tune_i(const RadArgs* a, const RadTunable* tab, int n, const char
 }
 #define TUNE(a, tab, key) ((int)tune_i((a), (tab), NELEM(tab), (key)))
 
-static constexpr long long kArFenceFromElems = 131072;
-
 extern "C" void r4d_cfg_ar(const RadArgs* a, R4dArCfg* out) {
     out->nblocks  = TUNE(a, tArIhc, "nblocks");
     out->nthreads = TUNE(a, tArIhc, "nthreads");
     out->drain    = TUNE(a, tArIhc, "drain");
     out->acq      = TUNE(a, tArIhc, "acq");
     out->pub      = 1;
-    if (a && a->t && a->n_t > 0 && rad_tensor_numel(&a->t[0]) >= kArFenceFromElems &&
-        r4d_geti_or(a, "world_size", a->world_size) == 4)
-        out->drain = 1;
 }
 
 extern "C" void r4d_cfg_topk(const RadArgs* a, R4dTopkCfg* out) {

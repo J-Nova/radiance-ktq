@@ -48,14 +48,11 @@ int     r4d_rad_dequant_fp8(const RadArgs*, RadStream);
 int     r4d_rad_quant_act_fp8_grp(const RadArgs*, RadStream);
 int     r4d_rad_had_quant_act_fp8(const RadArgs*, RadStream);
 
-/* 2-rank and 4-rank P2P and host-mailbox AR iHC junctions (r4d_ar_entry.hip). */
+/* 2-rank P2P and host-mailbox AR iHC junctions (r4d_ar_entry.hip). */
 int     r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int     r4d_rad_ar_ln_host_init(const RadParam*, int, int rank, int world, void** out);
-int     r4d_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);
-int     r4d_rad_ar_hc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
 void    r4d_rad_ar_fini(void*);
 int     r4d_rad_ar_rmsnorm_ihc_junction(const RadArgs*, RadStream);
-int     r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs*, RadStream);
 
 /* Operand shape hooks (r4d_shapes.cpp). */
 int     r4d_shape_dsa_query_i8(const RadParam*, int, int operand, RadOpdDesc*);

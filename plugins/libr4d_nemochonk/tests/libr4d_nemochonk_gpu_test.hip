@@ -3,6 +3,7 @@
 /* libr4d_nemochonk_gpu_test.hip: RDNA 4 device parity and chain=0/1 tests for libr4d_nemochonk.so.
  *
  * Usage: libr4d_nemochonk_gpu_test /path/to/libr4d_nemochonk.so
+ *          [--bench-gemm-f32] [--stock <path.so> | --stock-dir <dir>]
  *
  * Verifies CPU reference parity and chain=0 vs chain=1 exactness across prefill, decode, SDSA,
  * GDP, MXFP4 MoE, MTP junction, upstream PR #1455/#1456 ports, and TP2 P2P/host-mailbox kernels.
@@ -23,6 +24,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <vector>
 
@@ -264,6 +266,385 @@ void test_gemm_nt_f32(const RadKernelInfo* ki) {
             }
         check(max_d < 5e-3f, "gemm_nt_f32 f32 Ozaki parity");
         std::printf("  ok gemm_nt_f32 (f32 Ozaki)            max_diff=%.6f\n", max_d);
+    }
+}
+
+/* Opt-in A/B benchmark and full-matrix parity for nemo_gemm_nt_f32_bf16_wmma vs stock
+ * libr4d.so / libgeneric.so gemm_nt_f32 on Nano and Flash router and gdp_ab shapes (M >= 65). */
+bool gemm_f32_in_word_set(const char* set, const char* v) {
+    if (!set || !v) return false;
+    const size_t nv = std::strlen(v);
+    const char* p = set;
+    while (*p) {
+        const char* e = std::strchr(p, ' ');
+        const size_t l = e ? (size_t)(e - p) : std::strlen(p);
+        if (l == nv && std::strncmp(p, v, nv) == 0) return true;
+        p += l + (e ? 1 : 0);
+    }
+    return false;
+}
+
+bool gemm_f32_kernel_matches(const RadKernelInfo* k, const RadParam* params, int n_p) {
+    if (!k || !k->op || std::strcmp(k->op, "gemm_nt_f32") != 0 ||
+        k->domain != RAD_DOMAIN_DEVICE || !k->launch || k->layout != nullptr)
+        return false;
+    for (int i = 0; i < k->n_constraints; ++i) {
+        const RadConstraint& c = k->constraints[i];
+        if (!c.key) continue;
+        if (std::strcmp(c.key, RAD_FACT_P2P) == 0) {
+            if (c.op != RAD_C_EQ || c.ival != 1) return false;
+            continue;
+        }
+        const RadParam* found = nullptr;
+        for (int j = 0; j < n_p; ++j) {
+            if (params[j].key && std::strcmp(params[j].key, c.key) == 0) {
+                found = &params[j];
+                break;
+            }
+        }
+        if (!found) return false;
+        if (c.op == RAD_C_IN) {
+            if (found->kind != RAD_P_STR || !gemm_f32_in_word_set(c.sval, found->sval))
+                return false;
+        } else {
+            if (found->kind != RAD_P_INT) return false;
+            const long long v = found->ival;
+            if (c.op == RAD_C_EQ  && !(v == c.ival)) return false;
+            if (c.op == RAD_C_LE  && !(v <= c.ival)) return false;
+            if (c.op == RAD_C_GE  && !(v >= c.ival)) return false;
+            if (c.op == RAD_C_DIV && !(c.ival != 0 && (v % c.ival) == 0)) return false;
+        }
+    }
+    return true;
+}
+
+struct StockGemmPlugin {
+    void* handle = nullptr;
+    std::string tag;
+    std::vector<const RadKernelInfo*> kernels;
+    ~StockGemmPlugin() { if (handle) dlclose(handle); }
+    StockGemmPlugin() = default;
+    StockGemmPlugin(const StockGemmPlugin&) = delete;
+    StockGemmPlugin& operator=(const StockGemmPlugin&) = delete;
+    StockGemmPlugin(StockGemmPlugin&& o) noexcept
+        : handle(o.handle), tag(std::move(o.tag)), kernels(std::move(o.kernels)) {
+        o.handle = nullptr;
+    }
+};
+
+std::string plugin_tag_from_path(const std::string& p) {
+    const size_t sl = p.find_last_of('/');
+    std::string base = (sl == std::string::npos) ? p : p.substr(sl + 1);
+    if (base.size() > 3 && base.compare(base.size() - 3, 3, ".so") == 0)
+        base.resize(base.size() - 3);
+    return base;
+}
+
+void collect_stock_paths_from_entry(const std::string& entry, std::vector<std::string>& out) {
+    if (entry.empty()) return;
+    struct stat st{};
+    if (stat(entry.c_str(), &st) != 0) return;
+    auto push_uniq = [&](const std::string& p) {
+        if (std::find(out.begin(), out.end(), p) == out.end()) out.push_back(p);
+    };
+    if (S_ISDIR(st.st_mode)) {
+        for (const char* name : { "libr4d.so", "libgeneric.so" }) {
+            const std::string cand = entry + "/" + name;
+            struct stat fst{};
+            if (stat(cand.c_str(), &fst) == 0 && S_ISREG(fst.st_mode)) push_uniq(cand);
+        }
+    } else if (S_ISREG(st.st_mode)) {
+        push_uniq(entry);
+    }
+}
+
+std::vector<std::string> discover_stock_kernel_paths(const std::vector<std::string>& cli_paths,
+                                                     const char* nemo_so_path) {
+    std::vector<std::string> paths;
+    if (!cli_paths.empty()) {
+        for (const std::string& e : cli_paths) collect_stock_paths_from_entry(e, paths);
+        return paths;
+    }
+    if (const char* env = std::getenv("RADIANCE_STOCK_KERNELS"); env && *env) {
+        const char* p = env;
+        while (*p) {
+            const char* c = std::strchr(p, ':');
+            const std::string item = c ? std::string(p, (size_t)(c - p)) : std::string(p);
+            collect_stock_paths_from_entry(item, paths);
+            if (!c) break;
+            p = c + 1;
+        }
+        if (!paths.empty()) return paths;
+    }
+    std::vector<std::string> defaults = {
+        "/opt/radiance/share/radiance/kernels",
+        "/usr/local/share/radiance/kernels",
+    };
+    if (nemo_so_path) {
+        const std::string sp(nemo_so_path);
+        const size_t sl = sp.find_last_of('/');
+        if (sl != std::string::npos) defaults.push_back(sp.substr(0, sl));
+    }
+    for (const std::string& d : defaults) {
+        collect_stock_paths_from_entry(d, paths);
+        if (!paths.empty()) break;
+    }
+    return paths;
+}
+
+void bench_gemm_nt_f32_ab(const RadKernelInfo* k_nemo,
+                          const std::vector<std::string>& cli_stock,
+                          const char* nemo_so_path) {
+    if (!k_nemo) return;
+    const std::vector<std::string> stock_paths = discover_stock_kernel_paths(cli_stock, nemo_so_path);
+    std::vector<StockGemmPlugin> plugins;
+    for (const std::string& sp : stock_paths) {
+        void* sh = dlopen(sp.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!sh) {
+            std::fprintf(stderr, "WARN: dlopen(%s) failed: %s\n", sp.c_str(), dlerror());
+            if (!cli_stock.empty()) check(false, "explicit stock plugin dlopen");
+            continue;
+        }
+        const auto skc = reinterpret_cast<int (*)()>(dlsym(sh, "rad_kernel_count"));
+        const auto ska = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(sh, "rad_kernel_at"));
+        const auto sop = reinterpret_cast<int (*)()>(dlsym(sh, "rad_plugin_open"));
+        if (!skc || !ska || (sop && sop() != RAD_OK)) {
+            std::fprintf(stderr, "WARN: stock plugin %s missing exports or open failed\n", sp.c_str());
+            dlclose(sh);
+            if (!cli_stock.empty()) check(false, "explicit stock plugin exports/open");
+            continue;
+        }
+        StockGemmPlugin pl;
+        pl.handle = sh;
+        pl.tag = plugin_tag_from_path(sp);
+        const int n = skc();
+        for (int i = 0; i < n; ++i) {
+            const RadKernelInfo* k = ska(i);
+            if (k && k->op && std::strcmp(k->op, "gemm_nt_f32") == 0 &&
+                k->domain == RAD_DOMAIN_DEVICE && k->launch) {
+                pl.kernels.push_back(k);
+                std::printf("BENCH gemm_f32 stock_row=%s:%s prio=%d layout=%d\n",
+                            pl.tag.c_str(), k->name ? k->name : "?", k->priority,
+                            k->layout != nullptr ? 1 : 0);
+            }
+        }
+        plugins.push_back(std::move(pl));
+    }
+    if (plugins.empty()) {
+        std::printf("WARN: no stock libr4d.so / libgeneric.so found; pass --stock-dir <dir> or "
+                    "RADIANCE_STOCK_KERNELS=<dir> for A/B timing\n");
+    }
+
+    struct GemmF32Shape {
+        const char* tag;
+        int N;
+        int K;
+        bool w_f32;
+    };
+    const GemmF32Shape shapes[] = {
+        { "nano_router_bf16",  512, 3072, false },
+        { "nano_router_f32",   512, 3072, true  },
+        { "flash_router_bf16", 512, 5632, false },
+        { "flash_router_f32",  512, 5632, true  },
+        { "nano_gdp_ab_tp2",    48, 3072, false },
+        { "nano_gdp_ab_tp1",    96, 3072, false },
+        { "flash_gdp_ab_tp2",   80, 5632, false },
+        { "flash_gdp_ab_tp1",  160, 5632, false },
+    };
+    const int ms[] = { 65, 128, 256, 512, 1024, 2048, 4096 };
+    constexpr int kMaxM = 4096;
+
+    struct StockCand {
+        int plugin_idx;
+        const char* tag;
+        const RadKernelInfo* k;
+    };
+
+    int n_ab = 0, n_wins = 0, n_bf16 = 0, n_f32 = 0;
+    double log_sum_all = 0.0, log_sum_bf16 = 0.0, log_sum_f32 = 0.0;
+
+    for (const GemmF32Shape& sh : shapes) {
+        std::vector<uint16_t> ha((size_t)kMaxM * sh.K);
+        for (auto& x : ha) x = f2bf(rndf(-1.0f, 1.0f));
+        std::vector<uint16_t> hb_bf;
+        std::vector<float> hb_f32;
+        if (sh.w_f32) {
+            hb_f32.resize((size_t)sh.N * sh.K);
+            for (auto& x : hb_f32) x = rndf(-1.0f, 1.0f);
+        } else {
+            hb_bf.resize((size_t)sh.N * sh.K);
+            for (auto& x : hb_bf) x = f2bf(rndf(-1.0f, 1.0f));
+        }
+        DevBuf<uint16_t> da(ha);
+        DevBuf<uint16_t> db_bf(sh.w_f32 ? std::vector<uint16_t>(1, 0u) : hb_bf);
+        DevBuf<float>    db_f32(sh.w_f32 ? hb_f32 : std::vector<float>(1, 0.0f));
+        DevBuf<float>    dy_nemo((size_t)kMaxM * sh.N);
+        DevBuf<float>    dy_stock((size_t)kMaxM * sh.N);
+
+        for (int M : ms) {
+            const size_t y_cnt = (size_t)M * sh.N;
+            RadTensor ts_nemo[3] = {
+                mk_t(da.ptr, RAD_BF16, {M, sh.K}),
+                sh.w_f32 ? mk_t(db_f32.ptr, RAD_F32, {sh.N, sh.K})
+                         : mk_t(db_bf.ptr, RAD_BF16, {sh.N, sh.K}),
+                mk_t(dy_nemo.ptr, RAD_F32, {M, sh.N}),
+            };
+            RadParam ps[5] = {
+                RAD_INT("M", M), RAD_INT("N", sh.N), RAD_INT("K", sh.K),
+                RAD_STR("dtype", "bf16"),
+                RAD_STR("w_dtype", sh.w_f32 ? "f32" : "bf16"),
+            };
+            RadArgs a_nemo{ ts_nemo, 3, ps, 5, nullptr, 0, nullptr };
+
+            HIPCHECK(hipMemset(dy_nemo.ptr, 0, y_cnt * sizeof(float)));
+            check(k_nemo->launch(&a_nemo, nullptr) == RAD_OK, "bench gemm_f32 nemo launch");
+            HIPCHECK(hipDeviceSynchronize());
+            std::vector<float> got_nemo(y_cnt);
+            HIPCHECK(hipMemcpy(got_nemo.data(), dy_nemo.ptr, y_cnt * sizeof(float),
+                               hipMemcpyDeviceToHost));
+
+            /* Verify sampled rows (edges, cliff boundary, middle) against CPU FP64 reference. */
+            const int sample_rows[] = { 0, 1, 63, 64, M / 2, M - 1 };
+            float max_rel_cpu = 0.0f;
+            double cpu_num = 0.0, cpu_den = 0.0;
+            for (int ri = 0; ri < 6; ++ri) {
+                const int m = sample_rows[ri];
+                if (m < 0 || m >= M) continue;
+                bool dup = false;
+                for (int pj = 0; pj < ri; ++pj) if (sample_rows[pj] == m) dup = true;
+                if (dup) continue;
+                for (int n = 0; n < sh.N; ++n) {
+                    double acc = 0.0;
+                    if (sh.w_f32) {
+                        for (int k = 0; k < sh.K; ++k)
+                            acc += (double)bf2f(ha[(size_t)m * sh.K + k]) *
+                                   (double)hb_f32[(size_t)n * sh.K + k];
+                    } else {
+                        for (int k = 0; k < sh.K; ++k)
+                            acc += (double)bf2f(ha[(size_t)m * sh.K + k]) *
+                                   (double)bf2f(hb_bf[(size_t)n * sh.K + k]);
+                    }
+                    const float ref = (float)acc;
+                    const float d = got_nemo[(size_t)m * sh.N + n] - ref;
+                    max_rel_cpu = std::max(max_rel_cpu,
+                                           std::fabs(d) / std::max(1.0f, std::fabs(ref)));
+                    cpu_num += (double)d * (double)d;
+                    cpu_den += (double)ref * (double)ref;
+                }
+            }
+            const double rel_l2_cpu = std::sqrt(cpu_num / std::max(1e-12, cpu_den));
+            check(max_rel_cpu < 5e-3f && rel_l2_cpu < 1e-3,
+                  "bench gemm_f32 nemo vs CPU FP64 parity");
+
+            const float nemo_us = time_gpu_us([&] {
+                check(k_nemo->launch(&a_nemo, nullptr) == RAD_OK, "bench gemm_f32 nemo time");
+            }, 5, 30);
+
+            /* Select highest-priority matching stock kernel across libr4d / libgeneric. */
+            std::vector<StockCand> cands;
+            for (int pi = 0; pi < (int)plugins.size(); ++pi) {
+                for (const RadKernelInfo* k : plugins[(size_t)pi].kernels) {
+                    if (gemm_f32_kernel_matches(k, ps, 5))
+                        cands.push_back(StockCand{ pi, plugins[(size_t)pi].tag.c_str(), k });
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const StockCand& a, const StockCand& b) {
+                if (a.k->priority != b.k->priority) return a.k->priority > b.k->priority;
+                return a.plugin_idx < b.plugin_idx;
+            });
+
+            RadTensor ts_stock[3] = { ts_nemo[0], ts_nemo[1],
+                                      mk_t(dy_stock.ptr, RAD_F32, {M, sh.N}) };
+            const StockCand* win = nullptr;
+            void* st_inst = nullptr;
+            std::unique_ptr<DevBuf<uint8_t>> st_scr;
+            int64_t st_scr_bytes = 0;
+
+            for (const StockCand& cd : cands) {
+                void* inst = nullptr;
+                if (cd.k->init) {
+                    if (cd.k->init(ps, 5, 0, 1, &inst) != RAD_OK) continue;
+                }
+                RadArgs sa{ ts_stock, 3, ps, 5, nullptr, 0, inst };
+                const int64_t sb = cd.k->scratch ? cd.k->scratch(&sa) : 0;
+                if (sb < 0) {
+                    if (cd.k->fini && inst) cd.k->fini(inst);
+                    continue;
+                }
+                std::unique_ptr<DevBuf<uint8_t>> scr;
+                if (sb > 0) {
+                    scr.reset(new DevBuf<uint8_t>((size_t)sb));
+                    sa.scratch = scr->ptr;
+                    sa.scratch_bytes = sb;
+                }
+                HIPCHECK(hipMemset(dy_stock.ptr, 0, y_cnt * sizeof(float)));
+                if (cd.k->launch(&sa, nullptr) == RAD_OK) {
+                    HIPCHECK(hipDeviceSynchronize());
+                    win = &cd;
+                    st_inst = inst;
+                    st_scr = std::move(scr);
+                    st_scr_bytes = sb;
+                    break;
+                }
+                if (cd.k->fini && inst) cd.k->fini(inst);
+            }
+
+            if (win) {
+                std::vector<float> got_stock(y_cnt);
+                HIPCHECK(hipMemcpy(got_stock.data(), dy_stock.ptr, y_cnt * sizeof(float),
+                                   hipMemcpyDeviceToHost));
+                float max_rel = 0.0f;
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < y_cnt; ++i) {
+                    const float d = got_nemo[i] - got_stock[i];
+                    max_rel = std::max(max_rel,
+                                       std::fabs(d) / std::max(1.0f, std::fabs(got_stock[i])));
+                    num += (double)d * (double)d;
+                    den += (double)got_stock[i] * (double)got_stock[i];
+                }
+                const double rel_l2 = std::sqrt(num / std::max(1e-12, den));
+                check(max_rel < 5e-3f && rel_l2 < 1e-3,
+                      "bench gemm_f32 nemo vs stock parity");
+
+                RadArgs a_stock{ ts_stock, 3, ps, 5,
+                                 st_scr ? (void*)st_scr->ptr : nullptr, st_scr_bytes, st_inst };
+                const float stock_us = time_gpu_us([&] {
+                    check(win->k->launch(&a_stock, nullptr) == RAD_OK, "bench gemm_f32 stock time");
+                }, 5, 30);
+                if (win->k->fini && st_inst) win->k->fini(st_inst);
+
+                const double speedup = (nemo_us > 0.0f) ? ((double)stock_us / (double)nemo_us) : 0.0;
+                ++n_ab;
+                if (speedup > 1.0) ++n_wins;
+                if (speedup > 0.0) {
+                    const double lg = std::log(speedup);
+                    log_sum_all += lg;
+                    if (sh.w_f32) { log_sum_f32 += lg; ++n_f32; }
+                    else          { log_sum_bf16 += lg; ++n_bf16; }
+                }
+                std::printf("BENCH gemm_f32 shape=%-17s w=%-4s M=%4d N=%3d K=%4d | "
+                            "nemo_us=%7.2f | stock_us=%7.2f | speedup=%5.2fx | "
+                            "max_rel=%.2e rel_l2=%.2e | stock=%s:%s\n",
+                            sh.tag, sh.w_f32 ? "f32" : "bf16", M, sh.N, sh.K,
+                            nemo_us, stock_us, speedup, max_rel, rel_l2,
+                            win->tag, win->k->name ? win->k->name : "?");
+            } else {
+                std::printf("BENCH gemm_f32 shape=%-17s w=%-4s M=%4d N=%3d K=%4d | "
+                            "nemo_us=%7.2f | stock_us=    n/a | speedup=  n/a | "
+                            "cpu_rel=%.2e cpu_l2=%.2e | stock=none\n",
+                            sh.tag, sh.w_f32 ? "f32" : "bf16", M, sh.N, sh.K,
+                            nemo_us, max_rel_cpu, rel_l2_cpu);
+            }
+        }
+    }
+
+    if (n_ab > 0) {
+        const double geo_all  = std::exp(log_sum_all / (double)n_ab);
+        const double geo_bf16 = (n_bf16 > 0) ? std::exp(log_sum_bf16 / (double)n_bf16) : 0.0;
+        const double geo_f32  = (n_f32 > 0)  ? std::exp(log_sum_f32 / (double)n_f32)  : 0.0;
+        std::printf("BENCH gemm_f32 SUMMARY points=%d nemo_wins=%d stock_wins=%d | "
+                    "geomean_all=%.2fx geomean_bf16=%.2fx geomean_f32=%.2fx\n",
+                    n_ab, n_wins, n_ab - n_wins, geo_all, geo_bf16, geo_f32);
     }
 }
 
@@ -4599,10 +4980,15 @@ static void flash_check_q8(const std::vector<int8_t>& gq, const std::vector<floa
         ms_r = std::max(ms_r, std::fabs(gs[i] - rs[i]) / std::max(1e-6f, std::fabs(rs[i])));
 }
 
-/* F1. PR #1501 MQA sparse odd-row parity: H=8 (bq2) and H=4 (bq4) at M=67 with o_q/o_scale. */
-void test_flash422b_mqa_sparse_odd(const RadKernelInfo* k_bq2, const RadKernelInfo* k_bq4) {
-    check(k_bq2 && k_bq4, "flash mqa_attn_sparse bq2/bq4 rows present");
-    if (!k_bq2 || !k_bq4) return;
+/* F1. PR #1501 MQA sparse odd-row parity: H=8 (bq2) and H=4 (bq4) at M=67 across both
+ * nemo_mqa_attn_sparse (5-opd bf16) and stock mqa_attn_sparse (5-opd bf16 + 7-opd i8g). */
+void test_flash422b_mqa_sparse_odd(const RadKernelInfo* k_bq2_nemo,
+                                   const RadKernelInfo* k_bq2_stock,
+                                   const RadKernelInfo* k_bq4_nemo,
+                                   const RadKernelInfo* k_bq4_stock) {
+    check(k_bq2_nemo && k_bq2_stock && k_bq4_nemo && k_bq4_stock,
+          "flash mqa_attn_sparse bq2/bq4 nemo and stock rows present");
+    if (!k_bq2_nemo || !k_bq2_stock || !k_bq4_nemo || !k_bq4_stock) return;
     auto fp8_to_f = [](uint8_t c) -> float {
         const float sign = (c & 0x80u) ? -1.0f : 1.0f;
         const int e = (c >> 3) & 0xf, m = c & 0x7;
@@ -4618,10 +5004,10 @@ void test_flash422b_mqa_sparse_odd(const RadKernelInfo* k_bq2, const RadKernelIn
 
     const int M = 67, D = 256, BS = 16, pages = 8, max_sel = 36, row_b = 528;
     const float scale = 1.0f / std::sqrt((float)D);
-    struct Case { const RadKernelInfo* k; int H; const char* tag; };
+    struct Case { const RadKernelInfo* k_nemo; const RadKernelInfo* k_stock; int H; const char* tag; };
     const Case cases[] = {
-        { k_bq2, 8, "bq2_h8" },
-        { k_bq4, 4, "bq4_h4" },
+        { k_bq2_nemo, k_bq2_stock, 8, "bq2_h8" },
+        { k_bq4_nemo, k_bq4_stock, 4, "bq4_h4" },
     };
     for (const Case& cs : cases) {
         const int H = cs.H;
@@ -4676,10 +5062,19 @@ void test_flash422b_mqa_sparse_odd(const RadKernelInfo* k_bq2, const RadKernelIn
         DevBuf<uint16_t> dq(hq), dout((size_t)M * H * D);
         DevBuf<uint8_t> dkv(hkv);
         DevBuf<int32_t> dsl(hsl), dlen(hlen);
-        for (int grp : {0, 256, 128}) {
+        struct Run { const RadKernelInfo* k; int grp; const char* kind; };
+        const Run runs[] = {
+            { cs.k_nemo,  0,   "nemo"  },
+            { cs.k_stock, 0,   "stock" },
+            { cs.k_stock, 256, "stock" },
+            { cs.k_stock, 128, "stock" },
+        };
+        for (const Run& rn : runs) {
+            const int grp = rn.grp;
             const int sg = grp ? grp : 256;
             DevBuf<int8_t> doq((size_t)M * H * D);
             DevBuf<float>  dos((size_t)M * (H * D / sg));
+            HIPCHECK(hipMemset(dout.ptr, 0, (size_t)M * H * D * sizeof(uint16_t)));
             RadTensor ts[] = {
                 mk_t(dq.ptr, RAD_BF16, {M, H, D}),
                 mk_t(dkv.ptr, RAD_U8, {pages, 1, BS, row_b}),
@@ -4695,7 +5090,7 @@ void test_flash422b_mqa_sparse_odd(const RadKernelInfo* k_bq2, const RadKernelIn
                 RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "fp8_ds"),
             };
             RadArgs a{ ts, grp ? 7 : 5, ps, 7, nullptr, 0 };
-            check(cs.k->launch(&a, nullptr) == RAD_OK, "flash mqa odd launch ok");
+            check(rn.k->launch(&a, nullptr) == RAD_OK, "flash mqa odd launch ok");
             HIPCHECK(hipDeviceSynchronize());
             auto go = dout.to_host();
             float max_e = 0.0f;
@@ -4714,8 +5109,8 @@ void test_flash422b_mqa_sparse_odd(const RadKernelInfo* k_bq2, const RadKernelIn
                 oq_ok = (md_q <= 1 && ms_r < 1e-5f);
             }
             check(max_e < 2e-2f && oq_ok, "flash mqa odd out & fused o_q parity");
-            std::printf("  ok flash_mqa_%s (M=67,oq_g=%3d) max_e=%.2e oq_md=%d ms_r=%.2e\n",
-                        cs.tag, grp, max_e, md_q, ms_r);
+            std::printf("  ok flash_mqa_%s_%-5s (M=67,oq_g=%3d) max_e=%.2e oq_md=%d ms_r=%.2e\n",
+                        cs.tag, rn.kind, grp, max_e, md_q, ms_r);
         }
     }
 }
@@ -7372,7 +7767,7 @@ void test_flash422b_mqa_sparse_h32(const RadKernelInfo* k_h32, const RadKernelIn
     }
     DevBuf<uint8_t> dkv(hkv);
 
-    for (int rows : {64, 65, 128}) {
+    for (int rows : {33, 64, 65, 128}) {
         auto hq = flash_rbf((size_t)rows * H * D, -0.5f, 0.5f);
         std::vector<int32_t> hsl((size_t)rows * max_sel, -1), hlen((size_t)rows);
         for (int r = 0; r < rows; ++r) {
@@ -7399,10 +7794,13 @@ void test_flash422b_mqa_sparse_h32(const RadKernelInfo* k_h32, const RadKernelIn
             hsl[j] = (int32_t)(rnd() % (uint32_t)(pages * BS));
         for (int j = 16; j < hlen[1]; ++j)
             hsl[(size_t)max_sel + j] = (int32_t)(rnd() % (uint32_t)(pages * BS));
+        /* Exercise asymmetric empty-selection row (my_mask == 0 on pair 1 while pair 0 runs). */
+        if (rows == 65) hlen[rows - 2] = 0;
 
         std::vector<float> ref_out((size_t)rows * H * D, 0.0f);
         for (int r = 0; r < rows; ++r) {
             const int L = hlen[r];
+            if (L == 0) continue;
             for (int h = 0; h < H; ++h) {
                 std::vector<double> sc(L, 0.0);
                 double mx = -1e30;
@@ -7433,10 +7831,19 @@ void test_flash422b_mqa_sparse_h32(const RadKernelInfo* k_h32, const RadKernelIn
 
         DevBuf<uint16_t> dq(hq), dout((size_t)rows * H * D);
         DevBuf<int32_t> dsl(hsl), dlen(hlen);
-        for (int grp : {0, 128, 256}) {
+        struct Run { const RadKernelInfo* k; int grp; const char* kind; };
+        const Run runs[] = {
+            { k_h32,       0,   "nemo"  },
+            { k_h32_stock, 0,   "stock" },
+            { k_h32_stock, 128, "stock" },
+            { k_h32_stock, 256, "stock" },
+        };
+        for (const Run& rn : runs) {
+            const int grp = rn.grp;
             const int sg = grp ? grp : 256;
             DevBuf<int8_t> doq((size_t)rows * H * D);
             DevBuf<float>  dos((size_t)rows * (H * D / sg));
+            HIPCHECK(hipMemset(dout.ptr, 0, (size_t)rows * H * D * sizeof(uint16_t)));
             RadTensor ts[] = {
                 mk_t(dq.ptr, RAD_BF16, {rows, H, D}),
                 mk_t(dkv.ptr, RAD_U8, {pages, 1, BS, row_b}),
@@ -7452,8 +7859,7 @@ void test_flash422b_mqa_sparse_h32(const RadKernelInfo* k_h32, const RadKernelIn
                 RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "fp8_ds"),
             };
             RadArgs a{ ts, grp ? 7 : 5, ps, 7, nullptr, 0 };
-            const RadKernelInfo* kuse = grp ? k_h32_stock : k_h32;
-            check(kuse->launch(&a, nullptr) == RAD_OK, "flash mqa h32 launch ok");
+            check(rn.k->launch(&a, nullptr) == RAD_OK, "flash mqa h32 launch ok");
             HIPCHECK(hipDeviceSynchronize());
             auto go = dout.to_host();
             float max_e = 0.0f;
@@ -7472,8 +7878,8 @@ void test_flash422b_mqa_sparse_h32(const RadKernelInfo* k_h32, const RadKernelIn
                 oq_ok = (md_q <= 1 && ms_r < 1e-5f);
             }
             check(max_e < 2e-2f && oq_ok, "flash mqa h32 parity & fused o_q");
-            std::printf("  ok flash_mqa_h32 (M=%3d,oq_g=%3d)      max_e=%.2e oq_md=%d ms_r=%.2e\n",
-                        rows, grp, max_e, md_q, ms_r);
+            std::printf("  ok flash_mqa_h32_%-5s (M=%3d,oq_g=%3d) max_e=%.2e oq_md=%d ms_r=%.2e\n",
+                        rn.kind, rows, grp, max_e, md_q, ms_r);
         }
     }
 
@@ -9482,10 +9888,13 @@ void test_nano_mqa_h16(const RadKernelInfo* k_h16, const RadKernelInfo* k_h16_st
         }
         for (int j = 16; j < hlen[0]; ++j) hsl[j] = (int32_t)(rnd() % (uint32_t)(pages * BS));
         for (int j = 16; j < hlen[1]; ++j) hsl[(size_t)max_sel + j] = (int32_t)(rnd() % (uint32_t)(pages * BS));
+        /* Exercise asymmetric empty-selection row (my_mask == 0 on pair 1 while pair 0 runs). */
+        if (rows == 65) hlen[rows - 2] = 0;
 
         std::vector<float> ref_out((size_t)rows * H * D, 0.0f);
         for (int r = 0; r < rows; ++r) {
             const int L = hlen[r];
+            if (L == 0) continue;
             for (int h = 0; h < H; ++h) {
                 std::vector<double> sc(L, 0.0);
                 double mx = -1e30;
@@ -9516,45 +9925,60 @@ void test_nano_mqa_h16(const RadKernelInfo* k_h16, const RadKernelInfo* k_h16_st
 
         DevBuf<uint16_t> dq(hq), dout((size_t)rows * H * D);
         DevBuf<int32_t> dsl(hsl), dlen(hlen);
-        for (int grp : {0, 128, 256}) {
-            const int sg = grp ? grp : 256;
-            DevBuf<int8_t> doq((size_t)rows * H * D);
-            DevBuf<float>  dos((size_t)rows * (H * D / sg));
-            RadTensor ts[] = {
-                mk_t(dq.ptr, RAD_BF16, {rows, H, D}),
-                mk_t(dkv.ptr, RAD_U8, {pages, 1, BS, row_b}),
-                mk_t(dsl.ptr, RAD_I32, {rows, max_sel}),
-                mk_t(dlen.ptr, RAD_I32, {rows}),
-                mk_t(dout.ptr, RAD_BF16, {rows, H, D}),
-                mk_t(doq.ptr, RAD_I8, {rows, H * D}),
-                mk_t(dos.ptr, RAD_F32, {rows, H * D / sg}),
-            };
-            RadParam ps[] = {
-                RAD_INT("M", rows), RAD_INT("heads", H), RAD_INT("head_dim", D),
-                RAD_INT("block_size", BS), RAD_F64("scale", scale),
-                RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "fp8_ds"),
-            };
-            RadArgs a{ ts, grp ? 7 : 5, ps, 7, nullptr, 0, nullptr };
-            const RadKernelInfo* kuse = grp ? k_h16_stock : k_h16;
-            check(kuse->launch(&a, nullptr) == RAD_OK, "nano mqa h16 launch");
-            HIPCHECK(hipDeviceSynchronize());
-            auto go = dout.to_host();
-            float max_e = 0.0f;
-            std::vector<float> gof(go.size());
-            for (size_t i = 0; i < go.size(); ++i) {
-                gof[i] = bf2f(go[i]);
-                max_e = std::max(max_e, std::fabs(gof[i] - ref_out[i]) / std::max(1.0f, std::fabs(ref_out[i])));
+        struct Run { const RadKernelInfo* k; int grp; const char* kind; };
+        const Run runs[] = {
+            { k_h16,       0,   "nemo"  },
+            { k_h16_stock, 0,   "stock" },
+            { k_h16_stock, 128, "stock" },
+            { k_h16_stock, 256, "stock" },
+        };
+        {
+            /* Cover BOTH BQ=1 (default) and BQ=2 (opt-in split-D) on every active H=16 row. */
+            ScopedEnv env_bq2("RADIANCE_NEMO_MQA_H16_BQ2");
+            for (int bq2_mode : {0, 1}) {
+                env_bq2.set(bq2_mode ? "1" : "0");
+                for (const Run& rn : runs) {
+                    const int grp = rn.grp;
+                    const int sg = grp ? grp : 256;
+                    DevBuf<int8_t> doq((size_t)rows * H * D);
+                    DevBuf<float>  dos((size_t)rows * (H * D / sg));
+                    HIPCHECK(hipMemset(dout.ptr, 0, (size_t)rows * H * D * sizeof(uint16_t)));
+                    RadTensor ts[] = {
+                        mk_t(dq.ptr, RAD_BF16, {rows, H, D}),
+                        mk_t(dkv.ptr, RAD_U8, {pages, 1, BS, row_b}),
+                        mk_t(dsl.ptr, RAD_I32, {rows, max_sel}),
+                        mk_t(dlen.ptr, RAD_I32, {rows}),
+                        mk_t(dout.ptr, RAD_BF16, {rows, H, D}),
+                        mk_t(doq.ptr, RAD_I8, {rows, H * D}),
+                        mk_t(dos.ptr, RAD_F32, {rows, H * D / sg}),
+                    };
+                    RadParam ps[] = {
+                        RAD_INT("M", rows), RAD_INT("heads", H), RAD_INT("head_dim", D),
+                        RAD_INT("block_size", BS), RAD_F64("scale", scale),
+                        RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "fp8_ds"),
+                    };
+                    RadArgs a{ ts, grp ? 7 : 5, ps, 7, nullptr, 0, nullptr };
+                    check(rn.k->launch(&a, nullptr) == RAD_OK, "nano mqa h16 launch");
+                    HIPCHECK(hipDeviceSynchronize());
+                    auto go = dout.to_host();
+                    float max_e = 0.0f;
+                    std::vector<float> gof(go.size());
+                    for (size_t i = 0; i < go.size(); ++i) {
+                        gof[i] = bf2f(go[i]);
+                        max_e = std::max(max_e, std::fabs(gof[i] - ref_out[i]) / std::max(1.0f, std::fabs(ref_out[i])));
+                    }
+                    bool oq_ok = true; int md_q = 0; float ms_r = 0.0f;
+                    if (grp) {
+                        std::vector<int8_t> rq; std::vector<float> rs;
+                        ref_had_quant_i8g(gof, rows, H * D, grp, rq, rs);
+                        flash_check_q8(doq.to_host(), dos.to_host(), rq, rs, md_q, ms_r);
+                        oq_ok = (md_q <= 1 && ms_r < 1e-5f);
+                    }
+                    check(max_e < 2e-2f && oq_ok, "nano mqa h16 parity & fused o_q");
+                    std::printf("  ok nano_mqa_h16_%-5s (M=%3d,oq_g=%3d,bq2=%d) max_e=%.2e oq_md=%d ms_r=%.2e\n",
+                                rn.kind, rows, grp, bq2_mode, max_e, md_q, ms_r);
+                }
             }
-            bool oq_ok = true; int md_q = 0; float ms_r = 0.0f;
-            if (grp) {
-                std::vector<int8_t> rq; std::vector<float> rs;
-                ref_had_quant_i8g(gof, rows, H * D, grp, rq, rs);
-                flash_check_q8(doq.to_host(), dos.to_host(), rq, rs, md_q, ms_r);
-                oq_ok = (md_q <= 1 && ms_r < 1e-5f);
-            }
-            check(max_e < 2e-2f && oq_ok, "nano mqa h16 parity & fused o_q");
-            std::printf("  ok nano_mqa_h16 (M=%3d,oq_g=%3d,bq2=%d) max_e=%.2e oq_md=%d ms_r=%.2e\n",
-                        rows, grp, bq2_on, max_e, md_q, ms_r);
         }
     }
 
@@ -10734,9 +11158,27 @@ void test_nano_wave_n1_n2(int n_k, const RadKernelInfo* (*ka)(int)) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s /path/to/libr4d_nemochonk.so\n", argv[0]);
+        std::fprintf(stderr,
+                     "usage: %s /path/to/libr4d_nemochonk.so "
+                     "[--bench-gemm-f32] [--stock <path.so> | --stock-dir <dir>]\n",
+                     argv[0]);
         return 2;
     }
+    bool bench_gemm_only = false;
+    std::vector<std::string> cli_stock;
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench-gemm-f32") == 0) {
+            bench_gemm_only = true;
+        } else if ((std::strcmp(argv[i], "--stock") == 0 ||
+                    std::strcmp(argv[i], "--stock-dir") == 0) && i + 1 < argc) {
+            cli_stock.push_back(argv[++i]);
+        } else {
+            cli_stock.push_back(argv[i]);
+        }
+    }
+    const char* env_bg = std::getenv("RADIANCE_NEMO_BENCH_GEMM_F32");
+    const bool env_bench_gemm = (env_bg && env_bg[0] == '1' && !env_bg[1]);
+
     void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         std::fprintf(stderr, "dlopen %s: %s\n", argv[1], dlerror());
@@ -10748,7 +11190,24 @@ int main(int argc, char** argv) {
     check(kc && ka && open_fn && open_fn() == RAD_OK, "plugin open & exports");
     const int n = kc ? kc() : 0;
 
-    if (auto* k = find_kernel(n, ka, "nemo_gemm_nt_f32_bf16_wmma")) test_gemm_nt_f32(k);
+    if (bench_gemm_only) {
+        if (auto* k = find_kernel(n, ka, "nemo_gemm_nt_f32_bf16_wmma")) {
+            test_gemm_nt_f32(k);
+            bench_gemm_nt_f32_ab(k, cli_stock, argv[1]);
+        }
+        dlclose(h);
+        if (g_fails) {
+            std::fprintf(stderr, "libr4d_nemochonk_gpu_test (--bench-gemm-f32): %d failure(s)\n", g_fails);
+            return 1;
+        }
+        std::printf("libr4d_nemochonk_gpu_test (--bench-gemm-f32): PASS\n");
+        return 0;
+    }
+
+    if (auto* k = find_kernel(n, ka, "nemo_gemm_nt_f32_bf16_wmma")) {
+        test_gemm_nt_f32(k);
+        if (env_bench_gemm) bench_gemm_nt_f32_ab(k, cli_stock, argv[1]);
+    }
     if (auto* k = find_kernel(n, ka, "nemo_gdp_post_had_quant_i8g256")) test_gdp_post_i8g(k);
     if (auto* k1 = find_kernel(n, ka, "nemo_relu2_clamped_had_quant_i8g256"))
         if (auto* k2 = find_kernel(n, ka, "nemo_relu2_clamped_quant_fp8_g32"))
@@ -10827,7 +11286,9 @@ int main(int argc, char** argv) {
 
     /* Flash-422B GPU verification suite (kept separate after Nano-95B tests). */
     test_flash422b_mqa_sparse_odd(
+        find_kernel(n, ka, "nemo_mqa_attn_sparse_bq2_h256_fp8ds"),
         find_kernel(n, ka, "nemo_mqa_attn_sparse_stock_bq2_h256_fp8ds"),
+        find_kernel(n, ka, "nemo_mqa_attn_sparse_bq4_h256_fp8ds"),
         find_kernel(n, ka, "nemo_mqa_attn_sparse_stock_bq4_h256_fp8ds"));
     test_flash422b_gdp(
         find_kernel(n, ka, "nemo_gdp_clamp_a_bf16"),

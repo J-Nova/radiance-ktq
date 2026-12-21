@@ -73,8 +73,8 @@ Models use four support tiers toward `r1.0.0` (see [CONTRIBUTING.md](CONTRIBUTIN
 | `kernels/libr4d_nemochonk.so` | NemoChonk-Nano RDNA 4 delta kernels (F32 WMMA, sparse MQA `h256`, fused GDP, wide-resid, sigmoid router, MXFP4 decode) | Tier 1 |
 | [`kernels/libr4d_museglimmer.so`](plugins/libr4d_museglimmer/README.md) | Muse Glimmer RDNA 4 delta kernels (chained QK-norm/RoPE/KV, sigmoid gate, sandwich norms, TP2 AR-sandwich) | Tier 2 |
 | [`kernels/libr4d_bailing.so`](plugins/libr4d_bailing/README.md) | Ling / Bailing delta kernel plugin (chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.11.0`) | Tier 2 |
-| [`kernels/libr4d_hy4flash.so`](plugins/libr4d_hy4flash/README.md) | Hy4-flash delta kernels (16-head/i8 DSA, i8 latent KV, QSA select, AR iHC junctions) | Tier 3 |
-| [`kernels/libr4d_ricursive.so`](plugins/libr4d_ricursive/README.md) | Ripple-65B delta kernels (`gqa10` paged/SWA attention, 4-tap DFlash2 conv, `valres_lerp`, chained SwiGLU) | Tier 4 |
+| [`kernels/libr4d_hy4flash.so`](plugins/libr4d_hy4flash/README.md) | Hy4-flash delta kernels (16-head/i8 DSA, i8 latent KV, QSA select, 2-rank AR iHC junctions) | Tier 3 |
+| [`kernels/libr4d_ricursive.so`](plugins/libr4d_ricursive/README.md) | Ripple-65B delta kernels (`gqa10` paged/SWA attention, fused 4-tap DFlash2 conv+FP8 quant, `valres_lerp`, chained SwiGLU) | Tier 4 |
 | [`quantizers/ktqquant.so`](plugins/ktquant/README.md) | `rad-convert` KTQ importer, codebook stamp validator, and conversion recipes | Tier 1 |
 | [`architectures/qwen4_ktq.so`](plugins/qwen4_ktq/README.md) | Qwen 4 MoE (`qwen4moe`), Exp (`qwen4exp`), and dense (`qwen4`) architecture plugin | Tier 1 / 4 |
 | [`architectures/qwen35_ktq.so`](plugins/qwen35_ktq/README.md) | Qwen 3.5-3.8 dense (`qwen35`) and legacy MoE (`qwen35moe`) architecture plugin | Tier 1 / Legacy |

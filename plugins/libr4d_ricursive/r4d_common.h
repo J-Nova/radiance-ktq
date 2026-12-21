@@ -102,32 +102,6 @@ __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-/* Workgroup width selection for row-wise activation/norm kernels (matches libr4d). */
-__host__ __device__ __forceinline__ int r4d_act_threads(int M, int K) {
-    if (M <= 32) return 1024;
-    const int lim = K >= 8192 ? (1 << 24) : (K >= 4096 ? 120 : 72);
-    return M <= lim ? 512 : 256;
-}
-
-/* Canonical 256-lane sum-of-squares partition matching stock libr4d rmsnorm / add_rmsnorm. */
-constexpr uint32_t kR4dSumLanes = 256;
-
-template <typename T, typename F>
-__device__ __forceinline__ float r4d_lanes_sumsq(const T* row, uint32_t n, F f) {
-    float ss = 0.0f;
-    if (threadIdx.x >= kR4dSumLanes) return ss;
-    uint32_t i = threadIdx.x;
-    for (; i + 7 * kR4dSumLanes < n; i += 8 * kR4dSumLanes) {
-        float v[8];
-#pragma unroll
-        for (int k = 0; k < 8; ++k) v[k] = f(row[i + k * kR4dSumLanes]);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
-    }
-    for (; i < n; i += kR4dSumLanes) { const float v = f(row[i]); ss += v * v; }
-    return ss;
-}
-
 /* Pad row grids out of the R9700 (64 CUs x 2 SIMDs x 16 = 2048 waves) full-card residency cliff. */
 constexpr uint32_t kR4dCliffWaves  = 2048;
 constexpr uint32_t kR4dCliffWindow = 32;

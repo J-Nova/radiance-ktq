@@ -498,6 +498,16 @@ __device__ __forceinline__ void arn_link_wake(const NemoArNrankPeerTab* __restri
                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
+/* Constant wake payload variant: avoids a divergent blockIdx.x PHI across tid == 0 in LLVM. */
+template <int WS>
+__device__ __forceinline__ void arn_link_wake_const(const NemoArNrankPeerTab* __restrict__ ptab) {
+    if (threadIdx.x != 0u) return;
+#pragma unroll 1
+    for (int p = 0; p < WS - 1; ++p)
+        __hip_atomic_store(&ptab->flags[p][(size_t)WS * (size_t)kArMaxBlocks], 1u,
+                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
 /* System-scope pub=1/drain=1 release/acquire N-rank barrier (safe across PCIe, XGMI, host). */
 template <int WS>
 __device__ __forceinline__ void arn_handshake(const NemoArNrankPeerTab* __restrict__ ptab,
@@ -1239,7 +1249,7 @@ void ar_nrank_moe_gather_rmsnorm_had_quant_i8g_kernel(
     constexpr int      kSubWaves = N_LAT / 256;            /* 3 or 6 */
 
     if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake<WS>(ptab);
+    arn_link_wake_const<WS>(ptab);
 
     constexpr uint32_t NT = RPB * kLWpr;
     __shared__ unsigned int s_seq, s_slot_p2p;

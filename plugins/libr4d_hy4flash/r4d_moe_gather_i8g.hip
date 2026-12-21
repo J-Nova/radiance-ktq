@@ -6,7 +6,6 @@
 // r4d_moe_gather_i8g.hip -- Hy4-flash fused MoE gather + rotated int8 quantiser
 // (moe_gather_inv_i8g, K-19). Uses the decode 16-slot kernel in r4d_moe_gather.h and
 // the wave-per-token prefill kernel below.
-#include "r4d.h"
 #include "r4d_common.h"
 #include "r4d_chain.h"
 #include "r4d_emit.h"
@@ -24,9 +23,6 @@ using r4d_moegather::kGatherSelfT;
 using r4d_moegather::kGatherCols;
 using r4d_moegather::gather_kernel16_q8;
 using r4d_moegather::r4dchain_moe_gather16_q8;
-
-#define R4D_MOE_CHK() do { hipError_t e_ = hipGetLastError(); \
-                           if (e_ != hipSuccess) return -100 - (int)e_; } while (0)
 
 constexpr uint32_t kGatherWideSlots = 16;
 constexpr uint32_t kGatherWideCols  = 8;
@@ -209,10 +205,8 @@ extern "C" int r4d_rad_moe_gather_inv_i8g(const RadArgs* a, RadStream s) {
 #define R4D_MGQ(...)                                                                             \
     R4D_EMIT(s, (__VA_ARGS__), grid, blk, 0,                                                     \
              (const uint16_t*)ye->data, (const void*)ew->data, inv,                              \
-             (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,                      \
+             (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n,                                       \
              (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,                                   \
-             (const int32_t*)nullptr, (uint32_t)T,                                               \
-             (const uint16_t*)nullptr, (const uint16_t*)nullptr, 0u, 0u, 0,                      \
              (uint8_t*)q8->data, (float*)s8->data, (uint32_t)q_ld,                               \
              (uint32_t)s_ld, (uint32_t)g8)
     if (ew->dtype == RAD_F32) {

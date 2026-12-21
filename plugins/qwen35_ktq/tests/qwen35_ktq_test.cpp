@@ -5120,6 +5120,174 @@ void test_int8_records() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
+/* Stock v2.11.0 relay_after_layer parity: optional f32 affine residual relay (gemm_nt_f32 ->
+ * cast f32..bf16 -> table_add) after layer relay_after_layer on dense and MoE builds, TP1/TP2,
+ * last-layer FV-A3 disable, TP2 pipeline disable, and out-of-range refusals. */
+void test_relay_after_layer() {
+    printf("[TEST] Checking stock v2.11.0 relay_after_layer parity (dense + MoE, TP1/TP2, refusals)...\n");
+    auto count_decl = [](const RadBuilder& b, const char* op) {
+        int n = 0;
+        for (const auto& o : b.ops) if (o.op == op) ++n;
+        return n;
+    };
+    auto find_weight = [](const RadBuilder& b, const char* nm) -> const RecWeight* {
+        for (const auto& w : b.weights) if (w.name == nm) return &w;
+        return nullptr;
+    };
+    auto has_map = [](const RadBuilder& b, const char* dst, const char* src) {
+        for (const auto& mp : b.maps)
+            if (mp.declared == dst && mp.src.size() == 1 && mp.src[0] == src) return true;
+        return false;
+    };
+    auto verify_relay_sequence = [](const RadBuilder& b, const RadCtx& c) {
+        int pos_g = -1, pos_c = -1, pos_b = -1;
+        int n_g = 0, n_b = 0;
+        for (size_t i = 0; i < c.issues.size(); ++i) {
+            const RecOp* o = b.op_of(c.issues[i].op);
+            if (!o) continue;
+            if (o->op == "gemm_nt_f32") { ++n_g; pos_g = (int)i; }
+            if (o->op == "table_add")   { ++n_b; pos_b = (int)i; }
+        }
+        assert(n_g == 1 && n_b == 1);
+        assert(pos_g > 0 && pos_b == pos_g + 2);
+        pos_c = pos_g + 1;
+        const RecOp* oc = b.op_of(c.issues[(size_t)pos_c].op);
+        assert(oc && oc->op == "cast");
+        /* Layer relay_layer must finish its residual add into b_x before gemm_nt_f32 reads b_x. */
+        const RecOp* prev = b.op_of(c.issues[(size_t)pos_g - 1].op);
+        assert(prev && prev->op == "add");
+    };
+
+    /* 1. Default absent (-1): zero relay ops or weights declared. */
+    {
+        RadModelMeta m = make_qwen35_meta(4);
+        reg_all_ktqi(m);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        assert(count_decl(b, "gemm_nt_f32") == 0 && count_decl(b, "table_add") == 0);
+        assert(find_weight(b, "relay.weight") == nullptr);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+    }
+
+    /* 2. Dense TP1 and TP2 (with max_tok=2048 verifying pipe_on is disabled when relay is set). */
+    for (int world : { 1, 2 }) {
+        RadModelMeta m = make_qwen35_meta(4);
+        const char* keys[] = { "relay_after_layer" };
+        const char* vals[] = { "1" };
+        m.n_kv = 1; m.kv_key = keys; m.kv_val = vals;
+        reg_all_ktqi(m);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, world, 2048, 262144);
+        assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        assert(count_decl(b, "gemm_nt_f32") == 1 && count_decl(b, "table_add") == 1);
+        assert(has_map(b, "relay.weight", "model.language_model.relay.weight"));
+        assert(has_map(b, "relay.bias", "model.language_model.relay.bias"));
+        const RecWeight* rw = find_weight(b, "relay.weight");
+        const RecWeight* rb = find_weight(b, "relay.bias");
+        assert(rw && rw->d.dtype == RAD_F32 && rw->d.shard == RAD_SHARD_NONE &&
+               rw->d.shape[0] == m.n_embd && rw->d.shape[1] == m.n_embd);
+        assert(rb && rb->d.dtype == RAD_F32 && rb->d.shard == RAD_SHARD_NONE &&
+               rb->d.shape[0] == m.n_embd);
+        assert(!qwen35_ktq::g_model[0].pipe_on);
+
+        for (int64_t T : { (int64_t)1, (int64_t)1024 }) {
+            static std::vector<int32_t> toks;
+            toks.assign((size_t)T, 0);
+            static int32_t out1[1] = { 0 };
+            static int32_t cu[3];
+            cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+            RadCtx c{};
+            c.rank = 0; c.world = world;
+            RadBatch batch{};
+            batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+            batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+            batch.phase = (T > 1) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+            qwen35_ktq::step(&c, &batch);
+            assert(c.step_fail.empty());
+            verify_relay_sequence(b, c);
+            assert(report_lint(lint_step(b, { &c })) == 0);
+        }
+    }
+
+    /* 3. Dense last-layer relay (nested text_config.relay_after_layer): disables FV-A3 cleanly. */
+    {
+        RadModelMeta m = make_qwen35_meta(4);
+        const char* keys[] = { "text_config.relay_after_layer" };
+        const char* vals[] = { "3" };
+        m.n_kv = 1; m.kv_key = keys; m.kv_val = vals;
+        reg_all_ktqi(m);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        ctx.max_seqs = 4;
+        const bool prev_fv_off = qwen35_ktq::fv_test_off();
+        qwen35_ktq::fv_test_off() = false;
+        assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(!qwen35_ktq::g_model[0].fv_on);
+
+        static std::vector<int32_t> toks(16, 0);
+        static int32_t out1[1] = { 15 };
+        static int32_t cu[3] = { 0, 16, 16 };
+        RadCtx c{};
+        c.rank = 0; c.world = 1;
+        RadBatch batch{};
+        batch.n_tok = 16; batch.n_seq = 1; batch.n_out = 1;
+        batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+        batch.phase = RAD_PHASE_PREFILL;
+        qwen35_ktq::step(&c, &batch);
+        qwen35_ktq::fv_test_off() = prev_fv_off;
+        assert(c.step_fail.empty());
+        verify_relay_sequence(b, c);
+        assert(report_lint(lint_step(b, { &c })) == 0);
+    }
+
+    /* 4. MoE TP1 and TP2: relay forces add_out on relay_layer and lints clean. */
+    for (int world : { 1, 2 }) {
+        RadModelMeta m = make_qwen35moe_meta();
+        m.n_layers = 4;
+        const char* keys[] = { "shared_expert_intermediate_size", "relay_after_layer" };
+        const char* vals[] = { "512", "1" };
+        m.n_kv = 2; m.kv_key = keys; m.kv_val = vals;
+        reg_all_ktqi(m);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, world, 128, 262144);
+        ctx.max_seqs = 4;
+        ctx.max_spec = 3;
+        assert(qwen35moe_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(count_decl(b, "gemm_nt_f32") == 1 && count_decl(b, "table_add") == 1);
+
+        const auto k = kit(b, { 4 }, {});
+        const auto v = run_passes(b, qwen35moe_ktq::step, { k.get() }, 0, world);
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+        verify_relay_sequence(b, *v[0]);
+    }
+
+    /* 5. Out-of-range refusals (>= n_layers and < -1). */
+    for (const char* bad_v : { "4", "-2" }) {
+        RadModelMeta m = make_qwen35_meta(4);
+        const char* keys[] = { "relay_after_layer" };
+        const char* vals[] = { bad_v };
+        m.n_kv = 1; m.kv_key = keys; m.kv_val = vals;
+        reg_all_ktqi(m);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        int st = 0;
+        std::string err;
+        {
+            AbStderr ce;
+            st = qwen35_ktq::declare(&b, &m, &ctx);
+            err = ce.text();
+        }
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(st == RAD_E_INVAL && err.find("relay_after_layer") != std::string::npos);
+    }
+    printf("  -> OK (dense + MoE TP1/TP2, pipe/FV-A3 guards, nested key, refusals, lint clean)\n");
+}
+
 int main() {
     qwen35_ktq::fv_test_off() = true;   /* the tests below count the step's issues with every row through
                                                   * the last layer; test_fv has FV-A3 on */
@@ -5152,6 +5320,7 @@ int main() {
     test_m6_hardening_and_perf();
     test_mainline_sync_and_p0_fixes();
     test_host_tables_i8_per_row_and_hpack();
+    test_relay_after_layer();
     qwen35_ktq::fv_test_off() = false;
     test_fv();
     printf("ALL TESTS PASSED.\n");

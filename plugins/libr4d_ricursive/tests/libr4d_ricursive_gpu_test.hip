@@ -9,7 +9,7 @@
  * Covers:
  *   1. attn_paged / attn_paged_qrow (bf16 & i8 KV, scalar unsplit, split-KV decode, WMMA prefill,
  *      sliding window, causal/non-causal, ragged cu_seqlens, missing blocks, zero visible keys).
- *   2. dflash_conv (taps=4, group_size=16, bf16, block boundaries 16 & 4, T=80..200).
+ *   2. dflash_conv_quant_fp8 (taps=4, group_size=16, group=128, bf16 -> fp8, block boundaries 16 & 4).
  *   3. valres_lerp (bf16 vec8 aligned and scalar fallback, bf16/f32 lambda, cliff grid padding).
  *   4. Chained (chain=1) vs unchained (chain=0) bit-identical parity at M <= 64.
  *   5. Launch-shim argument validation and error refusals.
@@ -143,7 +143,6 @@ struct PluginKernels {
     const RadKernelInfo* attn_i8 = nullptr;
     const RadKernelInfo* attn_qrow_bf16 = nullptr;
     const RadKernelInfo* attn_qrow_i8 = nullptr;
-    const RadKernelInfo* dflash_conv = nullptr;
     const RadKernelInfo* dflash_conv_quant_fp8 = nullptr;
     const RadKernelInfo* valres_lerp = nullptr;
     const RadKernelInfo* swiglu_clamped = nullptr;
@@ -164,23 +163,26 @@ PluginKernels load_plugin(const char* path) {
     if (open_fn) check(open_fn() == RAD_OK, "rad_plugin_open == RAD_OK on gfx12");
 
     const int n = kc ? kc() : 0;
+    check(n == 7, "libr4d_ricursive exposes exact 7 delta rows");
+    int retired_found = 0;
     for (int i = 0; i < n; ++i) {
         const RadKernelInfo* k = ka(i);
         if (!k || !k->name) continue;
         check(ch(i) == 2, "rad_kernel_chain == 2 for every row");
+        if (std::strcmp(k->name, "dflash_conv_t4_g16_bf16") == 0) ++retired_found;
         if (std::strcmp(k->name, "attn_window_h128_gqa10_bf16kv") == 0) pk.attn_bf16 = k;
         else if (std::strcmp(k->name, "attn_window_h128_gqa10_i8kv") == 0) pk.attn_i8 = k;
         else if (std::strcmp(k->name, "attn_qrow_h128_gqa10_bf16kv") == 0) pk.attn_qrow_bf16 = k;
         else if (std::strcmp(k->name, "attn_qrow_h128_gqa10_i8kv") == 0) pk.attn_qrow_i8 = k;
-        else if (std::strcmp(k->name, "dflash_conv_t4_g16_bf16") == 0) pk.dflash_conv = k;
         else if (std::strcmp(k->name, "dflash_conv_quant_fp8_t4_g16_bf16") == 0)
             pk.dflash_conv_quant_fp8 = k;
         else if (std::strcmp(k->name, "valres_lerp_bf16") == 0) pk.valres_lerp = k;
         else if (std::strcmp(k->name, "swiglu_clamped_bf16") == 0) pk.swiglu_clamped = k;
     }
+    check(retired_found == 0, "dflash_conv_t4_g16_bf16 retired to stock v2.11.0 libgeneric.so");
     check(pk.attn_bf16 && pk.attn_i8 && pk.attn_qrow_bf16 && pk.attn_qrow_i8 &&
-              pk.dflash_conv && pk.dflash_conv_quant_fp8 && pk.valres_lerp && pk.swiglu_clamped,
-          "all 8 kernel rows resolved");
+              pk.dflash_conv_quant_fp8 && pk.valres_lerp && pk.swiglu_clamped,
+          "all 7 kernel rows resolved");
     return pk;
 }
 
@@ -522,87 +524,6 @@ void test_attn_suite(const PluginKernels& pk) {
                         1, { 96 }, { 192 }, 2, 0, 64, 0, 0.025f });
 }
 
-void test_dflash_conv_suite(const PluginKernels& pk) {
-    std::printf("[GPU] dflash_conv t4/g16 suite...\n");
-    for (auto [T, H, bsz, ch] : { std::tuple<int,int,int,int>{18, 256, 16, 0},
-                                  std::tuple<int,int,int,int>{3, 256, 16, 1},
-                                  std::tuple<int,int,int,int>{8, 256, 1, 1},
-                                  std::tuple<int,int,int,int>{16, 5120, 16, 1},
-                                  std::tuple<int,int,int,int>{64, 512, 16, 1},
-                                  std::tuple<int,int,int,int>{65, 512, 16, 1},
-                                  std::tuple<int,int,int,int>{200, 256, 16, 0} }) {
-        const int NG = H / 16, dpitch = 2 * 4 * NG;
-        std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch), base(4 * H), ref((size_t)T * H, 0);
-        for (auto& v : x) v = f2bf(rndf(-1.5f, 1.5f));
-        for (auto& v : delta) v = f2bf(rndf(-0.3f, 0.3f));
-        for (auto& v : base) v = f2bf(rndf(-0.5f, 0.5f));
-        ref_dflash_conv(x.data(), delta.data(), base.data(), ref.data(), T, H, dpitch, NG, bsz);
-
-        DevBuf<uint16_t> d_x(x), d_d(delta), d_b(base), d_o((size_t)T * H);
-        RadTensor ts[4] = {
-            mk_t(d_x.ptr, RAD_BF16, { T, H }),
-            mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch),
-            mk_t(d_b.ptr, RAD_BF16, { 4, H }),
-            mk_t(d_o.ptr, RAD_BF16, { T, H }),
-        };
-        RadParam ps[] = {
-            RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
-            RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", bsz),
-            RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
-        };
-        RadArgs a{ ts, 4, ps, (int)(sizeof(ps) / sizeof(ps[0])), nullptr, 0 };
-        check(pk.dflash_conv->launch(&a, nullptr) == RAD_OK, "dflash_conv launch ok");
-        HIPCHECK(hipDeviceSynchronize());
-        auto got = d_o.to_host();
-        int mismatches = 0;
-        for (size_t i = 0; i < ref.size(); ++i) if (got[i] != ref[i]) ++mismatches;
-        check(mismatches == 0, "dflash_conv bit-exact with host RTNE ref");
-        std::printf("  ok dflash_conv T=%d H=%d bsz=%d chain=%d mismatches=%d\n",
-                    T, H, bsz, ch, mismatches);
-    }
-    /* T == 0 no-op and finish-half delta slice offset (delta + 4 * NG). */
-    {
-        const int H = 256, NG = H / 16, dpitch = 2 * 4 * NG;
-        DevBuf<uint16_t> d_x(H), d_d(dpitch), d_b(4 * H), d_o(H);
-        RadTensor ts0[4] = {
-            mk_t(d_x.ptr, RAD_BF16, { 0, H }),
-            mk_t_pitch2(d_d.ptr, RAD_BF16, 0, 4 * NG, dpitch),
-            mk_t(d_b.ptr, RAD_BF16, { 4, H }),
-            mk_t(d_o.ptr, RAD_BF16, { 0, H }),
-        };
-        RadParam ps0[] = {
-            RAD_INT("T", 0), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
-            RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", 16),
-            RAD_STR("dtype", "bf16"), RAD_INT("chain", 1),
-        };
-        RadArgs a0{ ts0, 4, ps0, 8, nullptr, 0 };
-        check(pk.dflash_conv->launch(&a0, nullptr) == RAD_OK, "dflash_conv T==0 ok");
-
-        const int T = 16;
-        std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch), base(4 * H), ref((size_t)T * H, 0);
-        for (auto& v : x) v = f2bf(rndf(-1.0f, 1.0f));
-        for (auto& v : delta) v = f2bf(rndf(-0.25f, 0.25f));
-        for (auto& v : base) v = f2bf(rndf(-0.5f, 0.5f));
-        ref_dflash_conv(x.data(), delta.data() + 4 * NG, base.data(), ref.data(), T, H, dpitch, NG, 16);
-        DevBuf<uint16_t> df_x(x), df_d(delta), df_b(base), df_o((size_t)T * H);
-        RadTensor tsf[4] = {
-            mk_t(df_x.ptr, RAD_BF16, { T, H }),
-            mk_t_pitch2(df_d.ptr + 4 * NG, RAD_BF16, T, 4 * NG, dpitch),
-            mk_t(df_b.ptr, RAD_BF16, { 4, H }),
-            mk_t(df_o.ptr, RAD_BF16, { T, H }),
-        };
-        RadParam psf[] = {
-            RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
-            RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", 16),
-            RAD_STR("dtype", "bf16"), RAD_INT("chain", 1),
-        };
-        RadArgs af{ tsf, 4, psf, 8, nullptr, 0 };
-        check(pk.dflash_conv->launch(&af, nullptr) == RAD_OK, "dflash_conv finish-half slice launch");
-        HIPCHECK(hipDeviceSynchronize());
-        check(df_o.to_host() == ref, "dflash_conv finish-half slice bit-exact");
-    }
-}
-
 void test_valres_suite(const PluginKernels& pk) {
     std::printf("[GPU] valres_lerp vec8/scalar suite...\n");
     for (auto [M, H, f32_lam, ch] : { std::tuple<int,int,bool,int>{1, 5120, false, 1},
@@ -831,31 +752,6 @@ void test_chain_parity_and_refusals(const PluginKernels& pk) {
         check(std::equal(h0.begin() + off, h0.begin() + off + (size_t)M * H, h1.begin() + off),
               "valres_lerp chain=0 == chain=1 bit-exact");
     }
-    {
-        const int T = 64, H = 256, NG = 16, dpitch = 2 * 4 * NG;
-        std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch), base(4 * H);
-        for (auto& v : x) v = f2bf(rndf(-1.0f, 1.0f));
-        for (auto& v : delta) v = f2bf(rndf(-0.2f, 0.2f));
-        for (auto& v : base) v = f2bf(rndf(-0.5f, 0.5f));
-        DevBuf<uint16_t> d_x(x), d_d(delta), d_b(base), d_o0((size_t)T * H), d_o1((size_t)T * H);
-        for (int ch : { 0, 1 }) {
-            RadTensor ts[4] = {
-                mk_t(d_x.ptr, RAD_BF16, { T, H }),
-                mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch),
-                mk_t(d_b.ptr, RAD_BF16, { 4, H }),
-                mk_t(ch ? d_o1.ptr : d_o0.ptr, RAD_BF16, { T, H }),
-            };
-            RadParam ps[] = {
-                RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
-                RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", 16),
-                RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
-            };
-            RadArgs a{ ts, 4, ps, 8, nullptr, 0 };
-            check(pk.dflash_conv->launch(&a, nullptr) == RAD_OK, "dflash_conv chain parity launch");
-        }
-        HIPCHECK(hipDeviceSynchronize());
-        check(d_o0.to_host() == d_o1.to_host(), "dflash_conv chain=0 == chain=1 bit-exact");
-    }
     /* attn_paged and attn_paged_qrow (bf16 + i8) chain=0 == chain=1 at M = 64 (4 seqs x 16) */
     for (bool is_i8 : { false, true }) {
         for (bool is_qrow : { false, true }) {
@@ -921,104 +817,8 @@ void test_chain_parity_and_refusals(const PluginKernels& pk) {
 
     /* 2. Launch-shim negative/refusal tests */
     check(pk.attn_bf16->launch(nullptr, nullptr) == RAD_E_INVAL, "attn null args refused");
-    check(pk.dflash_conv->launch(nullptr, nullptr) == RAD_E_INVAL, "dflash_conv null args refused");
     check(pk.valres_lerp->launch(nullptr, nullptr) == RAD_E_INVAL, "valres_lerp null args refused");
 
-    {
-        const int T = 4, H = 128, NG = 8, dpitch = 2 * 4 * NG;
-        DevBuf<uint16_t> d_x((size_t)T * H), d_d((size_t)T * dpitch), d_b(4 * H), d_o((size_t)T * H);
-        auto launch_dc = [&](RadTensor dt_d, int64_t T_p, int64_t bsz, int64_t taps, void* out_ptr,
-                             int64_t grp = 16, int64_t ng_p = NG) {
-            RadTensor ts[4] = {
-                mk_t(d_x.ptr, RAD_BF16, { T_p, H }), dt_d,
-                mk_t(d_b.ptr, RAD_BF16, { 4, H }), mk_t(out_ptr, RAD_BF16, { T_p, H }),
-            };
-            RadParam ps[] = {
-                RAD_INT("T", T_p), RAD_INT("hidden_size", H), RAD_INT("taps", taps),
-                RAD_INT("group_size", grp), RAD_INT("NG", ng_p), RAD_INT("block_size", bsz),
-                RAD_STR("dtype", "bf16"),
-            };
-            RadArgs a{ ts, 4, ps, 7, nullptr, 0 };
-            return pk.dflash_conv->launch(&a, nullptr);
-        };
-        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4, 4, d_x.ptr) ==
-                  RAD_E_INVAL,
-              "dflash_conv alias x==out refused");
-        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T - 1, 4 * NG, dpitch), T, 4, 4, d_o.ptr) ==
-                  RAD_E_SHAPE,
-              "dflash_conv delta rows < T refused");
-        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 2 * NG, dpitch), T, 4, 4, d_o.ptr) ==
-                  RAD_E_SHAPE,
-              "dflash_conv delta width < taps*NG refused");
-        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, 70000, 4 * NG, dpitch), 70000, 4, 4, d_o.ptr) ==
-                  RAD_E_SHAPE,
-              "dflash_conv T > 65535 refused");
-        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 6, 4, d_o.ptr) ==
-                  RAD_E_INVAL,
-              "dflash_conv non-pow2 block_size refused");
-        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4, 2, d_o.ptr) ==
-                  RAD_E_INVAL,
-              "dflash_conv taps != 4 refused");
-        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4,
-                        0x100000004LL, d_o.ptr) == RAD_E_INVAL,
-              "dflash_conv 64-bit truncated taps=0x100000004LL refused");
-        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T,
-                        0x100000010LL, 4, d_o.ptr) == RAD_E_INVAL,
-              "dflash_conv 64-bit truncated block_size=0x100000010LL refused");
-        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4, 4, d_o.ptr,
-                        0x100000010LL, NG) == RAD_E_INVAL,
-              "dflash_conv 64-bit truncated group_size=0x100000010LL refused");
-        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4, 4, d_o.ptr,
-                        16, 0x100000008LL) == RAD_E_INVAL,
-              "dflash_conv 64-bit truncated NG=0x100000008LL refused");
-        {
-            /* H > 8,388,608 (20-bit saddr wrap bound) refused with RAD_E_SHAPE. */
-            const int64_t big_H = 8388608LL + 128LL;
-            const int64_t big_NG = big_H / 16;
-            RadTensor big_ts[4] = {
-                mk_t(d_x.ptr, RAD_BF16, { 1, big_H }),
-                mk_t_pitch2(d_d.ptr, RAD_BF16, 1, 4 * big_NG, 2 * 4 * big_NG),
-                mk_t(d_b.ptr, RAD_BF16, { 4, big_H }),
-                mk_t(d_o.ptr, RAD_BF16, { 1, big_H }),
-            };
-            RadParam big_ps[] = {
-                RAD_INT("T", 1), RAD_INT("hidden_size", big_H), RAD_INT("taps", 4),
-                RAD_INT("group_size", 16), RAD_INT("NG", big_NG), RAD_INT("block_size", 4),
-                RAD_STR("dtype", "bf16"),
-            };
-            RadArgs big_a{ big_ts, 4, big_ps, 7, nullptr, 0 };
-            check(pk.dflash_conv->launch(&big_a, nullptr) == RAD_E_SHAPE,
-                  "dflash_conv H > 8388608 refused");
-        }
-        {
-            /* NaN input in dflash_conv must remain a BF16 NaN (never corrupt to +-0 or +-Inf). */
-            std::vector<uint16_t> hx((size_t)T * H, f2bf(1.0f));
-            std::vector<uint16_t> hd((size_t)T * dpitch, f2bf(0.0f));
-            std::vector<uint16_t> hb(4 * H, f2bf(1.0f));
-            hx[0] = 0x7fffu;
-            hx[1] = 0xffffu;
-            hx[2] = 0x7f81u;
-            DevBuf<uint16_t> d_nx(hx), d_nd(hd), d_nb(hb), d_no((size_t)T * H);
-            RadTensor nts[4] = {
-                mk_t(d_nx.ptr, RAD_BF16, { T, H }),
-                mk_t_pitch2(d_nd.ptr, RAD_BF16, T, 4 * NG, dpitch),
-                mk_t(d_nb.ptr, RAD_BF16, { 4, H }),
-                mk_t(d_no.ptr, RAD_BF16, { T, H }),
-            };
-            RadParam nps[] = {
-                RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
-                RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", 4),
-                RAD_STR("dtype", "bf16"), RAD_INT("chain", 1),
-            };
-            RadArgs na{ nts, 4, nps, 8, nullptr, 0 };
-            check(pk.dflash_conv->launch(&na, nullptr) == RAD_OK, "dflash_conv NaN launch");
-            HIPCHECK(hipDeviceSynchronize());
-            const auto got = d_no.to_host();
-            check((got[0] & 0x7fffu) > 0x7f80u && (got[1] & 0x7fffu) > 0x7f80u &&
-                  (got[2] & 0x7fffu) > 0x7f80u,
-                  "dflash_conv preserves BF16 NaN bit patterns");
-        }
-    }
     {
         const int M = 4, H = 128;
         DevBuf<uint16_t> d_vr(M * H), d_nm(M * H), d_o(M * H);
@@ -1394,7 +1194,6 @@ int main(int argc, char** argv) {
 
     const PluginKernels pk = load_plugin(argv[1]);
     test_attn_suite(pk);
-    test_dflash_conv_suite(pk);
     test_dflash_conv_fused_suite(pk);
     test_valres_suite(pk);
     test_chain_parity_and_refusals(pk);

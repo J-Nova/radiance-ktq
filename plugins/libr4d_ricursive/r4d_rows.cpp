@@ -6,7 +6,7 @@
 /* r4d_rows.cpp -- op schemas, kernel rows, and Plugin ABI 52 exports for libr4d_ricursive.
  *
  * This file is pure host C++ and includes only r4d_plugin.h and rad_abi_layout.h (no r4d.h or
- * <hip/hip_runtime.h>), so host unit tests and schema checks compile without ROCm. Only the six
+ * <hip/hip_runtime.h>), so host unit tests and schema checks compile without ROCm. Only the five
  * ops implemented by this plugin are declared here to keep schema alignment exact against libref.
  */
 
@@ -66,23 +66,6 @@ static const RadOperandSpec oAttnPaged[] = {
     { "out",         RAD_OPD_OUT, 0 },
 };
 
-/* Exact dflash_conv schema matching stock libref and libr4d. */
-static const RadParamSpec pDflashConv[] = {
-    P_INT("T"),
-    P_INT("hidden_size"),
-    P_INT("taps"),
-    P_INT("group_size"),
-    P_INT("NG"),
-    P_INT("block_size"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oDflashConv[] = {
-    { "x",     RAD_OPD_IN,     0 },
-    { "delta", RAD_OPD_IN,     0 },
-    { "base",  RAD_OPD_WEIGHT, 0 },
-    { "out",   RAD_OPD_OUT,    0 },
-};
-
 /* Value-residual blend: out = bf16(lerp(float(valres), float(normed), sigmoid(float(lambda[0])))). */
 static const RadParamSpec pValresLerp[] = {
     P_INT("M"),
@@ -132,8 +115,6 @@ static const RadOpSchema kSchemas[] = {
            "paged attention, varlen, causal or non-causal, optional sliding window"),
     SCHEMA("attn_paged_qrow", pAttnPaged, oAttnPaged,
            "attn_paged with q read at its own row pitch inside a fused qkv projection"),
-    SCHEMA("dflash_conv", pDflashConv, oDflashConv,
-           "DFlash2 grouped dynamic depthwise convolution, coefficient add and taps in one pass"),
     SCHEMA("valres_lerp", pValresLerp, oValresLerp,
            "value-residual linear interpolation blended by sigmoid of scalar lambda"),
     SCHEMA("swiglu_clamped", pSwigluClamped, oGateUp,
@@ -154,10 +135,6 @@ static const RadConstraint cWinH128G10Bf16[] = {
 static const RadConstraint cWinH128G10I8[] = {
     C_EQ("head_dim", 128), C_EQ("gqa", 10), C_EQ("block_size", 16), C_GE("causal", 0),
     C_GE("window", 0), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-
-static const RadConstraint cDflashConvT4[] = {
-    C_EQ("taps", 4), C_EQ("group_size", 16), C_DIV("hidden_size", 128), C_IN("dtype", "bf16"),
 };
 
 static const RadConstraint cValresLerp[] = {
@@ -212,15 +189,6 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_attn_window_h128_gqa10_i8,
       r4d_rad_attn_window_h128_gqa10_scratch,
       nullptr, nullptr, nullptr },
-    { "dflash_conv_t4_g16_bf16", "dflash_conv", "dflash",
-      "DFlash2 grouped dynamic depthwise conv: coefficient add, 4 taps, and block-position mask",
-      "taps 4, group_size 16, hidden_size divisible by 128, block_size power of two; delta pitch 2*taps*NG",
-      "bf16 x / delta / base / out, fp32 accumulate",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-      ROW(cDflashConvT4), NOTUNE,
-      nullptr, nullptr, r4d_rad_dflash_conv_t4,
-      nullptr,
-      nullptr, nullptr, r4d_shape_dflash_conv },
     { "valres_lerp_bf16", "valres_lerp", "elem",
       "value-residual linear interpolation: lerp(valres, normed, sigmoid(lambda[0]))",
       "M >= 1, hidden >= 1, bf16 activations, scalar bf16 or f32 lambda weight",
@@ -257,7 +225,7 @@ static const RadPluginInfo kInfo = {
     "libr4d_ricursive",
     "0.1.0",
     "RDNA4 (gfx1201) kernel library for Ricursive models: h128_gqa10 paged and windowed "
-    "attention, 4-tap DFlash2 grouped depthwise conv, value-residual lerp, and chained clamped SwiGLU",
+    "attention, fused 4-tap DFlash2 conv+FP8 quant, value-residual lerp, and chained clamped SwiGLU",
     "gfx1201",
 };
 

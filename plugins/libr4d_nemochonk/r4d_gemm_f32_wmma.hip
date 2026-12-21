@@ -87,6 +87,7 @@ void nemo_gemm_nt_f32_wmma_kernel(
 
     const int m0 = (int)blockIdx.y * kBM;
     const int n0 = (int)blockIdx.x * kBN;
+    if (m0 >= M) return;
 
     v8f acc[2][2];
 #pragma unroll
@@ -207,6 +208,7 @@ void nemo_gemm_nt_f32_w32_wmma_kernel(
 
     const int m0 = (int)blockIdx.y * kBM;
     const int n0 = (int)blockIdx.x * kBN;
+    if (m0 >= M) return;
 
     v8f acc[2][2];
 #pragma unroll

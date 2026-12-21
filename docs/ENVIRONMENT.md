@@ -159,7 +159,6 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `R4D_AR_MAX_BLOCKS` | auto | integer | Tuning | Cap workgroup blocks used by `libr4d_hy4flash` (`r4d_ar_entry.hip`) and `libr4d_deepseek41` (`r4d_ar8_mhc.hip`) all-reduce kernels. |
-| `R4D_NT_WEIGHTS` | `0` | `0`, `1` | Tuning | Enable non-temporal weight loads in `libr4d_hy4flash` (`r4d_common.h`). |
 | `RADIANCE_CHAIN_UNBOUNDED` | `0` | `0`, `1` | Tuning | Lift 384-wave AQL `chain_room()` grid caps across `ktqi` and `libr4d_*` delta kernel plugins when running on engines with unbounded chaining. |
 | `RADIANCE_R4D_CHAIN_SKIP` | unset | non-empty | Debug / Test | Disable kernel chaining export in `libr4d_qwen4_prefill` and `libr4d_deepseek41` for A/B debugging (`r4d_rows.cpp`). |
 | `RAD_R4D_TRACE` | `0` | `0`, `1` | Debug / Test | Trace delta kernel dispatches across `libr4d_*` delta kernel plugins (`r4d_args.h`). |

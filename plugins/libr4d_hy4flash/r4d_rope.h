@@ -59,14 +59,6 @@ __device__ __forceinline__ void rope_turn_by(At at, uint32_t i, int den, uint32_
     sincosf(ang, s, c);
     if (yarn.factor != 0.0f) { *c *= yarn.magnitude; *s *= yarn.magnitude; }
 }
-__device__ __forceinline__ void rope_turn(const int32_t* __restrict__ pos, uint32_t m, uint32_t i,
-                                          int den, uint32_t nfreq, float theta, float rscale,
-                                          int mode, const int* sec, int n_sec, uint32_t plane,
-                                          RadYarn yarn, RadLlama3 l3, float* c, float* s) {
-    const float div = rscale != 0.0f ? rscale : 1.0f;
-    rope_turn_by([&](int comp) { return (float)pos[(size_t)comp * plane + m] / div; }, i, den,
-                 nfreq, theta, mode, sec, n_sec, plane, yarn, l3, c, s);
-}
 
 /* The step's rotary position for one token, read once (K-29): p[0] is pos[m] and, with a component
  * pitch, p[c] is pos[c * plane + m] for the mode's components (rope_comp's, at most `n_comp`).

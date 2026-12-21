@@ -316,6 +316,7 @@ static const RadOpSchema kSchemas[] = {
 static const RadConstraint cQsaScoreH16[] = {
     C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256),
     C_GE("heads", 9), C_LE("heads", 16),
+    C_GE("blocks", 1),
     C_IN("dtype", "bf16"),
 };
 

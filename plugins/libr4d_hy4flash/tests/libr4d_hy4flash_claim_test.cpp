@@ -64,7 +64,7 @@ void claims(const std::string& so) {
     check(opn_fn != nullptr, "rad_plugin_open present");
     check(fr_fn == nullptr, "rad_kernel_fetches_rows removed (delegated to stock libavx)");
     check(sc_fn != nullptr && sc_fn() == 12, "rad_kernel_schema_count == 12");
-    check(kc_fn != nullptr && kc_fn() == 19, "rad_kernel_count == 19");
+    check(kc_fn != nullptr && kc_fn() == 15, "rad_kernel_count == 15");
 
     static const std::set<std::string> kExpectedRows = {
         "dsa_score_fp8_h16",
@@ -81,11 +81,7 @@ void claims(const std::string& so) {
         "quant_act_fp8_grp",
         "had_quant_act_fp8",
         "ar_rmsnorm_ihc_junction",
-        "ar_rmsnorm_ihc_junction_4rank",
-        "ar_rmsnorm_ihc_junction_4rank_lane",
         "ar_rmsnorm_ihc_junction_host",
-        "ar_rmsnorm_ihc_junction_4rank_host",
-        "ar_rmsnorm_ihc_junction_4rank_lane_host",
     };
     static const std::set<std::string> kUnchained = {
         "dsa_score_fp8_h16",
@@ -121,9 +117,18 @@ void claims(const std::string& so) {
                 }
                 check(saw_group, "quant_act_fp8_grp has group constraint");
             }
+            if (std::strcmp(k->op, "ar_rmsnorm_ihc_junction") == 0) {
+                bool saw_ws2 = false;
+                for (int c = 0; c < k->n_constraints; ++c) {
+                    if (k->constraints[c].key && std::strcmp(k->constraints[c].key, "world_size") == 0) {
+                        saw_ws2 = (k->constraints[c].op == RAD_C_EQ && k->constraints[c].ival == 2);
+                    }
+                }
+                check(saw_ws2, "ar_rmsnorm_ihc_junction binds world_size == 2 only");
+            }
         }
     }
-    check(got_rows == kExpectedRows, "exact 19 delta kernel rows present");
+    check(got_rows == kExpectedRows, "exact 15 delta kernel rows present");
     dlclose(h);
 }
 

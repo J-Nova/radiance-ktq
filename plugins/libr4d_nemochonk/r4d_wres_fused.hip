@@ -102,7 +102,8 @@ void wres_read_norm_hq_i8g_reg_kernel(
 #pragma unroll
     for (int k = 0; k < kMaxStreams; ++k) f[k] = (k < ns) ? s_f[k] : 0.0f;
 
-    for (int row = (int)blockIdx.x; row < M; row += (int)gridDim.x) {
+    const uint32_t uM = (M > 0) ? (uint32_t)M : 0u;
+    for (uint32_t row = blockIdx.x; row < uM; row += gridDim.x) {
         const uint16_t* srow = S + (long)row * s_ld;
         float rd[kIters][SUB][4];
         float ss = 0.0f;
@@ -177,7 +178,7 @@ void wres_read_norm_hq_i8g_reg_kernel(
                     q8_pack4<true>(v[h][0], v[h][1], v[h][2], v[h][3], inv);
             }
         }
-        if (row + (int)gridDim.x < M) lds_barrier();
+        if (gridDim.x < uM - row) lds_barrier();
     }
 
     if constexpr (CH::on) r4d_chain_done();
@@ -230,7 +231,8 @@ void wres_read2_norm_hq_i8g_reg_kernel(
         f2[k] = (k < ns) ? s_f2[k] : 0.0f;
     }
 
-    for (int row = (int)blockIdx.x; row < M; row += (int)gridDim.x) {
+    const uint32_t uM = (M > 0) ? (uint32_t)M : 0u;
+    for (uint32_t row = blockIdx.x; row < uM; row += gridDim.x) {
         const uint16_t* srow = S + (long)row * s_ld;
         float rd1[kIters][SUB][4], rd2[kIters][SUB][4];
         float ss1 = 0.0f, ss2 = 0.0f;
@@ -321,7 +323,7 @@ void wres_read2_norm_hq_i8g_reg_kernel(
 
         emit_port(rd1, rs1, w1_gain, q8_1, s8_1, x_1, q1_ld, sc1_ld, x1_ld);
         emit_port(rd2, rs2, w2_gain, q8_2, s8_2, x_2, q2_ld, sc2_ld, x2_ld);
-        if (row + (int)gridDim.x < M) lds_barrier();
+        if (gridDim.x < uM - row) lds_barrier();
     }
 
     if constexpr (CH::on) r4d_chain_done();

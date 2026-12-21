@@ -191,6 +191,12 @@ struct Model {
      * a block whose norm is not served takes it as a plain add first, so `defer_add` needs only the switch */
     bool            defer_add = false;
     rad_op          op_final_add = 0, op_final_addnorm = 0, op_final_arn = 0;
+    /* Optional f32 affine residual relay (stock v2.11.0 parity, Matilda Quokka 1):
+     * x = bf16(bf16(W x) + b) after layer relay_layer (-1: none). Replicated on every rank. */
+    int64_t         relay_layer = -1;
+    rad_weight      w_relay = 0, w_relay_b = 0;
+    rad_buf         b_relay = 0;
+    rad_op          op_relay = 0, op_relay_cast = 0, op_relay_bias = 0;
 #if !QWEN35_KTQ_MOE
     /* FV-A3: a step with fewer output rows than rows runs the last layer (full attention) past its K / V on the output
      * rows only. Every row's K / V and attention as before; then the output rows of the residual (x) and the gated
@@ -217,6 +223,44 @@ struct Model {
 /* One Model per instance slot (rad_build_slot at declare, rad_slot in step), so several engines in one
  * process may serve this plugin at once (rad_arch_multi_instance, below). */
 static Model g_model[MAX_SLOTS];
+
+/* Declare relay weights and ops after its layer so b_relay stays scoped between layers. */
+static int declare_relay(RadBuilder* b, Model& m) {
+    const Geom& g = m.g;
+    Names& nm = m.nm;
+    RAD_ARCH_TRY(map_copy(b, nm.f("relay.weight"), nm.ckpt("model.language_model.relay.weight")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("relay.bias"), nm.ckpt("model.language_model.relay.bias")));
+    m.w_relay   = decl_w(b, nm.f("relay.weight"), RAD_F32, {g.n_embd, g.n_embd},
+                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    m.w_relay_b = decl_w(b, nm.f("relay.bias"), RAD_F32, {g.n_embd},
+                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    m.b_relay   = decl_b(b, nm.f("relay"), RAD_F32, {g.max_tok, g.n_embd});
+    m.op_relay  = rw(b, RAD_OP(b, "gemm_nt_f32",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", g.n_embd),
+                                    RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype),
+                                    RAD_STR("w_dtype", "f32")),
+                         RAD_WEIGHTS(m.w_relay)),
+                     {m.b_x}, {m.b_relay});
+    m.op_relay_cast = cast_op(b, g.max_tok, g.n_embd, "f32", g.dtype, m.b_relay, m.b_x);
+    m.op_relay_bias = rw(b, RAD_OP(b, "table_add",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                         RAD_INT("L", 1), RAD_STR("dtype", g.dtype)),
+                              RAD_WEIGHTS(m.w_relay_b)),
+                          {m.b_x}, {m.b_x});
+    if (!m.w_relay || !m.w_relay_b || !m.b_relay || !m.op_relay || !m.op_relay_cast ||
+        !m.op_relay_bias)
+        return RAD_E_INVAL;
+    rad_note(b, "relay: an f32 affine map of the residual stream after layer %lld",
+             (long long)m.relay_layer);
+    return RAD_OK;
+}
+
+static void step_relay(RadCtx* c, const Model& m, int64_t li, int64_t T) {
+    if (li != m.relay_layer) return;
+    RAD_ISSUE(c, m.op_relay, brows(m.b_x, T), RAD_W(m.w_relay), brows(m.b_relay, T));
+    RAD_ISSUE(c, m.op_relay_cast, brows(m.b_relay, T), brows(m.b_x, T));
+    RAD_ISSUE(c, m.op_relay_bias, brows(m.b_x, T), RAD_W(m.w_relay_b), brows(m.b_x, T));
+}
 
 /* The DFlash2 drafter: qwen35_fp8.cpp's declare_dflash2, unchanged but for what this trunk does not
  * have: no prefetch beside all-reduces (the trunk's ktqi weights are sharded by the loader's plane slices), and
@@ -751,6 +795,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Trunk layers: the text layers. The vision tower and optional DFlash / DFlash2 / MTP drafters
      * are declared beside them below when the container carries them and the deployment asks for them. */
     m.n_main = g.n_layer;
+    m.relay_layer = meta_int2(meta, "relay_after_layer", "text_config.relay_after_layer", -1);
+    if (m.relay_layer < -1 || m.relay_layer >= m.n_main) {
+        fprintf(stderr, QWEN35_KTQ_TAG ": relay_after_layer %lld is out of range for %lld layers\n",
+                (long long)m.relay_layer, (long long)m.n_main);
+        return RAD_E_INVAL;
+    }
 
     /* Norm eps and GEMM additions */
     g.wadd    = 1.0f;
@@ -935,7 +985,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.cvec_has_pid = g_model[slot].cvec_has_pid;
     } else {
         m.cvec_has_pid = (ctx->cvec && ctx->cvec->tgate_has_pid != 0);
-        m.pipe_on = g.world == 2 && g.max_tok >= kPipeMinRows && !m.b_proj_on;
+        m.pipe_on = g.world == 2 && g.max_tok >= kPipeMinRows && !m.b_proj_on && m.relay_layer < 0;
     }
     if (m.pipe_on) {
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_x));
@@ -1318,7 +1368,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const bool fold = false;   /* ext_in: the plugin's norm owns the fold */
             bool tap = false;
             for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)l;
-            const bool add_out = !(m.defer_add && !tap && !lay.proj.steered());
+            const bool add_out = !(m.defer_add && !tap && !lay.proj.steered() && l != m.relay_layer);
             lay.moe.sh_down_first_lo = 2;
             lay.moe.sh_down_first_hi = 32;
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, (int)l, mow, ms, fold, add_out));
@@ -1333,6 +1383,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.pipe_on && g.world > 1)
             lay.op_ar_mlp_ov = decl_all_reduce_overlap(b, g, m.b_h, 1);
 #endif
+        if (l == m.relay_layer) RAD_ARCH_TRY(declare_relay(b, m));
     }
     if (tree_want && !tree_all)
         rad_note(b, "DFlash2 tree: no library serves tree attention or GDN tree fold for every layer; proposing a chain");
@@ -1470,7 +1521,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.fv_on = m.op_fv_gx && m.op_fv_ga && m.op_fv_cx && m.op_fv_ca && m.op_fv_ch &&
                   rad_op_resolved(b, m.op_fv_gx) && rad_op_resolved(b, m.op_fv_ga) && rad_op_resolved(b, m.op_fv_cx) &&
                   rad_op_resolved(b, m.op_fv_ca) && rad_op_resolved(b, m.op_fv_ch) && !tapped &&
-                  !m.layers.back().proj.steered();
+                  !m.layers.back().proj.steered() && m.relay_layer != last;
     }
 #endif
 
@@ -1990,6 +2041,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         const MoeQKTQ::Beside pf{ nullptr, nullptr, l.op_pf_next, l.pf_next_w, pf_h };
         l.moe.step(c, batch, pf);
+        step_relay(c, m, li, T);
         l.proj.step(c, batch, 0, T);
         pend = (l.moe.op_add == 0);
         pend_ar = pend && l.moe.ar_out && ar_wire_is_exact(m.g, T);
@@ -2024,10 +2076,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool ar_mlp = m.defer_add && l.mlp.arn_at(T);
         if (l.full) l.attn.step(c, batch, pend, m.defer_add, pend_ar, ar_mlp);
         else        l.gdn.step(c, batch, pend, m.defer_add, pend_ar, ar_mlp);
-        /* a tapped or steered layer finishes x itself: the tap or projection reads it */
+        /* a tapped, steered, or relay layer finishes x itself: the tap, projection, or relay reads it */
         bool tap = false;
         for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)li;
-        const bool defer_here = m.defer_add && !tap && !l.proj.steered();
+        const bool defer_here = m.defer_add && !tap && !l.proj.steered() && li != m.relay_layer;
         bool ar_next = false;
         if (defer_here && li + 1 < (int64_t)m.layers.size()) {
             const Layer& nx = m.layers[(size_t)li + 1];
@@ -2037,6 +2089,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         const MlpKTQ::Beside pf{ l.op_pf_next, l.pf_next_w, pf_h };
         l.mlp.step(c, batch, m.defer_add, defer_here, &pf, ar_mlp, ar_next);
+        step_relay(c, m, li, T);
         l.proj.step(c, batch, 0, T);
         pend = defer_here;
         pend_ar = ar_next;

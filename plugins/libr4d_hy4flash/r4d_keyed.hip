@@ -24,7 +24,6 @@ using Key = std::tuple<int, int, const void*, const char*>;   /* row, device, ow
 
 std::mutex& mu() { static std::mutex m; return m; }
 std::map<Key, Block>& blocks() { static std::map<Key, Block> b; return b; }
-std::vector<FreedFn>& freed_fns() { static std::vector<FreedFn> v; return v; }
 
 }  // namespace
 
@@ -56,12 +55,6 @@ unsigned* keyed_block(Keyed row, const void* owner, const void* out, size_t byte
     return kept;
 }
 
-int on_freed(FreedFn f) {
-    std::lock_guard<std::mutex> lk(mu());
-    freed_fns().push_back(f);
-    return 0;
-}
-
 }  // namespace r4d
 
 /* The memory [base, base + bytes) is free and nothing launched against it runs any more: every
@@ -72,7 +65,6 @@ extern "C" void rad_plugin_freed(const void* base, int64_t bytes) {
     const char* lo = static_cast<const char*>(base);
     const char* hi = lo + bytes;
     std::vector<Block> gone;
-    std::vector<FreedFn> fns;
     {
         std::lock_guard<std::mutex> lk(mu());
         for (auto it = blocks().begin(); it != blocks().end();) {
@@ -84,7 +76,6 @@ extern "C" void rad_plugin_freed(const void* base, int64_t bytes) {
                 ++it;
             }
         }
-        fns = freed_fns();
     }
     if (!gone.empty()) {
         int was = 0;
@@ -95,5 +86,4 @@ extern "C" void rad_plugin_freed(const void* base, int64_t bytes) {
         }
         (void)hipSetDevice(was);
     }
-    for (FreedFn f : fns) f(lo, hi);
 }

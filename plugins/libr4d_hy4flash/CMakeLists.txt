@@ -3,9 +3,10 @@
 # libr4d_hy4flash -- RDNA 4 (gfx12xx) OOT delta kernel library for Hy4-flash.
 #
 # Stock Radiance v2.11.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock Hy4-flash
-# trunk, MLA, Engram, iHC, DFly2, indexer, vision, and disk-backed embed_lookup_q ops.
-# This delta plugin builds only the 9 HIP units serving the 12 ops / 16 base rows (+ 3 host-mailbox
-# collective twins = 19 total rows) not served by stock v2.11.0 on gfx1201, with zero stock overlap.
+# trunk, MLA, Engram, iHC, DFly2, indexer, vision, 4-rank AR iHC junction, and disk-backed
+# embed_lookup_q ops. This delta plugin builds only the 9 HIP units serving the 12 ops / 14 base
+# rows (+ 1 host-mailbox collective twin = 15 total rows) not served by stock v2.11.0 on gfx1201,
+# with zero stock overlap.
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
@@ -89,7 +90,7 @@ if(R4D_BUILD_HIP)
     "r4d_keyed|"
     # Engram dequant, small-group FP8 quant, rotated FP8 quant
     "r4d_quant_act_fp8|"
-    # TP2/TP4 AR iHC junction collectives
+    # TP2 AR iHC junction collective
     "r4d_ar_entry|"
     "r4d_ar_ihc_junction|"
   )

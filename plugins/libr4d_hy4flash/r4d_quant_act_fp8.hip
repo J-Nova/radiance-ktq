@@ -25,62 +25,31 @@
 //
 // Returns a negative code rather than throwing, for the reason given in r4d_gemm_fp8a8.hip.
 
-#include "r4d.h"
+#include "r4d_args.h"
 #include "r4d_emit.h"
-#include "r4d_fp8_args.h"
 #include "r4d_fp8_wmma.h"
 #include "r4d_fwht.h"
 #include "r4d_chain.h"
 
 namespace {
 
+enum { QF_X = 0, QF_Q = 1, QF_S = 2 };
+
 constexpr uint32_t kWave = 32;
 constexpr uint32_t kThreads = 256;
 constexpr uint32_t kWaves = kThreads / kWave;
 constexpr uint32_t kGroup = 128;
 
-// One block per row; a wave owns one 128-column group, a lane four consecutive columns (one dword
-// store, 128 contiguous bytes per wave, two v_cvt_pk_fp8_f32), and a block's waves run the groups
-// of its row kWaves at a time.
-//
-// A launch whose wavefront count lands on a multiple of the card's 2048 wavefronts is about five
-// times slower per byte (r4d_common.h), and a launch of M blocks has 8*M of them: at M 256 and its
-// multiples the whole grid is in that window. The launcher pads the row count with
-// r4d_cliff_rows, and the kernel returns at once in a row that is not there - still reaching
-// r4d_chain_done, which is what the chained form's target counts (r4d_chain.h). Measured on
-// gfx1201 (kbench, 5 rounds): K 3072 M 256 21.2 -> 6.4 us, M 512 25.4 -> 9.0, K 1536 M 256
-// 21.2 -> 3.8.
-//
-// Spreading a row's groups over several blocks (one group a wave, three blocks for the 24 groups of
-// a K 3072 row) was measured and not taken: it is faster under kbench alone (a K 16384 row at M 1
-// 7.7 -> 2.4 us) but costs 0.3 us a launch in the served chain, where 213 of them run a decode
-// pass against a 2.7-3.3 us launch, and the class went 635 -> 700 us (K-22).
-//
-// ROT applies r4d_fwht_wave<128> in registers between the load and the absmax; the mapping (four
-// values per lane) is the one it expects, so no LDS or barrier is needed, and the absmax sees the
-// rotated values. The sqrt(128) factor of the unnormalised transform is not removed here:
-// <Hw, Ha> = 128 <w, a>, and r4d_layout.cpp folds that into the stored weight scale at convert.
-//
-// I8 is the same quantiser at int8 codes (quant_act_i8g, had_quant_act_i8g): scale amax/127,
-// round-to-nearest-even into -127..127, same row-major layout and per-(row, 128) scales.
-//
-// CHAIN brackets the body with the chained launch's wait and add (r4d_chain.h); a block of a row
-// the launch padded in does nothing but reach r4d_chain_done. quant_act_fp8_kernel and
-// r4dchain_quant_act_fp8 below are the plain and chained forms.
-//
-// SUB is the 128-column blocks one scale covers: 1, or 2 for IQ8R's 256-wide group (int8 only),
-// where a wave owns both blocks of a group, rotates each on its own (the rotation stays 128 wide)
-// and takes the amax over the pair. `nkb` counts scale groups.
-template <bool ROT, bool I8 = false, bool CHAIN = false, uint32_t SUB = 1>
-__device__ __forceinline__ void quant_act_fp8_body(
+// One block per row; a wave owns one 128-column group, applies r4d_fwht_wave<128> in registers,
+// then quantizes to E4M3 with f32 scale amax / 448. The launcher pads rows past the full-card
+// residency cliff (r4d_cliff_rows); padded rows still reach r4d_chain_done.
+template <bool CHAIN>
+__device__ __forceinline__ void had_quant_act_fp8_body(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld, uint32_t m_rows) {
-    static_assert(SUB == 1 || (SUB == 2 && I8), "a 256 group is the int8 quantiser's");
     if (CHAIN) r4d_chain_wait_vec();
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
-    // A row the launch added past the full-card cliff (r4d_cliff_rows): it reads, writes and scales
-    // nothing, but the block still reaches r4d_chain_done, which the chained form's target counts.
     if (row >= m_rows) {
         if (CHAIN) r4d_chain_done();
         return;
@@ -89,51 +58,29 @@ __device__ __forceinline__ void quant_act_fp8_body(
     const size_t qrow = (size_t)row * q_ld;
 
     for (uint32_t kb = wave; kb < nkb; kb += kWaves) {
-        float v[SUB][4];
+        const uint32_t c0 = kb * kGroup + lane * 4u;
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t c = c0 + (uint32_t)j;
+            v[j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
+        }
+        r4d_fwht_wave<(int)kGroup>(v, (int)lane);
         float m = 0.0f;
 #pragma unroll
-        for (uint32_t h = 0; h < SUB; ++h) {
-            const uint32_t c0 = (kb * SUB + h) * kGroup + lane * 4u;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t c = c0 + (uint32_t)j;
-                v[h][j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
-            }
-            // The rotated launcher requires K % 128 == 0: a partial block would rotate real values
-            // with padding zeros, and the weight has no matching block.
-            if constexpr (ROT) r4d_fwht_wave<(int)kGroup>(v[h], (int)lane);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[h][j]));
-        }
+        for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[j]));
         m = r4d_wave_max(m);
-        constexpr float kTop = I8 ? 127.0f : 448.0f;
-        const float sc = m > 0.0f ? m * (1.0f / kTop) : 1.0f;
+        const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
         if (lane == 0) s[(size_t)row * s_ld + kb] = sc;
         const float inv = 1.0f / sc;
-#pragma unroll
-        for (uint32_t h = 0; h < SUB; ++h) {
-            const uint32_t c0 = (kb * SUB + h) * kGroup + lane * 4u;
-            int pk = 0;
-            if constexpr (I8) {
-                uint32_t b = 0;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int c = (int)rintf(fminf(fmaxf(v[h][j] * inv, -127.0f), 127.0f));
-                    b |= ((uint32_t)c & 0xFFu) << (8 * j);
-                }
-                pk = (int)b;
-            } else {
-                pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(v[h][0] * inv, -448.0f), 448.0f),
-                                                     fminf(fmaxf(v[h][1] * inv, -448.0f), 448.0f),
-                                                     pk, false);
-                pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(v[h][2] * inv, -448.0f), 448.0f),
-                                                     fminf(fmaxf(v[h][3] * inv, -448.0f), 448.0f),
-                                                     pk, true);
-            }
-            // A ragged last group is written zero-padded; the GEMM's bounds guard keeps the
-            // padding out of the accumulators. The caller must own K rounded up to 4 bytes of `q`.
-            if (c0 < K) *(uint32_t*)(q + qrow + c0) = (uint32_t)pk;
-        }
+        int pk = 0;
+        pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(v[0] * inv, -448.0f), 448.0f),
+                                             fminf(fmaxf(v[1] * inv, -448.0f), 448.0f),
+                                             pk, false);
+        pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(v[2] * inv, -448.0f), 448.0f),
+                                             fminf(fmaxf(v[3] * inv, -448.0f), 448.0f),
+                                             pk, true);
+        if (c0 < K) *(uint32_t*)(q + qrow + c0) = (uint32_t)pk;
     }
     if (CHAIN) r4d_chain_done();
 }
@@ -141,13 +88,11 @@ __device__ __forceinline__ void quant_act_fp8_body(
 #define R4D_QAF_PARAMS const uint16_t* __restrict__ x, uint8_t* __restrict__ q,                  \
     float* __restrict__ s, uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld,  \
     uint32_t m_rows
-template <bool ROT, bool I8 = false, uint32_t SUB = 1>
-__global__ __launch_bounds__(kThreads) void quant_act_fp8_kernel(R4D_QAF_PARAMS) {
-    quant_act_fp8_body<ROT, I8, false, SUB>(x, q, s, K, nkb, x_ld, q_ld, s_ld, m_rows);
+__global__ __launch_bounds__(kThreads) void had_quant_act_fp8_kernel(R4D_QAF_PARAMS) {
+    had_quant_act_fp8_body<false>(x, q, s, K, nkb, x_ld, q_ld, s_ld, m_rows);
 }
-template <bool ROT, bool I8 = false, uint32_t SUB = 1>
-__global__ __launch_bounds__(kThreads) void r4dchain_quant_act_fp8(R4D_QAF_PARAMS) {
-    quant_act_fp8_body<ROT, I8, true, SUB>(x, q, s, K, nkb, x_ld, q_ld, s_ld, m_rows);
+__global__ __launch_bounds__(kThreads) void r4dchain_had_quant_act_fp8(R4D_QAF_PARAMS) {
+    had_quant_act_fp8_body<true>(x, q, s, K, nkb, x_ld, q_ld, s_ld, m_rows);
 }
 #undef R4D_QAF_PARAMS
 
@@ -166,10 +111,10 @@ static int had_quant_act_fp8_launch(long a, long q, long s, int M, int K,
     const unsigned rows = r4d_cliff_rows((uint32_t)M, 1u, kWaves);
     const bool ch = chain && M <= 64;
     const int emit_rc = ch
-        ? R4D_EMIT(stream, (r4dchain_quant_act_fp8<true, false, 1u>), dim3(rows), dim3(kThreads), 0,
+        ? R4D_EMIT(stream, r4dchain_had_quant_act_fp8, dim3(rows), dim3(kThreads), 0,
                    (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, (uint32_t)nkb,
                    (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld, (uint32_t)M)
-        : R4D_EMIT(stream, (quant_act_fp8_kernel<true, false, 1u>), dim3(rows), dim3(kThreads), 0,
+        : R4D_EMIT(stream, had_quant_act_fp8_kernel, dim3(rows), dim3(kThreads), 0,
                    (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, (uint32_t)nkb,
                    (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld, (uint32_t)M);
     if (emit_rc != RAD_OK) return -4;
