@@ -62,8 +62,13 @@ if(R4D_BUILD_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_relu2_quant.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_wres_fused.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ar_wres_write.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ar_wres_wht6.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ar_wres_nrank.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ar_wres_wht6_nrank.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_dsa_score_prefill.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_router_sigmoid_fused.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_gdp_update_rsplit.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_gdp_chunk_nemo.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_layernorm_bf16.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_draft_ids_remap.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_sdsa_fused.hip

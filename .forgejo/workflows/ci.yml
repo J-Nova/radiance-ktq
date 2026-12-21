@@ -180,6 +180,8 @@ jobs:
             build-host/plugins/ktqi/ktqi_schema_probe.so \
             build-host/plugins/libr4d_bailing/libr4d_bailing_schema_probe.so \
             build-host/plugins/libr4d_deepseek41/libr4d_deepseek41_schema_probe.so \
+            build-host/plugins/libr4d_hy4flash/libr4d_hy4flash_schema_probe.so \
+            build-host/plugins/libr4d_museglimmer/libr4d_museglimmer_schema_probe.so \
             build-host/plugins/libr4d_qwen4moe/libr4d_qwen4moe_schema_probe.so \
             build-host/plugins/libr4d_qwen4_prefill/libr4d_qwen4_prefill_schema_probe.so \
             build-host/plugins/libr4d_ricursive/libr4d_ricursive_schema_probe.so \

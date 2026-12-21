@@ -158,6 +158,14 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
             }
         }
 
+        /* Keep all QK WMMAs convergent under full EXEC=0xffffffff: LLVM does not treat the
+         * gfx12 WMMA builtin as convergent and can sink it into `if (8 * hh + e < heads)` when
+         * heads <= 8 (upstream #1501). */
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+        for (int mi = 0; mi < KQT; ++mi) asm volatile("" : "+v"(acc[mi]));
+#endif
+
         /* Per-lane ReLU over 8 heads (`8*hh + 0..7`), then single-cycle `swap16` across wave halves. */
 #pragma unroll
         for (int mi = 0; mi < KQT; ++mi) {

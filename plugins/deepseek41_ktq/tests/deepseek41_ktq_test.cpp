@@ -852,6 +852,590 @@ static void test_iqr_dense_optional_walk_and_vision_groups() {
     std::printf("  -> IQR dense scale/lin_issue + optional dspark_walk + disjoint vision groups OK\n");
 }
 
+static RadEncoding make_iq8r_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_U8, 1, 256);
+    rad_enc_add_plane(&e, "scale.1", RAD_BF16, 1, 0);
+    return e;
+}
+
+static RadEncoding make_i8a8h_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+    return e;
+}
+
+static int64_t param_i(const RecOp& o, const char* key, int64_t def = -1) {
+    for (const auto& p : o.p) {
+        if (p.key == key && p.kind == RAD_P_INT) return p.ival;
+        if (p.key == key && p.kind == RAD_P_RANGE) return p.ihi;
+    }
+    return def;
+}
+
+static void test_iqr_iq8r_head_o_a_and_encoding_guards() {
+    unsetenv("RADIANCE_DS41_ETP");
+    unsetenv("RADIANCE_DS41_ENGRAM_SPLIT");
+    unsetenv("RADIANCE_DS41_E2");
+    unsetenv("RADIANCE_DS41_ROUTER1");
+
+    /* TP2 with o_groups=4 -> aw=2, m.gr=2 so L.o_a exercises dense oa_group + cast copy.
+     * Use kEmbd=512, kHeads=8, kHeadDim=128 -> gd = 512 (divisible by 256 for IQ8R). */
+    MetaPack mp = make_meta(true);
+    const RadModelMeta* meta = mp.build();
+
+    RadEncoding ktq_gu{}, ktq_dn{};
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
+    const RadEncoding mxfp4 = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const RadEncoding iq8r  = make_iq8r_enc();
+    const RadEncoding i8a8h = make_i8a8h_enc();
+
+    /* 1. IQ8R output.weight + IQ8R dense q_a + IQ8R multi-group attn_output_a (m.gr=2) + KLD n_out=100. */
+    {
+        RadBuilder fb{};
+        fb.encs = {
+            { "output.weight",           iq8r },
+            { "blk.0.attn_q_a.weight",   iq8r },
+            { "blk.0.attn_output_a.",    iq8r },
+            { "blk.2.attn_output_a.",    iq8r },
+            { "blk.0.ffn_gate_up_exps.", ktq_gu },
+            { "blk.0.ffn_down_exps.",    ktq_dn },
+            { "blk.1.ffn_gate_up_exps.", ktq_gu },
+            { "blk.1.ffn_down_exps.",    ktq_dn },
+            { "blk.2.ffn_gate_up_exps.", mxfp4 },
+            { "blk.2.ffn_down_exps.",    mxfp4 },
+        };
+
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0;
+        bctx.rank = 0;
+        bctx.world_size = 2;
+        bctx.max_tok = 128;
+        bctx.max_seqs = 4;
+        bctx.max_ctx = 256;
+        bctx.max_spec = 5;
+        bctx.max_out_rows = 100;
+
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        const deepseek41::Model* m = deepseek41::models[0].get();
+        assert(m != nullptr && m->gr == 2 && m->head_qa != 0 && m->head_cast != 0 && m->dsp.on);
+        assert(m->dsp.head_qa != 0 && m->dsp.head_cast != 0);
+        assert(!has_op(fb, "logits_gemm"));
+        assert(!has_op(fb, "logits_gemm_ggml"));
+        assert(m->oa_group != 0 && m->dsp.oa_group != 0);
+        assert(m->layers[0].o_a_copy.size() == 2 && m->layers[0].o_a_copy[0] != 0 &&
+               m->layers[0].o_a_copy[1] != 0);
+
+        /* Verify output.scale view uses scale,scale.1 + RAD_U8 and head scratch caps height at 64. */
+        bool saw_out_scale = false;
+        for (const auto& w : fb.weights) {
+            if (w.name == "output.scale") {
+                saw_out_scale = true;
+                assert(w.d.dtype == RAD_U8);
+                assert(w.d.shape[0] == kVocab / 2 && w.d.shape[1] == kEmbd);
+            }
+            assert(w.name != "output.weight.scale");
+        }
+        assert(saw_out_scale);
+        bool saw_head_bf = false, saw_head_q8 = false;
+        for (const auto& bf : fb.bufs) {
+            if (bf.name == "head_bf16") { saw_head_bf = true; assert(bf.d.shape[0] == 64); }
+            if (bf.name == "head_q8")   { saw_head_q8 = true; assert(bf.d.shape[0] == 64); }
+        }
+        assert(saw_head_bf && saw_head_q8);
+
+        /* Run step with n_out=100 -> head slices into 64 + 36 rows and o_a_copy runs for both groups. */
+        RadCtx fc{};
+        fc.b = &fb; fc.slot_base = 0; fc.rank = 0; fc.world = 2;
+        std::vector<int32_t> tok(100, 1), pos(100), seq(100, 0), out_ids(100), slots(100);
+        for (int i = 0; i < 100; ++i) { pos[i] = i; out_ids[i] = i; slots[i] = i; }
+        int32_t cu[2] = { 0, 100 }, q_len[1] = { 100 }, ctx_len[1] = { 100 };
+        int32_t bt[16] = { 0 };
+        int32_t st_idx[1] = { 0 };
+        std::vector<RadKVGroupBatch> kvs(fb.kv_groups.size());
+        for (size_t i = 0; i < fb.kv_groups.size(); ++i) {
+            kvs[i].group = (rad_kvgroup)(i + 1);
+            kvs[i].slot_mapping = slots.data();
+            kvs[i].block_table = bt;
+            kvs[i].block_table_pitch = 16;
+            kvs[i].seqused = ctx_len;
+            kvs[i].state_index = st_idx;
+            kvs[i].state_index_pitch = 1;
+            kvs[i].block_size = 16;
+            kvs[i].max_blocks = 16;
+        }
+        RadBatch b{};
+        b.n_seq = 1; b.n_tok = 100; b.max_q_len = 100; b.max_ctx_len = 100; b.n_out = 100;
+        b.phase = RAD_PHASE_PREFILL;
+        b.token_ids = tok.data(); b.positions = pos.data(); b.seq_ids = seq.data();
+        b.cu_seqlens = cu; b.q_lens = q_len; b.ctx_lens = ctx_len; b.out_ids = out_ids.data();
+        b.n_kv_groups = (int)kvs.size(); b.kv = kvs.data();
+
+        deepseek41::step(&fc, &b);
+        assert(fc.step_fail.empty());
+        std::vector<int64_t> head_chunks;
+        int oa_copies = 0;
+        for (const auto& is : fc.issues) {
+            if (is.op == m->head_op) {
+                head_chunks.push_back(is.n);
+                assert(is.opd.size() == 7);
+                const RecOp* o = fb.op_of(is.op);
+                assert(o && param_i(*o, "group") == 256);
+            }
+            if (is.op == m->layers[0].o_a_copy[0] || is.op == m->layers[0].o_a_copy[1]) {
+                ++oa_copies;
+                assert(is.opd.size() == 2 && is.opd[1].cols == kORank);
+            }
+        }
+        assert(head_chunks.size() == 2 && head_chunks[0] == 64 && head_chunks[1] == 36);
+        assert(oa_copies == 2);
+
+        /* Run DSpark query pass -> d.head uses IQ8R path and DSpark o_a_copy runs. */
+        fc.issues.clear();
+        cu[1] = 5; q_len[0] = 5; b.n_tok = 5; b.max_q_len = 5; b.n_out = 5;
+        b.phase = RAD_PHASE_DECODE; b.draft_pass = 1;
+        deepseek41::step(&fc, &b);
+        assert(fc.step_fail.empty());
+        bool saw_dsp_head = false;
+        int dsp_oa_copies = 0;
+        for (const auto& is : fc.issues) {
+            if (is.op == m->dsp.head) {
+                saw_dsp_head = true;
+                assert(is.n == 5 && is.opd.size() == 7);
+            }
+            if (is.op == m->dsp.st[0].o_a_copy[0] || is.op == m->dsp.st[0].o_a_copy[1])
+                ++dsp_oa_copies;
+        }
+        assert(saw_dsp_head && dsp_oa_copies == 2);
+    }
+
+    /* 2. Non-IQ8R IQR (i8a8h, group=128) on output.weight only: head path works and m.qops stays empty. */
+    {
+        RadBuilder fb{};
+        fb.encs = {
+            { "output.weight",           i8a8h },
+            { "blk.0.ffn_gate_up_exps.", ktq_gu },
+            { "blk.0.ffn_down_exps.",    ktq_dn },
+            { "blk.1.ffn_gate_up_exps.", ktq_gu },
+            { "blk.1.ffn_down_exps.",    ktq_dn },
+        };
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 2;
+        bctx.max_tok = 1024; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 0;
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        const deepseek41::Model* m = deepseek41::models[0].get();
+        assert(m != nullptr && m->head_qa != 0 && m->head_group == 128);
+        assert(m->qops.empty());
+        assert(!has_op(fb, "logits_gemm"));
+    }
+
+    /* 3. IQR/IQ8R token_embd.weight is refused cleanly with RAD_E_DTYPE (no silent BF16 embed_lookup). */
+    for (const RadEncoding& enc : { iq8r, i8a8h }) {
+        RadBuilder fb{};
+        fb.encs = {
+            { "token_embd.weight",       enc },
+            { "blk.0.ffn_gate_up_exps.", ktq_gu },
+            { "blk.0.ffn_down_exps.",    ktq_dn },
+            { "blk.1.ffn_gate_up_exps.", ktq_gu },
+            { "blk.1.ffn_down_exps.",    ktq_dn },
+        };
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 2;
+        bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 0;
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_E_DTYPE);
+    }
+
+    /* 4. Unknown non-plain encoding (ktqi) on dense weight is refused cleanly instead of BF16 fallback. */
+    {
+        RadEncoding ktq_dense{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kQLora, kEmbd, &ktq_dense) == RAD_OK);
+        RadBuilder fb{};
+        fb.encs = {
+            { "blk.0.attn_q_a.weight",   ktq_dense },
+            { "blk.0.ffn_gate_up_exps.", ktq_gu },
+            { "blk.0.ffn_down_exps.",    ktq_dn },
+            { "blk.1.ffn_gate_up_exps.", ktq_gu },
+            { "blk.1.ffn_down_exps.",    ktq_dn },
+        };
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 2;
+        bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 0;
+        assert(deepseek41::declare(&fb, meta, &bctx) != RAD_OK);
+    }
+
+    std::printf("  -> IQ8R/IQR head (64-row slice) + o_a_group + token_embd & dense encoding guards OK\n");
+}
+
+static void test_uneven_tp8_ktq_and_iq8r_shared_experts() {
+    unsetenv("RADIANCE_DS41_ETP");
+    unsetenv("RADIANCE_DS41_ENGRAM_SPLIT");
+    unsetenv("RADIANCE_DS41_E2");
+    unsetenv("RADIANCE_DS41_ROUTER1");
+
+    MetaPack mp = make_meta(true);
+    const RadModelMeta* meta = mp.build();
+
+    RadEncoding ktq_gu{}, ktq_dn{}, ktq_sgu{}, ktq_sdn{};
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_sgu) == RAD_OK);
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_sdn) == RAD_OK);
+    const RadEncoding mxfp4 = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const RadEncoding iq8r = make_iq8r_enc();
+
+    /* 1. KTQ shared experts across uneven TP8 split (kFFExp=1280 -> ranks 0..4 hold 256 cols,
+     * ranks 5..7 hold 0 cols). Requires s.cfg.n_ff_shared_all == kFFExp. */
+    for (int rank : { 0, 5 }) {
+        RadBuilder fb{};
+        fb.encs = {
+            { "blk.0.ffn_gate_up_exps.",    ktq_gu },
+            { "blk.0.ffn_down_exps.",       ktq_dn },
+            { "blk.1.ffn_gate_up_exps.",    ktq_gu },
+            { "blk.1.ffn_down_exps.",       ktq_dn },
+            { "blk.2.ffn_gate_up_exps.",    mxfp4 },
+            { "blk.2.ffn_down_exps.",       mxfp4 },
+            { "blk.0.ffn_gate_up_shexp.",   ktq_sgu },
+            { "blk.0.ffn_down_shexp.",      ktq_sdn },
+            { "blk.1.ffn_gate_up_shexp.",   ktq_sgu },
+            { "blk.1.ffn_down_shexp.",      ktq_sdn },
+            { "blk.2.ffn_gate_up_shexp.",   ktq_sgu },
+            { "blk.2.ffn_down_shexp.",      ktq_sdn },
+        };
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0; bctx.rank = rank; bctx.world_size = 8;
+        bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 5;
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        const deepseek41::Model* m = deepseek41::models[rank].get();
+        assert(m != nullptr);
+        assert(m->layers[0].moe.c.n_ff_shared_all == kFFExp);
+        assert(m->dsp.on && m->dsp.st[0].moe.c.n_ff_shared_all == kFFExp);
+        if (rank == 0) {
+            assert(m->layers[0].moe.sh_gu_ktq && m->layers[0].moe.sh_dn_ktq);
+            assert(m->dsp.st[0].moe.sh_gu_ktq && m->dsp.st[0].moe.sh_dn_ktq);
+        }
+    }
+
+    /* 2. IQ8R (group=256) shared experts on KTQ trunk layer and MXFP4 trunk layer at uneven TP8 rank 0. */
+    {
+        RadBuilder fb{};
+        fb.encs = {
+            { "blk.0.ffn_gate_up_exps.",  ktq_gu },
+            { "blk.0.ffn_down_exps.",     ktq_dn },
+            { "blk.1.ffn_gate_up_exps.",  mxfp4 },
+            { "blk.1.ffn_down_exps.",     mxfp4 },
+            { "blk.0.ffn_gate_up_shexp.", iq8r },
+            { "blk.0.ffn_down_shexp.",    iq8r },
+            { "blk.1.ffn_gate_up_shexp.", iq8r },
+            { "blk.1.ffn_down_shexp.",    iq8r },
+        };
+        fb.shapes["blk.0.ffn_gate_up_shexp.weight"] = { 2 * kFFExp, kEmbd };
+        fb.shapes["blk.0.ffn_down_shexp.weight"]    = { kEmbd, kFFExp };
+        fb.shapes["blk.1.ffn_gate_up_shexp.weight"] = { 2 * kFFExp, kEmbd };
+        fb.shapes["blk.1.ffn_down_shexp.weight"]    = { kEmbd, kFFExp };
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
+        bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 0;
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        const deepseek41::Model* m = deepseek41::models[0].get();
+        assert(m != nullptr && m->layers[0].moe.sh_gu_ktq && m->layers[0].moe.sh_dn_ktq);
+        assert(!m->layers[1].moe.sh_gu_ktq && m->layers[1].moe.sh_gate_up.i8 &&
+               m->layers[1].moe.sh_gate_up.w_group == 256);
+    }
+
+    /* 3. Non-IQ8R rotated-int8 (i8a8h, group=128) shared experts on MXFP4 layer at uneven TP8 rank 0. */
+    {
+        const RadEncoding i8a8h = make_i8a8h_enc();
+        RadBuilder fb{};
+        fb.encs = {
+            { "blk.0.ffn_gate_up_exps.",  ktq_gu },
+            { "blk.0.ffn_down_exps.",     ktq_dn },
+            { "blk.1.ffn_gate_up_exps.",  mxfp4 },
+            { "blk.1.ffn_down_exps.",     mxfp4 },
+            { "blk.1.ffn_gate_up_shexp.", i8a8h },
+            { "blk.1.ffn_down_shexp.",    i8a8h },
+        };
+        fb.shapes["blk.1.ffn_gate_up_shexp.weight"] = { 2 * kFFExp, kEmbd };
+        fb.shapes["blk.1.ffn_down_shexp.weight"]    = { kEmbd, kFFExp };
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
+        bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 0;
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        const deepseek41::Model* m = deepseek41::models[0].get();
+        assert(m != nullptr && m->layers[1].moe.sh_gate_up.i8 &&
+               m->layers[1].moe.sh_gate_up.w_group == 128);
+    }
+
+    std::printf("  -> uneven TP8 KTQ and IQ8R shared experts (n_ff_shared_all) OK\n");
+}
+
+static void test_mzero_tp8_tp4_collective_parity_and_rotary_guards() {
+    unsetenv("RADIANCE_DS41_ETP");
+    unsetenv("RADIANCE_DS41_ENGRAM_SPLIT");
+    unsetenv("RADIANCE_DS41_E2");
+    unsetenv("RADIANCE_DS41_ROUTER1");
+    setenv("RADIANCE_DS41_AR8", "1", 1);
+    setenv("RADIANCE_DS41_ARGATHER", "1", 1);
+
+    /* Remove Engram on layer 1 so layer 1 declares ar_pcn_a and ar_gpcn_a. */
+    MetaPack mp = make_meta(true);
+    mp.kv("deepseek41.ple.layers", "");
+    mp.kv("deepseek41.attention.output_group_count", "4"); /* TP8: aw=4 -> ranks 4..7 are m.zero */
+    const RadModelMeta* meta = mp.build();
+
+    RadEncoding ktq_gu{}, ktq_dn{};
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
+    const RadEncoding mxfp4 = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+
+    /* 1. TP8 o_groups=4: rank 0 (!m.zero) and rank 4 (m.zero) agree on ar_pcn_a / ar_gpcn_a,
+     * and rank 4 declares no rotary tables or rope_table ops. */
+    RadBuilder fb0{}, fb4{};
+    for (int rank : { 0, 4 }) {
+        RadBuilder& fb = (rank == 0) ? fb0 : fb4;
+        fb.encs = {
+            { "blk.0.ffn_gate_up_exps.", ktq_gu },
+            { "blk.0.ffn_down_exps.",    ktq_dn },
+            { "blk.1.ffn_gate_up_exps.", ktq_gu },
+            { "blk.1.ffn_down_exps.",    ktq_dn },
+            { "blk.2.ffn_gate_up_exps.", mxfp4 },
+            { "blk.2.ffn_down_exps.",    mxfp4 },
+        };
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0; bctx.rank = rank; bctx.world_size = 8;
+        bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 5;
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+    }
+    const deepseek41::Model* m0 = deepseek41::models[0].get();
+    const deepseek41::Model* m4 = deepseek41::models[4].get();
+    assert(m0 && !m0->zero && m4 && m4->zero);
+    assert(m0->layers[1].ar_pcn_a != 0 && m4->layers[1].ar_pcn_a != 0);
+    assert(m0->layers[1].ar_gpcn_a != 0 && m4->layers[1].ar_gpcn_a != 0);
+    assert(m4->cs_a == 0 && m4->cs_b == 0 && m4->rope_a == 0 && m4->rope_b_step == 0 && m4->dsp.q_tab == 0);
+    assert(!has_op(fb4, "rope_table"));
+
+    /* Execute decode, prefill, and DSpark query on m.zero rank 4 without errors. */
+    {
+        RadCtx fc{};
+        fc.b = &fb4; fc.slot_base = 0; fc.rank = 4; fc.world = 8;
+        int32_t tok[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, pos[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        int32_t seq[8] = { 0 }, out_ids[8] = { 0, 1, 2, 3, 4, 5, 6, 7 }, slots[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        int32_t cu[2] = { 0, 1 }, q_len[1] = { 1 }, ctx_len[1] = { 8 }, bt[4] = { 0 }, st_idx[1] = { 0 };
+        std::vector<RadKVGroupBatch> kvs(fb4.kv_groups.size());
+        for (size_t i = 0; i < fb4.kv_groups.size(); ++i) {
+            kvs[i].group = (rad_kvgroup)(i + 1);
+            kvs[i].slot_mapping = slots; kvs[i].block_table = bt; kvs[i].block_table_pitch = 4;
+            kvs[i].seqused = ctx_len; kvs[i].state_index = st_idx; kvs[i].state_index_pitch = 1;
+            kvs[i].block_size = 16; kvs[i].max_blocks = 4;
+        }
+        RadBatch b{};
+        b.n_seq = 1; b.n_tok = 1; b.max_q_len = 1; b.max_ctx_len = 8; b.n_out = 1;
+        b.phase = RAD_PHASE_DECODE; b.token_ids = tok; b.positions = pos; b.seq_ids = seq;
+        b.cu_seqlens = cu; b.q_lens = q_len; b.ctx_lens = ctx_len; b.out_ids = out_ids;
+        b.n_kv_groups = (int)kvs.size(); b.kv = kvs.data();
+        deepseek41::step(&fc, &b);
+        assert(!fc.issues.empty() && fc.step_fail.empty());
+
+        fc.issues.clear();
+        cu[1] = 5; q_len[0] = 5; b.n_tok = 5; b.max_q_len = 5; b.n_out = 5; b.draft_pass = 1;
+        deepseek41::step(&fc, &b);
+        assert(!fc.issues.empty() && fc.step_fail.empty());
+    }
+
+    /* 2. TP4 o_groups=2: rank 2 (m.zero) also declares ar_pcn_a to stay paired with rank 0. */
+    unsetenv("RADIANCE_DS41_AR8");
+    unsetenv("RADIANCE_DS41_ARGATHER");
+    {
+        MetaPack mp4 = make_meta(false);
+        mp4.kv("deepseek41.ple.layers", "");
+        mp4.kv("deepseek41.attention.output_group_count", "2");
+        const RadModelMeta* meta4 = mp4.build();
+        RadBuilder r0{}, r2{};
+        for (int rank : { 0, 2 }) {
+            RadBuilder& fb = (rank == 0) ? r0 : r2;
+            fb.encs = {
+                { "blk.0.ffn_gate_up_exps.", ktq_gu },
+                { "blk.0.ffn_down_exps.",    ktq_dn },
+                { "blk.1.ffn_gate_up_exps.", ktq_gu },
+                { "blk.1.ffn_down_exps.",    ktq_dn },
+            };
+            RadBuildCtx bctx{};
+            bctx.slot_base = 8; bctx.rank = rank; bctx.world_size = 4;
+            bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 0;
+            assert(deepseek41::declare(&fb, meta4, &bctx) == RAD_OK);
+        }
+        assert(deepseek41::models[8]->layers[1].ar_pcn_a != 0);
+        assert(deepseek41::models[10]->zero && deepseek41::models[10]->layers[1].ar_pcn_a != 0);
+    }
+
+    std::printf("  -> TP8 and TP4 m.zero collective parity + rotary guards OK\n");
+}
+
+static void test_bpos_liveness_idx_range_shape_probe_and_v211_parity() {
+    unsetenv("RADIANCE_DS41_ETP");
+    unsetenv("RADIANCE_DS41_ENGRAM_SPLIT");
+    unsetenv("RADIANCE_DS41_E2");
+    unsetenv("RADIANCE_DS41_ROUTER1");
+
+    MetaPack mp = make_meta(true);
+    mp.kv("deepseek41.attention.output_group_count", "8");
+    mp.kv("deepseek41.attention.compress_ratios", "2,2");
+    mp.kv("deepseek41.attention.kv_source_layers", "0,0");
+    mp.kv("deepseek41.attention.indexer.source_layers", "0,0");
+    mp.kv("deepseek41.attention.indexer.candidate_source_layer", "0");
+    mp.kv("deepseek41.attention.indexer.candidate_block_size", "4");
+    mp.kv("deepseek41.attention.indexer.candidate_top_k_blocks", "8");
+    const RadModelMeta* meta = mp.build();
+
+    RadEncoding ktq_gu{}, ktq_dn{};
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
+    const RadEncoding mxfp4 = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+
+    /* 1. DSpark rejects max_spec < block_size, accepts max_spec > block_size with depth == block_size. */
+    {
+        RadBuilder fb{};
+        fb.encs = {
+            { "blk.0.ffn_gate_up_exps.", ktq_gu }, { "blk.0.ffn_down_exps.", ktq_dn },
+            { "blk.1.ffn_gate_up_exps.", ktq_gu }, { "blk.1.ffn_down_exps.", ktq_dn },
+            { "blk.2.ffn_gate_up_exps.", mxfp4 },  { "blk.2.ffn_down_exps.", mxfp4 },
+        };
+        RadBuildCtx bad{};
+        bad.slot_base = 0; bad.rank = 0; bad.world_size = 8;
+        bad.max_tok = 512; bad.max_seqs = 4; bad.max_ctx = 512; bad.max_spec = 3;
+        assert(deepseek41::declare(&fb, meta, &bad) == RAD_E_UNSUPPORTED);
+    }
+
+    RadBuilder fb{};
+    fb.encs = {
+        { "blk.0.ffn_gate_up_exps.", ktq_gu }, { "blk.0.ffn_down_exps.", ktq_dn },
+        { "blk.1.ffn_gate_up_exps.", ktq_gu }, { "blk.1.ffn_down_exps.", ktq_dn },
+        { "blk.2.ffn_gate_up_exps.", mxfp4 },  { "blk.2.ffn_down_exps.", mxfp4 },
+    };
+    RadBuildCtx bctx{};
+    bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
+    bctx.max_tok = 512; bctx.max_seqs = 4; bctx.max_ctx = 512; bctx.max_spec = 8;
+    assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+    const deepseek41::Model* m = deepseek41::models[0].get();
+    assert(m != nullptr && m->dsp.on && fb.drafter.depth == 5);
+    assert(m->idx_split && m->layers[0].i_keep_g != 0 && m->layers[0].i_sel_g != 0);
+
+    /* 2. comp_w is RAD_BF16 and c_gemm passes w_dtype="bf16". */
+    bool saw_comp_bf16 = false;
+    for (const auto& w : fb.weights)
+        if (w.name == "blk.0.attn_compressor_kvg.weight") {
+            saw_comp_bf16 = true;
+            assert(w.d.dtype == RAD_BF16);
+        }
+    assert(saw_comp_bf16);
+    const RecOp* cgemm = fb.op_of(m->layers[0].c_gemm);
+    assert(cgemm != nullptr);
+    bool saw_wdtype_bf16 = false;
+    for (const auto& p : cgemm->p)
+        if (p.key == "w_dtype" && p.kind == RAD_P_STR && p.sval == "bf16") saw_wdtype_bf16 = true;
+    assert(saw_wdtype_bf16);
+
+    /* 3. comp_bpos read edges recorded on k_f/k_rope and l_f/l_rope. */
+    auto reads_buf = [&](rad_op h, rad_buf buf) {
+        const RecOp* o = fb.op_of(h);
+        if (!o) return false;
+        for (rad_buf rb : o->reads) if (rb == buf) return true;
+        return false;
+    };
+    assert(m->bpos != 0);
+    assert(reads_buf(m->layers[0].k_f ? m->layers[0].k_f : m->layers[0].k_rope, m->bpos));
+    assert(reads_buf(m->layers[0].l_f ? m->layers[0].l_f : m->layers[0].l_rope, m->bpos));
+
+    /* 4. L.i_keep_g and L.i_sel_g use RAD_RANGE("numel", ...) and step() issues exact RAD_ISSUE_N. */
+    auto has_range_numel = [&](rad_op h) {
+        const RecOp* o = fb.op_of(h);
+        if (!o) return false;
+        for (const auto& p : o->p)
+            if (p.key == "numel" && p.kind == RAD_P_RANGE) return true;
+        return false;
+    };
+    assert(has_range_numel(m->layers[0].i_keep_g));
+    assert(has_range_numel(m->layers[0].i_sel_g));
+
+    /* 5. DSpark fusions (cn_a, kv_f, o_f, pcn_f/cn_f, d_kv_f, pcn_fin/cn_fin) declared. */
+    assert(m->dsp.st[0].cn_a != 0 && m->dsp.st[0].kv_f != 0 && m->dsp.st[0].o_f != 0 &&
+           (m->dsp.st[0].pcn_f != 0 || m->dsp.st[0].cn_f != 0) &&
+           m->dsp.st[0].d_kv_f != 0 && (m->dsp.pcn_fin != 0 || m->dsp.cn_fin != 0));
+
+    /* 6. shape_probe at max_tok=256 preserves op count and shrinks index_sel_rank. */
+    RadBuilder pb{};
+    pb.encs = fb.encs;
+    RadBuildCtx pctx = bctx;
+    pctx.shape_probe = 1;
+    pctx.max_tok = 256;
+    assert(deepseek41::declare(&pb, meta, &pctx) == RAD_OK);
+    assert(pb.ops.size() == fb.ops.size());
+    int64_t real_sel_s = 0, probe_sel_s = 0;
+    for (const auto& bf : fb.bufs) if (bf.name == "index_sel_rank") real_sel_s = bf.d.shape[0];
+    for (const auto& bf : pb.bufs) if (bf.name == "index_sel_rank") probe_sel_s = bf.d.shape[0];
+    assert(real_sel_s > 0 && probe_sel_s > 0 && probe_sel_s < real_sel_s);
+
+    /* 7. Step at T=512 triggers idx_split: i_keep_g issues slice*kwords and i_sel_g issues slice*itopk. */
+    RadCtx fc{};
+    fc.b = &fb; fc.slot_base = 0; fc.rank = 0; fc.world = 8;
+    std::vector<int32_t> tok(512, 1), pos(512), seq(512, 0), out_ids(512), slots(512);
+    for (int i = 0; i < 512; ++i) { pos[i] = i; out_ids[i] = i; slots[i] = i; }
+    int32_t cu[2] = { 0, 512 }, q_len[1] = { 512 }, ctx_len[1] = { 512 };
+    std::vector<int32_t> bt(64, 0);
+    int32_t st_idx[1] = { 0 };
+    std::vector<RadKVGroupBatch> kvs(fb.kv_groups.size());
+    for (size_t i = 0; i < fb.kv_groups.size(); ++i) {
+        kvs[i].group = (rad_kvgroup)(i + 1);
+        kvs[i].slot_mapping = slots.data(); kvs[i].block_table = bt.data(); kvs[i].block_table_pitch = 64;
+        kvs[i].seqused = ctx_len; kvs[i].state_index = st_idx; kvs[i].state_index_pitch = 1;
+        kvs[i].block_size = 16; kvs[i].max_blocks = 64;
+    }
+    RadBatch b{};
+    b.n_seq = 1; b.n_tok = 512; b.max_q_len = 512; b.max_ctx_len = 512; b.n_out = 1;
+    b.phase = RAD_PHASE_PREFILL;
+    b.token_ids = tok.data(); b.positions = pos.data(); b.seq_ids = seq.data();
+    b.cu_seqlens = cu; b.q_lens = q_len; b.ctx_lens = ctx_len; b.out_ids = out_ids.data();
+    b.n_kv_groups = (int)kvs.size(); b.kv = kvs.data();
+
+    deepseek41::step(&fc, &b);
+    assert(fc.step_fail.empty());
+    bool saw_keep_g = false, saw_sel_g = false;
+    const int64_t expected_slice = 512 / 8;
+    for (const auto& is : fc.issues) {
+        if (is.op == m->layers[0].i_keep_g) {
+            saw_keep_g = true;
+            assert(is.n == expected_slice * m->kwords);
+        }
+        if (is.op == m->layers[0].i_sel_g) {
+            saw_sel_g = true;
+            assert(is.n == expected_slice * m->c.itopk);
+        }
+    }
+    assert(saw_keep_g && saw_sel_g);
+
+    /* Run DSpark context (-1) and query (+1) passes exercising fused ops. */
+    fc.issues.clear();
+    cu[1] = 8; q_len[0] = 8; b.n_tok = 8; b.max_q_len = 8; b.n_out = 0; b.draft_pass = -1;
+    deepseek41::step(&fc, &b);
+    assert(!fc.issues.empty() && fc.step_fail.empty());
+
+    fc.issues.clear();
+    cu[1] = 5; q_len[0] = 5; b.n_tok = 5; b.max_q_len = 5; b.n_out = 5; b.draft_pass = 1;
+    b.phase = RAD_PHASE_DECODE;
+    deepseek41::step(&fc, &b);
+    assert(!fc.issues.empty() && fc.step_fail.empty());
+
+    std::printf("  -> comp_bpos reads + idx RAD_RANGE/RAD_ISSUE_N + shape_probe + v2.11.0 parity OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -862,6 +1446,10 @@ int main() {
     test_mixed_trunk_ktq_mxfp4_and_tp8_allgather_f32();
     test_tp8_all_fusions_and_dspark_fast();
     test_iqr_dense_optional_walk_and_vision_groups();
+    test_iqr_iq8r_head_o_a_and_encoding_guards();
+    test_uneven_tp8_ktq_and_iq8r_shared_experts();
+    test_mzero_tp8_tp4_collective_parity_and_rotary_guards();
+    test_bpos_liveness_idx_range_shape_probe_and_v211_parity();
     std::printf("ALL deepseek41_ktq_test CHECKS PASSED\n");
     return 0;
 }

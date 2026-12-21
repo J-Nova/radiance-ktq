@@ -224,3 +224,46 @@ extern "C" int r4d_shape_muse_logits_gemm_softcap(const RadParam* p, int n_p,
         default: return RAD_E_INVAL;
     }
 }
+
+extern "C" int r4d_shape_muse_logit_rerank_bf16(const RadParam* p, int n_p,
+                                                int operand, RadOpdDesc* out) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t M       = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t R       = rad_param_geti(p, n_p, "R", 0);
+    const int64_t n_vocab = rad_param_geti(p, n_p, "n_vocab", 0);
+    const int64_t n_embd  = rad_param_geti(p, n_p, "n_embd", 0);
+    const char*   dts     = r4d_pgets(p, n_p, "dtype");
+    if (M < 1 || R < 1 || R > 32 || n_vocab < 1 || n_embd < 1 || !dts) return RAD_E_SHAPE;
+    if (rad_dtype_parse(dts) != RAD_BF16) return RAD_E_DTYPE;
+    switch (operand) {
+        case 0: return set_2d(out, RAD_BF16, M, n_embd);
+        case 1: return set_2d(out, RAD_BF16, n_vocab, n_embd);
+        case 2: return set_2d(out, RAD_I32, M, R);
+        case 3: return set_2d(out, RAD_I32, M, R);
+        case 4: return set_2d(out, RAD_F32, M, R);
+        case 5: {
+            std::memset(out, 0, sizeof *out);
+            out->dtype    = RAD_F32;
+            out->rank     = 3;
+            out->shape[0] = M;
+            out->shape[1] = R;
+            out->shape[2] = 2;
+            return RAD_OK;
+        }
+        default: return RAD_E_INVAL;
+    }
+}
+
+extern "C" int r4d_layout_muse_logit_rerank_bf16(const RadParam* p, int n_p, int operand,
+                                                 const RadEncoding* enc, const int* sel,
+                                                 const RadTensor* planes, int n_sel,
+                                                 RadLayout* out) {
+    (void)p; (void)n_p; (void)sel; (void)planes; (void)out;
+    if (operand != 1 || !enc) return RAD_E_UNSUPPORTED;
+    /* Accept only plain single-plane BF16 as stored; reject quantized heads (i8, fp8, iqr) so
+     * stock libr4d logit_rerank_i8 / logit_rerank / logit_rerank_iqr remain selected for them. */
+    if (n_sel == 1 && rad_enc_is(enc, "plain") && enc->n_planes == 1 &&
+        enc->plane[0].dtype == RAD_BF16)
+        return RAD_E_UNSUPPORTED;
+    return RAD_E_DTYPE;
+}

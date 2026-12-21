@@ -26,7 +26,7 @@ void draft_ids_remap_kernel(
     float*         __restrict__ pairs,
     int M, int R, int n_table)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     const int m = (int)blockIdx.x;
     const int r = (int)threadIdx.x;

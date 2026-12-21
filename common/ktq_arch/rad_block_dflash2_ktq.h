@@ -130,8 +130,7 @@ using namespace rad::arch;
 /* Stock gemm_nt_q_multi (M <= 16, plain rotated i8a8h, group 128) toggle: enabled by default;
  * KTQ_FUSE_MULTI_GEMM=0 disables it cleanly for A/B testing. */
 inline bool dflash_fuse_multi_gemm_on() {
-    const char* v = std::getenv("KTQ_FUSE_MULTI_GEMM");
-    return !(v && v[0] == '0' && v[1] == '\0');
+    return ktq_fuse_multi_gemm_on();
 }
 
 /* Row-sharding rotated int8 (i8a8h / IQ8R) dflash.fc.weight across TP ranks + all_gather:
@@ -210,6 +209,10 @@ struct Dflash2 {
         bool    act_i8    = false;
         int64_t act_g8    = RAD_SCALE_GROUP;
         bool    fc_mapped = false;
+        /* Uneven block-aligned FFN slice [ff_lo, ff_hi) in model units when a rotated int8
+         * drafter's even TP share cuts `act_g8` (0 when even or replicated). */
+        int64_t ff_lo     = 0;
+        int64_t ff_hi     = 0;
         /* LiLiCorr's backbone (the LILICORR section above): sinks, and the head left to the
          * plugin. sel_rank and sel_topk are then unused. */
         int     lili = 0;
@@ -672,6 +675,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                      { nm.ckpt("%s.layers.%d.mlp.gate_proj.weight", ck, i),
                                        nm.ckpt("%s.layers.%d.mlp.up_proj.weight", ck, i) },
                                      { g.n_ff, g.n_ff }));
+        if (cfg.ff_hi > 0) RAD_ARCH_TRY(w_gu[i].span(b, cfg.ff_lo, cfg.ff_hi));
         {
             RadEncoding gue{};
             const W8hForm form = weight_enc(b, nm.f("%s.weight", gu_base), &gue)
@@ -679,9 +683,22 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             gu_iqr[i] = (form == W8hForm::Zero || form == W8hForm::Table ||
                          form == W8hForm::Grid || form == W8hForm::Trellis);
         }
-        RAD_ARCH_TRY(w_dn[i].declare(b, nm, nm.f("dflash.blk.%d.ffn_down", i), g.n_embd, g.n_ff,
+        const char* const dn_base = nm.f("dflash.blk.%d.ffn_down", i);
+        RAD_ARCH_TRY(w_dn[i].declare(b, nm, dn_base, g.n_embd, g.n_ff,
                                      RAD_ACCESS_PER_TOKEN, scol, grp_layer(first_layer + i),
                                      { nm.ckpt("%s.layers.%d.mlp.down_proj.weight", ck, i) }));
+        if (cfg.ff_hi > 0) {
+            if (!w_dn[i].w8h || (cfg.ff_lo % w_dn[i].g8) != 0 || (cfg.ff_hi % w_dn[i].g8) != 0)
+                return RAD_E_INVAL;
+            RadEncoding dne{};
+            const bool two_scale = weight_enc(b, nm.f("%s.weight", dn_base), &dne) &&
+                                   (linear_w8h_scale2(dne) || linear_w8h_rowf(dne) ||
+                                    linear_is_iq8r(dne));
+            RAD_ARCH_TRY(rad_weight_shard_span(b, w_dn[i].w, cfg.ff_lo, cfg.ff_hi));
+            RAD_ARCH_TRY(rad_weight_shard_span(b, w_dn[i].s,
+                                               two_scale ? cfg.ff_lo : cfg.ff_lo / w_dn[i].g8,
+                                               two_scale ? cfg.ff_hi : cfg.ff_hi / w_dn[i].g8));
+        }
         w_acp[i]   = decl_w(b, nm.f("dflash.blk.%d.attn_conv_proj.weight", i), RAD_BF16,
                             {CD, g.n_embd}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_layer(first_layer + i));
@@ -1887,14 +1904,23 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dw.k       = decl_b(b, nm.f("df_k"),       dg.act_dtype, {qr, kvd});
     dw.v       = decl_b(b, nm.f("df_v"),       dg.act_dtype, {qr, kvd});
     dw.attn    = decl_b(b, nm.f("df_attn"),    dg.act_dtype, {qr, qd});
-    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
-    dw.ffn     = decl_b(b, nm.f("df_ffn"),     dg.act_dtype, {qr, dg.n_ff});
     if (o.probe_i8) {
         RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
         dc.fc_mapped = true;
     }
     const uint32_t dqt = dc.act_i8 ? RAD_I8 : RAD_F8E4M3;
     const int64_t  dqg = dc.act_i8 ? dc.act_g8 : (int64_t)RAD_SCALE_GROUP;
+    if (dc.act_i8 && !dc.repl_layers && dg.world > 1 && dg.n_ff_all % dqg == 0 &&
+        dg.n_ff % dqg != 0 && dg.n_ff_all >= (int64_t)dg.world * dqg) {
+        const int64_t nb = dg.n_ff_all / dqg;
+        const int64_t base = nb / dg.world, extra = nb % dg.world;
+        const int64_t b0 = (int64_t)dg.rank * base + std::min<int64_t>(dg.rank, extra);
+        dc.ff_lo = b0 * dqg;
+        dc.ff_hi = (b0 + base + (dg.rank < extra ? 1 : 0)) * dqg;
+        dg.n_ff = dc.ff_hi - dc.ff_lo;
+    }
+    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
+    dw.ffn     = decl_b(b, nm.f("df_ffn"),     dg.act_dtype, {qr, dg.n_ff});
     if (dc.act_i8 && ((dc.n_taps * dg.n_embd) % dqg || dg.n_embd % dqg || qd % dqg ||
                       dg.n_ff % dqg)) {
         fprintf(stderr, "radiance: a rotated int8 drafter takes widths in whole %lld-column scale "

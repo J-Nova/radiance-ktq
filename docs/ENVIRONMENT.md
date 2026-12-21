@@ -13,7 +13,7 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 
 ## Plugin ABI 52 Per-Model Options (`plugin-options:` in `ktqi.so`)
 
-Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports four MoE options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
+Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports five MoE options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
 
 | Option | Type | Default | Values | Env Fallback | Stability | Description |
 |---|---|---|---|---|---|---|
@@ -21,15 +21,17 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | `moe-h-a8` | enum | `auto` | `auto`, `on`, `off` | `KTQI_MOE_H_A8` | Debug / Test | Experimental opt-in: fuse compact `a8g128` quantization into `gate_up`/`up` `h_rot=1` epilogue so `down`/`down_gather` skips `moe_prep` when producer resolves to `AUTO` or `I8`. Off-contract for `f16` consumers of `h`. |
 | `moe-i8-wide-mult` | int | `16` | `0..1024` | `KTQI_MOE_I8_WIDE` | Tuning | Enable wide `rw=64` prefill `I8` tiles at `T >= mult * n_expert` (`0` disables). |
 | `moe-ksn` | enum | `auto` | `auto`, `1`, `2`, `4`, `8` | `KTQI_MOE_KSN` | Tuning | Force MoE decode K-split slice count (`1` disables K-split). |
+| `moe-shared-suh` | enum | `auto` | `auto`, `on`, `off` | `KTQI_MOE_SHARED_SUH` | Tuning | Auto-detect layer-shared `suh == suh1` across routed experts on MoE INT8 prefill. |
 
 ## Plugin ABI 52 Per-Model Options (`plugin-options:` in `qwen4_ktq.so`)
 
-`qwen4_ktq.so` exports per-model architecture options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/qwen4_ktq/qwen4_ktq_plugin.cpp`). Leaving an option at `auto` falls back to its environment variable (off by default).
+`qwen4_ktq.so` exports per-model architecture options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/qwen4_ktq/qwen4_ktq_plugin.cpp`). Leaving an option at `auto` falls back to its environment variable.
 
 | Option | Type | Default | Values | Env Fallback | Stability | Description |
 |---|---|---|---|---|---|---|
 | `f32-router` | enum | `auto` | `auto`, `on`, `off` | `RADIANCE_Q4_F32_ROUTER` | Supported | Keep MoE router logits in `f32` through top-k (requires `libr4d_qwen4moe.so`; uses stock `gemm_nt_f32` plus `router_*_f32` kernels; off by default). |
 | `f32-residual` | enum | `auto` | `auto`, `on`, `off` | `RADIANCE_Q4_F32_RESID` | Supported | Keep the wide HyperConn residual stream `h` and write gains `inj` in `f32` (requires `libr4d_qwen4moe.so` and BF16 HyperConn mix weights; deterministic `M`-independent prefill; compatible with PLE, DFlash2, and native MTP; off by default). |
+| `mtp-draft-head-q2` | enum | `on` | `auto`, `on`, `off` | none | Supported | Control 2-bit MTP draft head usage (`on` uses it when present, `auto` skips it when unreranked at `world > 1`, `off` always uses `lm_head`). |
 
 ## KTQ Kernel Plugin (`ktqi.so`)
 
@@ -39,15 +41,19 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | `KTQI_MOE_FORM` | auto | `decode`, `prefill` | Tuning | Force MoE decode (`rw=16`) or prefill multi-tile unit form for tests and benchmarks (legacy alias: `EXL3I_MOE_FORM`). |
 | `KTQI_MOE_I8_WIDE` | `1` | `0`, `1` | Tuning | Enable wider `rw=64` row tiles for prefill INT8 MoE units (`0` disables). Prefer YAML `plugin-options: moe-i8-wide-mult:`. |
 | `KTQI_MOE_BM128_MULT` | `64` (when `i8_wide=1`) | `0..1024` | Tuning | Enable `rw=128` (`BM=128`) prefill INT8 tiles for `down`/`down_gather` when `K >= 1024` and `T >= mult * n_expert` (`0` disables). |
+| `KTQI_MOE_UP_RW` | `64` | `64`, `96`, `128` | Tuning | Override MoE prefill `up` row tile height in `plugins/ktqi/moe.c` (`64` default). |
 | `KTQI_MOE_SHARED_SUH` | `1` | `0`, `1` | Tuning | Auto-detect layer-shared `suh == suh1` across routed experts on INT8 prefill (`0` disables). |
 | `KTQI_MOE_H_A8` | `0` | `0`, `1` | Debug / Test | Experimental opt-in: fuse compact `a8g128` quantization into `gate_up`/`up` `h_rot=1` epilogue so `down`/`down_gather` skips `moe_prep` in `AUTO`/`I8` modes. Prefer YAML `plugin-options: moe-h-a8:`. |
 | `KTQI_MOE_KSN` | unset (auto) | `0`, `1`, `2`, `4`, `8` | Tuning | Force MoE decode K-split slice count (`0` or `1` disables K-split). Prefer YAML `plugin-options: moe-ksn:`. |
+| `KTQI_DEC_MIN_BLOCKS`, `KTQI_NARROW_MIN_BLOCKS`, `KTQI_KS_OVERRIDE`, `KTQI_PREP_CHAIN_BLOCKS` | auto | integer | Tuning | Override dense `ktqi` decode/narrow-N K-split thresholds (`ks_slices` tuning) and chained `ktqi_nt_prep` block counts (`plugins/ktqi/`). |
 
 ## Shared Architecture Helpers (`common/ktq_arch/`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `KTQ_FUSE_MULTI_GEMM` | `1` | `0`, `1` | Tuning | Enable fused multi-GEMM horizontal projection dispatch (`ktq_fuse.h`, `rad_block_dflash2_ktq.h`). |
+| `KTQ_FUSE_NT_PREP`, `KTQ_FUSE_NT_PREP_MIN_T` | `1`, `1` | `0`/`1`, int | Tuning | Enable chained single-read multi-`suh` `ktqi_nt_prep` attention input preparation and minimum token threshold (`ktq_fuse.h`). |
+| `KTQ_DFLASH_SHARD_FC_I8` | `1` | `0`, `1` | Tuning | Row-shard int8 (`IQ8R`) `dflash.fc.weight` across TP ranks (`rad_block_dflash2_ktq.h`). |
 | `KTQ_FUSE_DFLASH_CONV` | `1` | `0`, `1` | Tuning | Enable fused DFlash2 depthwise conv plus quant/norm kernels (`rad_block_dflash2_ktq.h`). |
 | `KTQ_FUSE_QSA_WPT` | `1` | `0`, `1` | Tuning | Enable fused `qsa_work_pool_tail` / `qsa_work_bkey_tail` indexing (`ktq_fuse.h`, `rad_qsa_ktq.h`). |
 | `RADIANCE_EXPERTS_WHOLE` | `0` | `0`, `1` | Supported | Keep routed MoE experts unsharded (expert-parallel instead of width-sharded) across TP ranks (`ktqi_moe_bank.h`). |
@@ -114,28 +120,38 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `RADIANCE_DS41_ETP` | `0` | `0`, `1` | Supported | Enable 4-class (`e % 4`) width-sharded `_mod4` expert tensor parallelism across TP8 ranks (`deepseek41_ktq.cpp`). |
-| `RADIANCE_DS41_CHAIN` | `0` | `0`, `1`, `2` | Tuning | Set `RadArchProbe::chain_pays` (`1` = spec-only, `2` = always) for DeepSeek-V4.1-Flash. |
-| `RADIANCE_DS41_GQ`, `RADIANCE_DS41_K1`, `RADIANCE_DS41_SH_FIRST`, `RADIANCE_DS41_ENGRAM_AHEAD`, `RADIANCE_DS41_ENGRAM_SPLIT`, `RADIANCE_DS41_IDX_SPLIT`, `RADIANCE_DS41_OVERLAP`, `RADIANCE_DS41_E2`, `RADIANCE_DS41_NOFILL`, `RADIANCE_DS41_ROUTER1`, `RADIANCE_DS41_RTAB` | auto | `0`, `1` | Tuning | Fine-grained scheduling, Engram prefetch/split, indexer split, router/route-table, and overlap toggles in `deepseek41_ktq.cpp`. |
-| `RADIANCE_DS41_AR8`, `RADIANCE_DS41_AR8_TAIL`, `RADIANCE_DS41_ATTN_PCN`, `RADIANCE_DS41_ARGATHER`, `RADIANCE_DS41_AR_PCN3`, `RADIANCE_DS41_STEP_TRIM` | auto | `0`, `1`, int | Tuning | Optional 8-rank collective fusion and debug step-trim hooks for companion kernel plugins. |
+| `RADIANCE_DS41_CHAIN` | `0` | `0`, `1` | Tuning | Read by stock `libr4d` to enable chaining on shared DeepSeek-V4.1 kernel rows (`deepseek41_ktq` always sets `RAD_CHAIN_ALWAYS`). |
+| `RADIANCE_DS41_GQ`, `RADIANCE_DS41_K1`, `RADIANCE_DS41_SH_FIRST`, `RADIANCE_DS41_ENGRAM_SPLIT`, `RADIANCE_DS41_IDX_SPLIT`, `RADIANCE_DS41_OVERLAP`, `RADIANCE_DS41_E2`, `RADIANCE_DS41_NOFILL`, `RADIANCE_DS41_ROUTER1`, `RADIANCE_DS41_RTAB` | auto | `0`, `1`, int | Tuning | Fine-grained scheduling, Engram split, indexer split, router/route-table, and overlap toggles in `deepseek41_ktq.cpp`. |
+| `RADIANCE_DS41_AR8`, `RADIANCE_DS41_AR8_TAIL`, `RADIANCE_DS41_ATTN_PCN`, `RADIANCE_DS41_ARGATHER` | auto | `0`, `1`, int | Tuning | Optional 8-rank collective fusion toggles for companion kernel plugins. |
 
 ## NemoChonk-Nano Architecture and Delta Kernels (`nemochonk_ktq.so`, `libr4d_nemochonk.so`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `RADIANCE_NEMO_MOE_PASS_ROWS` | `4096` | integer | Tuning | Cap routed MoE prefill pass rows per chunk in `nemochonk_ktq.cpp`. |
-| `RADIANCE_NEMO_MXFP4_DECODE`, `RADIANCE_NEMO_MXFP4_PF_FUSED_UP`, `RADIANCE_NEMO_MX_MAX_ACT` | auto | `0`, `1`, int | Tuning | Control MXFP4 decode fast path, fused prefill `up`, and active-row WMMA cutoff (`rad_block_moe_q_ktq.h`). |
-| `RADIANCE_NEMO_GDP_FUSED22`, `RADIANCE_NEMO_GDP_FUSE_REPLAY`, `RADIANCE_NEMO_ROUTER_W128` | auto | `0`, `1` | Tuning | Toggle fused 22-operand GDP update, replay fusion, and `w128` sigmoid router (`rad_block_gdp.h`, `libr4d_nemochonk`). |
-| `RADIANCE_NEMO_SDSA_DENSE_BYPASS`, `RADIANCE_NEMO_SDSA_FUSED`, `RADIANCE_NEMO_FUSE_SDSA_PREP`, `RADIANCE_NEMO_SDSA_FUSED_OQ`, `RADIANCE_NEMO_SDSA_STOCK_PF` | auto | `0`, `1` | Tuning | Toggle SDSA sparse-attention fusions, dense bypass, fused `o_q` quantizer, and opt-in stock `v2.11.0` prefill MQA (`rad_block_sdsa.h`). |
-| `RADIANCE_NEMO_SHARD_SHARED`, `RADIANCE_NEMO_FUSE_LAT_GATHER_AR`, `RADIANCE_NEMO_SIDE_SHARED`, `RADIANCE_NEMO_SHARD_FC2`, `RADIANCE_NEMO_WIDTH_SPLIT`, `RADIANCE_NEMO_MTP_WIDTH_SPLIT`, `RADIANCE_NEMO_FUSE_AR_READ` | auto | `0`, `1` | Tuning | Toggle latent MoE sharding, shared-expert overlap, width splitting, and wide-residual AR-read fusion (`rad_block_latent_moe_ktq.h`, `rad_block_wide_resid.h`). |
+| `RADIANCE_NEMO_PREFILL_OVERLAP` | `0` | `0`, `1` | Supported | Opt-in lane-1 prefill overlap of wide-residual/latent ARs with shared FFN (`+457 tok/s` prefill on TP2 `wht6`; trades `~0.15-0.25 ms/step` on decode when enabled). |
+| `RADIANCE_NEMO_MXFP4_DECODE`, `RADIANCE_NEMO_MXFP4_PF_FUSED_UP`, `RADIANCE_NEMO_MXFP4_ZSKIP`, `RADIANCE_NEMO_MXFP4_WGS`, `RADIANCE_NEMO_MX_MAX_ACT`, `RADIANCE_NEMO_MX_MAX_SLOTS` | auto | `0`, `1`, int | Tuning | Control MXFP4 decode fast path, ReLU^2 zero-skip (`zskip`), workgroup count, fused prefill `up`, active-row WMMA cutoff, and routed slot cap (`1024` default for `c=8`, `rad_block_moe_q_ktq.h`, `libr4d_nemochonk`). |
+| `RADIANCE_NEMO_GDP_FUSED22`, `RADIANCE_NEMO_GDP_FUSED22_MIN_SEQS`, `RADIANCE_NEMO_GDP_FUSE_REPLAY`, `RADIANCE_NEMO_ROUTER_W128` | auto | `0`, `1`, int | Tuning | Toggle fused 22-operand GDP update (plus sequence threshold), replay fusion, and `w128` sigmoid router (`rad_block_gdp.h`, `libr4d_nemochonk`). |
+| `RADIANCE_NEMO_SDSA_DENSE_BYPASS`, `RADIANCE_NEMO_SDSA_FUSED`, `RADIANCE_NEMO_FUSE_SDSA_PREP`, `RADIANCE_NEMO_SDSA_FUSED_OQ`, `RADIANCE_NEMO_SDSA_STOCK_PF`, `RADIANCE_NEMO_SDSA_L3_MB`, `RADIANCE_NEMO_SDSA_ROW_SHARD` | auto | `0`, `1`, int | Tuning | Toggle SDSA sparse-attention fusions, dense bypass, fused `o_q` quantizer, opt-in stock `v2.11.0` prefill MQA, 64 MiB MALL score slicing (`L3_MB`), and TP2 SDSA row sharding (`rad_block_sdsa.h`). |
+| `RADIANCE_NEMO_SHARD_SHARED`, `RADIANCE_NEMO_FUSE_LAT_GATHER_AR`, `RADIANCE_NEMO_SIDE_SHARED`, `RADIANCE_NEMO_SHARD_FC2`, `RADIANCE_NEMO_WIDTH_SPLIT`, `RADIANCE_NEMO_MTP_WIDTH_SPLIT`, `RADIANCE_NEMO_FUSE_AR_READ`, `RADIANCE_NEMO_PACK_AR3840`, `RADIANCE_NEMO_FUSE_FC1_QFP8`, `RADIANCE_NEMO_FUSE_UP_RELU2` | auto | `0`, `1` | Tuning | Toggle latent MoE sharding, shared-expert overlap, width splitting, wide-residual AR-read fusion, packed 3840 AR, and `all-g128` prefill fusions (`rad_block_latent_moe_ktq.h`, `rad_block_wide_resid.h`). |
+| `RADIANCE_NEMO_I8KPAR2`, `RADIANCE_NEMO_I8KPAR2_EXT`, `RADIANCE_NEMO_I8KPAR2_CHAIN` | auto | `0`, `1` | Tuning | Toggle `kpar2` (`M <= 32` `fc2`/`gdp_out`), `kpar2_ext` (`M <= 8`), and chaining on `libr4d_nemochonk` `i8a8` GEMM fast paths. |
 | `RADIANCE_NEMO_MTP_FUSE`, `RADIANCE_NEMO_MTP_AR_FUSE`, `RADIANCE_NEMO_MTP_SHARD_EH`, `RADIANCE_MTP_RERANK` | auto | `0`, `1` | Tuning | Toggle coupled 2-bit MTP fusions, sharded `eh_proj` (`0` default), and MTP logit rerank (`rad_block_ml5_mtp.h`). |
 
-## Muse Glimmer Architecture Plugin (`museglimmer_ktq.so`)
+## Muse Glimmer Architecture and Delta Kernels (`museglimmer_ktq.so`, `libr4d_museglimmer.so`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
-| `RADIANCE_MUSE_FUSE_QK_KV` | `1` | `0`, `1` | Tuning | Enable fused `muse_qk_norm_rope_kv` (weightless Q/K RMSNorm + optional NeoX RoPE + KV store) via `libr4d_museglimmer.so` (`museglimmer_ktq.cpp`). |
+| `RADIANCE_MUSE_FUSE_QK_KV` | `1` | `0`, `1` | Tuning | Enable fused wave-packed `muse_qk_norm_rope_kv` (weightless Q/K RMSNorm + optional NeoX RoPE + KV store) via `libr4d_museglimmer.so` (`museglimmer_ktq.cpp`). |
+| `RADIANCE_MUSE_ROPE_TABLE` | `1` | `0`, `1` | Tuning | Precompute NeoX RoPE sin/cos lookup table (`muse_rope_table`) instead of per-layer trig evaluation (`museglimmer_ktq.cpp`). |
+| `RADIANCE_MUSE_FUSE_ATTN_GATE` | `1` | `0`, `1` | Tuning | Fuse attention output sigmoid gate directly into chained `libr4d_museglimmer` split-KV / WMMA `GQA=16` attention (`museglimmer_ktq.cpp`). |
 | `RADIANCE_MUSE_FUSE_ELEM` | `1` | `0`, `1` | Tuning | Enable fused `muse_sigmoid_mul`, `muse_post_norm_add`, and `muse_sandwich_norm` elementwise/norm kernels (`museglimmer_ktq.cpp`). |
-| `RADIANCE_MUSE_FUSE_AR_SW` | `1` | `0`, `1` | Tuning | Enable fused TP2 `muse_ar_post_norm_add` and `muse_ar_sandwich_norm` collectives (`p2p: on` and `p2p: off` host-mailbox twins, `M <= 64`). |
+| `RADIANCE_MUSE_FUSE_AR_SW` | `1` | `0`, `1` | Tuning | Enable fused TP2 128-bit `muse_ar_post_norm_add` and `muse_ar_sandwich_norm` collectives (`p2p: on` and `p2p: off` host-mailbox twins, `M <= 64`). |
+| `RADIANCE_MUSE_FUSE_LOGITS_CAP` | `1` | `0`, `1` | Tuning | Enable chained fused persistent-WMMA logits plus tanh softcap kernel (`muse_logits_softcap`). |
+| `RADIANCE_MUSE_FVA3` | `1` | `0`, `1` | Tuning | Enable KV-only first-verify fast path (`museglimmer_ktq.cpp`). |
+| `RADIANCE_MUSE_PREFILL_PIPE` | `1` | `0`, `1` | Tuning | Enable 2-lane TP prefill overlap on exact wire (`museglimmer_ktq.cpp`). |
+| `RADIANCE_MUSE_DFLASH_PREFETCH` | `12 MiB` | bytes | Tuning | Set DFlash-2 weight prefetch budget on `museglimmer_ktq`. |
+| `RADIANCE_MUSE_DRAFT_TREE` | `0` | `0`, `1` | Supported | Opt-in lossless 16-node DFlash-2 tree verification (`RadArchProbe::tree_pays = 1`, `museglimmer_ktq.cpp`). |
+| `R4D_MUSE_ATTN_WMMA`, `R4D_MUSE_ATTN_BUDGET` | `1`, auto | `0`/`1`, int | Tuning | Toggle RDNA 4 `v_wmma_f32_16x16x16` GQA=16 attention and split-KV workgroup budget in `libr4d_museglimmer.so`. |
 
 ## RDNA 4 Delta Kernel Plugins (`libr4d_bailing`, `libr4d_hy4flash`, `libr4d_museglimmer`, `libr4d_nemochonk`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`)
 

@@ -70,18 +70,26 @@ static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert
 #ifndef KTQI_MOE_I8_GU_MT
 #define KTQI_MOE_I8_GU_MT 4
 #endif
+#ifndef KTQI_MOE_I8_UP_MT6
+#define KTQI_MOE_I8_UP_MT6 6
+#endif
 #ifndef KTQI_MOE_I8_BM128_MT
 #define KTQI_MOE_I8_BM128_MT 8
 #endif
 #ifndef KTQI_MOE_BM128_MULT_DEFAULT
 #define KTQI_MOE_BM128_MULT_DEFAULT 64
 #endif
+#ifndef KTQI_MOE_UP_RW_DEFAULT_MIN_T
+#define KTQI_MOE_UP_RW_DEFAULT_MIN_T 32768
+#endif
 static inline int ktqi_moe_rw_i8(int gate_up) { return 16 * (gate_up ? KTQI_MOE_I8_GU_MT : KTQI_MOE_I8_MT); }
+static inline int ktqi_moe_rw_i8_up_mt6(void) { return 16 * KTQI_MOE_I8_UP_MT6; }
 static inline int ktqi_moe_rw_i8_bm128(void) { return 16 * KTQI_MOE_I8_BM128_MT; }
 /* LDS bytes of the int8 prefill tile at rw rows a unit:
  *   gate_up (mats == 2, rw == 64, !SSUH): single-buffered [2][64][136] B + [2][64] f32 = 17,920 B (17.5 KiB).
  *   down / up (mats == 1, rw == 64): double-buffered [2][1][64][136] B + [2][1][64] f32 = 17,920 B (17.5 KiB).
- *   down (mats == 1, rw == 128, NPW=1, MT=8): single-buffered [1][1][128][136] B + [1][1][128] f32 = 17,920 B (17.5 KiB). */
+ *   up (mats == 1, rw == 96, NPW=1, MT=6): double-buffered [2][1][96][136] B + [2][1][96] f32 = 26,880 B (26.25 KiB).
+ *   down / up (mats == 1, rw == 128, NPW=1, MT=8): single-buffered [1][1][128][136] B + [1][1][128] f32 = 17,920 B (17.5 KiB). */
 #define KTQI_MOE_I8_LDS(mats, rw) \
     ((size_t)(((mats) == 2 || (rw) >= 128) ? 1 : 2) * (size_t)((rw) >= 128 ? 1 : (mats)) * (size_t)(rw) * (136 + 4))
 

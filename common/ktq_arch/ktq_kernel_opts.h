@@ -83,6 +83,8 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         { "nemotron35_decision_ktq", 0, 5.1 },
         /* Muse Glimmer 1.0 / 1.5 dense KTQ: automatic int8_verify to 5.10 bpw (off at 6 bpw) */
         { "museglimmer_ktq", 0, 5.1 },
+        /* nemochonk_ktq (IQ8R trunk) and deepseek41_ktq (BF16/GGUF/IQ8R/MXFP4 trunk) do not
+         * declare ktqi_dense a8g128 trunk linears and intentionally stay on the "*" default. */
         { "*", 0, 0.0 },
     };
     const KtqKoptDefaults* any = nullptr;

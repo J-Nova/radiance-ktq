@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_wres_fused.hip: Fused wide-residual read, RMSNorm, FWHT128, and int8 quantization kernels
- * for NemoChonk (gfx1201).
+ * for NemoChonk (gfx1201, n in {3072, 5632}).
  *   1. wres_read_norm_had_quant_i8g: single-port read, RMSNorm, FWHT128, and int8 quantization.
  *   2. wres_read2_norm_had_quant_i8g: dual-port shortcut-MoE read from streams S in one pass.
  *
- * Uses a 6-wave (192-thread) register-cached kernel for n=3072 and group=128 or 256 with
- * level-2 r4dchain support.
+ * Uses a 6-wave (192-thread) register-cached kernel for n=3072 and an 11-wave (352-thread)
+ * register-cached kernel for n=5632 (group=128 or 256) with level-2 r4dchain support.
  */
 
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "r4d_args.h"
@@ -36,7 +37,11 @@ __device__ __forceinline__ float rnd_bf16(float f) {
     return bf_f32(rne_bf16(f));
 }
 __device__ __forceinline__ float sigm_f32(float x) {
+#if __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+    return __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634074f));
+#else
     return 1.0f / (1.0f + expf(-x));
+#endif
 }
 __device__ __forceinline__ float coef_f32(const void* p, int is_bf16, long st, int k) {
     return is_bf16 ? bf_f32(((const uint16_t*)p)[(long)k * st])
@@ -57,12 +62,19 @@ __device__ __forceinline__ void fwht128_4(float (&v)[4], int lane) {
     r4d_fwht_wave<128>(v, lane);
 }
 
+typedef unsigned int r4d_u32x2 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ r4d_u32x2 wres_load_u2_nt(const void* p, int nt) {
+    if (nt) return __builtin_nontemporal_load(reinterpret_cast<const r4d_u32x2*>(p));
+    return *reinterpret_cast<const r4d_u32x2*>(p);
+}
+
 /* ================================================================== 1. wres_read_norm_had_quant_i8g */
-/* Specialized register-cached form: n = 3072, streams = 3, group = 256 (SUB = 2), 6 waves/WG.
- * Each thread holds 2 groups x 2 sub-blocks x 4 floats = 16 floats in VGPRs -> 24 B LDS, 1 barrier. */
-template <int SUB, class CH>
-__global__ __launch_bounds__(kWresWaves * 32)
-void wres_read_norm_hq_i8g_reg3072_kernel(
+/* Specialized register-cached form: n = 3072 (6 waves) or n = 5632 (11 waves), group = 128|256.
+ * Each thread holds 2 groups x 2 sub-blocks x 4 floats = 16 floats in VGPRs -> 1 barrier. */
+template <int kN, int kWaves, int SUB, int NT, class CH>
+__global__ __launch_bounds__(kWaves * 32)
+void wres_read_norm_hq_i8g_reg_kernel(
     const uint16_t* __restrict__ S,
     const void*     __restrict__ r_logit,
     const float*    __restrict__ gain,
@@ -72,43 +84,43 @@ void wres_read_norm_hq_i8g_reg3072_kernel(
     int M, int ns, long s_ld, long q_ld, long sc_ld, long x_ld,
     int r_bf16, long r_st, float eps)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
-    __shared__ float s_ss[kWresWaves];
+    __shared__ float s_f[kMaxStreams];
+    __shared__ float s_ss[kWaves];
 
-    const int row  = (int)blockIdx.x;
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
-    if (row < M) {
-        constexpr int kN = 3072;
-        constexpr int kGroups = kN / (128 * SUB);
-        constexpr int kIters  = kGroups / kWresWaves; /* 2 for SUB=2, 4 for SUB=1 */
+    constexpr int kGroups = kN / (128 * SUB);
+    constexpr int kIters  = kGroups / kWaves; /* 2 for SUB=2, 4 for SUB=1 */
 
-        float f[kMaxStreams];
+    if (tid < ns) s_f[tid] = rnd_bf16(sigm_f32(coef_f32(r_logit, r_bf16, r_st, tid)));
+    lds_barrier();
+    float f[kMaxStreams];
 #pragma unroll
-        for (int k = 0; k < kMaxStreams; ++k)
-            f[k] = (k < ns) ? rnd_bf16(sigm_f32(coef_f32(r_logit, r_bf16, r_st, k))) : 0.0f;
+    for (int k = 0; k < kMaxStreams; ++k) f[k] = (k < ns) ? s_f[k] : 0.0f;
 
+    for (int row = (int)blockIdx.x; row < M; row += (int)gridDim.x) {
         const uint16_t* srow = S + (long)row * s_ld;
         float rd[kIters][SUB][4];
         float ss = 0.0f;
 
 #pragma unroll
         for (int it = 0; it < kIters; ++it) {
-            const int g = wave + it * kWresWaves;
+            const int g = wave + it * kWaves;
 #pragma unroll
             for (int h = 0; h < SUB; ++h) {
                 const int c0 = (g * SUB + h) * 128 + lane * 4;
                 float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                 for (int k = 0; k < ns; ++k) {
-                    const uint2 su = *(const uint2*)(srow + (long)k * kN + c0);
+                    const r4d_u32x2 su = wres_load_u2_nt(srow + (long)k * kN + c0, NT);
                     const float fk = f[k];
-                    acc[0] = acc[0] + fk * bf_f32((uint16_t)su.x);
-                    acc[1] = acc[1] + fk * bf_f32((uint16_t)(su.x >> 16));
-                    acc[2] = acc[2] + fk * bf_f32((uint16_t)su.y);
-                    acc[3] = acc[3] + fk * bf_f32((uint16_t)(su.y >> 16));
+                    acc[0] = acc[0] + fk * bf_f32((uint16_t)su[0]);
+                    acc[1] = acc[1] + fk * bf_f32((uint16_t)(su[0] >> 16));
+                    acc[2] = acc[2] + fk * bf_f32((uint16_t)su[1]);
+                    acc[3] = acc[3] + fk * bf_f32((uint16_t)(su[1] >> 16));
                 }
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -124,12 +136,12 @@ void wres_read_norm_hq_i8g_reg3072_kernel(
         lds_barrier();
         float tot_ss = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kWresWaves; ++w) tot_ss += s_ss[w];
+        for (int w = 0; w < kWaves; ++w) tot_ss += s_ss[w];
         const float rs = rsqrtf(tot_ss * (1.0f / (float)kN) + eps);
 
 #pragma unroll
         for (int it = 0; it < kIters; ++it) {
-            const int g = wave + it * kWresWaves;
+            const int g = wave + it * kWaves;
             float v[SUB][4];
             float mx = 0.0f;
 #pragma unroll
@@ -165,19 +177,17 @@ void wres_read_norm_hq_i8g_reg3072_kernel(
                     q8_pack4<true>(v[h][0], v[h][1], v[h][2], v[h][3], inv);
             }
         }
+        if (row + (int)gridDim.x < M) lds_barrier();
     }
 
     if constexpr (CH::on) r4d_chain_done();
 }
 
 /* ================================================================== 2. wres_read2_norm_had_quant_i8g */
-/* Dual-read for the 28 shortcut-MoE blocks: reads 3-stream S ONCE and emits BOTH:
- *   port A (attention_connection.reader + attention_norm) -> (q8_a, s8_a, x_a)
- *   port B (shortcut_moe_reader + shortcut_moe_pre_norm)  -> (q8_b, s8_b, x_b)
- * 48 B LDS, 1 barrier, 32 VGPRs for cached rd_a + rd_b -> replaces 4 launches with 1! */
-template <int SUB, class CH>
-__global__ __launch_bounds__(kWresWaves * 32)
-void wres_read2_norm_hq_i8g_reg3072_kernel(
+/* Dual-read for shortcut-MoE blocks: reads S ONCE and emits BOTH attention and router ports. */
+template <int kN, int kWaves, int SUB, int NT, class CH>
+__global__ __launch_bounds__(kWaves * 32)
+void wres_read2_norm_hq_i8g_reg_kernel(
     const uint16_t* __restrict__ S,
     const void*     __restrict__ r1_logit,
     const float*    __restrict__ w1_gain,
@@ -194,46 +204,51 @@ void wres_read2_norm_hq_i8g_reg3072_kernel(
     long q2_ld, long sc2_ld, long x2_ld,
     int r1_bf16, long r1_st, int r2_bf16, long r2_st, float eps)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
-    __shared__ float s_ss1[kWresWaves];
-    __shared__ float s_ss2[kWresWaves];
+    __shared__ float s_f1[kMaxStreams];
+    __shared__ float s_f2[kMaxStreams];
+    __shared__ float s_ss1[kWaves];
+    __shared__ float s_ss2[kWaves];
 
-    const int row  = (int)blockIdx.x;
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
-    if (row < M) {
-        constexpr int kN = 3072;
-        constexpr int kGroups = kN / (128 * SUB);
-        constexpr int kIters  = kGroups / kWresWaves;
+    constexpr int kGroups = kN / (128 * SUB);
+    constexpr int kIters  = kGroups / kWaves;
 
-        float f1[kMaxStreams], f2[kMaxStreams];
+    if (tid < ns) {
+        s_f1[tid] = rnd_bf16(sigm_f32(coef_f32(r1_logit, r1_bf16, r1_st, tid)));
+        s_f2[tid] = rnd_bf16(sigm_f32(coef_f32(r2_logit, r2_bf16, r2_st, tid)));
+    }
+    lds_barrier();
+    float f1[kMaxStreams], f2[kMaxStreams];
 #pragma unroll
-        for (int k = 0; k < kMaxStreams; ++k) {
-            f1[k] = (k < ns) ? rnd_bf16(sigm_f32(coef_f32(r1_logit, r1_bf16, r1_st, k))) : 0.0f;
-            f2[k] = (k < ns) ? rnd_bf16(sigm_f32(coef_f32(r2_logit, r2_bf16, r2_st, k))) : 0.0f;
-        }
+    for (int k = 0; k < kMaxStreams; ++k) {
+        f1[k] = (k < ns) ? s_f1[k] : 0.0f;
+        f2[k] = (k < ns) ? s_f2[k] : 0.0f;
+    }
 
+    for (int row = (int)blockIdx.x; row < M; row += (int)gridDim.x) {
         const uint16_t* srow = S + (long)row * s_ld;
         float rd1[kIters][SUB][4], rd2[kIters][SUB][4];
         float ss1 = 0.0f, ss2 = 0.0f;
 
 #pragma unroll
         for (int it = 0; it < kIters; ++it) {
-            const int g = wave + it * kWresWaves;
+            const int g = wave + it * kWaves;
 #pragma unroll
             for (int h = 0; h < SUB; ++h) {
                 const int c0 = (g * SUB + h) * 128 + lane * 4;
                 float a1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                 float a2[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                 for (int k = 0; k < ns; ++k) {
-                    const uint2 su = *(const uint2*)(srow + (long)k * kN + c0);
-                    const float sv0 = bf_f32((uint16_t)su.x);
-                    const float sv1 = bf_f32((uint16_t)(su.x >> 16));
-                    const float sv2 = bf_f32((uint16_t)su.y);
-                    const float sv3 = bf_f32((uint16_t)(su.y >> 16));
+                    const r4d_u32x2 su = wres_load_u2_nt(srow + (long)k * kN + c0, NT);
+                    const float sv0 = bf_f32((uint16_t)su[0]);
+                    const float sv1 = bf_f32((uint16_t)(su[0] >> 16));
+                    const float sv2 = bf_f32((uint16_t)su[1]);
+                    const float sv3 = bf_f32((uint16_t)(su[1] >> 16));
                     const float k1 = f1[k], k2 = f2[k];
                     a1[0] = a1[0] + k1 * sv0; a1[1] = a1[1] + k1 * sv1;
                     a1[2] = a1[2] + k1 * sv2; a1[3] = a1[3] + k1 * sv3;
@@ -256,7 +271,7 @@ void wres_read2_norm_hq_i8g_reg3072_kernel(
         lds_barrier();
         float t1 = 0.0f, t2 = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kWresWaves; ++w) { t1 += s_ss1[w]; t2 += s_ss2[w]; }
+        for (int w = 0; w < kWaves; ++w) { t1 += s_ss1[w]; t2 += s_ss2[w]; }
         const float rs1 = rsqrtf(t1 * (1.0f / (float)kN) + eps);
         const float rs2 = rsqrtf(t2 * (1.0f / (float)kN) + eps);
 
@@ -266,7 +281,7 @@ void wres_read2_norm_hq_i8g_reg3072_kernel(
                              uint16_t* __restrict__ xo, long q_ld, long sc_ld, long x_ld) {
 #pragma unroll
             for (int it = 0; it < kIters; ++it) {
-                const int g = wave + it * kWresWaves;
+                const int g = wave + it * kWaves;
                 float v[SUB][4];
                 float mx = 0.0f;
 #pragma unroll
@@ -306,6 +321,7 @@ void wres_read2_norm_hq_i8g_reg3072_kernel(
 
         emit_port(rd1, rs1, w1_gain, q8_1, s8_1, x_1, q1_ld, sc1_ld, x1_ld);
         emit_port(rd2, rs2, w2_gain, q8_2, s8_2, x_2, q2_ld, sc2_ld, x2_ld);
+        if (row + (int)gridDim.x < M) lds_barrier();
     }
 
     if constexpr (CH::on) r4d_chain_done();
@@ -318,6 +334,19 @@ int coef_ok(const RadTensor* t, int ns, int* is_bf16, long* st) {
     *is_bf16 = (t->dtype == RAD_BF16);
     *st = (t->rank >= 1 && t->stride[t->rank - 1] > 0) ? (long)t->stride[t->rank - 1] : 1L;
     return RAD_OK;
+}
+
+bool wres_chain_unbounded() {
+    static const bool on = []() {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+
+uint32_t wres_grid(uint32_t M, uint32_t W, bool ch) {
+    if (ch && !wres_chain_unbounded()) return std::min<uint32_t>(M, 384u / W);
+    return r4d_cliff_rows(M, 1u, W);
 }
 
 }  /* namespace */
@@ -343,7 +372,8 @@ extern "C" int r4d_rad_nemo_wres_read_norm_had_quant_i8g(const RadArgs* a, RadSt
     const long grp = (long)r4d_geti_or(a, "group", 256);
     const float eps = (float)r4d_getf(a, "eps", 1e-5);
 
-    if (M < 1 || M > 65535 || n != 3072 || ns < 1 || ns > kMaxStreams || (grp != 128 && grp != 256))
+    if (M < 1 || M > 65535 || (n != 3072 && n != 5632) || ns < 1 || ns > kMaxStreams ||
+        (grp != 128 && grp != 256))
         return R4D_NO(RAD_E_SHAPE);
     int r_bf16 = 0; long r_st = 1;
     if (coef_ok(tr, ns, &r_bf16, &r_st) != RAD_OK) return R4D_NO(RAD_E_SHAPE);
@@ -366,34 +396,32 @@ extern "C" int r4d_rad_nemo_wres_read_norm_had_quant_i8g(const RadArgs* a, RadSt
     }
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
-    const dim3 grid(ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)kWresWaves));
-    const dim3 blk(kWresWaves * 32);
+    const int use_nt_s = ((size_t)M * (size_t)ns * (size_t)n * 2u >= (24u << 20)) ? 1 : 0;
     const hipStream_t st = (hipStream_t)s;
 
-    if (grp == 256) {
-        if (ch)
-            return R4D_EMIT(st, (wres_read_norm_hq_i8g_reg3072_kernel<2, r4dchain>), grid, blk, 0,
-                            (const uint16_t*)ts->data, tr->data, (const float*)tw->data,
-                            (int8_t*)tq->data, (float*)tc->data, xptr,
-                            (int)M, ns, (long)ts->stride[0], (long)tq->stride[0],
-                            (long)tc->stride[0], x_ld, r_bf16, r_st, eps);
-        return R4D_EMIT(st, (wres_read_norm_hq_i8g_reg3072_kernel<2, R4dUnchained>), grid, blk, 0,
-                        (const uint16_t*)ts->data, tr->data, (const float*)tw->data,
-                        (int8_t*)tq->data, (float*)tc->data, xptr,
-                        (int)M, ns, (long)ts->stride[0], (long)tq->stride[0],
-                        (long)tc->stride[0], x_ld, r_bf16, r_st, eps);
+#define WRD_EMIT(N_, W_, SUB_, NT_, CH_) \
+    R4D_EMIT(st, (wres_read_norm_hq_i8g_reg_kernel<N_, W_, SUB_, NT_, CH_>), \
+             dim3(wres_grid((uint32_t)M, (uint32_t)(W_), ch)), \
+             dim3((W_) * 32), 0, \
+             (const uint16_t*)ts->data, tr->data, (const float*)tw->data, \
+             (int8_t*)tq->data, (float*)tc->data, xptr, \
+             (int)M, ns, (long)ts->stride[0], (long)tq->stride[0], \
+             (long)tc->stride[0], x_ld, r_bf16, r_st, eps)
+    if (n == 5632) {
+        if (use_nt_s) {
+            if (grp == 256) return ch ? WRD_EMIT(5632, 11, 2, 1, r4dchain) : WRD_EMIT(5632, 11, 2, 1, R4dUnchained);
+            return ch ? WRD_EMIT(5632, 11, 1, 1, r4dchain) : WRD_EMIT(5632, 11, 1, 1, R4dUnchained);
+        }
+        if (grp == 256) return ch ? WRD_EMIT(5632, 11, 2, 0, r4dchain) : WRD_EMIT(5632, 11, 2, 0, R4dUnchained);
+        return ch ? WRD_EMIT(5632, 11, 1, 0, r4dchain) : WRD_EMIT(5632, 11, 1, 0, R4dUnchained);
     }
-    if (ch)
-        return R4D_EMIT(st, (wres_read_norm_hq_i8g_reg3072_kernel<1, r4dchain>), grid, blk, 0,
-                        (const uint16_t*)ts->data, tr->data, (const float*)tw->data,
-                        (int8_t*)tq->data, (float*)tc->data, xptr,
-                        (int)M, ns, (long)ts->stride[0], (long)tq->stride[0],
-                        (long)tc->stride[0], x_ld, r_bf16, r_st, eps);
-    return R4D_EMIT(st, (wres_read_norm_hq_i8g_reg3072_kernel<1, R4dUnchained>), grid, blk, 0,
-                    (const uint16_t*)ts->data, tr->data, (const float*)tw->data,
-                    (int8_t*)tq->data, (float*)tc->data, xptr,
-                    (int)M, ns, (long)ts->stride[0], (long)tq->stride[0],
-                    (long)tc->stride[0], x_ld, r_bf16, r_st, eps);
+    if (use_nt_s) {
+        if (grp == 256) return ch ? WRD_EMIT(3072, kWresWaves, 2, 1, r4dchain) : WRD_EMIT(3072, kWresWaves, 2, 1, R4dUnchained);
+        return ch ? WRD_EMIT(3072, kWresWaves, 1, 1, r4dchain) : WRD_EMIT(3072, kWresWaves, 1, 1, R4dUnchained);
+    }
+    if (grp == 256) return ch ? WRD_EMIT(3072, kWresWaves, 2, 0, r4dchain) : WRD_EMIT(3072, kWresWaves, 2, 0, R4dUnchained);
+    return ch ? WRD_EMIT(3072, kWresWaves, 1, 0, r4dchain) : WRD_EMIT(3072, kWresWaves, 1, 0, R4dUnchained);
+#undef WRD_EMIT
 }
 
 extern "C" int r4d_rad_nemo_wres_read2_norm_had_quant_i8g(const RadArgs* a, RadStream s) {
@@ -426,7 +454,8 @@ extern "C" int r4d_rad_nemo_wres_read2_norm_had_quant_i8g(const RadArgs* a, RadS
     const long grp = (long)r4d_geti_or(a, "group", 256);
     const float eps = (float)r4d_getf(a, "eps", 1e-5);
 
-    if (M < 1 || M > 65535 || n != 3072 || ns < 1 || ns > kMaxStreams || (grp != 128 && grp != 256))
+    if (M < 1 || M > 65535 || (n != 3072 && n != 5632) || ns < 1 || ns > kMaxStreams ||
+        (grp != 128 && grp != 256))
         return R4D_NO(RAD_E_SHAPE);
     int r1_bf16 = 0, r2_bf16 = 0; long r1_st = 1, r2_st = 1;
     if (coef_ok(tr1, ns, &r1_bf16, &r1_st) != RAD_OK ||
@@ -462,50 +491,36 @@ extern "C" int r4d_rad_nemo_wres_read2_norm_had_quant_i8g(const RadArgs* a, RadS
     }
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
-    const dim3 grid(ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)kWresWaves));
-    const dim3 blk(kWresWaves * 32);
+    const int use_nt_s = ((size_t)M * (size_t)ns * (size_t)n * 2u >= (24u << 20)) ? 1 : 0;
     const hipStream_t st = (hipStream_t)s;
 
-    if (grp == 256) {
-        if (ch)
-            return R4D_EMIT(st, (wres_read2_norm_hq_i8g_reg3072_kernel<2, r4dchain>), grid, blk, 0,
-                            (const uint16_t*)ts->data, tr1->data, (const float*)tw1->data,
-                            tr2->data, (const float*)tw2->data,
-                            (int8_t*)tq1->data, (float*)tc1->data, x1ptr,
-                            (int8_t*)tq2->data, (float*)tc2->data, x2ptr,
-                            (int)M, ns, (long)ts->stride[0],
-                            (long)tq1->stride[0], (long)tc1->stride[0], x1_ld,
-                            (long)tq2->stride[0], (long)tc2->stride[0], x2_ld,
-                            r1_bf16, r1_st, r2_bf16, r2_st, eps);
-        return R4D_EMIT(st, (wres_read2_norm_hq_i8g_reg3072_kernel<2, R4dUnchained>), grid, blk, 0,
-                        (const uint16_t*)ts->data, tr1->data, (const float*)tw1->data,
-                        tr2->data, (const float*)tw2->data,
-                        (int8_t*)tq1->data, (float*)tc1->data, x1ptr,
-                        (int8_t*)tq2->data, (float*)tc2->data, x2ptr,
-                        (int)M, ns, (long)ts->stride[0],
-                        (long)tq1->stride[0], (long)tc1->stride[0], x1_ld,
-                        (long)tq2->stride[0], (long)tc2->stride[0], x2_ld,
-                        r1_bf16, r1_st, r2_bf16, r2_st, eps);
+#define WRD2_EMIT(N_, W_, SUB_, NT_, CH_) \
+    R4D_EMIT(st, (wres_read2_norm_hq_i8g_reg_kernel<N_, W_, SUB_, NT_, CH_>), \
+             dim3(wres_grid((uint32_t)M, (uint32_t)(W_), ch)), \
+             dim3((W_) * 32), 0, \
+             (const uint16_t*)ts->data, tr1->data, (const float*)tw1->data, \
+             tr2->data, (const float*)tw2->data, \
+             (int8_t*)tq1->data, (float*)tc1->data, x1ptr, \
+             (int8_t*)tq2->data, (float*)tc2->data, x2ptr, \
+             (int)M, ns, (long)ts->stride[0], \
+             (long)tq1->stride[0], (long)tc1->stride[0], x1_ld, \
+             (long)tq2->stride[0], (long)tc2->stride[0], x2_ld, \
+             r1_bf16, r1_st, r2_bf16, r2_st, eps)
+    if (n == 5632) {
+        if (use_nt_s) {
+            if (grp == 256) return ch ? WRD2_EMIT(5632, 11, 2, 1, r4dchain) : WRD2_EMIT(5632, 11, 2, 1, R4dUnchained);
+            return ch ? WRD2_EMIT(5632, 11, 1, 1, r4dchain) : WRD2_EMIT(5632, 11, 1, 1, R4dUnchained);
+        }
+        if (grp == 256) return ch ? WRD2_EMIT(5632, 11, 2, 0, r4dchain) : WRD2_EMIT(5632, 11, 2, 0, R4dUnchained);
+        return ch ? WRD2_EMIT(5632, 11, 1, 0, r4dchain) : WRD2_EMIT(5632, 11, 1, 0, R4dUnchained);
     }
-    if (ch)
-        return R4D_EMIT(st, (wres_read2_norm_hq_i8g_reg3072_kernel<1, r4dchain>), grid, blk, 0,
-                        (const uint16_t*)ts->data, tr1->data, (const float*)tw1->data,
-                        tr2->data, (const float*)tw2->data,
-                        (int8_t*)tq1->data, (float*)tc1->data, x1ptr,
-                        (int8_t*)tq2->data, (float*)tc2->data, x2ptr,
-                        (int)M, ns, (long)ts->stride[0],
-                        (long)tq1->stride[0], (long)tc1->stride[0], x1_ld,
-                        (long)tq2->stride[0], (long)tc2->stride[0], x2_ld,
-                        r1_bf16, r1_st, r2_bf16, r2_st, eps);
-    return R4D_EMIT(st, (wres_read2_norm_hq_i8g_reg3072_kernel<1, R4dUnchained>), grid, blk, 0,
-                    (const uint16_t*)ts->data, tr1->data, (const float*)tw1->data,
-                    tr2->data, (const float*)tw2->data,
-                    (int8_t*)tq1->data, (float*)tc1->data, x1ptr,
-                    (int8_t*)tq2->data, (float*)tc2->data, x2ptr,
-                    (int)M, ns, (long)ts->stride[0],
-                    (long)tq1->stride[0], (long)tc1->stride[0], x1_ld,
-                    (long)tq2->stride[0], (long)tc2->stride[0], x2_ld,
-                    r1_bf16, r1_st, r2_bf16, r2_st, eps);
+    if (use_nt_s) {
+        if (grp == 256) return ch ? WRD2_EMIT(3072, kWresWaves, 2, 1, r4dchain) : WRD2_EMIT(3072, kWresWaves, 2, 1, R4dUnchained);
+        return ch ? WRD2_EMIT(3072, kWresWaves, 1, 1, r4dchain) : WRD2_EMIT(3072, kWresWaves, 1, 1, R4dUnchained);
+    }
+    if (grp == 256) return ch ? WRD2_EMIT(3072, kWresWaves, 2, 0, r4dchain) : WRD2_EMIT(3072, kWresWaves, 2, 0, R4dUnchained);
+    return ch ? WRD2_EMIT(3072, kWresWaves, 1, 0, r4dchain) : WRD2_EMIT(3072, kWresWaves, 1, 0, R4dUnchained);
+#undef WRD2_EMIT
 }
 
 /* ================================================= 3. Local fused wres_write + wres_read(1|2|out)
@@ -513,7 +528,6 @@ extern "C" int r4d_rad_nemo_wres_read2_norm_had_quant_i8g(const RadArgs* a, RadS
  * streams S non-temporally when M * streams * n * 2 >= 24 MiB so u, q8, and GEMM weights stay L3-hot. */
 namespace {
 
-constexpr uint32_t kWresWrThreads = 384u; /* 12 wave32s x 8 elems/lane = 3072 cols/row */
 constexpr int      kWresWrWaves   = 12;
 
 __device__ __forceinline__ r4d_u32x4 wres_load_u4(const void* p, int nt) {
@@ -594,8 +608,8 @@ __device__ __forceinline__ void wres_emit_port_g(
     *(uint2*)(q8 + (long)row * q_ld + c0) = make_uint2(pk0, pk1);
 }
 
-template <int PORTS, int SUB, int FIXED_NS, class CH>
-__global__ __launch_bounds__(kWresWrThreads)
+template <uint32_t kN, int kWaves, int PORTS, int SUB, int FIXED_NS, class CH>
+__global__ __launch_bounds__(kWaves * 32)
 void wres_write_read_i8g_kernel(
     const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ u2,
@@ -613,42 +627,39 @@ void wres_write_read_i8g_kernel(
     int w_bf16, long w_st, int r_bf16, long r_st, float mf,
     int r1_bf16, long r1_st, int r2_bf16, long r2_st, float eps)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams];
     __shared__ float s_f1[kMaxStreams], s_f2[kMaxStreams];
-    __shared__ float s_ss1[kWresWrWaves], s_ss2[kWresWrWaves];
+    __shared__ float s_ss1[kWaves], s_ss2[kWaves];
 
-    const uint32_t row  = blockIdx.x;
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
+    const uint32_t c0   = tid * 8u;
 
-    if (row < M) {
-        constexpr uint32_t kN = 3072u;
-        const uint32_t c0 = tid * 8u;
+    if (tid < (uint32_t)ns) {
+        s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
+        const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
+        s_gamma[tid] = rnd_bf16(1.0f - fg);
+        s_f1[tid]    = rnd_bf16(sigm_f32(coef_f32(r1_l, r1_bf16, r1_st, (int)tid)));
+        if constexpr (PORTS == 2)
+            s_f2[tid] = rnd_bf16(sigm_f32(coef_f32(r2_l, r2_bf16, r2_st, (int)tid)));
+    }
+    const float4 g1_0 = *(const float4*)(w1_g + c0);
+    const float4 g1_1 = *(const float4*)(w1_g + c0 + 4u);
+    float4 g2_0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 g2_1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (PORTS == 2) {
+        g2_0 = *(const float4*)(w2_g + c0);
+        g2_1 = *(const float4*)(w2_g + c0 + 4u);
+    }
+    lds_barrier();
 
-        if (tid < (uint32_t)ns) {
-            s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
-            const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
-            s_gamma[tid] = rnd_bf16(1.0f - fg);
-            s_f1[tid]    = rnd_bf16(sigm_f32(coef_f32(r1_l, r1_bf16, r1_st, (int)tid)));
-            if constexpr (PORTS == 2)
-                s_f2[tid] = rnd_bf16(sigm_f32(coef_f32(r2_l, r2_bf16, r2_st, (int)tid)));
-        }
-
+    for (uint32_t row = blockIdx.x; row < M; row += gridDim.x) {
         const uint4 u_v  = *(const uint4*)(u + (long)row * u_ld + c0);
         const uint4 u2_v = u2 ? *(const uint4*)(u2 + (long)row * u2_ld + c0)
                               : make_uint4(0u, 0u, 0u, 0u);
-        const float4 g1_0 = *(const float4*)(w1_g + c0);
-        const float4 g1_1 = *(const float4*)(w1_g + c0 + 4u);
-        float4 g2_0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 g2_1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if constexpr (PORTS == 2) {
-            g2_0 = *(const float4*)(w2_g + c0);
-            g2_1 = *(const float4*)(w2_g + c0 + 4u);
-        }
-        lds_barrier();
 
         const uint32_t ua[4] = { u_v.x, u_v.y, u_v.z, u_v.w };
         float uv[8];
@@ -727,7 +738,7 @@ void wres_write_read_i8g_kernel(
 
         float t1 = 0.0f, t2 = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kWresWrWaves; ++w) {
+        for (int w = 0; w < kWaves; ++w) {
             t1 += s_ss1[w];
             if constexpr (PORTS == 2) t2 += s_ss2[w];
         }
@@ -739,13 +750,14 @@ void wres_write_read_i8g_kernel(
             wres_emit_port_g<SUB>(rd2, rs2, g2_0, g2_1, q8_2, s8_2, x_2, row, tid, wave, lane,
                                   q2_ld, sc2_ld, x2_ld);
         }
+        if (row + gridDim.x < M) lds_barrier();
     }
 
     if constexpr (CH::on) r4d_chain_done();
 }
 
-template <int FIXED_NS, class CH>
-__global__ __launch_bounds__(kWresWrThreads)
+template <uint32_t kN, int kWaves, int FIXED_NS, class CH>
+__global__ __launch_bounds__(kWaves * 32)
 void wres_write_readout_rmsnorm_kernel(
     const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ u2,
@@ -760,33 +772,30 @@ void wres_write_readout_rmsnorm_kernel(
     int w_bf16, long w_st, int r_bf16, long r_st, float mf,
     int ro_bf16, long ro_st, float eps)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams], s_fo[kMaxStreams];
-    __shared__ float s_ss[kWresWrWaves];
+    __shared__ float s_ss[kWaves];
 
-    const uint32_t row  = blockIdx.x;
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
+    const uint32_t c0   = tid * 8u;
 
-    if (row < M) {
-        constexpr uint32_t kN = 3072u;
-        const uint32_t c0 = tid * 8u;
+    if (tid < (uint32_t)ns) {
+        s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
+        const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
+        s_gamma[tid] = rnd_bf16(1.0f - fg);
+        s_fo[tid]    = rnd_bf16(sigm_f32(coef_f32(ro_l, ro_bf16, ro_st, (int)tid)));
+    }
+    const float4 g0 = *(const float4*)(wo_g + c0);
+    const float4 g1 = *(const float4*)(wo_g + c0 + 4u);
+    lds_barrier();
 
-        if (tid < (uint32_t)ns) {
-            s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
-            const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
-            s_gamma[tid] = rnd_bf16(1.0f - fg);
-            s_fo[tid]    = rnd_bf16(sigm_f32(coef_f32(ro_l, ro_bf16, ro_st, (int)tid)));
-        }
-
+    for (uint32_t row = blockIdx.x; row < M; row += gridDim.x) {
         const uint4 u_v  = *(const uint4*)(u + (long)row * u_ld + c0);
         const uint4 u2_v = u2 ? *(const uint4*)(u2 + (long)row * u2_ld + c0)
                               : make_uint4(0u, 0u, 0u, 0u);
-        const float4 g0 = *(const float4*)(wo_g + c0);
-        const float4 g1 = *(const float4*)(wo_g + c0 + 4u);
-        lds_barrier();
 
         const uint32_t ua[4] = { u_v.x, u_v.y, u_v.z, u_v.w };
         float uv[8];
@@ -846,8 +855,8 @@ void wres_write_readout_rmsnorm_kernel(
 
         float tot = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kWresWrWaves; ++w) tot += s_ss[w];
-        const float rs = 1.0f / sqrtf(tot * (1.0f / (float)kN) + eps);
+        for (int w = 0; w < kWaves; ++w) tot += s_ss[w];
+        const float rs = rsqrtf(tot * (1.0f / (float)kN) + eps);
         const float gw[8] = { g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w };
         uint16_t ob[8];
 #pragma unroll
@@ -857,6 +866,7 @@ void wres_write_readout_rmsnorm_kernel(
             (uint32_t)ob[2] | ((uint32_t)ob[3] << 16),
             (uint32_t)ob[4] | ((uint32_t)ob[5] << 16),
             (uint32_t)ob[6] | ((uint32_t)ob[7] << 16));
+        if (row + gridDim.x < M) lds_barrier();
     }
 
     if constexpr (CH::on) r4d_chain_done();
@@ -907,7 +917,7 @@ int launch_wres_write_read_common(const RadArgs* a, RadStream s, int ports) {
     const float mf  = (float)r4d_getf(a, "max_forget", 0.2);
     const float eps = (float)r4d_getf(a, "eps", 1e-5);
 
-    if (M < 1 || M > 65535 || n != 3072 || ns < 1 || ns > kMaxStreams ||
+    if (M < 1 || M > 65535 || (n != 3072 && n != 5632) || ns < 1 || ns > kMaxStreams ||
         (grp != 128 && grp != 256) || !std::isfinite(mf) || mf < 0.0f || mf > 1.0f)
         return R4D_NO(RAD_E_SHAPE);
 
@@ -970,12 +980,12 @@ int launch_wres_write_read_common(const RadArgs* a, RadStream s, int ports) {
 
     const int use_nt_s = ((size_t)M * (size_t)ns * (size_t)n * 2u >= (24u << 20)) ? 1 : 0;
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
-    const dim3 grid(ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)kWresWrWaves));
-    const dim3 blk(kWresWrThreads);
     const hipStream_t st = (hipStream_t)s;
 
-#define WWR_EMIT(P_, SUB_, FNS_, CH_)                                                            \
-    R4D_EMIT(st, (wres_write_read_i8g_kernel<P_, SUB_, FNS_, CH_>), grid, blk, 0,                \
+#define WWR_EMIT(N_, W_, P_, SUB_, FNS_, CH_)                                                    \
+    R4D_EMIT(st, (wres_write_read_i8g_kernel<N_, W_, P_, SUB_, FNS_, CH_>),                      \
+             dim3(wres_grid((uint32_t)M, (uint32_t)(W_), ch)),                                   \
+             dim3((W_) * 32), 0,                                                                 \
              (const uint16_t*)tu->data, u2p, twl->data, trl->data, (uint16_t*)ts->data,          \
              tr1->data, (const float*)tw1->data,                                                 \
              tr2 ? tr2->data : nullptr, tw2 ? (const float*)tw2->data : nullptr,                 \
@@ -985,18 +995,23 @@ int launch_wres_write_read_common(const RadArgs* a, RadStream s, int ports) {
              (long)tq1->stride[0], (long)tsc1->stride[0], x1_ld,                                 \
              q2_ld, sc2_ld, x2_ld,                                                               \
              w_bf16, w_st, r_bf16, r_st, mf, r1_bf16, r1_st, r2_bf16, r2_st, eps)
-#define WWR_NS(P_, SUB_)                                                                         \
+#define WWR_NS(N_, W_, P_, SUB_)                                                                 \
     do {                                                                                         \
-        if (ns == 3) return ch ? WWR_EMIT(P_, SUB_, 3, r4dchain) : WWR_EMIT(P_, SUB_, 3, R4dUnchained); \
-        return ch ? WWR_EMIT(P_, SUB_, 0, r4dchain) : WWR_EMIT(P_, SUB_, 0, R4dUnchained);       \
+        if (ns == 3) return ch ? WWR_EMIT(N_, W_, P_, SUB_, 3, r4dchain) : WWR_EMIT(N_, W_, P_, SUB_, 3, R4dUnchained); \
+        return ch ? WWR_EMIT(N_, W_, P_, SUB_, 0, r4dchain) : WWR_EMIT(N_, W_, P_, SUB_, 0, R4dUnchained); \
     } while (0)
+#define WWR_DISPATCH(N_, W_) do { \
+    if (ports == 2) { \
+        if (grp == 256) WWR_NS(N_, W_, 2, 2); \
+        WWR_NS(N_, W_, 2, 1); \
+    } \
+    if (grp == 256) WWR_NS(N_, W_, 1, 2); \
+    WWR_NS(N_, W_, 1, 1); \
+} while (0)
 
-    if (ports == 2) {
-        if (grp == 256) WWR_NS(2, 2);
-        WWR_NS(2, 1);
-    }
-    if (grp == 256) WWR_NS(1, 2);
-    WWR_NS(1, 1);
+    if (n == 5632) WWR_DISPATCH(5632u, 22);
+    WWR_DISPATCH(3072u, kWresWrWaves);
+#undef WWR_DISPATCH
 #undef WWR_NS
 #undef WWR_EMIT
 }
@@ -1034,7 +1049,7 @@ extern "C" int r4d_rad_nemo_wres_write_readout_rmsnorm(const RadArgs* a, RadStre
     const int  ns  = (int)r4d_geti_or(a, "streams", 3);
     const float mf  = (float)r4d_getf(a, "max_forget", 0.2);
     const float eps = (float)r4d_getf(a, "eps", 1e-5);
-    if (M < 1 || M > 65535 || n != 3072 || ns < 1 || ns > kMaxStreams ||
+    if (M < 1 || M > 65535 || (n != 3072 && n != 5632) || ns < 1 || ns > kMaxStreams ||
         !std::isfinite(mf) || mf < 0.0f || mf > 1.0f)
         return R4D_NO(RAD_E_SHAPE);
 
@@ -1066,18 +1081,22 @@ extern "C" int r4d_rad_nemo_wres_write_readout_rmsnorm(const RadArgs* a, RadStre
 
     const int use_nt_s = ((size_t)M * (size_t)ns * (size_t)n * 2u >= (24u << 20)) ? 1 : 0;
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
-    const dim3 grid(ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)kWresWrWaves));
-    const dim3 blk(kWresWrThreads);
     const hipStream_t st = (hipStream_t)s;
 
-#define WWRO_EMIT(FNS_, CH_)                                                                     \
-    R4D_EMIT(st, (wres_write_readout_rmsnorm_kernel<FNS_, CH_>), grid, blk, 0,                   \
+#define WWRO_EMIT(N_, W_, FNS_, CH_)                                                             \
+    R4D_EMIT(st, (wres_write_readout_rmsnorm_kernel<N_, W_, FNS_, CH_>),                         \
+             dim3(wres_grid((uint32_t)M, (uint32_t)(W_), ch)),                                   \
+             dim3((W_) * 32), 0,                                                                 \
              (const uint16_t*)tu->data, u2p, twl->data, trl->data, (uint16_t*)ts->data,          \
              tro->data, (const float*)two->data, (uint16_t*)ty->data,                            \
              (uint32_t)M, ns, use_nt_s,                                                          \
              (long)tu->stride[0], u2_ld, (long)ts->stride[0], (long)ty->stride[0],               \
              w_bf16, w_st, r_bf16, r_st, mf, ro_bf16, ro_st, eps)
-    if (ns == 3) return ch ? WWRO_EMIT(3, r4dchain) : WWRO_EMIT(3, R4dUnchained);
-    return ch ? WWRO_EMIT(0, r4dchain) : WWRO_EMIT(0, R4dUnchained);
+    if (n == 5632) {
+        if (ns == 3) return ch ? WWRO_EMIT(5632u, 22, 3, r4dchain) : WWRO_EMIT(5632u, 22, 3, R4dUnchained);
+        return ch ? WWRO_EMIT(5632u, 22, 0, r4dchain) : WWRO_EMIT(5632u, 22, 0, R4dUnchained);
+    }
+    if (ns == 3) return ch ? WWRO_EMIT(3072u, kWresWrWaves, 3, r4dchain) : WWRO_EMIT(3072u, kWresWrWaves, 3, R4dUnchained);
+    return ch ? WWRO_EMIT(3072u, kWresWrWaves, 0, r4dchain) : WWRO_EMIT(3072u, kWresWrWaves, 0, R4dUnchained);
 #undef WWRO_EMIT
 }
