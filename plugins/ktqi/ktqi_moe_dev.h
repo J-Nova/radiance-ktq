@@ -163,9 +163,9 @@ typedef struct KtqiMoe {
     uint8_t     moe_mode;   /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
     uint8_t     h_a8;       /* 1: down reads fused a8g128 (aq + sa + mad bs) directly from h and skips moe_prep */
     uint8_t     acc_gather; /* 1: moe_ktq_down_gather deterministic int32 fixed-point gather mode */
-    uint8_t     ew_f32;     /* down_gather: 1=f32 ew, 0=bf16; gate_up/up prefill: 1=allow shared-suh fast path */
+    uint8_t     ew_f32;     /* down_gather: 1=f32 ew, 0=bf16; gate_up/up prefill (M > KTQI_CHAIN_MAX_M): 1=allow SSUH */
     const void* ew;         /* down_gather: routing weights [M, top_k]; gate_up/up prefill: ssuh_flag device slot */
-    int32_t     ew_pitch;   /* down_gather: row pitch of ew; gate_up/up prefill: ssuh_gen generation counter */
+    int32_t     ew_pitch;   /* down_gather: row pitch of ew; SSUH active: ssuh_gen, else 0 (replay stability) */
     int32_t     M_tok;      /* token count M for down_gather */
 } KtqiMoe;
 

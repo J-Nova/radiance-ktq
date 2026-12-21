@@ -14,6 +14,11 @@
 extern "C" {
 #endif
 
+/* Decode and verify row ceiling for chained and graph-captured kernel forms (matches ktqi_chain.hip.h). */
+#ifndef KTQI_CHAIN_MAX_M
+#define KTQI_CHAIN_MAX_M 64
+#endif
+
 /* KS's rows: the decode form's (T <= 16, one 16-row tile a workgroup) and the staged-slab form's past it (workgroup rows
  * of KTQR4D_NT_MT tiles: the speculative verify's rows, up to the A8 path's threshold) */
 #define KTQI_KS_MAX_ROWS 128
