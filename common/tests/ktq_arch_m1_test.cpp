@@ -1747,109 +1747,168 @@ static void test_m1_hardening_contracts() {
 }
 
 
-static void test_ktq_dual_read_compat() {
-    std::printf("[TEST] Checking KTQ dual-read compat (ktqi + legacy exl3i, ktq.act + exl3.act, env, C99 oracle)...\n");
+static void test_ktq_cutover_and_legacy_refusals() {
+    std::printf("[TEST] Checking KTQ cutover and legacy exl3/exl3i/exl3.act refusals + C99 oracle...\n");
     using namespace rad::arch;
     using namespace rad::ktq;
 
-    /* 1. Encoding dual-read: canonical "ktqi" and legacy "exl3i" (regular, stacked, R16) */
+    /* 1. Encoding cutover: canonical "ktqi" succeeds; retired "exl3i" explicitly refused with RAD_E_FORMAT */
     {
-        RadEncoding e_ktq{}, e_leg{}, e_r16_leg{}, e_other{};
+        RadEncoding e_ktq{}, e_leg{}, e_r16_ktq{}, e_r16_leg{}, e_other{};
         assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 512, 256, &e_ktq) == RAD_OK);
         assert(std::strcmp(e_ktq.scheme, KTQI_SCHEME) == 0);
-        assert(ktqi_encoding_is(&e_ktq) && !ktqi_encoding_is_legacy(&e_ktq));
+        assert(ktqi_encoding_is(&e_ktq) && !ktqi_encoding_is_retired(&e_ktq));
 
         e_leg = e_ktq;
-        rad_enc_copy_str(e_leg.scheme, KTQI_LEGACY_SCHEME);
-        assert(ktqi_encoding_is(&e_leg) && ktqi_encoding_is_legacy(&e_leg));
+        rad_enc_copy_str(e_leg.scheme, "exl3i");
+        assert(!ktqi_encoding_is(&e_leg) && ktqi_encoding_is_retired(&e_leg));
 
         int m = 0, cb = -1, stacked = -1, r16 = -1;
         int64_t rows = 0, cols = 0;
         assert(ktqi_encoding_read_r16(&e_ktq, &m, &cb, &stacked, &rows, &cols, &r16) == RAD_OK);
         assert(m == 48 && cb == KTQI_CB_MAD && stacked == 1 && rows == 512 && cols == 256 && r16 == 0);
 
-        m = 0; cb = -1; stacked = -1; r16 = -1; rows = 0; cols = 0;
-        assert(ktqi_encoding_read_r16(&e_leg, &m, &cb, &stacked, &rows, &cols, &r16) == RAD_OK);
-        assert(m == 48 && cb == KTQI_CB_MAD && stacked == 1 && rows == 512 && cols == 256 && r16 == 0);
+        int rc_leg = 0;
+        const std::string err_leg = stderr_of([&] {
+            rc_leg = ktqi_encoding_read_r16(&e_leg, &m, &cb, &stacked, &rows, &cols, &r16);
+        });
+        assert(rc_leg == RAD_E_FORMAT);
+        assert(err_leg.find("exl3i") != std::string::npos &&
+               err_leg.find("rad-convert") != std::string::npos);
 
-        /* Legacy R16 head encoding */
-        assert(ktqi_encoding_make_r16(64, KTQI_CB_MAD, 0, 512, 256, &e_r16_leg) == RAD_OK);
-        rad_enc_copy_str(e_r16_leg.scheme, KTQI_LEGACY_SCHEME);
-        assert(ktqi_encoding_read_r16(&e_r16_leg, &m, &cb, &stacked, &rows, &cols, &r16) == RAD_OK);
+        /* Canonical R16 head succeeds; legacy R16 "exl3i" is refused with migration diagnostic */
+        assert(ktqi_encoding_make_r16(64, KTQI_CB_MAD, 0, 512, 256, &e_r16_ktq) == RAD_OK);
+        assert(ktqi_encoding_read_r16(&e_r16_ktq, &m, &cb, &stacked, &rows, &cols, &r16) == RAD_OK);
         assert(m == 64 && cb == KTQI_CB_MAD && stacked == 0 && rows == 512 && cols == 256 && r16 == 1);
 
-        /* Malformed legacy "exl3i" is refused with RAD_E_FORMAT, unrelated scheme with RAD_E_UNSUPPORTED */
-        RadEncoding e_bad = e_leg;
+        e_r16_leg = e_r16_ktq;
+        rad_enc_copy_str(e_r16_leg.scheme, "exl3i");
+        int rc_r16 = 0;
+        const std::string err_r16 = stderr_of([&] {
+            rc_r16 = ktqi_encoding_read_r16(&e_r16_leg, &m, &cb, &stacked, &rows, &cols, &r16);
+        });
+        assert(rc_r16 == RAD_E_FORMAT && err_r16.find("rad-convert") != std::string::npos);
+
+        /* Malformed canonical "ktqi" is refused with RAD_E_FORMAT; unrelated scheme with RAD_E_UNSUPPORTED */
+        RadEncoding e_bad = e_ktq;
         rad_enc_copy_str(e_bad.transform, "unknown/h128/k3");
         assert(ktqi_encoding_read_r16(&e_bad, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == RAD_E_FORMAT);
 
         rad_enc_clear(&e_other);
         rad_enc_copy_str(e_other.scheme, "affine");
-        assert(!ktqi_encoding_is(&e_other));
+        assert(!ktqi_encoding_is(&e_other) && !ktqi_encoding_is_retired(&e_other));
         assert(ktqi_encoding_read_r16(&e_other, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == RAD_E_UNSUPPORTED);
     }
 
-    /* 2. Dense weight + activation metadata dual-read (ktq.act.* > exl3.act.*, never silent f16) */
+    /* 2. Dense weight + canonical ktq.act.* metadata, and explicit refusal of legacy exl3i / exl3.act.* / quant=exl3 */
     {
         const char* keys[] = {
             "ktq.act.blk.0.attn_q.weight",
-            "exl3.act.blk.0.attn_k.weight",
             "ktq.act.blk.0.attn_v.weight",
-            "exl3.act.blk.0.attn_v.weight",
-            "exl3.act.blk.0.attn_bad.weight",
             "ktq.act.blk.0.attn_bad2.weight",
         };
         const char* vals[] = {
             "a8g128",
-            "a8g128",
             "a8t",
-            "a8g128",
-            "bogus_mode",
             "a8g0128",
         };
         RadModelMeta meta{};
+        meta.quant = "ktq";
         meta.n_kv = (int)(sizeof keys / sizeof keys[0]);
         meta.kv_key = keys;
         meta.kv_val = vals;
 
+        assert(ktq_refuse_legacy_meta(&meta, "ktq_test") == RAD_OK);
         KtqActScope scope(&meta, "ktq_test");
         char act[KTQ_ACT_STR] = "";
 
         assert(ktq_act_of("blk.0.absent.weight", act) == RAD_OK && std::strcmp(act, "f16") == 0);
         assert(ktq_act_of("blk.0.attn_q.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
-        assert(ktq_act_of("blk.0.attn_k.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
         assert(ktq_act_of("blk.0.attn_v.weight", act) == RAD_OK && std::strcmp(act, "a8t") == 0);
-        assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.0.attn_bad.weight", act); }) == RAD_E_FORMAT);
         assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.0.attn_bad2.weight", act); }) == RAD_E_FORMAT);
 
-        /* Legacy exl3i dense weight + legacy exl3.act.* key -> declares ktqi_dense with act="a8g128" */
-        RadEncoding e_leg{};
-        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 256, &e_leg) == RAD_OK);
-        rad_enc_copy_str(e_leg.scheme, KTQI_LEGACY_SCHEME);
+        /* Canonical ktqi dense weight + ktq.act.* key -> declares ktqi_dense with act="a8g128" */
+        RadEncoding e_ktq{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 256, &e_ktq) == RAD_OK);
         RadBuilder b{};
-        b.encs.push_back({ "blk.0.attn_k.weight", e_leg });
+        b.encs.push_back({ "blk.0.attn_q.weight", e_ktq });
         const rad_buf x = decl_b(&b, "x", RAD_BF16, { 8, 256 });
         const rad_buf y = decl_b(&b, "y", RAD_BF16, { 8, 256 });
         KtqDenseWeight wt{};
-        assert(decl_ktq_weight(&b, "blk.0.attn_k.weight", 256, 256, RAD_SHARD_NONE, grp_layer(0), 0, nullptr, &wt) == RAD_OK);
+        assert(decl_ktq_weight(&b, "blk.0.attn_q.weight", 256, 256, RAD_SHARD_NONE, grp_layer(0), 0, nullptr, &wt) == RAD_OK);
         assert(wt.is_ktq && wt.is_ktqi && std::strcmp(wt.act, "a8g128") == 0);
         const rad_op op = decl_ktq_proj(&b, 8, 256, 256, "bf16", wt, x, y);
         assert(op != 0);
         const RecOp* ro = rad_fake::find_op(b, KTQI_OP_NT);
         assert(ro && rad_fake::pstr(ro, "act") == "a8g128" && rad_fake::pstr(ro, "rate") == "3");
+
+        /* Legacy exl3i dense weight MUST be refused with RAD_E_FORMAT (never silently fall back to BF16) */
+        RadEncoding e_leg = e_ktq;
+        rad_enc_copy_str(e_leg.scheme, "exl3i");
+        RadBuilder b_leg{};
+        b_leg.encs.push_back({ "blk.0.attn_k.weight", e_leg });
+        KtqDenseWeight wt_leg{};
+        int rc_wt = 0;
+        const std::string err_wt = stderr_of([&] {
+            rc_wt = decl_ktq_weight(&b_leg, "blk.0.attn_k.weight", 256, 256, RAD_SHARD_NONE, grp_layer(0), 0, nullptr, &wt_leg);
+        });
+        assert(rc_wt == RAD_E_FORMAT && !wt_leg.w_bf16);
+        assert(err_wt.find("exl3i") != std::string::npos &&
+               err_wt.find("rad-convert") != std::string::npos);
+
+        /* Stale per-weight exl3.act.<name> metadata MUST be refused (never silently degrade to f16) */
+        const char* stale_k[] = { "exl3.act.blk.0.attn_k.weight" };
+        const char* stale_v[] = { "a8g128" };
+        RadModelMeta stale_meta{};
+        stale_meta.quant = "ktq";
+        stale_meta.n_kv = 1;
+        stale_meta.kv_key = stale_k;
+        stale_meta.kv_val = stale_v;
+        {
+            KtqActScope s_stale(&stale_meta, "ktq_test");
+            int rc_act = 0;
+            const std::string err_act = stderr_of([&] {
+                rc_act = ktq_act_of("blk.0.attn_k.weight", act);
+            });
+            assert(rc_act == RAD_E_FORMAT);
+            assert(err_act.find("exl3.act.") != std::string::npos &&
+                   err_act.find("rad-convert") != std::string::npos);
+
+            /* Even querying another weight under metadata with stale exl3.act.* refuses */
+            int rc_other = 0;
+            const std::string err_other = stderr_of([&] {
+                rc_other = ktq_act_of("blk.0.other.weight", act);
+            });
+            assert(rc_other == RAD_E_FORMAT && err_other.find("exl3.act.") != std::string::npos);
+
+            int rc_meta = 0;
+            const std::string err_meta = stderr_of([&] {
+                rc_meta = ktq_refuse_legacy_meta(&stale_meta, "ktq_test");
+            });
+            assert(rc_meta == RAD_E_FORMAT && err_meta.find("exl3.act.") != std::string::npos);
+        }
+
+        /* Legacy container quant='exl3' MUST be refused with migration diagnostic */
+        RadModelMeta leg_qmeta{};
+        leg_qmeta.quant = "exl3";
+        int rc_q = 0;
+        const std::string err_q = stderr_of([&] {
+            rc_q = ktq_refuse_legacy_meta(&leg_qmeta, "ktq_test");
+        });
+        assert(rc_q == RAD_E_FORMAT);
+        assert(err_q.find("quant='exl3'") != std::string::npos &&
+               err_q.find("rad-convert") != std::string::npos);
     }
 
-    /* 2b. Wildcard ktq.act.* / exl3.act.* fallback and exact-weight override precedence */
+    /* 2b. Wildcard ktq.act.* fallback and exact-weight override precedence; stale exl3.act.* refused */
     {
         const char* wkeys[] = {
             "ktq.act.*",
-            "exl3.act.*",
             "ktq.act.blk.0.override_f16.weight",
-            "exl3.act.blk.0.override_a8t.weight",
+            "ktq.act.blk.0.override_a8t.weight",
         };
         const char* wvals[] = {
             "a8g128",
-            "f16",
             "f16",
             "a8t",
         };
@@ -1863,6 +1922,7 @@ static void test_ktq_dual_read_compat() {
         assert(ktq_act_of("blk.0.override_f16.weight", act) == RAD_OK && std::strcmp(act, "f16") == 0);
         assert(ktq_act_of("blk.0.override_a8t.weight", act) == RAD_OK && std::strcmp(act, "a8t") == 0);
 
+        /* Stale wildcard exl3.act.* MUST be refused (never silently fall back to f16) */
         const char* lkeys[] = { "exl3.act.*" };
         const char* lvals[] = { "a8g128" };
         RadModelMeta lmeta{};
@@ -1870,7 +1930,23 @@ static void test_ktq_dual_read_compat() {
         lmeta.kv_key = lkeys;
         lmeta.kv_val = lvals;
         KtqActScope lscope(&lmeta, "ktq_test");
-        assert(ktq_act_of("blk.1.any_weight.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
+        int rc_w = 0;
+        const std::string err_w = stderr_of([&] {
+            rc_w = ktq_act_of("blk.1.any_weight.weight", act);
+        });
+        assert(rc_w == RAD_E_FORMAT);
+        assert(err_w.find("exl3.act.*") != std::string::npos &&
+               err_w.find("rad-convert") != std::string::npos);
+
+        /* Mixed ktq.act.* + stale exl3.act.* MUST still refuse rather than silently ignoring stale key */
+        const char* mkeys[] = { "ktq.act.*", "exl3.act.*" };
+        const char* mvals[] = { "a8g128", "f16" };
+        RadModelMeta mmeta{};
+        mmeta.n_kv = 2;
+        mmeta.kv_key = mkeys;
+        mmeta.kv_val = mvals;
+        KtqActScope mscope(&mmeta, "ktq_test");
+        assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.1.any_weight.weight", act); }) == RAD_E_FORMAT);
 
         const char* bkeys[] = { "ktq.act.*" };
         const char* bvals[] = { "invalid_wildcard" };
@@ -1882,14 +1958,12 @@ static void test_ktq_dual_read_compat() {
         assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.2.any_weight.weight", act); }) == RAD_E_FORMAT);
     }
 
-    /* 3. MoE routed + shared dual-read with legacy "exl3i" container encodings */
+    /* 3. MoE routed + shared canonical "ktqi" succeeds; retired "exl3i" routed or shared experts explicitly refused */
     {
         const int64_t NE = 4, F = 256, D = 256, TOPK = 2, ROWS = 8;
         RadEncoding enc_gu{}, enc_dn{};
         assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * F, D, &enc_gu) == RAD_OK);
         assert(ktqi_encoding_make(64, KTQI_CB_MAD, 0, D, F, &enc_dn) == RAD_OK);
-        rad_enc_copy_str(enc_gu.scheme, KTQI_LEGACY_SCHEME);
-        rad_enc_copy_str(enc_dn.scheme, KTQI_LEGACY_SCHEME);
 
         RadBuilder b{};
         for (int64_t e = 0; e < NE; ++e) {
@@ -1941,6 +2015,78 @@ static void test_ktq_dual_read_compat() {
         assert(rad_fake::find_op(b, KTQI_OP_MOE_GU) != nullptr);
         assert(rad_fake::find_op(b, KTQI_OP_MOE_DN) != nullptr);
         assert(rad_fake::count_op(b, KTQI_OP_NT) == 2);
+
+        /* Legacy "exl3i" routed experts MUST be refused in MoeQKTQ::probe and KtqiMoeBank::probe */
+        RadEncoding enc_gu_leg = enc_gu;
+        RadEncoding enc_dn_leg = enc_dn;
+        rad_enc_copy_str(enc_gu_leg.scheme, "exl3i");
+        rad_enc_copy_str(enc_dn_leg.scheme, "exl3i");
+        RadBuilder b_leg{};
+        for (int64_t e = 0; e < NE; ++e) {
+            const std::string gun = "blk.0.ffn_gate_up_exps." + std::to_string(e) + ".weight";
+            const std::string dnn = "blk.0.ffn_down_exps." + std::to_string(e) + ".weight";
+            b_leg.encs.push_back({ gun, enc_gu_leg });
+            b_leg.encs.push_back({ dnn, enc_dn_leg });
+            b_leg.shapes[gun] = { 2 * F, D };
+            b_leg.shapes[dnn] = { D, F };
+        }
+        MoeQKTQ::Src src_leg = src;
+        src_leg.cfg.expert_ktqi = 0;
+        int rc_probe = 0;
+        const std::string err_probe = stderr_of([&] {
+            rc_probe = MoeQKTQ::probe(&b_leg, nm, 0, src_leg, &src_leg.cfg);
+        });
+        assert(rc_probe == RAD_E_FORMAT);
+        assert(err_probe.find("exl3i") != std::string::npos &&
+               err_probe.find("rad-convert") != std::string::npos);
+
+        KtqiMoeBank bank{};
+        int rc_bank = 0;
+        const std::string err_bank = stderr_of([&] {
+            rc_bank = bank.probe(&b_leg, nm, 0, NE, D, F, false, [](int64_t idx) { return idx; }, "ktq_test");
+        });
+        assert(rc_bank == RAD_E_FORMAT);
+        assert(err_bank.find("exl3i") != std::string::npos &&
+               err_bank.find("rad-convert") != std::string::npos);
+
+        /* Canonical routed experts + retired "exl3i" shared expert MUST be refused in MoeQKTQ::declare */
+        RadBuilder b_sleg{};
+        for (int64_t e = 0; e < NE; ++e) {
+            const std::string gun = "blk.0.ffn_gate_up_exps." + std::to_string(e) + ".weight";
+            const std::string dnn = "blk.0.ffn_down_exps." + std::to_string(e) + ".weight";
+            b_sleg.encs.push_back({ gun, enc_gu });
+            b_sleg.encs.push_back({ dnn, enc_dn });
+            b_sleg.shapes[gun] = { 2 * F, D };
+            b_sleg.shapes[dnn] = { D, F };
+        }
+        b_sleg.encs.push_back({ "blk.0.ffn_gate_up_shexp.weight", enc_gu_leg });
+        b_sleg.encs.push_back({ "blk.0.ffn_down_shexp.weight", enc_dn });
+        MoeQKTQ::Src src_sleg = src;
+        src_sleg.cfg.expert_ktqi = 0;
+        assert(MoeQKTQ::probe(&b_sleg, nm, 0, src_sleg, &src_sleg.cfg) == RAD_OK);
+        MoeQKTQ::Wire ws{};
+        ws.x = decl_b(&b_sleg, "x", RAD_BF16, { g.max_tok, D }, RAD_BUF_PERSIST);
+        ws.h.x = decl_b(&b_sleg, "hx", RAD_BF16, { g.max_tok, D }, RAD_BUF_PERSIST);
+        ws.logits = decl_b(&b_sleg, "logits", RAD_F32, { g.max_tok, NE });
+        ws.ids = decl_b(&b_sleg, "ids", RAD_I32, { g.max_tok, TOPK });
+        ws.ew = decl_b(&b_sleg, "ew", RAD_F32, { g.max_tok, TOPK });
+        ws.eoff = decl_b(&b_sleg, "eoff", RAD_I32, { NE + 1 });
+        ws.ecnt = decl_b(&b_sleg, "ecnt", RAD_I32, { NE });
+        ws.sorted = decl_b(&b_sleg, "sorted", RAD_I32, { ROWS * TOPK });
+        ws.inv = decl_b(&b_sleg, "inv", RAD_I32, { ROWS * TOPK });
+        ws.edn = decl_b(&b_sleg, "edn", RAD_BF16, { ROWS * TOPK, D });
+        ws.sgu = decl_b(&b_sleg, "sgu", RAD_BF16, { g.max_tok, 2 * F });
+        ws.sff.x = decl_b(&b_sleg, "sff", RAD_BF16, { g.max_tok, F });
+        ws.sout = decl_b(&b_sleg, "sout", RAD_BF16, { g.max_tok, D });
+        ws.sgate = decl_b(&b_sleg, "sgate", RAD_BF16, { g.max_tok, 1 });
+        MoeQKTQ moe_sleg{};
+        int rc_sleg = 0;
+        const std::string err_sleg = stderr_of([&] {
+            rc_sleg = moe_sleg.declare(&b_sleg, nm, g, 0, ws, src_sleg, false, false);
+        });
+        assert(rc_sleg == RAD_E_FORMAT);
+        assert(err_sleg.find("exl3i") != std::string::npos &&
+               err_sleg.find("rad-convert") != std::string::npos);
     }
 
     /* 5. C99 decoder oracle (ktq_decode.c + ktqi_decode.c) basic invariants */
@@ -2471,7 +2617,7 @@ int main() {
     test_moe_ktqi_width_sharded();
     test_moe_gather_q8();
     test_m1_hardening_contracts();
-    test_ktq_dual_read_compat();
+    test_ktq_cutover_and_legacy_refusals();
     test_moe_ktqi_protected_bf16();
     test_r2_audit_contracts();
     std::printf("PASS\n");

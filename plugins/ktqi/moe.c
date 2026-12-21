@@ -44,9 +44,8 @@ static int g_moe_env_ready = 0;
 static uint32_t g_moe_ssuh_gen = 1u;
 
 static void moe_env_load_now(KtqiMoeEnv* out) {
-    /* KTQI_MOE_MODE=auto|f16|dot|i8 (default: auto; legacy EXL3I_MOE_MODE fallback until r0.9.0, issue #71). */
+    /* KTQI_MOE_MODE=auto|f16|dot|i8 (default: auto). */
     const char* s = getenv("KTQI_MOE_MODE");
-    if (!s || !*s) s = getenv("EXL3I_MOE_MODE");
     if (!s || !*s || !strcmp(s, "auto")) out->mode = KTQI_MOE_MODE_AUTO;
     else if (!strcmp(s, "f16")) out->mode = KTQI_MOE_MODE_F16;
     else if (!strcmp(s, "dot")) out->mode = KTQI_MOE_MODE_DOT;
@@ -58,9 +57,8 @@ static void moe_env_load_now(KtqiMoeEnv* out) {
         out->mode = KTQI_MOE_MODE_AUTO;
     }
 
-    /* KTQI_MOE_FORM=decode|prefill (tests, benches; legacy EXL3I_MOE_FORM fallback until r0.9.0, issue #71). */
+    /* KTQI_MOE_FORM=decode|prefill (tests, benches). */
     const char* f = getenv("KTQI_MOE_FORM");
-    if (!f || !*f) f = getenv("EXL3I_MOE_FORM");
     if (f && !strcmp(f, "decode")) out->form = 1;
     else if (f && !strcmp(f, "prefill")) out->form = 2;
     else out->form = 0;

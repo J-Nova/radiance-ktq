@@ -276,10 +276,12 @@ static int read_spec(const RadModelMeta* meta, RicursiveSpec& s) {
 
 static int check_not_ktqi(RadBuilder* b, const char* name) {
     RadEncoding enc{};
-    if (rad_weight_encoding(b, name, &enc, nullptr, nullptr) == RAD_OK &&
-        ktqi_encoding_is(&enc)) {
-        fprintf(stderr, "radiance: ricursive_ktq: '%s' must remain BF16, not ktqi\n", name);
-        return RAD_E_DTYPE;
+    if (rad_weight_encoding(b, name, &enc, nullptr, nullptr) == RAD_OK) {
+        RAD_ARCH_TRY(ktq_refuse_retired_encoding(&enc, "ricursive_ktq", name));
+        if (ktqi_encoding_is(&enc)) {
+            fprintf(stderr, "radiance: ricursive_ktq: '%s' must remain BF16, not ktqi\n", name);
+            return RAD_E_DTYPE;
+        }
     }
     return RAD_OK;
 }
@@ -1340,9 +1342,7 @@ static const RadChatFormat* chat_format(const RadModelMeta*) {
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->rank < 0 || ctx->rank >= MAX_RANKS) return RAD_E_INVAL;
-    if (meta->quant && std::strcmp(meta->quant, "exl3") == 0) {
-        rad_note(b, "deprecated legacy quant='exl3' container claim; migrate to quant='ktq' (exl3 compat removed in r0.9.0)");
-    }
+    RAD_ARCH_TRY(ktq_refuse_legacy_meta(meta, "ricursive_ktq"));
     const int slot = rad_build_slot(ctx);
     if (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS)) return RAD_E_INVAL;
 
@@ -1758,8 +1758,7 @@ RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     "0.2.0",
     "Ricursive (RicursiveForCausalLM): PeriNorm, ValRes, 4:1 SWA/NoPE gated attention, clamped "
     "SwiGLU, DFlash2 (KTQ)",
-    {"ricursive", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
-    {"ricursive", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+    {"ricursive", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_PROBE(ricursive_ktq)
 RAD_ARCH_CHAT_FORMAT(ricursive_ktq)
 RAD_ARCH_MULTI_INSTANCE()

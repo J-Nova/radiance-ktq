@@ -4,8 +4,8 @@ Output plugin: `architectures/qwen35_ktq.so` (Plugin ABI 52, stock Radiance `v2.
 
 Multi-claim KTQ architecture plugin (`mad` codebook) for Qwen 3.5 / 3.6 / 3.8 dense models and legacy Qwen 3.5 / Ornith 1.5 routed MoE models:
 
-- `("qwen35", "ktq")` / `("qwen35", "exl3")`: Qwen 3.5 / 3.6 / 3.8 dense (`27B`, `9B`) and Ornith 1.5 `9B` (Tier 1 First Citizen).
-- `("qwen35moe", "ktq")` / `("qwen35moe", "exl3")`: Qwen 3.5 MoE and Ornith 1.5 `35B-A3B` / `122B` (Maintenance / Legacy).
+- `("qwen35", "ktq")`: Qwen 3.5 / 3.6 / 3.8 dense (`27B`, `9B`) and Ornith 1.5 `9B` (Tier 1 First Citizen).
+- `("qwen35moe", "ktq")`: Qwen 3.5 MoE and Ornith 1.5 `35B-A3B` / `122B` (Maintenance / Legacy).
 
 This plugin declares the model graph, weight map, and step ops. It runs linear projections via `ktqi_dense`, routed experts via `moe_ktq_*`, and trellis token tables via `embed_ktqi` in `kernels/ktqi.so`.
 
@@ -30,7 +30,7 @@ Compiled from the same `qwen35_ktq.cpp` source (`QWEN35_KTQ_MOE`) inside `qwen35
 
 ## Files
 
-- `qwen35_ktq_plugin.cpp`: Multi-claim ABI 52 entry points for `qwen35` and `qwen35moe` (`ktq` + legacy `exl3`).
+- `qwen35_ktq_plugin.cpp`: Multi-claim ABI 52 entry points for `qwen35` and `qwen35moe` (`ktq`).
 - `qwen35_ktq.cpp`: Weight map, graph declaration, and step execution (compiled twice for dense and routed claims).
 - `rad_block_attn_gated_ktq.h`, `rad_block_gdn_ktq.h`, `rad_block_mtp_ktq.h`, `rad_block_dflash1_ktq.h`: Architecture-specific blocks.
 - Shared helpers in `common/ktq_arch/`: `ktq_dense_op.h`, `ktq_fuse.h`, `rad_block_mlp_ktq.h`, `ktqi_moe_bank.h`, and `rad_block_moe_q_ktq.h`.

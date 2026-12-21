@@ -43,9 +43,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (meta->quant && std::strcmp(meta->quant, "exl3") == 0) {
-        rad_note(b, "deprecated legacy quant='exl3' container claim; migrate to quant='ktq' (exl3 compat removed in r0.9.0)");
-    }
+    RAD_ARCH_TRY(rad::ktq::ktq_refuse_legacy_meta(meta, "qwen35_ktq"));
     const int v = pick(meta);
     if (v < 0) return RAD_E_UNSUPPORTED;
     const int slot = rad_build_slot(ctx);
@@ -77,8 +75,6 @@ RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     "1.13.0",
     "Qwen3.5 / 3.6 / 3.8 dense and routed MoE (Ornith) architecture plugin with KTQ block code",
     {"qwen35",    "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
-    {"qwen35moe", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
-    {"qwen35",    "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0},
-    {"qwen35moe", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+    {"qwen35moe", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_PROBE(qwen35_dispatch)
 RAD_ARCH_MULTI_INSTANCE()

@@ -1,4 +1,4 @@
-# Nemotron-H / Bolt 74B-A9B KTQ-v1 (and legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.11.0.
+# Nemotron-H / Bolt 74B-A9B KTQ-v1 on 2x RDNA 4 with stock Radiance v2.11.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/nemotronh-tp2.yaml
 #
@@ -14,7 +14,7 @@ server:
 
 models:
   nemotronh-ktq:
-    model: /path/to/nemotronh-exl3.rad
+    model: /path/to/nemotronh-ktq-v1.rad
     tp: 2
     p2p: on
     tp-wire: wht6

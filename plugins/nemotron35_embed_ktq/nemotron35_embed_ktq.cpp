@@ -54,13 +54,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      "--max-model-len 32768 or lower\n");
         return RAD_E_INVAL;
     }
+    RAD_ARCH_TRY(rad::ktq::ktq_refuse_legacy_meta(meta, "nemotron35_embed_ktq"));
     const char* mq = meta->quant ? meta->quant : "";
     if (std::strcmp(rad_meta_gets(meta, "model_type", ""), "mistral3") ||
         std::strcmp(rad_meta_gets(meta, "text_config.model_type", ""), "ministral3") ||
         !ministral3_false_value(rad_meta_gets(meta, "is_causal", nullptr)) ||
         !ministral3_false_value(rad_meta_gets(meta, "text_config.is_causal", nullptr)) ||
         std::strcmp(rad_meta_gets(meta, "text_config.hidden_act", ""), "silu") ||
-        (mq[0] != '\0' && std::strcmp(mq, "ktq") != 0 && std::strcmp(mq, "exl3") != 0))
+        (mq[0] != '\0' && std::strcmp(mq, "ktq") != 0))
         return RAD_E_UNSUPPORTED;
     const char* window = rad_meta_gets(meta, "text_config.sliding_window", nullptr);
     if (window && std::strcmp(window, "null") && std::strcmp(window, "0")) return RAD_E_UNSUPPORTED;
@@ -216,8 +217,7 @@ RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     "nemotron35_embed_ktq",
     "0.1.0",
     "Nemotron-3.5-Embed/Rerank (mistral3): bidirectional KTQ text/image retrieval, TP1",
-    {"mistral3", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
-    {"mistral3", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+    {"mistral3", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_PROBE(nemotron35_embed_ktq)
 RAD_ARCH_MULTI_INSTANCE()
 #endif

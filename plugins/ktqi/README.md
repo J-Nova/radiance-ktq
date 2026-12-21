@@ -4,7 +4,7 @@ Output plugin: `kernels/ktqi.so` (Plugin ABI 52, stock Radiance `v2.11.0`, dense
 
 Codebook: **mad** (computed 16-bit hash codebook on the int8 grid, no lookup table).
 
-`ktqi.so` is the RDNA 4 (`gfx12`) kernel plugin for KTQ (Knapsack Trellis Quant) weights, with dual-read compatibility for legacy `exl3i` containers. It decodes trellis-coded weights in 1/8-bit steps (`K = m / 16`, from `0.125` to `8.0` bits per weight) on the GPU inside the GEMM and MoE kernels. Device code targets `gfx12` (`gfx1201`, `gfx1200`, or `gfx12-generic`; the loader prefers an exact-chip object first). Host code and host unit tests build and run without a GPU.
+`ktqi.so` is the RDNA 4 (`gfx12`) kernel plugin for KTQ (Knapsack Trellis Quant) weights. It decodes trellis-coded weights in 1/8-bit steps (`K = m / 16`, from `0.125` to `8.0` bits per weight) on the GPU inside the GEMM and MoE kernels. Device code targets `gfx12` (`gfx1201`, `gfx1200`, or `gfx12-generic`; the loader prefers an exact-chip object first). Host code and host unit tests build and run without a GPU.
 
 ## Exported Ops and Kernel Rows
 
@@ -63,7 +63,7 @@ Key MoE behaviors:
 | `moe-ksn` | enum | `auto` | `auto`, `1`, `2`, `4`, `8` | `KTQI_MOE_KSN` | Force MoE decode K-split slice count (`1` disables K-split). |
 | `moe-shared-suh` | enum | `auto` | `auto`, `on`, `off` | `KTQI_MOE_SHARED_SUH` | Auto-detect layer-shared `suh == suh1` on MoE I8 prefill. |
 
-Additional process-level tuning env vars: `KTQI_MOE_FORM=decode|prefill` (legacy alias `EXL3I_MOE_FORM`) forces decode or prefill unit form for tests and benchmarks; `KTQI_MOE_BM128_MULT=N` (default `64`, `0` disables) controls the `BM = 128` I8 down prefill threshold. See [docs/ENVIRONMENT.md](../../docs/ENVIRONMENT.md) for the complete table.
+Additional process-level tuning env vars: `KTQI_MOE_FORM=decode|prefill` forces decode or prefill unit form for tests and benchmarks; `KTQI_MOE_BM128_MULT=N` (default `64`, `0` disables) controls the `BM = 128` I8 down prefill threshold. See [docs/ENVIRONMENT.md](../../docs/ENVIRONMENT.md) for the complete table.
 
 ## Kernel Chaining and Load Guard (ABI 52)
 

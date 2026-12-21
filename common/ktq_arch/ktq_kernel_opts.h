@@ -124,7 +124,7 @@ struct KtqKernelOptsScope {
     KtqKernelOptsScope& operator=(const KtqKernelOptsScope&) = delete;
 };
 
-/* Show the survey one container entry by its name in the container: counted when it is a ktqi (or legacy exl3i)
+/* Show the survey one container entry by its name in the container: counted when it is a ktqi
  * weight, skipped otherwise (absent, bf16, another scheme, an encoding that does not read). */
 inline void ktq_kopt_survey_weight(RadBuilder* b, const char* name, KtqKoptSurvey* sv) {
     RadEncoding enc{};

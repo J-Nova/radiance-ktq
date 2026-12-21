@@ -1714,19 +1714,22 @@ static void test_moe_width_sharded(void) {
     printf("P MoE width-sharded layout: %d checks\n", CHECKS - n0);
 }
 
-static void test_dual_read_compat(void) {
+static void test_ktq_cutover_refusals(void) {
     const int n0 = CHECKS;
     const RadKernelInfo* rnt = row_named("ktqi_gemm_nt");
+    const RadKernelInfo* rr  = row_named("ktqi_rerank");
     const RadKernelInfo* rgu = row_named("ktqi_moe_gate_up");
-    check(rnt && rgu, "Q: dense and moe rows present");
-    if (!rnt || !rgu) return;
+    check(rnt && rr && rgu, "Q: dense, rerank, and moe rows present");
+    if (!rnt || !rr || !rgu) return;
 
-    /* 1. Legacy "exl3i" scheme accepted by ktqi_nt_layout identically to "ktqi" */
+    /* 1. Canonical "ktqi" succeeds while retired legacy "exl3i" is refused by ktqi_nt_layout and ktqi_rerank */
     {
         RadEncoding e_ktq, e_leg;
         check(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 256, &e_ktq) == RAD_OK, "Q: make ktqi enc");
         e_leg = e_ktq;
-        rad_enc_copy_str(e_leg.scheme, KTQI_LEGACY_SCHEME);
+        rad_enc_copy_str(e_leg.scheme, "exl3i");
+        check(!ktqi_encoding_is(&e_leg) && ktqi_encoding_is_retired(&e_leg), "Q: retired exl3i detected");
+        check(ktqi_encoding_read(&e_leg, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "Q: ktqi_encoding_read refuses exl3i");
         RadParam p[] = {
             RAD_RANGE("M", 1, 16), RAD_INT("N", 256), RAD_INT("K", 256),
             RAD_STR("rate", "3"), RAD_STR("codebook", "mad"), RAD_STR("act", "f16"),
@@ -1739,16 +1742,19 @@ static void test_dual_read_compat(void) {
         memset(&l_ktq, 0, sizeof l_ktq);
         memset(&l_leg, 0, sizeof l_leg);
         check(rnt->layout(p, 6, KTQI_OPD_RECORD, &e_ktq, &sel, &pl, 1, &l_ktq) == RAD_OK, "Q: dense ktqi layout");
-        check(rnt->layout(p, 6, KTQI_OPD_RECORD, &e_leg, &sel, &pl, 1, &l_leg) == RAD_OK, "Q: dense legacy exl3i layout");
-        check(l_ktq.dtype == l_leg.dtype && l_ktq.bytes == l_leg.bytes, "Q: dense layout matches");
+        check(rnt->layout(p, 6, KTQI_OPD_RECORD, &e_leg, &sel, &pl, 1, &l_leg) == RAD_E_DTYPE,
+              "Q: dense retired exl3i layout refused");
+        check(rr->layout(p, 6, KTQI_RR_RECORD, &e_ktq, &sel, &pl, 1, &l_ktq) == RAD_OK, "Q: rerank ktqi layout");
+        check(rr->layout(p, 6, KTQI_RR_RECORD, &e_leg, &sel, &pl, 1, &l_leg) == RAD_E_DTYPE,
+              "Q: rerank retired exl3i layout refused");
     }
 
-    /* 2. Legacy "exl3i" scheme accepted by ktqi_moe_gu_layout identically to "ktqi" */
+    /* 2. Canonical "ktqi" succeeds while retired legacy "exl3i" is refused by ktqi_moe_gu_layout */
     {
         RadEncoding e_ktq, e_leg;
         check(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 512, 256, &e_ktq) == RAD_OK, "Q: make moe ktqi enc");
         e_leg = e_ktq;
-        rad_enc_copy_str(e_leg.scheme, KTQI_LEGACY_SCHEME);
+        rad_enc_copy_str(e_leg.scheme, "exl3i");
         RadParam p[] = {
             RAD_RANGE("M", 1, 8), RAD_INT("N", 512), RAD_INT("K", 256),
             RAD_INT("n_expert", 4), RAD_INT("top_k", 2), RAD_STR("dtype", "3"),
@@ -1762,11 +1768,11 @@ static void test_dual_read_compat(void) {
         memset(&l_ktq, 0, sizeof l_ktq);
         memset(&l_leg, 0, sizeof l_leg);
         check(rgu->layout(p, 9, KTQI_GU_RECORD, &e_ktq, &sel, &pl, 1, &l_ktq) == RAD_OK, "Q: moe ktqi layout");
-        check(rgu->layout(p, 9, KTQI_GU_RECORD, &e_leg, &sel, &pl, 1, &l_leg) == RAD_OK, "Q: moe legacy exl3i layout");
-        check(l_ktq.dtype == l_leg.dtype && l_ktq.bytes == l_leg.bytes, "Q: moe layout matches");
+        check(rgu->layout(p, 9, KTQI_GU_RECORD, &e_leg, &sel, &pl, 1, &l_leg) == RAD_E_DTYPE,
+              "Q: moe retired exl3i layout refused");
     }
 
-    /* 3. Legacy EXL3I_MOE_MODE fallback and KTQI_MOE_MODE precedence via scratch */
+    /* 3. Legacy EXL3I_MOE_MODE is ignored; only KTQI_MOE_MODE controls scratch */
     {
         const char* prev_k = getenv("KTQI_MOE_MODE");
         const char* prev_e = getenv("EXL3I_MOE_MODE");
@@ -1785,25 +1791,33 @@ static void test_dual_read_compat(void) {
         a.p = p; a.n_p = 9;
 
         unsetenv("KTQI_MOE_MODE");
+        unsetenv("EXL3I_MOE_MODE");
+        ktqi_moe_env_reload();
+        const int64_t sc_auto = rgu->scratch(&a);
+
         setenv("EXL3I_MOE_MODE", "f16", 1);
         ktqi_moe_env_reload();
         const int64_t sc_leg_f16 = rgu->scratch(&a);
         setenv("EXL3I_MOE_MODE", "dot", 1);
         ktqi_moe_env_reload();
         const int64_t sc_leg_dot = rgu->scratch(&a);
-        check(sc_leg_dot > sc_leg_f16, "Q: legacy EXL3I_MOE_MODE fallback selects dot vs f16 scratch");
+        check(sc_leg_f16 == sc_auto && sc_leg_dot == sc_auto,
+              "Q: retired EXL3I_MOE_MODE is ignored");
 
         setenv("KTQI_MOE_MODE", "f16", 1);
         ktqi_moe_env_reload();
-        const int64_t sc_override = rgu->scratch(&a);
-        check(sc_override == sc_leg_f16, "Q: KTQI_MOE_MODE overrides EXL3I_MOE_MODE");
+        const int64_t sc_k_f16 = rgu->scratch(&a);
+        setenv("KTQI_MOE_MODE", "dot", 1);
+        ktqi_moe_env_reload();
+        const int64_t sc_k_dot = rgu->scratch(&a);
+        check(sc_k_dot > sc_k_f16, "Q: KTQI_MOE_MODE selects dot vs f16 scratch");
 
         if (had_k) setenv("KTQI_MOE_MODE", sv_k, 1); else unsetenv("KTQI_MOE_MODE");
         if (had_e) setenv("EXL3I_MOE_MODE", sv_e, 1); else unsetenv("EXL3I_MOE_MODE");
         ktqi_moe_env_reload();
     }
 
-    /* 4. Legacy EXL3I_MOE_FORM fallback and KTQI_MOE_FORM precedence */
+    /* 4. Legacy EXL3I_MOE_FORM is ignored; only KTQI_MOE_FORM controls form */
     {
         extern int ktqi_moe_form_rw_for_test(int64_t T, int64_t top_k, int gate_up);
         const char* prev_k = getenv("KTQI_MOE_FORM");
@@ -1814,22 +1828,31 @@ static void test_dual_read_compat(void) {
         if (had_e) snprintf(sv_e, sizeof sv_e, "%s", prev_e);
 
         unsetenv("KTQI_MOE_FORM");
+        unsetenv("EXL3I_MOE_FORM");
+        ktqi_moe_env_reload();
+        const int rw_auto_pre = ktqi_moe_form_rw_for_test(64, 4, 1);
+        const int rw_auto_dec = ktqi_moe_form_rw_for_test(1, 4, 1);
+
         setenv("EXL3I_MOE_FORM", "decode", 1);
         ktqi_moe_env_reload();
-        check(ktqi_moe_form_rw_for_test(64, 4, 1) == 16, "Q: legacy EXL3I_MOE_FORM=decode selects rw=16");
+        check(ktqi_moe_form_rw_for_test(64, 4, 1) == rw_auto_pre, "Q: retired EXL3I_MOE_FORM=decode is ignored");
         setenv("EXL3I_MOE_FORM", "prefill", 1);
         ktqi_moe_env_reload();
-        check(ktqi_moe_form_rw_for_test(1, 4, 1) > 16, "Q: legacy EXL3I_MOE_FORM=prefill selects prefill rw");
+        check(ktqi_moe_form_rw_for_test(1, 4, 1) == rw_auto_dec, "Q: retired EXL3I_MOE_FORM=prefill is ignored");
+
         setenv("KTQI_MOE_FORM", "decode", 1);
         ktqi_moe_env_reload();
-        check(ktqi_moe_form_rw_for_test(1, 4, 1) == 16, "Q: KTQI_MOE_FORM overrides EXL3I_MOE_FORM");
+        check(ktqi_moe_form_rw_for_test(64, 4, 1) == 16, "Q: KTQI_MOE_FORM=decode selects rw=16");
+        setenv("KTQI_MOE_FORM", "prefill", 1);
+        ktqi_moe_env_reload();
+        check(ktqi_moe_form_rw_for_test(1, 4, 1) > 16, "Q: KTQI_MOE_FORM=prefill selects prefill rw");
 
         if (had_k) setenv("KTQI_MOE_FORM", sv_k, 1); else unsetenv("KTQI_MOE_FORM");
         if (had_e) setenv("EXL3I_MOE_FORM", sv_e, 1); else unsetenv("EXL3I_MOE_FORM");
         ktqi_moe_env_reload();
     }
 
-    printf("Q Dual-read compat: %d checks\n", CHECKS - n0);
+    printf("Q KTQ cutover refusals: %d checks\n", CHECKS - n0);
 }
 
 extern int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, int gate_up);
@@ -1847,22 +1870,15 @@ static void test_moe_qwen4_dispatch(void) {
 
     /* Save and clear env overrides that affect dispatch. */
     const char* prev_form = getenv("KTQI_MOE_FORM");
-    const char* prev_eform = getenv("EXL3I_MOE_FORM");
     const char* prev_mode = getenv("KTQI_MOE_MODE");
-    const char* prev_emode = getenv("EXL3I_MOE_MODE");
     const char* prev_ksn = getenv("KTQI_MOE_KSN");
-    char sv_form[64] = "", sv_eform[64] = "", sv_mode[64] = "", sv_emode[64] = "", sv_ksn[64] = "";
-    int h_form = prev_form != NULL, h_eform = prev_eform != NULL, h_mode = prev_mode != NULL,
-        h_emode = prev_emode != NULL, h_ksn = prev_ksn != NULL;
+    char sv_form[64] = "", sv_mode[64] = "", sv_ksn[64] = "";
+    int h_form = prev_form != NULL, h_mode = prev_mode != NULL, h_ksn = prev_ksn != NULL;
     if (h_form) snprintf(sv_form, sizeof sv_form, "%s", prev_form);
-    if (h_eform) snprintf(sv_eform, sizeof sv_eform, "%s", prev_eform);
     if (h_mode) snprintf(sv_mode, sizeof sv_mode, "%s", prev_mode);
-    if (h_emode) snprintf(sv_emode, sizeof sv_emode, "%s", prev_emode);
     if (h_ksn) snprintf(sv_ksn, sizeof sv_ksn, "%s", prev_ksn);
     unsetenv("KTQI_MOE_FORM");
-    unsetenv("EXL3I_MOE_FORM");
     unsetenv("KTQI_MOE_MODE");
-    unsetenv("EXL3I_MOE_MODE");
     unsetenv("KTQI_MOE_KSN");
     ktqi_moe_env_reload();
 
@@ -2082,9 +2098,7 @@ static void test_moe_qwen4_dispatch(void) {
     }
 
     if (h_form) setenv("KTQI_MOE_FORM", sv_form, 1); else unsetenv("KTQI_MOE_FORM");
-    if (h_eform) setenv("EXL3I_MOE_FORM", sv_eform, 1); else unsetenv("EXL3I_MOE_FORM");
     if (h_mode) setenv("KTQI_MOE_MODE", sv_mode, 1); else unsetenv("KTQI_MOE_MODE");
-    if (h_emode) setenv("EXL3I_MOE_MODE", sv_emode, 1); else unsetenv("EXL3I_MOE_MODE");
     if (h_ksn) setenv("KTQI_MOE_KSN", sv_ksn, 1); else unsetenv("KTQI_MOE_KSN");
     ktqi_moe_env_reload();
 
@@ -2179,11 +2193,9 @@ static void test_kfd_guard_and_env_cache(void) {
         check(rgu != NULL, "S: found moe_ktq_gate_up row for env-cache test");
         if (rgu) {
             const char* prev_k = getenv("KTQI_MOE_MODE");
-            const char* prev_e = getenv("EXL3I_MOE_MODE");
-            char sv_k[64] = "", sv_e[64] = "";
-            int had_k = prev_k != NULL, had_e = prev_e != NULL;
+            char sv_k[64] = "";
+            int had_k = prev_k != NULL;
             if (had_k) snprintf(sv_k, sizeof sv_k, "%s", prev_k);
-            if (had_e) snprintf(sv_e, sizeof sv_e, "%s", prev_e);
 
             RadParam p[] = {
                 RAD_RANGE("M", 1, 16), RAD_INT("N", 512), RAD_INT("K", 512),
@@ -2194,7 +2206,6 @@ static void test_kfd_guard_and_env_cache(void) {
             memset(&a, 0, sizeof a);
             a.p = p; a.n_p = 9;
 
-            unsetenv("EXL3I_MOE_MODE");
             setenv("KTQI_MOE_MODE", "f16", 1);
             ktqi_moe_env_reload();
             const int64_t sc_f16 = rgu->scratch(&a);
@@ -2210,7 +2221,6 @@ static void test_kfd_guard_and_env_cache(void) {
             check(sc_dot > sc_f16, "S: ktqi_moe_env_reload refreshes cached KTQI_MOE_MODE");
 
             if (had_k) setenv("KTQI_MOE_MODE", sv_k, 1); else unsetenv("KTQI_MOE_MODE");
-            if (had_e) setenv("EXL3I_MOE_MODE", sv_e, 1); else unsetenv("EXL3I_MOE_MODE");
             ktqi_moe_env_reload();
         }
     }
@@ -3623,7 +3633,7 @@ int main(void) {
     test_row_flags();
     test_nt_uneven_spans();
     test_moe_width_sharded();
-    test_dual_read_compat();
+    test_ktq_cutover_refusals();
     test_moe_qwen4_dispatch();
     test_kfd_guard_and_env_cache();
     test_issue_257_opts_ksplit_validation();
