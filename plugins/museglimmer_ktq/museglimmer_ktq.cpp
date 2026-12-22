@@ -34,6 +34,7 @@
 #include "ktq_kernel_opts.h"
 #include "rad_block_dflash2_ktq.h"
 #include "rad_block_museglimmer_vision_ktq.h"
+#include "rad_engram_l1_arch.h"
 #include "rad_museglimmer_chat_ktq.h"
 
 #include <algorithm>
@@ -358,8 +359,26 @@ struct Model {
     MuseTaps         taps{};
     rad_kvgroup      kv_draft = 0;
 
+    /* Optional Layer-1 Sparse Engram Graft runtime (inactive when alpha == 0.0 or unset) */
+    engram_l1::EngramArchRuntime engram{};
+
     std::vector<Layer> layers;
 };
+
+static engram_l1::EngramArchSpec muse_engram_spec(double eps) {
+    engram_l1::EngramArchSpec sp{};
+    sp.plugin_name         = "museglimmer_ktq";
+    sp.env_prefix          = "RADIANCE_MUSE_ENGRAM_";
+    sp.op_name             = "muse_engram_l1_graft";
+    sp.tensor_prefix       = "layer1.engram_graft";
+    sp.expected_streams    = 0;
+    sp.default_bos_id      = 200000;
+    sp.min_normal_token_id = 0;
+    sp.sp_space_decode     = false;
+    sp.min_blocks          = 2;
+    sp.norm_eps            = eps;
+    return sp;
+}
 
 static Model g_model[MAX_SLOTS];
 
@@ -460,6 +479,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.g_rope       = g;
     m.g_rope.theta = (float)theta_rope;
     RAD_ARCH_TRY(yarn_from(m.g_rope, meta, "", g.head_dim));
+    RAD_ARCH_TRY(m.engram.configure(meta, g, g.n_layer, muse_engram_spec(g.eps),
+                                    ctx->shape_probe != 0));
 
     const int64_t q_dim  = g.q_dim();
     const int64_t kv_dim = g.kv_dim();
@@ -1175,6 +1196,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
 
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, kg));
+        if (l == 0 && m.engram.active()) {
+            RAD_ARCH_TRY(m.engram.declare_op(b, nm, g, m.b_x));
+        }
     }
 
     /* Post-layer pass: declare inter-block sandwich fusions (ktqi_actq sandwich with post_eps=1e-8
@@ -1240,7 +1264,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lay.op_ar_sw_attn_ffn_rot = rw(b, oar, {m.b_x, m.b_h}, {m.b_x, lay.aq_ffn.aq_f16});
         }
 
-        if (l + 1 < g.n_layer) {
+        const bool skip_engram_l0_sw = (l == 0 && m.engram.active());
+        if (l + 1 < g.n_layer && !skip_engram_l0_sw) {
             Layer& nx = m.layers[(size_t)(l + 1)];
             if (!nx.attn_has_bf16) {
                 nx.aq_attn.declare_sandwich(b, &m.aq, m.b_x, m.b_h, nx.w_norm, lay.w_fpost, 0,
@@ -1612,7 +1637,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 /* 2-lane TP prefill overlap: splits row-independent compute into slices A [0, cut) and B [cut, T)
  * so Lane-1 all_reduce on one slice overlaps Lane-0 o_proj / MLP / QKV GEMMs on the other slice.
  * Attention runs whole on all T rows (supports multi-seq and media batches without rewriting cu). */
-static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int64_t cut,
+static void trunk_overlap(RadCtx* c, Model& m, const RadBatch* batch, int64_t cut,
                           bool stop_before_last) {
     const int64_t T = batch->n_tok;
     const int64_t E = m.g.n_embd, q_dim = m.g.q_dim(), kv_dim = m.g.kv_dim(), n_ff = m.g.n_ff;
@@ -1815,6 +1840,14 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
         if (li == 0) {
             run_attn_in(0, a0, an, nullptr, false);
             run_attn_in(0, b0, bn, nullptr, false);
+        } else if (li == 1 && m.engram.active()) {
+            bool dummy_a = false, dummy_b = false;
+            join_ff(0, a0, an, false, dummy_a);
+            join_back();                       /* Layer 0 FFN AR, slice B */
+            join_ff(0, b0, bn, false, dummy_b);
+            m.engram.finish_and_issue(c, m.b_x);
+            run_attn_in(1, a0, an, nullptr, false);
+            run_attn_in(1, b0, bn, nullptr, false);
         } else {
             bool hr_a = false, hr_b = false;
             const KtqAq* aq_a = join_ff(li - 1, a0, an, true, hr_a);
@@ -1841,6 +1874,7 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
     join_ff(L - 1, a0, an, false, dummy_hr);
     join_back();                               /* last layer FFN AR, slice B */
     join_ff(L - 1, b0, bn, false, dummy_hr);
+    if (L == 1 && m.engram.active()) m.engram.finish_and_issue(c, m.b_x);
     if (!lanes_ok)
         rad_step_fail(c, "museglimmer_ktq: prefill overlap failed to synchronize second lane");
 }
@@ -1869,6 +1903,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 
     const int64_t T = batch->n_tok;
+    if (m.engram.active()) m.engram.begin_step(c, batch);
     m.embed.step(c, batch, T, m.op_media_rows);
     RAD_ISSUE(c, m.op_embed_norm, brows(m.b_x, T), RAD_NONE, brows(m.b_x, T));
     if (m.op_rope_cs)
@@ -2256,6 +2291,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
             }
             /* Drafter taps capture the completed post-layer residual b_x (b_h/aq untouched). */
             m.taps.step(c, m.b_x, T, (int64_t)li, m.g.n_embd);
+            /* Layer-1 Sparse Engram Graft: modifies m.b_x after Layer 0 before Layer 1 norm. */
+            if (li == 0 && m.engram.active()) m.engram.finish_and_issue(c, m.b_x);
         } else {
             if (l.op_ar_fpost && R <= kMuseArMaxM) {
                 RAD_ISSUE_N(c, l.op_ar_fpost, R, brows(m.b_x, R), brows(m.b_h, R), RAD_W(l.w_fpost));
@@ -2342,9 +2379,28 @@ static const RadChatFormat* chat_format(const RadModelMeta*) {
     return museglimmer_ktq::muse_chat_format();
 }
 
+static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
+    (void)used_max_h;
+    if (!c || !batch) return 0;
+    const Model& m = g_model[rad_slot(c)];
+    if (m.engram.active() && batch->draft_pass == 0 && !batch->enc) return 0;
+    if (batch->phase == RAD_PHASE_PREFILL || batch->phase == RAD_PHASE_MIXED) return 0;
+    return 1;
+}
+
 }  /* namespace museglimmer_ktq */
 
 #ifndef RAD_ARCH_NO_EXPORTS
+extern "C" int rad_plugin_option_count(void) {
+    return engram_l1::engram_plugin_option_count();
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return engram_l1::engram_plugin_option_at(i);
+}
+extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
+                                      const int32_t* used_max_h) {
+    return museglimmer_ktq::pass_key(c, batch, used_max_h);
+}
 RAD_ARCH_PROBE(museglimmer_ktq)
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN_CLAIMS(museglimmer_ktq, "0.1.0",

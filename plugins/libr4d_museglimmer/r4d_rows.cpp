@@ -334,6 +334,21 @@ static const RadOperandSpec oLogitRerank[] = {
     { "pairs",  RAD_OPD_OUT,    1 },
 };
 
+static const RadParamSpec pMuseEngramL1Graft[] = {
+    P_INT("M"),
+    P_INT("d_engram"),
+    P_INT("d_model"),
+    P_F64("alpha"),
+    P_F64O("eps"),
+    P_STR("adapter"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oMuseEngramL1Graft[] = {
+    { "x",     RAD_OPD_INOUT, 0 },
+    { "e_in",  RAD_OPD_IN,    0 },
+    { "valid", RAD_OPD_IN,    0 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("muse_rope_table", pMuseRopeTable, oMuseRopeTable,
            "Precomputes [M, 128] f32 NeoX RoPE [cos_0..63, sin_0..63] per token row once per step "
@@ -386,6 +401,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("muse_logits_gemm_softcap", pMuseLogitsGemmSoftcap, oMuseLogitsGemmSoftcap,
            "Chained single-pass WMMA BF16 logits GEMM fused with in-register final-logit "
            "softcapping (y = cap * tanh((x @ w^T) / cap), or raw f32 logits when cap == 0)."),
+    SCHEMA("muse_engram_l1_graft", pMuseEngramL1Graft, oMuseEngramL1Graft,
+           "Chained Layer-1 Sparse Engram Graft: RMSNorm(e_in) -> W_val/W_key BF16 projections -> "
+           "fused RMSNorm(h)/RMSNorm(k) sparse gate and residual add into x using sidecar adapter."),
 };
 
 /* ==================================================================================== kernels */
@@ -594,6 +612,13 @@ static const RadConstraint cMuseArSandwichNormRot4[] = {
     C_DIV("n", 128),
     C_GE("planes", 1),
     C_LE("planes", 4),
+    C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cMuseEngramL1GraftBf16[] = {
+    C_GE("M", 1),
+    C_GE("d_engram", 1),
+    C_GE("d_model", 1),
     C_IN("dtype", "bf16"),
 };
 
@@ -1004,6 +1029,16 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_muse_ar_sandwich_norm_rot, nullptr,
       r4d_layout_muse_ar_sandwich_norm_rot, r4d_relayout_muse_ar_sandwich_norm_rot,
       r4d_shape_muse_ar_sandwich_norm_rot, r4d_unrelayout_muse_ar_sandwich_norm_rot, nullptr, 0 },
+    /* Chained Layer-1 Sparse Engram Graft (sidecar safetensors adapter) */
+    { "muse_engram_l1_graft_bf16", "muse_engram_l1_graft", "engram",
+      "Chained Layer-1 Sparse Engram Graft (RMSNorm + BF16 GEMV/WMMA + fused sparse gate add)",
+      "M >= 1, d_engram >= 1, d_model >= 1, bf16 x/e_in, u8 valid, sidecar adapter safetensors",
+      "Standalone Wave32 gfx1201 GEMV/WMMA with per-device cached adapter weights and <=512 chunking",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseEngramL1GraftBf16), NOTUNE,
+      r4d_rad_muse_engram_init, r4d_rad_muse_engram_fini,
+      r4d_rad_muse_engram_l1_graft, r4d_rad_muse_engram_scratch,
+      nullptr, nullptr, r4d_shape_muse_engram_l1_graft, nullptr, nullptr, 0 },
 };
 
 /* ==================================================================================== exports */

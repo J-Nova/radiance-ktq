@@ -155,6 +155,26 @@ void claims(const std::string& so) {
     check(mi_fn != nullptr && mi_fn() == 1, "rad_arch_multi_instance == 1");
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
+    check(dlsym(h, "rad_arch_pass_key") != nullptr, "rad_arch_pass_key");
+    const auto opt_cnt = reinterpret_cast<int (*)()>(dlsym(h, "rad_plugin_option_count"));
+    const auto opt_at  = reinterpret_cast<const RadOptionSpec* (*)(int)>(dlsym(h, "rad_plugin_option_at"));
+    check(opt_cnt != nullptr && opt_at != nullptr, "rad_plugin_option_{count,at} present");
+    if (opt_cnt && opt_at) {
+        const int nopt = opt_cnt();
+        check(nopt == 10, "10 unified Engram plugin options exported");
+        const char* want[] = {
+            "engram-graft", "engram-tables", "engram-alpha", "engram-cache-rows",
+            "engram-recipient-tok", "engram-preload", "engram-suffix-bytes",
+            "engram-io-threads", "engram-sim-qbits", "engram-async",
+        };
+        for (int i = 0; i < 10 && i < nopt; ++i) {
+            const RadOptionSpec* os = opt_at(i);
+            check(os != nullptr && os->key && std::strcmp(os->key, want[i]) == 0 &&
+                  os->deflt != nullptr && os->help != nullptr,
+                  "engram option spec valid");
+        }
+        check(opt_at(-1) == nullptr && opt_at(nopt) == nullptr, "option out-of-range nullptr");
+    }
     check_probe(h);
     check_chat_format(h);
     dlclose(h);

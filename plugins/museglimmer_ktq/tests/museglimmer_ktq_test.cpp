@@ -2204,6 +2204,326 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
     std::printf("  -> OK\n");
 }
 
+struct EngramFixture {
+    std::string dir;
+    std::string adapter_path;
+    std::string tables_dir;
+    std::string recip_path;
+    std::vector<std::string> files;
+    std::vector<std::string> subdirs;
+
+    explicit EngramFixture(int64_t d_model) {
+        char tmpl[] = "/tmp/muse_engram_graph_XXXXXX";
+        char* base = ::mkdtemp(tmpl);
+        assert(base != nullptr);
+        dir = base;
+        tables_dir = dir + "/tables";
+        assert(::mkdir(tables_dir.c_str(), 0755) == 0);
+        subdirs.push_back(tables_dir);
+
+        auto write_file = [&](const std::string& p, const void* data, size_t n) {
+            FILE* f = std::fopen(p.c_str(), "wb");
+            assert(f != nullptr);
+            if (n > 0) assert(std::fwrite(data, 1, n, f) == n);
+            std::fclose(f);
+            files.push_back(p);
+        };
+        auto append_le64 = [](std::vector<uint8_t>& v, uint64_t x) {
+            for (int i = 0; i < 8; ++i) v.push_back((uint8_t)((x >> (8 * i)) & 0xFFu));
+        };
+
+        const uint64_t b_ne = 6144ull * 4ull;
+        const uint64_t b_nh = (uint64_t)d_model * 4ull;
+        const uint64_t b_nk = (uint64_t)d_model * 4ull;
+        const uint64_t b_wv = (uint64_t)d_model * 6144ull * 2ull;
+        const uint64_t b_wk = (uint64_t)d_model * 6144ull * 2ull;
+        uint64_t off = 0;
+        auto rng = [&](uint64_t sz) {
+            const uint64_t a = off;
+            off += sz;
+            return "[" + std::to_string(a) + "," + std::to_string(off) + "]";
+        };
+        std::string ah =
+            "{\"__metadata__\":{\"calibrated_tau\":\"0.4\"},"
+            "\"layer1.engram_graft.norm_e.weight\":{\"dtype\":\"F32\",\"shape\":[6144],\"data_offsets\":" + rng(b_ne) + "},"
+            "\"layer1.engram_graft.norm_h.weight\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(d_model) + "],\"data_offsets\":" + rng(b_nh) + "},"
+            "\"layer1.engram_graft.norm_k.weight\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(d_model) + "],\"data_offsets\":" + rng(b_nk) + "},"
+            "\"layer1.engram_graft.w_val.weight\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(d_model) + ",6144],\"data_offsets\":" + rng(b_wv) + "},"
+            "\"layer1.engram_graft.w_key.weight\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(d_model) + ",6144],\"data_offsets\":" + rng(b_wk) + "},"
+            "\"layer1.engram_graft.gate_bias\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":" + rng(4) + "},"
+            "\"layer1.engram_graft.gamma\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":" + rng(4) + "}}";
+        std::vector<uint8_t> abin;
+        append_le64(abin, (uint64_t)ah.size());
+        abin.insert(abin.end(), ah.begin(), ah.end());
+        abin.resize(abin.size() + (size_t)off, 0u);
+        const float gb = 0.036f, gm = 0.406f;
+        std::memcpy(abin.data() + abin.size() - 8u, &gb, 4);
+        std::memcpy(abin.data() + abin.size() - 4u, &gm, 4);
+        adapter_path = dir + "/graft.safetensors";
+        write_file(adapter_path, abin.data(), abin.size());
+
+        const auto& b2u = engram_l1::bytelevel_tables().b2u;
+        auto esc = [](const std::string& s) {
+            std::string o;
+            for (unsigned char c : s) {
+                if (c == '"') o += "\\\"";
+                else if (c == '\\') o += "\\\\";
+                else o.push_back((char)c);
+            }
+            return o;
+        };
+        std::string dj = "{\"added_tokens\":[],\"model\":{\"vocab\":{";
+        for (int i = 0; i < 256; ++i) {
+            if (i > 0) dj += ",";
+            dj += "\"" + esc(b2u[(size_t)i]) + "\":" + std::to_string(i);
+        }
+        dj += "},\"merges\":[]}}";
+        write_file(tables_dir + "/tokenizer.json", dj.data(), dj.size());
+
+        const int primes[24] = {
+            3, 5, 7, 11, 13, 17, 19, 23,
+            3, 5, 7, 11, 13, 17, 19, 23,
+            3, 5, 7, 11, 13, 17, 19, 23
+        };
+        int64_t tot = 0;
+        for (int p : primes) tot += p;
+        std::string cj = "{\"primes\":[";
+        for (int i = 0; i < 24; ++i) cj += (i ? "," : "") + std::to_string(primes[i]);
+        cj += "],\"multipliers\":[1000003,2000003,3000017,4000037],\"pad_id\":2,\"token_map\":[";
+        for (int i = 0; i < 256; ++i) cj += (i ? "," : "") + std::to_string(i + 1);
+        cj += "]}";
+        write_file(tables_dir + "/engram-L1.json", cj.data(), cj.size());
+
+        const uint64_t wb = (uint64_t)tot * 256ull;
+        const uint64_t sb = (uint64_t)tot * 8ull;
+        const std::string th =
+            "{\"layers.1.engram.embed.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[" +
+            std::to_string(tot) + ",256],\"data_offsets\":[0," + std::to_string(wb) +
+            "]},\"layers.1.engram.embed.scale\":{\"dtype\":\"U8\",\"shape\":[" +
+            std::to_string(tot) + ",8],\"data_offsets\":[" + std::to_string(wb) + "," +
+            std::to_string(wb + sb) + "]}}";
+        std::vector<uint8_t> tbin;
+        append_le64(tbin, (uint64_t)th.size());
+        tbin.insert(tbin.end(), th.begin(), th.end());
+        tbin.resize(tbin.size() + (size_t)(wb + sb), 0x38u);
+        write_file(tables_dir + "/engram-L1.safetensors", tbin.data(), tbin.size());
+
+        const std::string rj =
+            "{\"added_tokens\":[{\"id\":200000,\"content\":\"<|begin_of_text|>\",\"special\":true}],"
+            "\"model\":{\"vocab\":{\"hello\":0,\"world\":1,\"engram\":2,\"graft\":3,"
+            "\"muse\":4,\"glimmer\":5,\"layer\":6,\"one\":7}}}";
+        recip_path = dir + "/recipient_tokenizer.json";
+        write_file(recip_path, rj.data(), rj.size());
+    }
+
+    ~EngramFixture() {
+        for (auto it = files.rbegin(); it != files.rend(); ++it) std::remove(it->c_str());
+        for (auto it = subdirs.rbegin(); it != subdirs.rend(); ++it) ::rmdir(it->c_str());
+        ::rmdir(dir.c_str());
+    }
+};
+
+void test_engram_l1_graft() {
+    std::printf("[TEST] Unified Layer-1 Engram Graft on museglimmer_ktq (off, alpha=0, TP1/2/4, async/preload/sim, refusals)...\n");
+    for (const char* k : { "RADIANCE_MUSE_ENGRAM_GRAFT", "RADIANCE_MUSE_ENGRAM_TABLES",
+                           "RADIANCE_MUSE_ENGRAM_ALPHA", "RADIANCE_MUSE_ENGRAM_CACHE_ROWS",
+                           "RADIANCE_MUSE_ENGRAM_RECIPIENT_TOK", "RADIANCE_MUSE_ENGRAM_PRELOAD",
+                           "RADIANCE_MUSE_ENGRAM_SUFFIX_BYTES", "RADIANCE_MUSE_ENGRAM_IO_THREADS",
+                           "RADIANCE_MUSE_ENGRAM_SIM_QBITS", "RADIANCE_MUSE_ENGRAM_ASYNC",
+                           "RADIANCE_MUSE_ENGRAM_SHUFFLE", "RADIANCE_ENGRAM_SHUFFLE" })
+        unsetenv(k);
+
+    EngramFixture fx(kEmbd);
+
+    /* 1. Default off: zero muse_engram_l1_graft ops, L0->L1 sandwich_rot intact, pass_key == 1. */
+    {
+        fill_ktq_trunk(64);
+        MetaKV mk = muse_meta();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "muse_engram_l1_graft") == 0);
+        assert(find_b(b, "engram_l1_rows") == nullptr);
+        assert(count_op(b, "muse_sandwich_norm") == 2 * kLayers - 1);
+        assert(count_op(b, "muse_sandwich_norm_rot") == 2 * kLayers - 1);
+        RadCtx c{};
+        c.b = &b;
+        RadBatch bt{};
+        bt.phase = RAD_PHASE_DECODE;
+        assert(museglimmer_ktq::pass_key(&c, &bt, nullptr) == 1ull);
+        bt.phase = RAD_PHASE_PREFILL;
+        assert(museglimmer_ktq::pass_key(&c, &bt, nullptr) == 0ull);
+    }
+
+    /* 2. engram-alpha == 0.0: bit-exact off switch (0 ops, 0 buffers, L0->L1 fused). */
+    {
+        fill_ktq_trunk(64);
+        MetaKV mk = muse_meta();
+        RadParam opts[] = {
+            RAD_STR("engram-graft", fx.adapter_path.c_str()),
+            RAD_STR("engram-tables", fx.tables_dir.c_str()),
+            RAD_F64("engram-alpha", 0.0),
+            RAD_INT("engram-cache-rows", 256),
+            RAD_STR("engram-recipient-tok", fx.recip_path.c_str()),
+        };
+        mk.m.options = opts;
+        mk.m.n_options = 5;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "muse_engram_l1_graft") == 0);
+        assert(find_b(b, "engram_l1_rows") == nullptr);
+        assert(count_op(b, "muse_sandwich_norm_rot") == 2 * kLayers - 1);
+    }
+
+    /* 3. Active on TP1, TP2, TP4: preserves PR #458 sandwich_norm_rot on L1..L7 while unfusing
+     * ONLY L0->L1; verifies async=on/off, preload=on, suffix=64/256, sim_qbits=4, overlap, rollback. */
+    for (int world : { 1, 2, 4 }) {
+        fill_ktq_trunk(64);
+        add_dflash2_i8_weights();
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.set("ktq.act.*", "a8g128");
+        const char* async_s   = (world == 2) ? "off" : "on";
+        const char* preload_s = (world == 1) ? "on"  : "off";
+        const int64_t sfx_b   = (world == 4) ? 256 : 64;
+        const int64_t sim_qb  = (world == 2) ? 4 : 0;
+        RadParam opts[] = {
+            RAD_STR("engram-graft", fx.adapter_path.c_str()),
+            RAD_STR("engram-tables", fx.tables_dir.c_str()),
+            RAD_F64("engram-alpha", 1.0),
+            RAD_INT("engram-cache-rows", 256),
+            RAD_STR("engram-recipient-tok", fx.recip_path.c_str()),
+            RAD_STR("engram-preload", preload_s),
+            RAD_INT("engram-suffix-bytes", sfx_b),
+            RAD_INT("engram-io-threads", 4),
+            RAD_INT("engram-sim-qbits", sim_qb),
+            RAD_STR("engram-async", async_s),
+        };
+        mk.m.options = opts;
+        mk.m.n_options = 10;
+
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_tok = 512;
+        ctx.max_spec = 15;
+        ctx.tp_wire_lossy = 0;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+
+        assert(count_op(b, "muse_engram_l1_graft") == 1);
+        const RecBuf* br = find_b(b, "engram_l1_rows");
+        const RecBuf* bv = find_b(b, "engram_l1_valid");
+        assert(br != nullptr && br->d.dtype == RAD_BF16 && br->d.shape[1] == 6144);
+        assert(bv != nullptr && bv->d.dtype == RAD_U8);
+        /* ONLY L0->L1 unfused: 2*L - 2 sandwiches (both plain and PR #458 _rot!). */
+        assert(count_op(b, "muse_sandwich_norm") == 2 * kLayers - 2);
+        assert(count_op(b, "muse_sandwich_norm_rot") == 2 * kLayers - 2);
+        if (world > 1) {
+            assert(count_op(b, "muse_ar_sandwich_norm") == 2 * kLayers - 2);
+            assert(count_op(b, "muse_ar_sandwich_norm_rot") == 2 * kLayers - 2);
+        }
+
+        RadCtx pk_ctx{};
+        pk_ctx.b = &b;
+        RadBatch bt{};
+        bt.phase = RAD_PHASE_DECODE;
+        bt.draft_pass = 0;
+        assert(museglimmer_ktq::pass_key(&pk_ctx, &bt, nullptr) == 0ull);
+        bt.draft_pass = 1;
+        assert(museglimmer_ktq::pass_key(&pk_ctx, &bt, nullptr) == 1ull);
+
+        /* BOS-only batch: valid=[0], muse_engram_l1_graft skipped (0 issues). */
+        {
+            auto pk = kit(b, { 1 }, {});
+            pk->tok[0] = 200000;
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+            assert(count_issued(b, *passes[0], "muse_engram_l1_graft") == 0);
+        }
+
+        /* Multi-seq c=4 (T=16) + speculative rollback -> graft issued ONCE per step, lint clean. */
+        {
+            auto pk = kit(b, { 4, 4, 4, 4 }, {});
+            for (int i = 0; i < 16; ++i) pk->tok[(size_t)i] = (i % 4 == 0) ? 200000 : (i % 8);
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+            assert(count_issued(b, *passes[0], "muse_engram_l1_graft") == 1);
+            for (int i = 0; i < 16; ++i) pk->pos[(size_t)i] = (i % 4) + 1;
+            auto passes2 = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes2.size() == 1 && passes2[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes2))) == 0);
+            assert(count_issued(b, *passes2[0], "muse_engram_l1_graft") == 1);
+        }
+
+        /* TP2 2-lane prefill overlap at T=512 -> graft issued ONCE between L0 and L1. */
+        if (world == 2) {
+            auto pk = kit(b, {}, { 512 });
+            for (int i = 0; i < 512; ++i) pk->tok[(size_t)i] = i % 8;
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+            assert(count_issued(b, *passes[0], "muse_engram_l1_graft") == 1);
+        }
+    }
+
+    /* 4. Fail-closed checks. */
+    {
+        fill_ktq_trunk(48);
+        RadBuildCtx ctx = build_ctx(0, 1);
+
+        {
+            MetaKV mk = muse_meta();
+            RadParam opts[] = {
+                RAD_STR("engram-graft", fx.adapter_path.c_str()),
+                RAD_STR("engram-tables", fx.tables_dir.c_str()),
+                RAD_F64("engram-alpha", -0.5),
+            };
+            mk.m.options = opts; mk.m.n_options = 3;
+            RadBuilder b;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_INVAL);
+        }
+        {
+            MetaKV mk = muse_meta();
+            RadParam opts[] = {
+                RAD_STR("engram-graft", fx.adapter_path.c_str()),
+                RAD_STR("engram-tables", fx.tables_dir.c_str()),
+                RAD_STR("engram-recipient-tok", fx.recip_path.c_str()),
+                RAD_INT("engram-sim-qbits", 5),
+            };
+            mk.m.options = opts; mk.m.n_options = 4;
+            RadBuilder b;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_INVAL);
+        }
+        {
+            EngramFixture fx_bad(1024);
+            MetaKV mk = muse_meta();
+            RadParam opts[] = {
+                RAD_STR("engram-graft", fx_bad.adapter_path.c_str()),
+                RAD_STR("engram-tables", fx_bad.tables_dir.c_str()),
+                RAD_STR("engram-recipient-tok", fx_bad.recip_path.c_str()),
+            };
+            mk.m.options = opts; mk.m.n_options = 3;
+            RadBuilder b;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_INVAL);
+        }
+        {
+            MetaKV mk = muse_meta();
+            RadParam opts[] = {
+                RAD_STR("engram-graft", fx.adapter_path.c_str()),
+                RAD_STR("engram-tables", fx.tables_dir.c_str()),
+                RAD_STR("engram-recipient-tok", fx.recip_path.c_str()),
+            };
+            mk.m.options = opts; mk.m.n_options = 3;
+            RadBuilder b;
+            b.undeclared.insert("muse_engram_l1_graft");
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_UNSUPPORTED);
+        }
+    }
+
+    std::printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -2223,6 +2543,7 @@ int main() {
     test_mixed_iq8r_bf16_attn_and_act_mul_fallback();
     test_dflash2_u4_tcq_tp4_and_iqr_rerank();
     test_r080_glimmer_tuning_fusions_and_parity();
+    test_engram_l1_graft();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }

@@ -42,6 +42,7 @@
 #include "chat.h"
 #include "rad_block_vision.h"
 #include "rad_block_ml5_mtp.h"
+#include "rad_engram_l1_arch.h"
 
 #include <cmath>
 #include <cstring>
@@ -451,7 +452,24 @@ struct Model {
     NemoChonkMoe mtp_moe{};
     MoeQKTQ::Src mtp_moe_probed{};
     bool         mtp_moe_is_probed = false;
+    /* Optional post-Block-0 / pre-Block-1 Layer-1 Sparse Engram Graft runtime. */
+    engram_l1::EngramArchRuntime engram{};
 };
+
+static engram_l1::EngramArchSpec nemo_engram_spec(int64_t streams, double eps) {
+    engram_l1::EngramArchSpec sp{};
+    sp.plugin_name         = "nemochonk_ktq";
+    sp.env_prefix          = "RADIANCE_NEMO_ENGRAM_";
+    sp.op_name             = "nemo_engram_l1_graft";
+    sp.tensor_prefix       = "block0_post.engram_graft";
+    sp.expected_streams    = streams;
+    sp.default_bos_id      = 1;
+    sp.min_normal_token_id = 1000;   /* Hard-mask Tekken v15 control IDs 0..999 (incl. [IMG]) */
+    sp.sp_space_decode     = false;
+    sp.min_blocks          = 2;
+    sp.norm_eps            = eps;
+    return sp;
+}
 static std::unique_ptr<Model> models[MAX_SLOTS];
 static thread_local std::unique_ptr<Model> probe_model;
 
@@ -893,6 +911,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
     /* geom_from checked the SDSA core's heads (n_head / world, the one KV head replicated). */
+    RAD_ARCH_TRY(m.engram.configure(meta, g, (int64_t)s.blocks.size(),
+                                    nemo_engram_spec(s.wr.streams, g.eps),
+                                    ctx->shape_probe != 0));
 
     if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_F8E4M3) {
         fprintf(stderr, "radiance: nemochonk_ktq: --kv-cache-dtype %s; the sparse-MQA cache holds "
@@ -1188,22 +1209,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         WideWrite::NextRead mix_nr{};
         const WideWrite::NextRead* mix_nr_p = nullptr;
+        const bool suppress_mix_engram_nr = (!bl.ffn && k == 0 && m.engram.active());
         if (m.trunk_i8) {
             if (bl.ffn) {
                 mix_nr.ports = 1;
                 mix_nr.r1 = lay.ffn_read.logit; mix_nr.w1 = lay.ffn_read.gain;
                 mix_nr.out1 = m.ffn_act; mix_nr.want_x1 = need_ffn_x;
                 mix_nr_p = &mix_nr;
-            } else if (k + 1 < m.layers.size()) {
+            } else if (!suppress_mix_engram_nr && k + 1 < m.layers.size()) {
                 mix_nr = make_next_block_read(m.layers[k + 1]);
                 mix_nr_p = &mix_nr;
-            } else {
+            } else if (!suppress_mix_engram_nr) {
                 mix_nr.ports = 3;
                 mix_nr.r1 = m.readout.logit; mix_nr.w1 = m.readout.gain;
                 mix_nr.readout_y = m.final_hidden;
                 mix_nr_p = &mix_nr;
             }
-        } else if (!bl.ffn && k + 1 == m.layers.size()) {
+        } else if (!bl.ffn && !suppress_mix_engram_nr && k + 1 == m.layers.size()) {
             mix_nr.ports = 3;
             mix_nr.r1 = m.readout.logit; mix_nr.w1 = m.readout.gain;
             mix_nr.readout_y = m.final_hidden;
@@ -1220,7 +1242,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             else
                 m.readout_fused_rows = lay.mix_write.fused_read_rows();
         }
-        if (!bl.ffn) continue;
+        if (!bl.ffn) {
+            if (k == 0 && m.engram.active()) {
+                RAD_ARCH_TRY(m.engram.declare_op(b, nm, g, m.S));
+            }
+            continue;
+        }
         const int j = bl.ffn_at;
         RAD_ARCH_TRY(lay.ffn_read.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_read", j),
                                           read_src(nm, j, "ffn_connection", "ffn_norm"), m.S,
@@ -1286,14 +1313,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         WideWrite::NextRead ffn_nr{};
         const WideWrite::NextRead* ffn_nr_p = nullptr;
-        if (m.trunk_i8 && k + 1 < m.layers.size()) {
-            ffn_nr = make_next_block_read(m.layers[k + 1]);
-            ffn_nr_p = &ffn_nr;
-        } else if (k + 1 == m.layers.size()) {
-            ffn_nr.ports = 3;
-            ffn_nr.r1 = m.readout.logit; ffn_nr.w1 = m.readout.gain;
-            ffn_nr.readout_y = m.final_hidden;
-            ffn_nr_p = &ffn_nr;
+        /* Suppress Block 0 -> Block 1 fused next-read ONLY when Layer-1 Engram Graft is active so
+         * Block 1's mix_read consumes the Engram-updated 3-stream Wide Residual S. */
+        if (!(k == 0 && m.engram.active())) {
+            if (m.trunk_i8 && k + 1 < m.layers.size()) {
+                ffn_nr = make_next_block_read(m.layers[k + 1]);
+                ffn_nr_p = &ffn_nr;
+            } else if (k + 1 == m.layers.size()) {
+                ffn_nr.ports = 3;
+                ffn_nr.r1 = m.readout.logit; ffn_nr.w1 = m.readout.gain;
+                ffn_nr.readout_y = m.final_hidden;
+                ffn_nr_p = &ffn_nr;
+            }
         }
         RAD_ARCH_TRY(lay.ffn_write.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
                                            write_src(nm, j, "ffn_connection"), u1, u2, m.S,
@@ -1303,6 +1334,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 m.layers[k + 1].mix_read_fused_rows = lay.ffn_write.fused_read_rows();
             else
                 m.readout_fused_rows = lay.ffn_write.fused_read_rows();
+        }
+        if (k == 0 && m.engram.active()) {
+            RAD_ARCH_TRY(m.engram.declare_op(b, nm, g, m.S));
         }
     }
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
@@ -1470,12 +1504,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
         rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
         return;
     }
+    if (m.engram.active()) m.engram.begin_step(c, batch);
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
                 brows(m.embd, T));
     m.inject.step(c, batch, T, E);
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     m.enter.step(c, m.embd, m.S, T);
-    for (const Layer& l : m.layers) {
+    for (size_t k = 0; k < m.layers.size(); ++k) {
+        const Layer& l = m.layers[k];
         /* Both reads of a shortcut block read the block input before the mixer writes S.
          * Skip them when the preceding WideWrite fused them into its TP2 collective. */
         if (T > l.mix_read_fused_rows) {
@@ -1524,6 +1560,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 }
                 l.moe.step_routed_finish(c, T);
                 l.ffn_write.step(c, T);
+                if (k == 0 && m.engram.active()) m.engram.finish_and_issue(c, m.S);
                 continue;
             }
             l.moe.step_pre_ar(c, batch);
@@ -1533,13 +1570,18 @@ static void step(RadCtx* c, const RadBatch* batch) {
             }
             l.moe.step_post_ar(c, batch);
             l.ffn_write.step(c, T);
+            if (k == 0 && m.engram.active()) m.engram.finish_and_issue(c, m.S);
             continue;
         }
         l.mix_write.step(c, T);
-        if (!l.bl.ffn) continue;
+        if (!l.bl.ffn) {
+            if (k == 0 && m.engram.active()) m.engram.finish_and_issue(c, m.S);
+            continue;
+        }
         if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
         l.dense.step(c, batch);
         l.ffn_write.step(c, T);
+        if (k == 0 && m.engram.active()) m.engram.finish_and_issue(c, m.S);
     }
     if (T > m.readout_fused_rows) m.readout.step(c, T);
     if (batch->n_out > 0) {
@@ -1577,9 +1619,37 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     }
     return RAD_OK;
 }
+
+static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
+    (void)used_max_h;
+    if (!c || !batch) return 0;
+    const auto& mp = models[rad_slot(c)];
+    if (mp && mp->engram.active() && batch->draft_pass == 0 && !batch->enc) return 0;
+    if (batch->phase == RAD_PHASE_PREFILL || batch->phase == RAD_PHASE_MIXED) return 0;
+    return 1;
+}
 }  // namespace nemochonk_ktq
 
 #ifndef RAD_ARCH_NO_EXPORTS
+static const char* const kNemoExpertSplit[] = { "auto", "experts", "width" };
+static const RadOptionSpec kNemoExpertSplitOpt = {
+    "expert-split", RAD_OPT_ENUM, "auto", kNemoExpertSplit, 3,
+    "TP expert sharding: auto uses RADIANCE_NEMO_WIDTH_SPLIT (default experts), "
+    "experts keeps whole experts per rank, width slices every expert across ranks"
+};
+extern "C" int rad_plugin_option_count(void) {
+    return engram_l1::engram_plugin_option_count() + 1;
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    const int n_eng = engram_l1::engram_plugin_option_count();
+    if (i >= 0 && i < n_eng) return engram_l1::engram_plugin_option_at(i);
+    if (i == n_eng) return &kNemoExpertSplitOpt;
+    return nullptr;
+}
+extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
+                                      const int32_t* used_max_h) {
+    return nemochonk_ktq::pass_key(c, batch, used_max_h);
+}
 RAD_ARCH_PROBE(nemochonk_ktq)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()

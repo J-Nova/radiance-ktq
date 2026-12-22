@@ -754,6 +754,21 @@ static const RadOperandSpec oRmsNormHadQuantI8g[] = {
     { "scale",    RAD_OPD_OUT,    0 },
     { "out_bf16", RAD_OPD_OUT,    1 },
 };
+static const RadParamSpec pNemoEngramL1Graft[] = {
+    P_INT("M"),
+    P_INT("d_engram"),
+    P_INT("d_model"),
+    P_INT("streams"),
+    P_F64("alpha"),
+    P_F64O("eps"),
+    P_STR("adapter"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oNemoEngramL1Graft[] = {
+    { "S",     RAD_OPD_INOUT, 0 },
+    { "e_in",  RAD_OPD_IN,    0 },
+    { "valid", RAD_OPD_IN,    0 },
+};
 static const RadOpSchema kSchemas[] = {
     SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNtF32,
            "y = a @ b^T in f32 output over bf16 inputs"),
@@ -852,9 +867,21 @@ static const RadOpSchema kSchemas[] = {
            "RMS norm with optional residual add, width-group Hadamard rotation, and per-group symmetric int8 quant."),
     SCHEMA("nemo_gdp_chunk", pGdpChunk, oGdpChunk,
            "OOT chunked WY gated DeltaProduct prefill with optional inline decay_lower_bound clamp"),
+    SCHEMA("nemo_engram_l1_graft", pNemoEngramL1Graft, oNemoEngramL1Graft,
+           "Chained Layer-1 Sparse Engram Graft in-place on 3-stream wide-residual S [M, streams * d_model] "
+           "using a sidecar safetensors adapter (BF16 or Q8_0 g128)."),
 };
 
 /* ==================================================================================== kernels */
+
+static const RadConstraint cNemoEngramL1GraftBf16[] = {
+    C_GE("M", 1),
+    C_GE("d_engram", 1),
+    C_GE("d_model", 1),
+    C_GE("streams", 1),
+    C_LE("streams", 8),
+    C_IN("dtype", "bf16"),
+};
 
 static const RadConstraint cGemmNtF32Wmma[] = {
     C_GE("M", 65),
@@ -3577,6 +3604,16 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_nrank_init, r4d_rad_nemo_ar_nrank_fini,
       r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* Chained Layer-1 Sparse Engram Graft on wide-residual S (BF16 or Q8_0 g128 adapter). */
+    { "nemo_engram_l1_graft_bf16", "nemo_engram_l1_graft", "engram",
+      "Chained Layer-1 Sparse Engram Graft on wide-residual S (BF16 or Q8_0 g128 adapter)",
+      "M >= 1, d_engram >= 1, d_model >= 1, streams 1..8, bf16 S/e_in, u8 valid",
+      "Standalone Wave32 gfx1201 GEMV/WMMA (BF16 and Q8_0 g128) with fused wide-residual read/gate/write",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cNemoEngramL1GraftBf16), NOTUNE,
+      r4d_rad_nemo_engram_init, r4d_rad_nemo_engram_fini,
+      r4d_rad_nemo_engram_l1_graft, r4d_rad_nemo_engram_scratch,
+      nullptr, nullptr, r4d_shape_nemo_engram_l1_graft, nullptr, nullptr, 0 },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h. */

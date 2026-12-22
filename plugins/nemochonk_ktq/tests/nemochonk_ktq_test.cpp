@@ -5286,6 +5286,449 @@ void test_v2130_parity() {
     std::printf("  -> v2.13.0 parity (ar_slots_bounded, uneven expert_split, pruned expert_ff, stock logit_bias/wres256/ar4, MTP eh_proj 128-guard) OK\n");
 }
 
+
+struct NemoEngramFixture {
+    std::string dir;
+    std::string adapter_bf16;
+    std::string adapter_q8;
+    std::string tables_dir;
+    std::string tekken_path;
+    std::vector<std::string> files;
+    std::vector<std::string> subdirs;
+
+    explicit NemoEngramFixture(int64_t d_model, int64_t streams = 3) {
+        char tmpl[] = "/tmp/nemo_engram_graph_XXXXXX";
+        char* base = ::mkdtemp(tmpl);
+        assert(base != nullptr);
+        dir = base;
+        tables_dir = dir + "/tables";
+        assert(::mkdir(tables_dir.c_str(), 0755) == 0);
+        subdirs.push_back(tables_dir);
+
+        auto write_file = [&](const std::string& p, const void* data, size_t n) {
+            FILE* f = std::fopen(p.c_str(), "wb");
+            assert(f != nullptr);
+            if (n > 0) assert(std::fwrite(data, 1, n, f) == n);
+            std::fclose(f);
+            files.push_back(p);
+        };
+        auto append_le64 = [](std::vector<uint8_t>& v, uint64_t x) {
+            for (int i = 0; i < 8; ++i) v.push_back((uint8_t)((x >> (8 * i)) & 0xFFu));
+        };
+
+        auto make_adapter = [&](const std::string& name, bool is_q8) -> std::string {
+            const uint64_t b_ne = 6144ull * 4ull;
+            const uint64_t b_nh = (uint64_t)d_model * 4ull;
+            const uint64_t b_nk = (uint64_t)d_model * 4ull;
+            const uint64_t b_wv = (uint64_t)d_model * 6144ull * (is_q8 ? 1ull : 2ull);
+            const uint64_t b_wk = (uint64_t)d_model * 6144ull * (is_q8 ? 1ull : 2ull);
+            const uint64_t b_sc = (uint64_t)d_model * (6144ull / 128ull) * 2ull;
+            const uint64_t b_wr = (uint64_t)streams * 4ull;
+            uint64_t off = 0;
+            auto rng = [&](uint64_t sz) {
+                const uint64_t a = off;
+                off += sz;
+                return "[" + std::to_string(a) + "," + std::to_string(off) + "]";
+            };
+            const std::string p = "block0_post.engram_graft.";
+            std::string h = "{\"__metadata__\":{\"calibrated_tau\":\"0.4\",\"weight_quant\":\"" +
+                            std::string(is_q8 ? "q8_0_g128" : "bf16") + "\"},";
+            h += "\"" + p + "norm_e.weight\":{\"dtype\":\"F32\",\"shape\":[6144],\"data_offsets\":" + rng(b_ne) + "},";
+            h += "\"" + p + "norm_h.weight\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(d_model) + "],\"data_offsets\":" + rng(b_nh) + "},";
+            h += "\"" + p + "norm_k.weight\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(d_model) + "],\"data_offsets\":" + rng(b_nk) + "},";
+            h += "\"" + p + "w_val.weight\":{\"dtype\":\"" + std::string(is_q8 ? "I8" : "BF16") + "\",\"shape\":[" + std::to_string(d_model) + ",6144],\"data_offsets\":" + rng(b_wv) + "},";
+            h += "\"" + p + "w_key.weight\":{\"dtype\":\"" + std::string(is_q8 ? "I8" : "BF16") + "\",\"shape\":[" + std::to_string(d_model) + ",6144],\"data_offsets\":" + rng(b_wk) + "},";
+            if (is_q8) {
+                h += "\"" + p + "w_val.weight_scale\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(d_model) + ",48],\"data_offsets\":" + rng(b_sc) + "},";
+                h += "\"" + p + "w_key.weight_scale\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(d_model) + ",48],\"data_offsets\":" + rng(b_sc) + "},";
+            }
+            h += "\"" + p + "wres_read_logit\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(streams) + "],\"data_offsets\":" + rng(b_wr) + "},";
+            h += "\"" + p + "wres_write_logit\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(streams) + "],\"data_offsets\":" + rng(b_wr) + "},";
+            h += "\"" + p + "gate_bias\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":" + rng(4) + "},";
+            h += "\"" + p + "gamma\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":" + rng(4) + "}}";
+            std::vector<uint8_t> bin;
+            append_le64(bin, (uint64_t)h.size());
+            bin.insert(bin.end(), h.begin(), h.end());
+            bin.resize(bin.size() + (size_t)off, 0u);
+            const float gb = 0.036f, gm = 0.406f;
+            std::memcpy(bin.data() + bin.size() - 8u, &gb, 4);
+            std::memcpy(bin.data() + bin.size() - 4u, &gm, 4);
+            const std::string fp = dir + "/" + name;
+            write_file(fp, bin.data(), bin.size());
+            return fp;
+        };
+
+        adapter_bf16 = make_adapter("graft_bf16.safetensors", false);
+        adapter_q8   = make_adapter("graft_q8.safetensors", true);
+
+        const auto& b2u = engram_l1::bytelevel_tables().b2u;
+        auto esc = [](const std::string& s) {
+            std::string o;
+            for (unsigned char c : s) {
+                if (c == '"') o += "\\\"";
+                else if (c == '\\') o += "\\\\";
+                else o.push_back((char)c);
+            }
+            return o;
+        };
+        std::string dj = "{\"added_tokens\":[],\"model\":{\"vocab\":{";
+        for (int i = 0; i < 256; ++i) {
+            if (i > 0) dj += ",";
+            dj += "\"" + esc(b2u[(size_t)i]) + "\":" + std::to_string(i);
+        }
+        dj += "},\"merges\":[]}}";
+        write_file(tables_dir + "/tokenizer.json", dj.data(), dj.size());
+
+        const int primes[24] = {
+            3, 5, 7, 11, 13, 17, 19, 23,
+            3, 5, 7, 11, 13, 17, 19, 23,
+            3, 5, 7, 11, 13, 17, 19, 23
+        };
+        int64_t tot = 0;
+        for (int p : primes) tot += p;
+        std::string cj = "{\"primes\":[";
+        for (int i = 0; i < 24; ++i) cj += (i ? "," : "") + std::to_string(primes[i]);
+        cj += "],\"multipliers\":[1000003,2000003,3000017,4000037],\"pad_id\":2,\"token_map\":[";
+        for (int i = 0; i < 256; ++i) cj += (i ? "," : "") + std::to_string(i + 1);
+        cj += "]}";
+        write_file(tables_dir + "/engram-L1.json", cj.data(), cj.size());
+
+        const uint64_t wb = (uint64_t)tot * 256ull;
+        const uint64_t sb = (uint64_t)tot * 8ull;
+        const std::string th =
+            "{\"layers.1.engram.embed.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[" +
+            std::to_string(tot) + ",256],\"data_offsets\":[0," + std::to_string(wb) +
+            "]},\"layers.1.engram.embed.scale\":{\"dtype\":\"U8\",\"shape\":[" +
+            std::to_string(tot) + ",8],\"data_offsets\":[" + std::to_string(wb) + "," +
+            std::to_string(wb + sb) + "]}}";
+        std::vector<uint8_t> tbin;
+        append_le64(tbin, (uint64_t)th.size());
+        tbin.insert(tbin.end(), th.begin(), th.end());
+        tbin.resize(tbin.size() + (size_t)(wb + sb), 0x38u);
+        write_file(tables_dir + "/engram-L1.safetensors", tbin.data(), tbin.size());
+
+        /* Tekken v15 JSON: control IDs 0..999 masked, normal tokens start at 1000. */
+        const std::string tj =
+            "{\"config\":{\"default_num_special_tokens\":1000},"
+            "\"vocab\":["
+            "{\"rank\":0,\"token_bytes\":\"aGVsbG8=\"},"
+            "{\"rank\":1,\"token_bytes\":\"IHdvcmxk\"},"
+            "{\"rank\":2,\"token_bytes\":\"IGVuZ3JhbQ==\"},"
+            "{\"rank\":3,\"token_bytes\":\"IGdyYWZ0\"}"
+            "]}";
+        tekken_path = dir + "/tekken.json";
+        write_file(tekken_path, tj.data(), tj.size());
+    }
+
+    ~NemoEngramFixture() {
+        for (auto it = files.rbegin(); it != files.rend(); ++it) std::remove(it->c_str());
+        for (auto it = subdirs.rbegin(); it != subdirs.rend(); ++it) ::rmdir(it->c_str());
+        ::rmdir(dir.c_str());
+    }
+};
+
+void test_engram_l1_graft() {
+    for (const char* k : { "RADIANCE_NEMO_ENGRAM_GRAFT", "RADIANCE_NEMO_ENGRAM_TABLES",
+                           "RADIANCE_NEMO_ENGRAM_ALPHA", "RADIANCE_NEMO_ENGRAM_CACHE_ROWS",
+                           "RADIANCE_NEMO_ENGRAM_RECIPIENT_TOK", "RADIANCE_NEMO_ENGRAM_PRELOAD",
+                           "RADIANCE_NEMO_ENGRAM_SUFFIX_BYTES", "RADIANCE_NEMO_ENGRAM_IO_THREADS",
+                           "RADIANCE_NEMO_ENGRAM_SIM_QBITS", "RADIANCE_NEMO_ENGRAM_ASYNC",
+                           "RADIANCE_NEMO_ENGRAM_SHUFFLE", "RADIANCE_ENGRAM_SHUFFLE",
+                           "RADIANCE_NEMO_PREFILL_OVERLAP" })
+        unsetenv(k);
+
+    NemoEngramFixture fx_nano(3072, 3);
+    NemoEngramFixture fx_flash(5632, 3);
+
+    auto count_op_name = [](const RadBuilder& b, const char* name) {
+        int n = 0;
+        for (const auto& o : b.ops)
+            if (o.op == name) ++n;
+        return n;
+    };
+    auto count_iss_name = [](const RadBuilder& b, const RadCtx& c, const char* name) {
+        int n = 0;
+        for (const auto& is : c.issues)
+            if (b.op_of(is.op)->op == name) ++n;
+        return n;
+    };
+
+    /* 1. Default off & engram-alpha == 0.0: bit-exact off-switch (0 ops, 0 buffers,
+     * Block 0 ffn_write fused next-read intact, pass_key == 1 on trunk decode). */
+    for (bool explicit_zero : { false, true }) {
+        NanoMetaFixture nfx(2);
+        RadParam opts[] = {
+            RAD_STR("engram-graft", fx_nano.adapter_q8.c_str()),
+            RAD_STR("engram-tables", fx_nano.tables_dir.c_str()),
+            RAD_F64("engram-alpha", 0.0),
+            RAD_STR("engram-recipient-tok", fx_nano.tekken_path.c_str()),
+        };
+        if (explicit_zero) {
+            nfx.meta.options = opts;
+            nfx.meta.n_options = 4;
+        }
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = 2; ctx.rank = 0; ctx.max_tok = 512; ctx.max_ctx = 65536;
+        ctx.max_seqs = 4; ctx.max_spec = 3; ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &nfx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(!m.engram.active());
+        assert(count_op_name(b, "nemo_engram_l1_graft") == 0);
+        assert(m.layers[1].mix_read_fused_rows > 0);
+        RadCtx pkc{ &b };
+        RadBatch bt{};
+        bt.phase = RAD_PHASE_DECODE; bt.draft_pass = 0; bt.enc = 0;
+        assert(nemochonk_ktq::pass_key(&pkc, &bt, nullptr) == 1ull);
+        bt.phase = RAD_PHASE_PREFILL;
+        assert(nemochonk_ktq::pass_key(&pkc, &bt, nullptr) == 0ull);
+    }
+
+    /* 2. Active Nano-95B (d_model=3072) across TP1/TP2/TP4 with BOTH BF16 & Q8_0 g128 adapters:
+     *    - Suppresses ONLY k==0 ffn_nr_p (m.layers[1].mix_read_fused_rows == 0)
+     *    - Keeps k>=1 fused next-read intact (m.layers[2].mix_read_fused_rows > 0)
+     *    - pass_key == 0 on trunk decode, == 1 on MTP draft_pass != 0
+     *    - Tekken control IDs < 1000 hard-masked valid=0 (verified via capture_copies)
+     *    - async=on/off, preload=on, sim_qbits=4, rollback, lint_step == 0 */
+    for (int world : { 1, 2, 4 }) {
+        const bool use_q8 = (world != 1);
+        NanoMetaFixture nfx(world == 4 ? 4 : 2);
+        RadParam opts[] = {
+            RAD_STR("engram-graft", use_q8 ? fx_nano.adapter_q8.c_str() : fx_nano.adapter_bf16.c_str()),
+            RAD_STR("engram-tables", fx_nano.tables_dir.c_str()),
+            RAD_F64("engram-alpha", 1.0),
+            RAD_INT("engram-cache-rows", 256),
+            RAD_STR("engram-recipient-tok", fx_nano.tekken_path.c_str()),
+            RAD_STR("engram-preload", world == 2 ? "on" : "off"),
+            RAD_INT("engram-suffix-bytes", world == 4 ? 256 : 64),
+            RAD_INT("engram-io-threads", 4),
+            RAD_INT("engram-sim-qbits", world == 4 ? 4 : 0),
+            RAD_STR("engram-async", world == 1 ? "off" : "on"),
+        };
+        nfx.meta.options = opts;
+        nfx.meta.n_options = 10;
+
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = world; ctx.rank = 0; ctx.max_tok = 512; ctx.max_ctx = 65536;
+        ctx.max_seqs = 4; ctx.max_spec = 3; ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &nfx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+
+        assert(m.engram.active());
+        assert(m.engram.host->adapter().is_q8 == use_q8);
+        assert(count_op_name(b, "nemo_engram_l1_graft") == 1);
+        assert(m.layers[0].ffn_write.fused_read_rows() == 0);
+        assert(m.layers[1].mix_read_fused_rows == 0);
+        assert(m.layers[2].mix_read_fused_rows > 0);
+
+        const auto* eg_op = find_op(b, "nemo_engram_l1_graft");
+        assert(eg_op != nullptr && eg_op->optional);
+        assert(op_param_i(*eg_op, "d_engram") == 6144);
+        assert(op_param_i(*eg_op, "d_model") == 3072);
+        assert(op_param_i(*eg_op, "streams") == 3);
+
+        /* pass_key: 0 for trunk decode, 1 for MTP draft_pass != 0. */
+        RadCtx pkc{ &b };
+        RadBatch bt{};
+        bt.phase = RAD_PHASE_DECODE; bt.draft_pass = 0; bt.enc = 0;
+        assert(nemochonk_ktq::pass_key(&pkc, &bt, nullptr) == 0ull);
+        bt.draft_pass = 1;
+        assert(nemochonk_ktq::pass_key(&pkc, &bt, nullptr) == 1ull);
+
+        /* Build KV batch descriptors for step() testing. */
+        std::vector<int32_t> slots(16, 0), btab(8 * 64, 0);
+        int32_t seqused[1] = { 64 }, ctx_len[1] = { 64 }, n_acc[1] = { 0 }, st_idx[8] = {};
+        std::vector<RadKVGroupBatch> kvb;
+        const rad_kvgroup kgs[4] = { m.gdp_state, m.gdp_conv, m.sdsa_caches.core, m.sdsa_caches.index };
+        for (rad_kvgroup kg : kgs) {
+            if (!kg) continue;
+            RadKVGroupBatch kb{};
+            kb.group = kg;
+            kb.slot_mapping = slots.data();
+            kb.block_table = btab.data();
+            kb.block_table_pitch = 64;
+            kb.seqused = seqused;
+            kb.state_index = st_idx;
+            kb.state_index_pitch = 4;
+            kvb.push_back(kb);
+        }
+
+        /* Step A: All-control Tekken batch [1 (BOS), 10 ([IMG]), 999] -> valid=[0,0,0] -> 0 graft issues. */
+        {
+            int32_t tok_c[3] = { 1, 10, 999 }, pos_c[3] = { 0, 1, 2 }, cu_c[2] = { 0, 3 };
+            int32_t out_c[1] = { 2 }, seq_c[1] = { 11 };
+            RadBatch batch{};
+            batch.n_tok = 3; batch.n_seq = 1; batch.phase = RAD_PHASE_DECODE; batch.max_q_len = 3;
+            batch.n_out = 1; batch.out_ids = out_c; batch.n_draft_out = 1; batch.draft_out_ids = out_c;
+            batch.seq_ids = seq_c; batch.token_ids = tok_c; batch.positions = pos_c;
+            batch.cu_seqlens = cu_c; batch.ctx_lens = ctx_len; batch.num_accepted = n_acc;
+            batch.kv = kvb.data(); batch.n_kv_groups = (int)kvb.size();
+            RadCtx sc{ &b, &batch };
+            sc.rank = 0; sc.world = world;
+            nemochonk_ktq::step(&sc, &batch);
+            assert(sc.step_fail.empty());
+            assert(report_lint(lint_step(b, { &sc })) == 0);
+            assert(count_iss_name(b, sc, "nemo_engram_l1_graft") == 0);
+        }
+
+        /* Step B: Mixed control + normal Tekken tokens [1, 10, 1000, 1001] -> 1 graft issue,
+         * valid bytes staged as [0, 0, 1, 1], and rollback step also lints clean. */
+        {
+            int32_t tok_m[4] = { 1, 10, 1000, 1001 }, pos_m[4] = { 0, 1, 2, 3 }, cu_m[2] = { 0, 4 };
+            int32_t out_m[1] = { 3 }, seq_m[1] = { 12 };
+            RadBatch batch{};
+            batch.n_tok = 4; batch.n_seq = 1; batch.phase = RAD_PHASE_DECODE; batch.max_q_len = 4;
+            batch.n_out = 1; batch.out_ids = out_m; batch.n_draft_out = 1; batch.draft_out_ids = out_m;
+            batch.seq_ids = seq_m; batch.token_ids = tok_m; batch.positions = pos_m;
+            batch.cu_seqlens = cu_m; batch.ctx_lens = ctx_len; batch.num_accepted = n_acc;
+            batch.kv = kvb.data(); batch.n_kv_groups = (int)kvb.size();
+            RadCtx sc{ &b, &batch };
+            sc.rank = 0; sc.world = world;
+            sc.capture_copies = true;
+            nemochonk_ktq::step(&sc, &batch);
+            assert(sc.step_fail.empty());
+            assert(report_lint(lint_step(b, { &sc })) == 0);
+            assert(count_iss_name(b, sc, "nemo_engram_l1_graft") == 1);
+
+            bool saw_valid_copy = false;
+            for (const auto& cp : sc.copy_data) {
+                if (cp.buf == m.engram.b_valid) {
+                    assert(cp.data.size() == 4u);
+                    assert(cp.data[0] == 0u && cp.data[1] == 0u && cp.data[2] == 1u && cp.data[3] == 1u);
+                    saw_valid_copy = true;
+                }
+            }
+            assert(saw_valid_copy);
+
+            /* MTP speculative rollback to pos 3 with alternative token 1002 -> 1 issue, lint clean. */
+            int32_t tok_rb[2] = { 1002, 1003 }, pos_rb[2] = { 3, 4 }, cu_rb[2] = { 0, 2 }, out_rb[1] = { 1 };
+            batch.n_tok = 2; batch.max_q_len = 2; batch.token_ids = tok_rb; batch.positions = pos_rb;
+            batch.cu_seqlens = cu_rb; batch.out_ids = out_rb; batch.draft_out_ids = out_rb;
+            RadCtx sc2{ &b, &batch };
+            sc2.rank = 0; sc2.world = world;
+            nemochonk_ktq::step(&sc2, &batch);
+            assert(sc2.step_fail.empty());
+            assert(report_lint(lint_step(b, { &sc2 })) == 0);
+            assert(count_iss_name(b, sc2, "nemo_engram_l1_graft") == 1);
+        }
+    }
+
+    /* 3. Active Flash-422B (d_model=5632, Q8_0 g128) on TP4 and TP8. */
+    for (int world : { 4, 8 }) {
+        Flash422bMetaFixture ffx;
+        RadParam opts[] = {
+            RAD_STR("engram-graft", fx_flash.adapter_q8.c_str()),
+            RAD_STR("engram-tables", fx_flash.tables_dir.c_str()),
+            RAD_F64("engram-alpha", 1.0),
+            RAD_STR("engram-recipient-tok", fx_flash.tekken_path.c_str()),
+            RAD_STR("engram-async", "on"),
+        };
+        ffx.meta.options = opts;
+        ffx.meta.n_options = 5;
+        RadBuilder b{};
+        Flash422bMetaFixture::fill_encs(b, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = world; ctx.rank = 0; ctx.max_tok = 512; ctx.max_ctx = 65536;
+        ctx.max_seqs = 4; ctx.max_spec = 3; ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &ffx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.engram.active() && m.engram.host->adapter().is_q8);
+        assert(count_op_name(b, "nemo_engram_l1_graft") == 1);
+        assert(m.layers[0].ffn_write.fused_read_rows() == 0);
+        assert(m.layers[1].mix_read_fused_rows == 0);
+        assert(m.layers[2].mix_read_fused_rows > 0);
+        const auto* eg_op = find_op(b, "nemo_engram_l1_graft");
+        assert(eg_op != nullptr && op_param_i(*eg_op, "d_model") == 5632 && op_param_i(*eg_op, "streams") == 3);
+    }
+
+    /* 4. Fail-closed checks (wrong d_model, bad sim-qbits, missing kernel op). */
+    {
+        RadBuildCtx ctx{};
+        ctx.world_size = 2; ctx.rank = 0; ctx.max_tok = 512; ctx.max_ctx = 65536;
+        ctx.max_seqs = 4; ctx.max_spec = 3; ctx.kv_dtype = RAD_F8E4M3;
+
+        /* Flash-422B (d=5632) adapter given to Nano-95B (d=3072) -> RAD_E_INVAL. */
+        {
+            NanoMetaFixture nfx(2);
+            RadParam opts[] = {
+                RAD_STR("engram-graft", fx_flash.adapter_q8.c_str()),
+                RAD_STR("engram-tables", fx_nano.tables_dir.c_str()),
+                RAD_STR("engram-recipient-tok", fx_nano.tekken_path.c_str()),
+            };
+            nfx.meta.options = opts; nfx.meta.n_options = 3;
+            RadBuilder b{};
+            NanoMetaFixture::fill_encs(b, 128, true);
+            assert(nemochonk_ktq::declare(&b, &nfx.meta, &ctx) == RAD_E_INVAL);
+        }
+        /* Invalid sim-qbits=7 -> RAD_E_INVAL. */
+        {
+            NanoMetaFixture nfx(2);
+            RadParam opts[] = {
+                RAD_STR("engram-graft", fx_nano.adapter_q8.c_str()),
+                RAD_STR("engram-tables", fx_nano.tables_dir.c_str()),
+                RAD_STR("engram-recipient-tok", fx_nano.tekken_path.c_str()),
+                RAD_INT("engram-sim-qbits", 7),
+            };
+            nfx.meta.options = opts; nfx.meta.n_options = 4;
+            RadBuilder b{};
+            NanoMetaFixture::fill_encs(b, 128, true);
+            assert(nemochonk_ktq::declare(&b, &nfx.meta, &ctx) == RAD_E_INVAL);
+        }
+        /* Missing nemo_engram_l1_graft op -> RAD_E_UNSUPPORTED. */
+        {
+            NanoMetaFixture nfx(2);
+            RadParam opts[] = {
+                RAD_STR("engram-graft", fx_nano.adapter_q8.c_str()),
+                RAD_STR("engram-tables", fx_nano.tables_dir.c_str()),
+                RAD_STR("engram-recipient-tok", fx_nano.tekken_path.c_str()),
+            };
+            nfx.meta.options = opts; nfx.meta.n_options = 3;
+            RadBuilder b{};
+            NanoMetaFixture::fill_encs(b, 128, true);
+            b.undeclared.insert("nemo_engram_l1_graft");
+            assert(nemochonk_ktq::declare(&b, &nfx.meta, &ctx) == RAD_E_UNSUPPORTED);
+        }
+
+        /* 5. Active Engram composes cleanly with #470 v2.13.0 features:
+         *    -o expert-split=experts, uneven ctx.expert_split="144,112", pruned MoE widths,
+         *    and ar_slots_bounded=1. */
+        {
+            NanoMetaFixture nfx(2);
+            nfx.kvs.push_back({ "moe.expert_hidden_dim_per_layer.2", "2048" });
+            nfx.kk.clear(); nfx.vv.clear();
+            for (const auto& kv : nfx.kvs) { nfx.kk.push_back(kv.first.c_str()); nfx.vv.push_back(kv.second.c_str()); }
+            nfx.meta.n_kv = (int)nfx.kk.size();
+            nfx.meta.kv_key = nfx.kk.data();
+            nfx.meta.kv_val = nfx.vv.data();
+            RadParam opts[] = {
+                RAD_STR("engram-graft", fx_nano.adapter_q8.c_str()),
+                RAD_STR("engram-tables", fx_nano.tables_dir.c_str()),
+                RAD_STR("engram-recipient-tok", fx_nano.tekken_path.c_str()),
+                RAD_STR("expert-split", "experts"),
+            };
+            nfx.meta.options = opts; nfx.meta.n_options = 4;
+            RadBuilder b{};
+            NanoMetaFixture::fill_encs(b, 128, true);
+            RadBuildCtx c2 = ctx;
+            c2.expert_split = "144,112";
+            assert(nemochonk_ktq::declare(&b, &nfx.meta, &c2) == RAD_OK);
+            const auto& m = *nemochonk_ktq::models[0];
+            assert(m.engram.active());
+            assert(m.layers[0].ffn_write.fused_read_rows() == 0);
+            assert(m.layers[1].mix_read_fused_rows == 0);
+            assert(m.moe_cfg.n_expert == 144 && m.moe_cfg.expert_base == 0);
+            assert(m.moe_exp_wires.size() == 2); /* 2048 and 4096 */
+            RadArchProbe pr{};
+            assert(nemochonk_ktq::probe(&nfx.meta, &pr) == RAD_OK && pr.ar_slots_bounded == 1);
+        }
+    }
+
+    std::printf("  -> Unified Layer-1 Engram Graft (Nano BF16+Q8_0, Flash Q8_0, k==0 nr suppress, Tekken mask, async/preload/sim, v2.13.0 compose, refusals) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -5318,6 +5761,7 @@ int main() {
     test_sdsa_sharded_step5_and_env_guard();
     test_wave4_v212_arch_features();
     test_v2130_parity();
+    test_engram_l1_graft();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

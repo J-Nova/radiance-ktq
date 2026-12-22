@@ -107,8 +107,8 @@ int main(int argc, char** argv) {
 
     const int ns = sc_count();
     const int nk = k_count();
-    assert(ns == 18);
-    assert(nk == 49);  /* 43 base + 6 _host twins */
+    assert(ns == 19);
+    assert(nk == 50);  /* 44 base + 6 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -147,7 +147,7 @@ int main(int argc, char** argv) {
         }
     }
     assert(n_coll == 12);
-    assert(n_attn_scratch == 28);  /* 4 gate + 4 gate_rot + 4 gate_tree + 4 gate_tree_rot + 4 qrow_tree + 4 gqa16/16w + 4 gqa8/8w */
+    assert(n_attn_scratch == 29);  /* 28 attn + 1 muse_engram_l1_graft */
     assert(p2p_ar.size() == 6 && host_ar.size() == 6);
     for (const auto& kv : p2p_ar) {
         const auto it = host_ar.find(kv.first + "_host");
@@ -482,10 +482,29 @@ int main(int argc, char** argv) {
             assert(k->opd_shape(p, 11, 10, &d) == RAD_OK && d.dtype == RAD_F16 &&
                    d.rank == 2 && d.shape[0] == 1 && d.shape[1] == 1024);
         }
+        {
+            const RadKernelInfo* k = by_name["muse_engram_l1_graft_bf16"];
+            assert(k != nullptr && std::strcmp(k->op, "muse_engram_l1_graft") == 0 &&
+                   k->priority == R4D_PRIO_MUSEGLIMMER && k->init != nullptr && k->fini != nullptr &&
+                   k->scratch != nullptr && k->scratch(nullptr) > 0);
+            RadParam p[] = {
+                RAD_INT("M", 16), RAD_INT("d_engram", 6144), RAD_INT("d_model", 6656),
+                RAD_F64("alpha", 1.0), RAD_F64("eps", 1e-5),
+                RAD_STR("adapter", "engram.safetensors"), RAD_STR("dtype", "bf16"),
+            };
+            RadOpdDesc d{};
+            assert(k->opd_shape(p, 7, 0, &d) == RAD_OK && d.dtype == RAD_BF16 && d.rank == 2 &&
+                   d.shape[0] == 16 && d.shape[1] == 6656);
+            assert(k->opd_shape(p, 7, 1, &d) == RAD_OK && d.dtype == RAD_BF16 && d.rank == 2 &&
+                   d.shape[0] == 16 && d.shape[1] == 6144);
+            assert(k->opd_shape(p, 7, 2, &d) == RAD_OK && d.dtype == RAD_U8 && d.rank == 1 &&
+                   d.shape[0] == 16);
+            assert(k->opd_shape(p, 7, 3, &d) == RAD_E_INVAL);
+        }
     }
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_museglimmer_claim_test (18 schemas, 49 chained kernels [43+6 host], 12 collectives [abi=2])\n");
+    std::printf("PASS libr4d_museglimmer_claim_test (19 schemas, 50 chained kernels [44+6 host], 12 collectives [abi=2])\n");
     return 0;
 }
