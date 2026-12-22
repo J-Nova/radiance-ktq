@@ -201,8 +201,9 @@ extern "C" int r4d_rad_g4_rmsnorm_quant_i8(const RadArgs* a, RadStream stream) {
 
     long long Mx = 0, Mr = 0, My = 0;
     const long long xp = r4d_rows_pitch(x, n, &Mx);
-    const long long M  = r4d_geti_or(a, "M", Mx);
-    if (xp < 0 || M < 1 || Mx < M) return R4D_NO(RAD_E_STRIDE);
+    if (xp < 0 || Mx < 1) return R4D_NO(RAD_E_STRIDE);
+    const long long M_param = r4d_geti_or(a, "M", Mx);
+    const long long M = (M_param > 0 && M_param < Mx) ? M_param : Mx;
     const long long rp = rs ? r4d_rows_pitch(rs, n, &Mr) : n;
     const long long yp = y  ? r4d_rows_pitch(y, n, &My)  : n;
     if (rp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);

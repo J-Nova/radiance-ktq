@@ -232,7 +232,7 @@ void test_rmsnorm_quant_i8(const RadKernelInfo* k) {
                         has_post ? twp : RadTensor{}, has_scl ? tsc : RadTensor{},
                     };
                     RadParam ps[6] = {
-                        RAD_INT("M", M), RAD_INT("n", n), RAD_F64("eps", eps),
+                        RAD_INT("M", ch ? 2048 : M), RAD_INT("n", n), RAD_F64("eps", eps),
                         RAD_STR("dtype", "bf16"), RAD_F64("wadd", wadd), RAD_INT("chain", ch),
                     };
                     RadArgs a{};
@@ -713,7 +713,7 @@ void test_ar_collective(const RadKernelInfo* k, int world, int M, int n, bool qu
                 RadTensor ins8[8] = { tx, tr, tw, tq, ts, ty, twp, tsc };
                 RadTensor ins6[6] = { tx, tr, tw, ty, twp, tsc };
                 RadParam ps[7] = {
-                    RAD_INT("M", M), RAD_INT("n", n), RAD_F64("eps", eps),
+                    RAD_INT("M", ch ? 2048 : M), RAD_INT("n", n), RAD_F64("eps", eps),
                     RAD_INT("world_size", world), RAD_STR("dtype", "bf16"),
                     RAD_F64("wadd", wadd), RAD_INT("chain", ch),
                 };
