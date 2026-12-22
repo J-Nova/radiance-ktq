@@ -113,8 +113,10 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
  * (gfx1201, T 24..64, K2, slices swept per shape: within 5 % of each shape's best; down 290 -> 164 us, attn_k / v
  * 75 -> 31, gate_up's two slices 302 -> 272). Cached env overrides (parsed once in rad_plugin_open):
  *   KTQI_NARROW_MIN_BLOCKS (1..16, default 2): min K blocks/slice when cbs <= 2 (4 restores legacy)
- *   KTQI_DEC_MIN_BLOCKS    (1..16, default 6): min K blocks/slice for wide decode N/128 >= 16 (4 lifts K=2048 o_proj 2 -> 4)
+ *   KTQI_DEC_MIN_BLOCKS    (2..16, default 6): min K blocks/slice for wide decode N/128 >= 16 (4 lifts K=2048 o_proj 2 -> 4)
  *   KTQI_KS_OVERRIDE       (1..32, default 0): force global K-split slices (1 disables K-split)
+ *   KTQI_T2_CHUNK_MB       (16..192, default 192): T2 decoded weight chunk bytes (clamped to [16, 192] MiB)
+ *   KTQI_F16_BM128         (0..1, default 1): enable BM=128 (NPW=1, MT=8) F16 nt_pass for T = 65..128
  * The test pin KTQI_PIN_KSPLIT takes precedence over env overrides and forces n slices (1: off). The partial sums take
  * ksn T N f32 past the GSCR region. */
 #define KTQI_KS_WG 512
@@ -129,6 +131,8 @@ static int g_ks_env_ready = 0;
 static int g_ks_narrow_min_blocks = KTQI_KS_NARROW_BLOCKS;
 static int g_ks_dec_min_blocks = KTQI_KS_DEC_BLOCKS;
 static int g_ks_override = 0;
+static int64_t g_t2_chunk_bytes = KTQR4D_T2_CHUNK_BYTES;
+static int g_f16_bm128 = 1;
 
 static int ks_parse_env_int(const char* name, int lo, int hi, int def) {
     const char* s = getenv(name);
@@ -139,15 +143,32 @@ static int ks_parse_env_int(const char* name, int lo, int hi, int def) {
     return (int)v;
 }
 
+static int64_t ks_parse_env_clamped(const char* name, int64_t lo, int64_t hi, int64_t def) {
+    const char* s = getenv(name);
+    if (!s || !*s) return def;
+    char* end = NULL;
+    const long long v = strtoll(s, &end, 10);
+    if (end == s || *end != '\0') return def;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return (int64_t)v;
+}
+
 static void ks_env_load(void) {
+    const int64_t t2_max_mb = KTQR4D_T2_CHUNK_BYTES / (1024LL * 1024LL);
+    const int64_t t2_mb = ks_parse_env_clamped("KTQI_T2_CHUNK_MB", 16, t2_max_mb, t2_max_mb);
     __atomic_store_n(&g_ks_narrow_min_blocks,
                      ks_parse_env_int("KTQI_NARROW_MIN_BLOCKS", 1, 16, KTQI_KS_NARROW_BLOCKS),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_dec_min_blocks,
-                     ks_parse_env_int("KTQI_DEC_MIN_BLOCKS", 1, 16, KTQI_KS_DEC_BLOCKS),
+                     (int)ks_parse_env_clamped("KTQI_DEC_MIN_BLOCKS", 2, 16, KTQI_KS_DEC_BLOCKS),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_override,
                      ks_parse_env_int("KTQI_KS_OVERRIDE", 1, 32, 0),
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t2_chunk_bytes, t2_mb << 20, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_f16_bm128,
+                     ks_parse_env_int("KTQI_F16_BM128", 0, 1, 1),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_env_ready, 1, __ATOMIC_RELEASE);
 }
@@ -156,8 +177,19 @@ void ktqi_ks_env_init(void) {
     if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
 }
 
+__attribute__((visibility("default")))
 void ktqi_ks_env_reload_for_test(void) {
     ks_env_load();
+}
+
+int64_t ktqi_t2_chunk_bytes(void) {
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    return __atomic_load_n(&g_t2_chunk_bytes, __ATOMIC_RELAXED);
+}
+
+int ktqi_f16_bm128_on(void) {
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    return __atomic_load_n(&g_f16_bm128, __ATOMIC_RELAXED);
 }
 
 static int ks_slices(int64_t T, int64_t N, int64_t K) {
@@ -255,7 +287,8 @@ static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
     d->xr = a->scratch;
     {
         const int64_t xr_bytes = ((int64_t)x->shape[0] * 2 * g.K * 2 + 255) / 256 * 256;
-        d->raw = x->shape[0] >= KTQR4D_T2_MIN && a->scratch_bytes >= xr_bytes + KTQR4D_T2_CHUNK_BYTES
+        const int64_t t2_chunk = ktqi_t2_chunk_bytes();
+        d->raw = x->shape[0] >= KTQR4D_T2_MIN && a->scratch_bytes >= xr_bytes + t2_chunk
                      ? (float*)((char*)a->scratch + xr_bytes) : 0;
     }
     ks_attach(q, a, x->shape[0], g.N, g.K, region_bytes(x->shape[0], g.K));
@@ -555,7 +588,7 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
         }
         return ks_scratch(&g, pl.total);
     }
-    return ks_scratch(&g, region_bytes(g.M, g.K) + (g.M >= KTQR4D_T2_MIN ? KTQR4D_T2_CHUNK_BYTES : 0));
+    return ks_scratch(&g, region_bytes(g.M, g.K) + (g.M >= KTQR4D_T2_MIN ? ktqi_t2_chunk_bytes() : 0));
 }
 
 /* ------------------------------------------------------------------ the layout hooks */

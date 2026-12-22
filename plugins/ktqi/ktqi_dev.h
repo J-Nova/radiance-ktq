@@ -84,6 +84,8 @@ int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* stream);
 static inline int64_t ktqi_mad_row_bytes(int64_t K) { return KTQI_MAD_ROW_BYTES(K); }
 int ktqi_launch_mad_gemv(const KtqiGemm* a, int npw, void* stream);
 void ktqi_nt_freed(const void* base, int64_t bytes);
+int64_t ktqi_t2_chunk_bytes(void);
+int ktqi_f16_bm128_on(void);
 
 #ifdef __cplusplus
 }  /* extern "C" */
