@@ -11,7 +11,7 @@
  * and ktqi_actq (interface version 10: producer-side A8 activation quantizer):
  *   ktqi_gemm_nt     act f16, codebook mad: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
  *   ktqi_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mad: the A8 path (ktqi_a8.h) at launches
- *                     of 128 real rows or more, nt_pass below; mad at a8g128 and 1 .. 8 rows: the byte-sum GEMV
+ *                     of 129 real rows or more, nt_pass below; mad at a8g128 and 1 .. 8 rows: the byte-sum GEMV
  *                     (ktqi_mad.hip.h, the rows quantised as the A8 path quantises them)
  * Refused at selection, by constraint: a codebook other than mad, an act no row lists, K or N not a multiple of
  * 128; by the shape hook and at launch: a rate
@@ -295,15 +295,15 @@ static const RadKernelInfo k_rows[] = {
     },
     {
         .name = "ktqi_gemm_nt_a8", .op = KTQI_OP_NT, .family = "gemm",
-        .computes = "KTQ dense linear, int8 activations (A8): from 128 real rows a two-pass prefill -- the rows x suh "
+        .computes = "KTQ dense linear, int8 activations (A8): from 129 real rows a two-pass prefill -- the rows x suh "
                     "/ suh.1 rotated and quantised to int8 with one f32 scale a (row, G inputs), the mad trellis "
                     "decoded once into radiance's i8a8 fragment plane (int8 grid index q), radiance's i8a8 prefill tile "
                     "(activation scale folded a 128-K block), the output rotation x the grid step (4 K_INV) / sqrt(128) "
-                    "x svh at the store; below 128 rows "
+                    "x svh at the store; below 129 rows "
                     "ktqi_gemm_nt's f16 kernel on the same weight; mad at a8g128 from 1 to 8 rows the byte-sum GEMV "
                     "(each row quantised as the A8 path does, sudot4(hash, x 0x01010101) a weight, the -126 bias from the "
                     "rows' sums)",
-        .shape = "any M (A8 from 128 rows); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 "
+        .shape = "any M (A8 from 129 rows); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 "
                  "steps",
         .dtypes = "ktqi (rate=, codebook= mad); act a8t | a8g128 | a8g256 | a8g512 | a8g1024; a f16 or bf16; "
                   "y bf16, f16 or f32",

@@ -420,7 +420,7 @@ void test_dflash2_fc_i8_sharding_hardening() {
 }
 
 void test_ktq_aq_form_f16() {
-    std::printf("[TEST] KtqAq form=f16 (M=2..16 with int8_verify=1, M=2..127 with int8_verify=0, sandwich/res)...\n");
+    std::printf("[TEST] KtqAq form=f16 (M=2..16 with int8_verify=1, M=2..128 with int8_verify=0, sandwich/res)...\n");
     const int64_t K = 3840, qd = 2048, kvd = 512, max_tok = 2048;
 
     for (int i8v : { 1, 0 }) {
@@ -450,7 +450,7 @@ void test_ktq_aq_form_f16() {
         const rad_buf b_q = rad::arch::decl_b(&b, "q", RAD_BF16, { max_tok, qd });
 
         const int64_t f16_max = std::min<int64_t>(max_tok, ktq_aq_f16_max_rows());
-        assert(f16_max == (i8v ? 16 : 127));
+        assert(f16_max == (i8v ? 16 : 128));
         KtqAqBuf abuf{ "aq", max_tok, ktq_aq_row_width({ { K, 4 } }), 0,
                        "aq_xb", KTQI_AQ_XB_ISSUE_ROWS, ktq_aq_xb_row_width({ { K, 4 } }), 0,
                        "aq_f16", f16_max, ktq_aq_f16_row_width({ { K, 4 } }), 0 };
@@ -495,10 +495,10 @@ void test_ktq_aq_form_f16() {
             check_t(17, aq.op_sw, aq.aq, true);
         } else {
             check_t(56, aq.op_f16, aq.aq_f16, false);
-            check_t(127, aq.op_f16, aq.aq_f16, false);
-            check_t(127, aq.op_f16_sw, aq.aq_f16, true);
-            check_t(128, aq.op, aq.aq, false);
-            check_t(128, aq.op_sw, aq.aq, true);
+            check_t(128, aq.op_f16, aq.aq_f16, false);
+            check_t(128, aq.op_f16_sw, aq.aq_f16, true);
+            check_t(129, aq.op, aq.aq, false);
+            check_t(129, aq.op_sw, aq.aq, true);
         }
     }
     std::printf("  -> OK\n");

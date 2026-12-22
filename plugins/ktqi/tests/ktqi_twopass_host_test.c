@@ -518,10 +518,10 @@ static void test_dispatch(void) {
     rc = run(rf, 2048, 511, 5120, 17408, "4", 64, "mad", "f16", 0, RAD_BF16, -1, &o);
     check(rc == RAD_OK && n_nt[3] == 1 && last_nt.g.raw == 0, "G: f16 at 511 rows: nt_pass");
     free_ops(&o);
-    /* a8g128, every trunk shape, declared 4096: real rows 1 / 127 the f16 kernel, 128 / 129 / 130 / 255 / 512 / 2048 / 4096 the A8 path */
+    /* a8g128, every trunk shape, declared 4096: real rows 1 / 128 the f16 kernel, 129 / 130 / 255 / 512 / 2048 / 4096 the A8 path */
     for (s = 0; s < N_TRUNK; ++s) {
         const Shape* sh = &TRUNK[s];
-        const int64_t Ts[] = { 1, 127, 128, 129, 130, 255, 512, 2048, 4096 };
+        const int64_t Ts[] = { 1, 128, 129, 130, 255, 512, 2048, 4096 };
         const int n_ts = (int)(sizeof Ts / sizeof Ts[0]);
         int i;
         for (i = 0; i < n_ts; ++i, ++n) {
@@ -3329,7 +3329,7 @@ static void test_narrow_ks_and_nt_prep(void) {
                 free_ops(&o);
             }
 
-            /* act=a8g128: aq_f16 accepted at T=2,16 (and T=32,127 when int8_verify=0), refused at T=32 int8_verify=1 and T=128/129. */
+            /* act=a8g128: aq_f16 accepted at T=2,16 (and T=32,128 when int8_verify=0), refused at T=32 int8_verify=1 and T=129. */
             {
                 const int64_t ld = 4 * K;
                 const int64_t cases[][3] = {
@@ -3337,9 +3337,7 @@ static void test_narrow_ks_and_nt_prep(void) {
                     { 16,  1, 1 },
                     { 32,  0, 1 },
                     { 32,  1, 0 },
-                    { 127, 0, 1 },
-                    { 127, 1, 0 },
-                    { 128, 0, 0 },
+                    { 128, 0, 1 },
                     { 128, 1, 0 },
                     { 129, 0, 0 },
                     { 129, 1, 0 },

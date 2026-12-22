@@ -521,7 +521,7 @@ inline bool ktq_aq_weight(const KtqDenseWeight& w) {
 inline bool ktq_aq_enabled() { return !ktq_test_pins().aq_off; }
 /* The decode band's AQ (form xb, mad consumers). */
 inline bool ktq_aq_xb_enabled() { return !ktq_test_pins().aq_xb_off; }
-/* The f16 band's AQ (form f16, M=2..min_rows-1: 2..16 with int8_verify=1, 2..127 with int8_verify=0). */
+/* The f16 band's AQ (form f16, M=2..min_rows-1: 2..16 with int8_verify=1, 2..128 with int8_verify=0). */
 inline bool ktq_aq_f16_enabled() { return !ktq_test_pins().aq_f16_off; }
 /* ktqi's A8 threshold (ktqi_abi.h); with the model's int8_verify option (ktq_kernel_opts.h) ktqi reads the int8 form
  * from KTQI_AQ_I8V_MIN_ROWS rows, so the sites issue from there -- the same option decl_ktq_proj gives every consumer */
@@ -534,7 +534,7 @@ inline int64_t ktq_aq_f16_max_rows() { return ktq_aq_min_rows() - 1; }
  * serves nowhere (f16 weights) carries none. The decode band's (ktqi_abi.h version 4, form xb: the mad GEMV's
  * rows, at most KTQI_AQ_XB_MAX_ROWS) is its own small buffer, [rows_xb, width_xb], declared likewise.
  * Optional form="f16" buffer (RAD_F16 [rows_f16, width_f16], rows_f16 <= ktq_aq_f16_max_rows()) holds pre-rotated
- * f16 planes for M=2..16 (int8_verify=1) or M=2..127 (int8_verify=0) without bloating prefill T=4096 buffers. */
+ * f16 planes for M=2..16 (int8_verify=1) or M=2..128 (int8_verify=0) without bloating prefill T=4096 buffers. */
 struct KtqAqBuf {
     const char* name = nullptr;
     int64_t     rows = 0, width = 0;
@@ -565,7 +565,7 @@ struct KtqAqBuf {
 struct KtqAq {
     rad_op  op = 0;   /* 0: AQ does not serve this site */
     rad_op  op_xb = 0;   /* the decode band's (form xb), when every consumer is mad: 0 off */
-    rad_op  op_f16 = 0;  /* form="f16" for M in [2..min_rows-1]: 2..16 (int8_verify=1) or 2..127 (!int8_verify) */
+    rad_op  op_f16 = 0;  /* form="f16" for M in [2..min_rows-1]: 2..16 (int8_verify=1) or 2..128 (!int8_verify) */
     rad_op  op_res = 0, op_xb_res = 0, op_f16_res = 0;   /* version 5 (declare_res): residual add x += res */
     rad_op  op_sw = 0, op_xb_sw = 0, op_f16_sw = 0;      /* version 10 (declare_sandwich): post_norm + x + [scale] + rmsnorm */
     rad_buf aq = 0, aq_xb = 0, aq_f16 = 0, x = 0, x2 = 0, h = 0, res = 0;
@@ -660,7 +660,7 @@ struct KtqAq {
             }
         }
         /* form="f16": fused pre + rotation to [planes][K] f16 for M in [2..min_rows-1]
-         * (2..16 with int8_verify=1, 2..127 with int8_verify=0), when ab->name_f16 is configured. */
+         * (2..16 with int8_verify=1, 2..128 with int8_verify=0), when ab->name_f16 is configured. */
         if (all_mad && ktq_aq_f16_enabled() && ab->name_f16 && min_rows > KTQI_AQ_XB_ISSUE_ROWS + 1) {
             const int64_t lo = KTQI_AQ_XB_ISSUE_ROWS + 1;
             const int64_t hi = std::min<int64_t>(max_tok, min_rows - 1);

@@ -13,7 +13,7 @@
 #include "ktqi_abi.h"
 
 #if KTQI_IFACE_VERSION != 10
-#error "ktqi is written against KTQI_IFACE_VERSION 10 (include/ktqi_abi.h: sandwich norm post/scale, row spans, int8_verify, 128-row AQ threshold, 6-plane ktqi_actq, codebook mad)"
+#error "ktqi is written against KTQI_IFACE_VERSION 10 (include/ktqi_abi.h: sandwich norm post/scale, row spans, int8_verify, 129-row AQ threshold, 6-plane ktqi_actq, codebook mad)"
 #endif
 #if KTQI_DECODE_API_VERSION != 4 || KTQI_ENCODING_VERSION != 4
 #error "ktqi is written against KTQI_DECODE_API_VERSION 4 and KTQI_ENCODING_VERSION 4"
