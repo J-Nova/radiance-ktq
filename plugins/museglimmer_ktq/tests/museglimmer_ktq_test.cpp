@@ -2044,7 +2044,9 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
             assert(count_issued(bon, *p256[0], "muse_attn_paged_gate_rot") == 0);
             assert(count_issued(bon, *p256[0], "muse_sigmoid_mul") == 0);
             assert(count_issued(bon, *p256[0], "silu_mul") == 0);
-            assert(count_issued(bon, *p256[0], "ktqi_actq") == 4 * kLayers);
+            /* Last layer shrinks R=1 via fv_last_rows, so its attn->ffn junction takes muse_ar_sandwich_norm_rot. */
+            assert(count_issued(bon, *p256[0], "muse_ar_sandwich_norm_rot") == 1);
+            assert(count_issued(bon, *p256[0], "ktqi_actq") == 4 * kLayers - 1);
         }
 
         /* 1b. RADIANCE_MUSE_ATTN_GATE_ROT=0: MUST keep muse_attn_paged_gate active at q_len <= 32

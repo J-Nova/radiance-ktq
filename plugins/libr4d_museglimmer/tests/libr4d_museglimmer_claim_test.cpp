@@ -354,8 +354,15 @@ int main(int argc, char** argv) {
             const int ws = std::strstr(nm, "4rank") ? 4 : 2;
             const RadConstraint* cw = find_constraint(k, "world_size");
             assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == ws);
-            const RadConstraint* cn = find_constraint(k, "n");
-            assert(cn != nullptr && cn->op == RAD_C_DIV && cn->ival == 128);
+            bool has_n_ge_128 = false, has_n_div_128 = false;
+            for (int ci = 0; ci < k->n_constraints; ++ci) {
+                const RadConstraint& c = k->constraints[ci];
+                if (c.key && std::strcmp(c.key, "n") == 0) {
+                    if (c.op == RAD_C_GE && c.ival == 128) has_n_ge_128 = true;
+                    if (c.op == RAD_C_DIV && c.ival == 128) has_n_div_128 = true;
+                }
+            }
+            assert(has_n_ge_128 && has_n_div_128);
             RadParam p[] = {
                 RAD_INT("world_size", ws), RAD_INT("M", 16), RAD_INT("n", 6656),
                 RAD_INT("planes", 4), RAD_F64("post_eps", 1e-8), RAD_F64("pre_eps", 1e-5),
@@ -370,8 +377,9 @@ int main(int argc, char** argv) {
                    d.rank == 2 && d.shape[0] == 16 && d.shape[1] == 6656);
             /* Verify ktqi.f16.vec layout reconciliation on s0..s3 and pass-through on w_post/w_pre. */
             RadEncoding ef16{};
-            std::strcpy(ef16.scheme, "plain");
+            std::strcpy(ef16.scheme, "ktqi");
             ef16.n_planes = 1;
+            std::strcpy(ef16.plane[0].role, "suh");
             ef16.plane[0].dtype = RAD_F16;
             int sel = 0;
             RadTensor pl{};
@@ -387,11 +395,11 @@ int main(int argc, char** argv) {
                    std::strcmp(L.tag, "ktqi.f16.vec") == 0 && L.align == 256 &&
                    L.bytes == 6656 * 2);
             /* relayout / unrelayout roundtrip preserves exact f16 bytes. */
-            uint16_t src[4] = { 0x3c00, 0x4000, 0xbc00, 0x4200 };
-            uint16_t mid[4] = {}, dst[4] = {};
+            uint16_t src[6656], mid[6656] = {}, dst[6656] = {};
+            for (int i = 0; i < 6656; ++i) src[i] = (uint16_t)(0x3c00u + (i & 0x3fu));
             RadTensor pt{};
             pt.data = src; pt.dtype = RAD_F16; pt.rank = 2;
-            pt.shape[0] = 1; pt.shape[1] = 4; pt.stride[0] = 4; pt.stride[1] = 1;
+            pt.shape[0] = 1; pt.shape[1] = 6656; pt.stride[0] = 6656; pt.stride[1] = 1;
             RadTensor dt = pt;
             dt.data = dst;
             assert(k->relayout(p, 8, 4, &ef16, &sel, &pt, 1, mid, sizeof mid) == RAD_OK);
@@ -414,8 +422,9 @@ int main(int argc, char** argv) {
             assert(k->opd_shape(p, 11, 9, &d) == RAD_OK && d.dtype == RAD_F16 &&
                    d.rank == 2 && d.shape[0] == 1 && d.shape[1] == 4096);
             RadEncoding ef16{};
-            std::strcpy(ef16.scheme, "plain");
+            std::strcpy(ef16.scheme, "ktqi");
             ef16.n_planes = 1;
+            std::strcpy(ef16.plane[0].role, "suh");
             ef16.plane[0].dtype = RAD_F16;
             int sel = 0;
             RadTensor pl{};

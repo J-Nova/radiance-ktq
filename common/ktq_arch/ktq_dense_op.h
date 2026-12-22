@@ -526,7 +526,11 @@ inline bool ktq_aq_enabled() { return !ktq_test_pins().aq_off; }
 /* The decode band's AQ (form xb, mad consumers). */
 inline bool ktq_aq_xb_enabled() { return !ktq_test_pins().aq_xb_off; }
 /* The f16 band's AQ (form f16, M=2..min_rows-1: 2..16 with int8_verify=1, 2..128 with int8_verify=0). */
-inline bool ktq_aq_f16_enabled() { return !ktq_test_pins().aq_f16_off; }
+inline bool ktq_aq_f16_enabled() {
+    if (ktq_test_pins().aq_f16_off) return false;
+    const char* e = std::getenv("KTQ_FUSE_AQ_F16");
+    return !(e && e[0] == '0' && e[1] == '\0');
+}
 /* ktqi's A8 threshold (ktqi_abi.h); with the model's int8_verify option (ktq_kernel_opts.h) ktqi reads the int8 form
  * from KTQI_AQ_I8V_MIN_ROWS rows, so the sites issue from there -- the same option decl_ktq_proj gives every consumer */
 inline int64_t ktq_aq_min_rows() {
