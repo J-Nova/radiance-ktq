@@ -21,6 +21,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include <type_traits>
 
 namespace ktqi_8a8 {
 
@@ -40,6 +41,27 @@ __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
+
+__device__ __forceinline__ void sched_barrier() {
+#ifdef __HIP_DEVICE_COMPILE__
+    __builtin_amdgcn_sched_barrier(0);
+#endif
+}
+
+template <class T>
+__device__ __forceinline__ const T* uniform_ptr(const T* p) {
+#ifdef __HIP_DEVICE_COMPILE__
+    const uint64_t u = (uint64_t)(uintptr_t)p;
+    const uint32_t lo = __builtin_amdgcn_readfirstlane((uint32_t)u);
+    const uint32_t hi = __builtin_amdgcn_readfirstlane((uint32_t)(u >> 32));
+    return (const T*)(uintptr_t)(((uint64_t)hi << 32) | lo);
+#else
+    return p;
+#endif
+}
+
+template <uint32_t V>
+struct PrefillHalf { static constexpr uint32_t value = V; };
 
 __device__ __forceinline__ f8v mma8(i2v a, i2v b, f8v c) {   // v_wmma_i32_16x16x16_iu8, both signed
     return __builtin_bit_cast(f8v, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
@@ -203,16 +225,17 @@ __device__ __forceinline__ void ktq_store(const TileT& p, uint32_t m, uint32_t n
     }
 }
 
-// The block's (activation tile bm, weight tile bn) under the raster grouping (kGroupM activation tiles a group).
+// The block's (activation tile bm, weight tile bn) under MALL-aware raster grouping.
 // Callers return early on blockIdx.y >= gn before calling raster so [0, gridDim.x) x [0, gn) maps bijectively.
-__device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn, uint32_t gn) {
+__device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn, uint32_t gn, uint32_t K = 0u) {
     bm = blockIdx.x;
     bn = blockIdx.y;
-    if (gridDim.x > kGroupM) {
-        const uint32_t per = kGroupM * gn;
+    const uint32_t gm_cfg = (K > 0u && K <= 8192u) ? 16u : kGroupM;
+    if (gridDim.x > gm_cfg) {
+        const uint32_t per = gm_cfg * gn;
         const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
-        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
-        const uint32_t gm = min(gridDim.x - first, kGroupM);
+        const uint32_t first = (lin / per) * gm_cfg, r = lin % per;
+        const uint32_t gm = min(gridDim.x - first, gm_cfg);
         bm = first + r % gm;
         bn = r / gm;
     }
@@ -226,8 +249,10 @@ template <uint32_t PWA = kPWA>
 __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint32_t bn) {
     constexpr uint32_t kPBM_ = PWA * kPTA * 16u;
     constexpr uint32_t kPWaves_ = kPWW * PWA;
+    constexpr uint32_t kTPB = kBlock / kPFK;
     constexpr uint32_t P = lds_pitch<kPFK>();
     static_assert(kPBM_ * 2u == kPWaves_ * kWave, "two threads stage an activation row");
+    static_assert(kTPB == 2u, "two 64-K halves per 128-K scale block");
     __shared__ __attribute__((aligned(16))) uint8_t s_a[2][kPBM_ * P];
     __shared__ float s_as[2][kPBM_];
     static_assert(kPWaves_ * kPTW * kWave * 8u * 4u <= sizeof(s_a), "the epilogue's exchange in the staging LDS");
@@ -244,12 +269,40 @@ __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint
     const float* const Sa = p.Sa + (size_t)mat * p.sa_ms;
     const size_t a_ld = p.a_ld, sa_ld = p.sa_ld;
 
+    // Keep per-block and per-wave base pointers uniform in SGPRs with 32-bit per-lane VGPR offsets
+    // so K-loop pointer increments stay on SALU (SADDR global loads) instead of serial VALU.
     const uint32_t sr = tid / 2u, sc = (tid % 2u) * 32u;
-    const uint8_t* const asrc = A + (size_t)min(m0 + sr, M - 1u) * a_ld + sc;
-    const float* const ssrc = Sa + (size_t)min(m0 + (tid < kPBM_ ? tid : 0u), M - 1u) * sa_ld;
+    const uint8_t* const a_blk = uniform_ptr(A + (size_t)m0 * a_ld);
+    const uint32_t a_off = (uint32_t)((min(m0 + sr, M - 1u) - m0) * a_ld) + sc;
+    // Branchless scale load/store (tid % kPBM_): keeps VMEM and DS_WRITE counts uniform across all waves.
+    const float* const s_blk = uniform_ptr(Sa + (size_t)m0 * sa_ld);
+    const uint32_t s_off = (uint32_t)((min(m0 + (tid % kPBM_), M - 1u) - m0) * sa_ld) * (uint32_t)sizeof(float);
     const uint32_t wt0 = n0 / 16u + ww * kPTW;
-    const uint8_t* const wsrc = p.W + (size_t)wt0 * ksuper * kTileBytes + lane * kLaneBytes;
+    const uint8_t* w_wave[kPTW];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i)
+        w_wave[i] = uniform_ptr(p.W + (size_t)(wt0 + i) * ksuper * kTileBytes);
+    const uint32_t w_lane_off = lane * kLaneBytes;
+
+    // Activation rows this wave reads from the staged tile, and precomputed 32-bit LDS offsets.
     const uint32_t arow = wa * kPTA * 16u;
+    const uint32_t st_off = sr * P + sc;
+    const uint32_t b_off = (arow + frag_c(lane)) * P + frag_k0(lane);
+    auto st_a = [&](uint8_t* __restrict__ lds, Stage8 r) {
+        const uint4 v = r.v, w = r.w;
+        uint8_t* const dst = lds + st_off;
+        *(uint2*)(dst +  0u) = make_uint2(v.x, v.y);
+        *(uint2*)(dst +  8u) = make_uint2(v.z, v.w);
+        *(uint2*)(dst + 16u) = make_uint2(w.x, w.y);
+        *(uint2*)(dst + 24u) = make_uint2(w.z, w.w);
+    };
+    auto ld_b = [&](const uint8_t* __restrict__ lds, uint32_t j, uint32_t ks) -> i2v {
+        const uint2 v = *(const uint2*)(lds + b_off + j * (16u * P) + ks * kK);
+        i2v f;
+        f[0] = (int)v.x;
+        f[1] = (int)v.y;
+        return f;
+    };
 
     f8v raw[kPTW][kPTA], out[kPTW][kPTA];
     float corr[kPTA];
@@ -263,45 +316,95 @@ __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint
 #pragma unroll
     for (uint32_t j = 0; j < kPTA; ++j) corr[j] = 0.0f;
 
-    Stage8 pa = stage8_load(asrc, true);
+    Stage8 pa = stage8_load(a_blk + a_off, true);
     Stage8 w0[kPTW], w1[kPTW];
 #pragma unroll
-    for (uint32_t i = 0; i < kPTW; ++i) w0[i] = stage8_load(wsrc + (size_t)i * ksuper * kTileBytes, true);
-    float scn = 0.0f;
-    if (tid < kPBM_) {
-        s_as[0][tid] = ssrc[0];
-        scn = ssrc[min(1u, nkb - 1u)];
-    }
+    for (uint32_t i = 0; i < kPTW; ++i) w0[i] = stage8_load(w_wave[i] + w_lane_off, true);
+    s_as[0][tid % kPBM_] = *(const float*)((const uint8_t*)s_blk + s_off);
+    float scn = *(const float*)((const uint8_t*)(s_blk + min(1u, nkb - 1u)) + s_off);
+    // Stage the first half-0 activation tile ahead of the K loop; subsequent half-0 tiles store into the
+    // dead s_a[0] buffer during the fold and half-1 tiles store into s_a[1] under ks=3 WMMAs.
+    st_a(s_a[0], pa);
 
-    auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
-        stage8_store<kPFK>(s_a[half], sr, sc, pa);
-        if (half == 1u && tid < kPBM_) s_as[(kb + 1u) % 2u][tid] = scn;
+    auto tile = [&](uint32_t kb, auto half_c, auto do_pf_c, auto wr_sas_c,
+                    Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
+        constexpr uint32_t H = decltype(half_c)::value;
+        constexpr bool kPf = decltype(do_pf_c)::value;
+        constexpr bool kWrSas = decltype(wr_sas_c)::value;
+        constexpr bool kStageNext = (H + 1u < kTPB);
         lds_barrier();
-        const uint32_t c1 = min(kb * kBlock + (half + 1u) * kPFK, K - kPFK);
-        pa = stage8_load(asrc + c1, true);
+        if constexpr (kPf) {
+            const uint32_t c1 = kb * kBlock + (H + 1u) * kPFK;
+            pa = stage8_load((a_blk + c1) + a_off, true);
 #pragma unroll
-        for (uint32_t i = 0; i < kPTW; ++i)
-            nxt[i] = stage8_load(wsrc + ((size_t)i * ksuper + c1 / kSuperK) * kTileBytes, true);
-        if (half == 1u && tid < kPBM_) scn = ssrc[min(kb + 2u, nkb - 1u)];
+            for (uint32_t i = 0; i < kPTW; ++i)
+                nxt[i] = stage8_load((w_wave[i] + (size_t)(c1 / kSuperK) * kTileBytes) + w_lane_off, true);
+            if constexpr (H == kTPB - 1u)
+                scn = *(const float*)((const uint8_t*)(s_blk + min(kb + 2u, nkb - 1u)) + s_off);
+        }
 #pragma unroll
-        for (uint32_t ks = 0; ks < kPFK / kK; ++ks) {
+        for (uint32_t ks = 0; ks < kPFK / kK - 1u; ++ks) {
             i2v bf[kPTA];
 #pragma unroll
-            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = frag<kPFK>(s_a[half], arow + j * 16u, ks * kK, lane);
+            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = ld_b(s_a[H % 2u], j, ks);
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i) {
                 const i2v af = frag_of(cur[i], ks);
 #pragma unroll
                 for (uint32_t j = 0; j < kPTA; ++j)
-                    raw[i][j] = mma8(af, bf[j], (half == 0u && ks == 0u) ? __builtin_bit_cast(f8v, (i8v)(kRbBias))
-                                                                         : raw[i][j]);
+                    raw[i][j] = mma8(af, bf[j], (H == 0u && ks == 0u) ? __builtin_bit_cast(f8v, (i8v)(kRbBias))
+                                                                      : raw[i][j]);
             }
         }
+        {
+            constexpr uint32_t ks = kPFK / kK - 1u;
+            i2v bf[kPTA];
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = ld_b(s_a[H % 2u], j, ks);
+            raw[0][0] = mma8(frag_of(cur[0], ks), bf[0], raw[0][0]);
+            if constexpr (kStageNext) {
+                st_a(s_a[(H + 1u) % 2u], pa);
+                if constexpr (kWrSas) s_as[(kb + 1u) % 2u][tid % kPBM_] = scn;
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                const i2v af = frag_of(cur[i], ks);
+#pragma unroll
+                for (uint32_t j = 0; j < kPTA; ++j)
+                    if (i != 0u || j != 0u) raw[i][j] = mma8(af, bf[j], raw[i][j]);
+            }
+        }
+        // Pipeline LDS fragment reads one k-step ahead of WMMAs, spread VMEM loads across ks=0..2,
+        // and overlap non-final half LDS stores under ks=3 WMMAs (upstream v2.12.0 schedule).
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);                 // ks=0 DS
+        if constexpr (kPf)
+            __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);             // pa VMEM
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);                 // ks=1 DS
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);                 // ks=0 WMMA
+        if constexpr (kPf)
+            __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);             // nxt[0] VMEM
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);                 // ks=2 DS
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);                 // ks=1 WMMA
+        if constexpr (kPf) {
+            constexpr int kVmemLast = (H == kTPB - 1u) ? 3 : 2;
+            __builtin_amdgcn_sched_group_barrier(0x020, kVmemLast, 0);     // nxt[1] (+ scn) VMEM
+        }
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);                 // ks=3 DS
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);                 // ks=2 WMMA
+        if constexpr (kStageNext) {
+            __builtin_amdgcn_sched_group_barrier(0x008, 1, 0);             // drain ks=3 DS
+            __builtin_amdgcn_sched_group_barrier(0x200, kWrSas ? 5 : 4, 0); // s_a (+ s_as) DS_WRITE
+            __builtin_amdgcn_sched_group_barrier(0x008, 7, 0);             // ks=3 WMMA tail
+        } else {
+            __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);             // ks=3 WMMA
+        }
+        sched_barrier();
     };
 
-    for (uint32_t kb = 0; kb < nkb; ++kb) {
-        tile(kb, 0u, w0, w1);
-        tile(kb, 1u, w1, w0);
+    auto run_block = [&](uint32_t kb, auto has_next_c) {
+        constexpr bool kHasNext = decltype(has_next_c)::value;
+        tile(kb, PrefillHalf<0u>{}, std::true_type{}, has_next_c, w0, w1);
+        tile(kb, PrefillHalf<1u>{}, has_next_c, std::false_type{}, w1, w0);
         if (kb % kRbFlush == 0u && kb) {   // the last kRbFlush blocks' bias, before this fold
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i)
@@ -321,7 +424,12 @@ __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint
 #pragma unroll
                 for (uint32_t t = 0; t < 8; ++t) out[i][j][t] = __builtin_fmaf(raw[i][j][t], as, out[i][j][t]);
         }
-    }
+        if constexpr (kHasNext) st_a(s_a[0], pa);
+    };
+
+    // Peel the final scale block so the main loop issues exact VMEM prefetches and drops dead tail loads/stores.
+    for (uint32_t kb = 0; kb + 1u < nkb; ++kb) run_block(kb, std::true_type{});
+    run_block(nkb - 1u, std::false_type{});
 
     // ---- KTQ's store. Slot t of tile i of this wave is weight row n = n0 + 32 ww + 16 i + 8 h + t (h = lane >> 4)
     // of activation row m = m0 + arow + 16 j + (lane & 15): the bias out, then the natural-order Hadamard over the 7
@@ -391,7 +499,7 @@ template <uint32_t PWA = kPWA>
 __device__ __forceinline__ void ktq_8a8_body(const Tile& p) {
     if (blockIdx.y >= p.gn) return;
     uint32_t bm, bn;
-    raster(bm, bn, p.gn);
+    raster(bm, bn, p.gn, p.K);
     ktq_8a8_body_at<PWA>(p, bm, bn);
 }
 
