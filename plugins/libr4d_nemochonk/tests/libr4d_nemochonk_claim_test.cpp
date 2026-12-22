@@ -505,11 +505,13 @@ void test_claims(const std::string& so) {
                       d12.shape[0] == 4 && d12.shape[1] == heads * 64,
                       "gdp_update_rsplit opd_shape(12) bf16 out");
                 if (heads == 5) {
-                    /* Odd H=5 (zd=320, not divisible by 128): BF16-out only, oq/os unsupported. */
-                    check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 20, &d20) == RAD_E_UNSUPPORTED,
-                          "gdp_update_rsplit H=5 opd_shape(20) unsupported");
-                    check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 21, &d21) == RAD_E_UNSUPPORTED,
-                          "gdp_update_rsplit H=5 opd_shape(21) unsupported");
+                    /* Odd H=5 (zd=320, not divisible by 128): BF16-out only, oq/os absent. */
+                    check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 20, &d20) == RAD_OK &&
+                          (d20.flags & RAD_OPD_F_ABSENT) != 0,
+                          "gdp_update_rsplit H=5 opd_shape(20) absent");
+                    check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 21, &d21) == RAD_OK &&
+                          (d21.flags & RAD_OPD_F_ABSENT) != 0,
+                          "gdp_update_rsplit H=5 opd_shape(21) absent");
                 } else {
                     check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 21, &d21) == RAD_OK &&
                           d21.shape[0] == 4 && d21.shape[1] == (heads * 64) / 128,

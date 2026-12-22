@@ -1488,7 +1488,7 @@ void test_flash422b_declare_tp4_tp8() {
             }
             if (o.op == "layernorm_had_quant_i8g" && op_param_i(o, "n") == 5632)
                 ++n_ln_hq_5632;
-            if (o.op == "ar_rmsnorm_had_quant_i8g" && op_param_i(o, "world_size") == 4 &&
+            if (o.op == "ar_rmsnorm_had_quant_i8g" && op_param_i(o, "world_size") == world &&
                 op_param_i(o, "wire") == 0 && op_param_i(o, "group") == 128)
                 ++n_ar_ln4;
             if (o.op == "all_reduce" && op_param_i(o, "exact") == 0)
@@ -4480,13 +4480,13 @@ void test_gdp_fused22_declaration_gating() {
         rad_kvgroup kvs = 0, kvc = 0;
         declare_case(cs, b, gdp, kvs, kvc);
         assert(gdp.out.probed_i8 && gdp.op_post_i8 == 0 && gdp.op_update_fused22 != 0 &&
-               gdp.f22_bf16_out && gdp.q_o.op != 0);
+               gdp.f22_bf16_out && gdp.out.op_q != 0);
         assert(gdp.op_gate != 0 && gdp.op_norm != 0 && gdp.op_gain != 0);
         RadCtx c4 = step_gdp(b, gdp, kvs, kvc, 4, RAD_PHASE_DECODE);
         int n_f22 = 0, n_qo = 0, n_gate = 0;
         for (const auto& is : c4.issues) {
             if (is.op == gdp.op_update_fused22) ++n_f22;
-            if (is.op == gdp.q_o.op) ++n_qo;
+            if (is.op == gdp.out.op_q) ++n_qo;
             if (is.op == gdp.op_gate) ++n_gate;
         }
         assert(n_f22 == 1 && n_qo == 1 && n_gate == 0);
@@ -4947,10 +4947,10 @@ void test_wave4_v212_arch_features() {
         fx.meta.kv_key = fx.kk.data();
         fx.meta.kv_val = fx.vv.data();
 
-        assert(rad_gdp_anchor_tmax(128, 64, 3) == 6);
+        assert(rad_gdp_anchor_tmax(128, 64, 3) == 8);
         RadArchProbe pr{};
         assert(nemochonk_ktq::probe(&fx.meta, &pr) == RAD_OK);
-        assert(pr.draft_depth == 5);
+        assert(pr.draft_depth == 7);
         assert(pr.draft_depth_fixed == 0);
         assert(pr.kv_stream_ok == 1);
     }
