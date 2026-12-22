@@ -1046,10 +1046,16 @@ static int64_t sh_first_rows() {
     return end != e && !*end && v >= 1 && v <= 64 ? (int64_t)v : 0;
 }
 
-/* Row cap of libr4d's ar_mhc_post_collapse_rmsnorm at three and four ranks (eight take
- * ar_wide_norm_max_rows). Declaration and the row the MoE block hands off share this bound, so a
- * prefill wider than it keeps the separate all-reduce. */
+/* Row cap of stock libr4d's ar_mhc_post_collapse_rmsnorm at three and four ranks (eight ranks
+ * use libr4d_deepseek41 up to kAr8WideNormRowsKtq = 64). Declaration and the MoE handoff share
+ * this bound, so steps wider than it keep the separate all_reduce. */
 static constexpr int64_t kArPcnMaxRows = kArWideNormRowsKtq;
+static_assert(kArWideNormRowsKtq <= 32,
+              "stock libr4d rad_ar_entry.h caps 3/4-rank ar_mhc_post_collapse_rmsnorm at M <= 32");
+static_assert(kAr8WideNormRowsKtq <= 64,
+              "libr4d_deepseek41 caps 8-rank ar_mhc_post_collapse_rmsnorm at M <= 64");
+static_assert(kArPcnMaxRows <= 32,
+              "kArPcnMaxRows must stay <= 32 for stock 3/4-rank ar_mhc_post_collapse_rmsnorm");
 
 /* Whether prefill shards the Engram host gather and H2D copy across ranks, then all-gathers the
  * device rows (default on at world > 1; RADIANCE_DS41_ENGRAM_SPLIT=0 restores replicated gather). */
@@ -1116,7 +1122,9 @@ static rad_op ar_post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows,
                       (m.c.n_embd % 32) != 0))
         return 0;
     if (wire == 0 && ar_wide_write_rows(m.g) < 1) return 0;
-    const int64_t ar_rows = std::min<int64_t>(rows, ar_wide_norm_max_rows_ktq(m.g));
+    const int64_t world_cap = (m.g.world == 8) ? std::min<int64_t>(ar_wide_norm_max_rows_ktq(m.g), 64)
+                                               : std::min<int64_t>(ar_wide_norm_max_rows_ktq(m.g), 32);
+    const int64_t ar_rows = std::min<int64_t>(rows, world_cap);
     if (ar_rows < 1) return 0;
     std::vector<RadParam> ps = { RAD_RANGE("M", 1, ar_rows), RAD_INT("n", m.c.n_embd), RAD_INT("hc", m.c.hc),
                                  RAD_F64("eps", m.c.eps), RAD_INT("world_size", m.g.world),
@@ -1147,7 +1155,8 @@ static rad_op ar_gather_post_collapse_norm(RadBuilder* b, const Model& m, const 
         return 0;
     const MoeQ::Wire& mw = moe.w;
     const rad_buf in = mw.h.x;
-    const int64_t ar_rows = std::min<int64_t>(std::min<int64_t>(rows, ar_wide_norm_max_rows_ktq(m.g)), moe.c.rows);
+    const int64_t world_cap = std::min<int64_t>(ar_wide_norm_max_rows_ktq(m.g), 64);
+    const int64_t ar_rows = std::min<int64_t>(std::min<int64_t>(rows, world_cap), moe.c.rows);
     if (ar_rows < 1) return 0;
     const char* act = moe.gfold && !moe.c.shared_ungated ? "sigmoid" : "none";
     std::vector<RadParam> ps = { RAD_RANGE("M", 1, ar_rows), RAD_INT("n", m.c.n_embd),

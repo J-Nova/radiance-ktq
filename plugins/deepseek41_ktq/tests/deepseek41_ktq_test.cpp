@@ -1436,6 +1436,202 @@ static void test_bpos_liveness_idx_range_shape_probe_and_v211_parity() {
     std::printf("  -> comp_bpos reads + idx RAD_RANGE/RAD_ISSUE_N + shape_probe + v2.11.0 parity OK\n");
 }
 
+static void test_ar_mhc_pcn_row_caps_tp3_tp4_tp8() {
+    unsetenv("RADIANCE_DS41_ETP");
+    unsetenv("RADIANCE_DS41_ENGRAM_SPLIT");
+    unsetenv("RADIANCE_DS41_E2");
+    unsetenv("RADIANCE_DS41_ROUTER1");
+    unsetenv("RADIANCE_DS41_GQ");
+    unsetenv("RADIANCE_DS41_K1");
+
+    /* Stock Radiance v2.12.0 kernelcommon/rad_ar_entry.h caps 3/4-rank
+     * ar_mhc_post_collapse_rmsnorm at M <= 32, while libr4d_deepseek41 supports M <= 64 at 8 ranks.
+     * Verify declared M bounds and step() handoff/fallback across T = 32, 33, 64, 65, 87, 96. */
+    auto check_declared_cap = [](const RadBuilder& fb, const char* op_name, int expected_ops,
+                                 int64_t expected_hi) {
+        int found = 0;
+        for (const auto& o : fb.ops) {
+            if (o.op != op_name) continue;
+            ++found;
+            assert(param_i(o, "M", -1) == expected_hi);
+        }
+        assert(found == expected_ops);
+    };
+
+    auto run_step = [](RadBuilder& fb, int world, int64_t T) {
+        RadCtx fc{};
+        fc.b = &fb;
+        fc.slot_base = 0;
+        fc.rank = 0;
+        fc.world = world;
+        std::vector<int32_t> tok((size_t)T, 1), pos((size_t)T), seq((size_t)T, 0),
+            out_ids((size_t)T), slots((size_t)T), bt(32);
+        for (int64_t i = 0; i < T; ++i) {
+            pos[(size_t)i] = (int32_t)i;
+            out_ids[(size_t)i] = (int32_t)i;
+            slots[(size_t)i] = (int32_t)i;
+        }
+        for (int i = 0; i < 32; ++i) bt[(size_t)i] = i;
+        int32_t cu[2] = { 0, (int32_t)T };
+        int32_t q_len[1] = { (int32_t)T };
+        int32_t ctx_len[1] = { (int32_t)T };
+        int32_t st_idx[16] = { 0 };
+        std::vector<RadKVGroupBatch> kvs(fb.kv_groups.size());
+        for (size_t i = 0; i < fb.kv_groups.size(); ++i) {
+            kvs[i].group = (rad_kvgroup)(i + 1);
+            kvs[i].slot_mapping = slots.data();
+            kvs[i].block_table = bt.data();
+            kvs[i].block_table_pitch = 32;
+            kvs[i].seqused = ctx_len;
+            kvs[i].state_index = st_idx;
+            kvs[i].state_index_pitch = 1;
+            kvs[i].block_size = 16;
+            kvs[i].max_blocks = 32;
+        }
+        RadBatch b{};
+        b.n_seq = 1;
+        b.n_tok = T;
+        b.max_q_len = T;
+        b.max_ctx_len = T;
+        b.n_out = 1;
+        b.phase = RAD_PHASE_DECODE;
+        b.draft_pass = 0;
+        b.token_ids = tok.data();
+        b.positions = pos.data();
+        b.seq_ids = seq.data();
+        b.cu_seqlens = cu;
+        b.q_lens = q_len;
+        b.ctx_lens = ctx_len;
+        b.out_ids = out_ids.data();
+        b.n_kv_groups = (int)kvs.size();
+        b.kv = kvs.data();
+        deepseek41::step(&fc, &b);
+        assert(fc.step_fail.empty());
+        return fc;
+    };
+
+    /* 1. TP3 exact wire: M cap == 32; T = 32 uses fused PCN, T = 33/64/87/96 fall back. */
+    {
+        MetaPack mp = make_meta(false);
+        mp.kv("deepseek41.ple.layers", "");
+        mp.m.n_expert = 12;
+        mp.kv("deepseek41.expert_count", "12");
+        mp.kv("deepseek41.expert_feed_forward_length", "1536");
+        const RadModelMeta* meta = mp.build();
+
+        RadEncoding ktq_gu3{}, ktq_dn3{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * 1536, kEmbd, &ktq_gu3) == RAD_OK);
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, 1536, &ktq_dn3) == RAD_OK);
+
+        RadBuilder fb{};
+        fb.encs = {
+            { "blk.0.ffn_gate_up_exps.", ktq_gu3 }, { "blk.0.ffn_down_exps.", ktq_dn3 },
+            { "blk.1.ffn_gate_up_exps.", ktq_gu3 }, { "blk.1.ffn_down_exps.", ktq_dn3 },
+        };
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 3;
+        bctx.max_tok = 96; bctx.max_seqs = 16; bctx.max_ctx = 512; bctx.max_spec = 5;
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+
+        check_declared_cap(fb, "ar_mhc_post_collapse_rmsnorm", 4, 32);
+        check_declared_cap(fb, "ar_gather_mhc_post_collapse_rmsnorm", 0, -1);
+
+        const RadCtx fc32 = run_step(fb, 3, 32);
+        assert(count_issued(fc32, "ar_mhc_post_collapse_rmsnorm") == 4);
+        assert(count_issued(fc32, "ar_gather_mhc_post_collapse_rmsnorm") == 0);
+        for (int64_t T : { 33, 64, 87, 96 }) {
+            const RadCtx fc = run_step(fb, 3, T);
+            assert(count_issued(fc, "ar_mhc_post_collapse_rmsnorm") == 0);
+            assert(count_issued(fc, "ar_gather_mhc_post_collapse_rmsnorm") == 0);
+            assert(count_issued(fc, "all_reduce") >= 4);
+        }
+    }
+
+    /* 2. TP4 (both exact wire and lossy wire with min_bytes = 128 KiB): M cap == 32. */
+    {
+        MetaPack mp = make_meta(false);
+        mp.kv("deepseek41.ple.layers", "");
+        mp.kv("deepseek41.attention.output_group_count", "4");
+        const RadModelMeta* meta = mp.build();
+
+        RadEncoding ktq_gu{}, ktq_dn{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
+
+        for (int lossy : { 0, 1 }) {
+            RadBuilder fb{};
+            fb.encs = {
+                { "blk.0.ffn_gate_up_exps.", ktq_gu }, { "blk.0.ffn_down_exps.", ktq_dn },
+                { "blk.1.ffn_gate_up_exps.", ktq_gu }, { "blk.1.ffn_down_exps.", ktq_dn },
+            };
+            RadBuildCtx bctx{};
+            bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 4;
+            bctx.max_tok = 96; bctx.max_seqs = 16; bctx.max_ctx = 512; bctx.max_spec = 5;
+            bctx.tp_wire_lossy = lossy;
+            bctx.tp_wire_min_bytes = 128 * 1024;
+            assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+
+            check_declared_cap(fb, "ar_mhc_post_collapse_rmsnorm", 2, 32);
+            check_declared_cap(fb, "ar_gather_mhc_post_collapse_rmsnorm", 0, -1);
+
+            const RadCtx fc32 = run_step(fb, 4, 32);
+            assert(count_issued(fc32, "ar_mhc_post_collapse_rmsnorm") == 2);
+            assert(count_issued(fc32, "ar_gather_mhc_post_collapse_rmsnorm") == 0);
+            for (int64_t T : { 33, 64, 87, 96 }) {
+                const RadCtx fc = run_step(fb, 4, T);
+                assert(count_issued(fc, "ar_mhc_post_collapse_rmsnorm") == 0);
+                assert(count_issued(fc, "ar_gather_mhc_post_collapse_rmsnorm") == 0);
+                assert(count_issued(fc, "all_reduce") >= 4);
+            }
+        }
+    }
+
+    /* 3. TP8 exact wire (libr4d_deepseek41): M cap == 64; T = 64 uses fused PCN, T = 65/87/96 fall back. */
+    {
+        setenv("RADIANCE_DS41_AR8", "1", 1);
+        setenv("RADIANCE_DS41_ARGATHER", "1", 1);
+        setenv("RADIANCE_DS41_ATTN_PCN", "1", 1);
+
+        MetaPack mp = make_meta(false);
+        mp.kv("deepseek41.ple.layers", "");
+        mp.kv("deepseek41.attention.output_group_count", "8");
+        const RadModelMeta* meta = mp.build();
+
+        RadEncoding ktq_gu{}, ktq_dn{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
+
+        RadBuilder fb{};
+        fb.encs = {
+            { "blk.0.ffn_gate_up_exps.", ktq_gu }, { "blk.0.ffn_down_exps.", ktq_dn },
+            { "blk.1.ffn_gate_up_exps.", ktq_gu }, { "blk.1.ffn_down_exps.", ktq_dn },
+        };
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
+        bctx.max_tok = 96; bctx.max_seqs = 16; bctx.max_ctx = 512; bctx.max_spec = 5;
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+
+        check_declared_cap(fb, "ar_mhc_post_collapse_rmsnorm", 4, 64);
+        check_declared_cap(fb, "ar_gather_mhc_post_collapse_rmsnorm", 2, 64);
+
+        const RadCtx fc64 = run_step(fb, 8, 64);
+        assert(count_issued(fc64, "ar_mhc_post_collapse_rmsnorm") == 2);
+        assert(count_issued(fc64, "ar_gather_mhc_post_collapse_rmsnorm") == 2);
+        for (int64_t T : { 65, 87, 96 }) {
+            const RadCtx fc = run_step(fb, 8, T);
+            assert(count_issued(fc, "ar_mhc_post_collapse_rmsnorm") == 0);
+            assert(count_issued(fc, "ar_gather_mhc_post_collapse_rmsnorm") == 0);
+            assert(count_issued(fc, "all_reduce") >= 4);
+        }
+
+        unsetenv("RADIANCE_DS41_AR8");
+        unsetenv("RADIANCE_DS41_ARGATHER");
+        unsetenv("RADIANCE_DS41_ATTN_PCN");
+    }
+
+    std::printf("  -> ar_mhc_pcn row caps (TP3/TP4 M<=32, TP8 M<=64, T=33/65/87/96 fallback) OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -1450,6 +1646,7 @@ int main() {
     test_uneven_tp8_ktq_and_iq8r_shared_experts();
     test_mzero_tp8_tp4_collective_parity_and_rotary_guards();
     test_bpos_liveness_idx_range_shape_probe_and_v211_parity();
+    test_ar_mhc_pcn_row_caps_tp3_tp4_tp8();
     std::printf("ALL deepseek41_ktq_test CHECKS PASSED\n");
     return 0;
 }
