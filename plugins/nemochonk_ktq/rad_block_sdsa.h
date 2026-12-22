@@ -282,6 +282,15 @@ struct Sdsa {
     /* One `*` layer. `l` names the declared weights (blk.<l>.*), binds the caches and groups the
      * weights; `ckpt` is the checkpoint's prefix for this sublayer ("layers.5.attention"). The
      * caches are shared by every `*` layer: pass the same Caches to each, empty before the first. */
+    static const char* resolve_stem(RadBuilder* b, Names& nm, const char* stem) {
+        RadEncoding e{};
+        if (weight_enc(b, nm.f("%s.weight", stem), &e)) return stem;
+        const char* legacy = nm.f("%s", stem);
+        if (std::strcmp(legacy, stem) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &e))
+            return legacy;
+        return stem;
+    }
+
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
                 const char* ckpt, Caches* out_caches, const Config& config) {
         g = geom;
@@ -330,7 +339,16 @@ struct Sdsa {
 
         /* 1. q | k | v. A rank owns its query heads and the whole K and V head: a span per row part
          * (AttnQ's replicated-KV form). */
-        RAD_ARCH_TRY(qkv.declare(b, nm, g, nm.f("blk.%d.attn_qkv", l), local_q + 2 * kHeadDim,
+        char qkv_buf[64], wqb_buf[64], wkw_buf[64], wo_buf[64];
+        std::snprintf(qkv_buf, sizeof qkv_buf, "blk.%d.attn_qkv", l);
+        std::snprintf(wqb_buf, sizeof wqb_buf, "blk.%d.attn_idx_wq_b", l);
+        std::snprintf(wkw_buf, sizeof wkw_buf, "blk.%d.attn_idx_wkw", l);
+        std::snprintf(wo_buf,  sizeof wo_buf,  "blk.%d.attn_output", l);
+        const char* qkv_stem = resolve_stem(b, nm, qkv_buf);
+        const char* wqb_stem = resolve_stem(b, nm, wqb_buf);
+        const char* wkw_stem = resolve_stem(b, nm, wkw_buf);
+        const char* wo_stem  = resolve_stem(b, nm, wo_buf);
+        RAD_ARCH_TRY(qkv.declare(b, nm, g, qkv_stem, local_q + 2 * kHeadDim,
                                  E, RAD_SHARD_ROW, wg,
                                  { nm.ckpt("%s.wq.weight", ckpt), nm.ckpt("%s.wk.weight", ckpt),
                                    nm.ckpt("%s.wv.weight", ckpt) },
@@ -399,7 +417,7 @@ struct Sdsa {
         if (!op_qnorm) return RAD_E_INVAL;
         if (prune) RAD_ARCH_TRY(rad_op_reads(b, op_qnorm, RAD_BUFS(w.out)));
         if (w.qin.cq()) RAD_ARCH_TRY(qin_quant.declare(b, g, w.qin, E));
-        RAD_ARCH_TRY(idx_wq_b.declare(b, nm, g, nm.f("blk.%d.attn_idx_wq_b", l),
+        RAD_ARCH_TRY(idx_wq_b.declare(b, nm, g, wqb_stem,
                                       idx_heads * kIdxDim, E, RAD_SHARD_NONE, wg,
                                       { nm.ckpt("%s.indexer.wq_b.weight", ckpt) }, w.qin, w.iq));
         op_qnorm_hq = 0;
@@ -431,7 +449,7 @@ struct Sdsa {
          * in the checkpoint; sec.2), k_norm, FP8 per token, into the index cache. */
         Geom bg = g;
         bg.w_bf16 = true;
-        RAD_ARCH_TRY(idx_wkw.declare(b, nm, bg, nm.f("blk.%d.attn_idx_wkw", l), idx_kw, E,
+        RAD_ARCH_TRY(idx_wkw.declare(b, nm, bg, wkw_stem, idx_kw, E,
                                      RAD_SHARD_NONE, wg,
                                      { nm.ckpt("%s.indexer.wk.weight", ckpt),
                                        nm.ckpt("%s.indexer.weights_proj.weight", ckpt) },
@@ -787,7 +805,7 @@ struct Sdsa {
         RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.iqq, w.iqs, w.gate)));
         if (multi_chunk) RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.cu_step, w.cu_part)));
         if (w.attn.cq()) RAD_ARCH_TRY(attn_quant.declare(b, g, w.attn, local_q));
-        RAD_ARCH_TRY(wo.declare(b, nm, g, nm.f("blk.%d.attn_output", l), E, local_q,
+        RAD_ARCH_TRY(wo.declare(b, nm, g, wo_stem, E, local_q,
                                 RAD_SHARD_COL, wg, { nm.ckpt("%s.wo.weight", ckpt) }, w.attn,
                                 w.out));
         if (g.world > 1 && cfg.reduce_out) {

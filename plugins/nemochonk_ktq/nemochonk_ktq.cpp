@@ -542,8 +542,10 @@ static int probe_moe_experts(RadBuilder* b, Model& m) {
         if (m.mtp_moe_probed.cfg.expert_bf16) any_bf16 = true;
         if (m.mtp_moe_probed.cfg.expert_mx) any_mx = true;
         if (!m.mtp_moe.shared.down.mapped) {
+            char sh_dn_buf[64];
+            std::snprintf(sh_dn_buf, sizeof sh_dn_buf, "blk.%d.ffn_down_shexp", l);
             RAD_ARCH_TRY(m.mtp_moe.shared.down.probe(
-                b, m.mtp.nm, m.g, m.mtp.nm.f("blk.%d.ffn_down_shexp", l),
+                b, m.mtp.nm, m.g, NemoChonkMoe::resolve_stem(b, m.mtp.nm, sh_dn_buf),
                 { m.mtp.nm.ckpt("%s.shared_experts.w2.weight", Ml5Mtp::kPre) }));
         }
         if (!m.mtp_moe.shared.down.probed_i8 || m.mtp_moe.shared.down.probed_g8 != sfg8)
@@ -713,10 +715,13 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     sc.prune_history = g.max_seqs > 1;
     RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), hc, sc));
-    const char* sh_base = m.mtp.nm.f("blk.%d.ffn_up_shexp", l);
+    char sh_buf[64], fc1_buf[64];
+    std::snprintf(sh_buf, sizeof sh_buf, "blk.%d.ffn_up_shexp", l);
+    std::snprintf(fc1_buf, sizeof fc1_buf, "blk.%d.ffn_latent_in", l);
+    const char* sh_base = NemoChonkMoe::resolve_stem(b, m.mtp.nm, sh_buf);
     RAD_ARCH_TRY(m.mtp_moe.shared.up.probe(
         b, m.mtp.nm, g, sh_base, { m.mtp.nm.ckpt("%s.shared_experts.w1.weight", Ml5Mtp::kPre) }));
-    const char* fc1_base = m.mtp.nm.f("blk.%d.ffn_latent_in", l);
+    const char* fc1_base = NemoChonkMoe::resolve_stem(b, m.mtp.nm, fc1_buf);
     RAD_ARCH_TRY(m.mtp_moe.fc1.probe(
         b, m.mtp.nm, g, fc1_base,
         { m.mtp.nm.ckpt("%s.routed_expert_down_proj.weight", Ml5Mtp::kPre) }));

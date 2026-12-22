@@ -282,7 +282,18 @@ struct NemoChonkDense {
                     l, (long long)s.embd);
             return RAD_E_INVAL;
         }
-        return mlp.declare(b, nm, g, l, nm.f("blk.%d.ffn_up", l), nm.f("blk.%d.ffn_down", l),
+        char up_buf[64], dn_buf[64];
+        std::snprintf(up_buf, sizeof up_buf, "blk.%d.ffn_up", l);
+        std::snprintf(dn_buf, sizeof dn_buf, "blk.%d.ffn_down", l);
+        auto res = [&](const char* stem) -> const char* {
+            RadEncoding e{};
+            if (weight_enc(b, nm.f("%s.weight", stem), &e)) return stem;
+            const char* legacy = nm.f("%s", stem);
+            if (std::strcmp(legacy, stem) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &e))
+                return legacy;
+            return stem;
+        };
+        return mlp.declare(b, nm, g, l, res(up_buf), res(dn_buf),
                            nm.ckpt("%s.ffn.ffn.w1.weight", pre),
                            nm.ckpt("%s.ffn.ffn.w2.weight", pre), s.dense_ff, s.clamp, w.in, w.up,
                            w.ff, w.out);
@@ -417,6 +428,15 @@ struct NemoChonkMoe {
     }
     static bool can_width_split(const NemoChonkFfnShape& s, int world) {
         return world > 1 && (s.expert_ff % ((int64_t)world * 128)) == 0 && (s.experts % 2) == 0;
+    }
+
+    static const char* resolve_stem(RadBuilder* b, Names& nm, const char* stem) {
+        RadEncoding e{};
+        if (weight_enc(b, nm.f("%s.weight", stem), &e)) return stem;
+        const char* legacy = nm.f("%s", stem);
+        if (std::strcmp(legacy, stem) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &e))
+            return legacy;
+        return stem;
     }
 
     static int64_t pass_rows(const Geom& g, const Config& c) {
@@ -668,7 +688,10 @@ struct NemoChonkMoe {
         const RadWeightGroup grp = grp_layer(l);
 
         /* ---- routed_expert_down_proj: hidden -> latent over the shortcut. */
-        RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent, s.embd,
+        char lat_in_buf[64];
+        std::snprintf(lat_in_buf, sizeof lat_in_buf, "blk.%d.ffn_latent_in", l);
+        const char* lat_in = resolve_stem(b, nm, lat_in_buf);
+        RAD_ARCH_TRY(fc1.declare(b, nm, g, lat_in, s.latent, s.embd,
                                  RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.routed_expert_down_proj.weight", pre) },
                                  w.shortcut, w.lat.x));
@@ -973,7 +996,13 @@ struct NemoChonkMoe {
                 }
             }
         }
-        const char* fc2_base = nm.f("blk.%d.ffn_latent_out", layer);
+        char lat_out_buf[64], sh_up_buf[64], sh_dn_buf[64];
+        std::snprintf(lat_out_buf, sizeof lat_out_buf, "blk.%d.ffn_latent_out", layer);
+        std::snprintf(sh_up_buf,   sizeof sh_up_buf,   "blk.%d.ffn_up_shexp", layer);
+        std::snprintf(sh_dn_buf,   sizeof sh_dn_buf,   "blk.%d.ffn_down_shexp", layer);
+        const char* fc2_base = resolve_stem(b, nm, lat_out_buf);
+        const char* sh_up    = resolve_stem(b, nm, sh_up_buf);
+        const char* sh_dn    = resolve_stem(b, nm, sh_dn_buf);
         const char* fc2_src  = nm.ckpt("%s.routed_expert_up_proj.weight", pre);
         if (!fc2.mapped) RAD_ARCH_TRY(fc2.probe(b, nm, g, fc2_base, { fc2_src }));
         /* Column-shard fc2 on TP2 (k_loc=384 for Nano latent=768) and TP4 (k_loc=384 for Flash
@@ -1000,8 +1029,7 @@ struct NemoChonkMoe {
 
         /* ---- the shared expert over ffn_in (sec.4.4), and the combine (sec.4.5). */
         shared.own_reduce = shared_own_reduce || cfg.combine;
-        RAD_ARCH_TRY(shared.declare(b, nm, g, layer, nm.f("blk.%d.ffn_up_shexp", layer),
-                                    nm.f("blk.%d.ffn_down_shexp", layer),
+        RAD_ARCH_TRY(shared.declare(b, nm, g, layer, sh_up, sh_dn,
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),
                                     nm.ckpt("%s.shared_experts.w2.weight", pre), s.shared_ff,
                                     s.clamp, w.in, w.sup, w.sff, w.sout,
