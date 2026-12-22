@@ -50,7 +50,8 @@
 namespace {
 
 constexpr int      kArMaxM             = 128;
-constexpr int      kArMaxBlocks        = 32;   /* 32 * 8 = 256 waves <= v2.11.0 chain_room() */
+constexpr int      kArMaxBlocks2Rank   = 48;   /* 48 * 8 = 384 waves <= v2.12.0 chain_room() */
+constexpr int      kArMaxBlocks4Rank   = 32;   /* 32 * 8 = 256 waves (keeps 2-GPU 4-rank loopback <= 64 WGs) */
 constexpr int      kArMaxBlocksUnbound = 128;  /* 128 * 8 = 1024 waves (= kArMaxM, 1 block/row) */
 constexpr int      kMaxArPeers     = 3;
 constexpr int      kAr4TwoShotMinM = 5;   /* TP4: one-shot M<=4, two-shot 1.5x wire M>=5 */
@@ -131,7 +132,7 @@ struct MuseArInst {
     long      max_numel    = 0;
     long      slot_bytes   = 0;
     long      slot16       = 0;
-    int       max_blocks   = kArMaxBlocks;
+    int       max_blocks   = kArMaxBlocks2Rank;
     long      my_scratch   = 0;
     long      my_flags     = 0;
     long      my_seq       = 0;
@@ -253,7 +254,9 @@ int build_inst(MuseArInst* in, long long group, int world, int rank,
     in->max_numel  = (long)max_numel;
     in->slot_bytes = align16((long)max_numel * 2L);
     in->slot16     = in->slot_bytes / 16L;
-    in->max_blocks = r4d_chain_unbounded() ? kArMaxBlocksUnbound : kArMaxBlocks;
+    in->max_blocks = r4d_chain_unbounded()
+                         ? kArMaxBlocksUnbound
+                         : (world == 2 ? kArMaxBlocks2Rank : kArMaxBlocks4Rank);
 
     Rendezvous& rv = rv_for(RvKey{ group, world, max_numel, host });
     MuseRvGuard guard(rv, rank);
@@ -572,6 +575,7 @@ __device__ __forceinline__ void muse_ar_store_tail(
  * Reads updated BF16 residual xn_src (from LDS when n <= 16384, avoiding HBM re-reads), writes
  * optional BF16 h_out (when hr != nullptr), and writes planes in [1..4] of rotated FP16 output
  * with wave-ballot SSUH dedup so identical suh planes skip redundant FWHT128 math. */
+template <bool VEC8>
 __device__ __forceinline__ void muse_ar_rot_epilogue(
     const uint16_t* __restrict__ xn_src, const MuseArTailLds* s_tail,
     uint32_t row, uint32_t n, float inv2, uint32_t lane, uint32_t wave) {
@@ -590,8 +594,14 @@ __device__ __forceinline__ void muse_ar_rot_epilogue(
         const uint2 vx = *reinterpret_cast<const uint2*>(xn_src + off);
         float gg[4];
         if (wg_f32) {
-            const float* const gp = reinterpret_cast<const float*>(w_pre) + off;
-            gg[0] = gp[0]; gg[1] = gp[1]; gg[2] = gp[2]; gg[3] = gp[3];
+            if constexpr (VEC8) {
+                const float4 g4 = *reinterpret_cast<const float4*>(
+                    reinterpret_cast<const float*>(w_pre) + off);
+                gg[0] = g4.x; gg[1] = g4.y; gg[2] = g4.z; gg[3] = g4.w;
+            } else {
+                const float* const gp = reinterpret_cast<const float*>(w_pre) + off;
+                gg[0] = gp[0]; gg[1] = gp[1]; gg[2] = gp[2]; gg[3] = gp[3];
+            }
         } else {
             const uint2 g2 = *reinterpret_cast<const uint2*>(
                 reinterpret_cast<const uint16_t*>(w_pre) + off);
@@ -608,15 +618,22 @@ __device__ __forceinline__ void muse_ar_rot_epilogue(
         const uint2 s0 = *reinterpret_cast<const uint2*>(suh0 + off);
         const uint2 r0 = r4d_rotate128_bf16_x4(h2, s0, (int)lane);
         *reinterpret_cast<uint2*>(aqr + off) = r0;
+        uint2 s_prev = s0, r_prev = r0;
 #pragma unroll
         for (int p = 1; p < 4; ++p) {
             if (p < planes) {
                 const uint16_t* const suhp = MUSE_TAIL_PTR(const uint16_t*, s_tail, suh[p]);
                 const uint2 sp = *reinterpret_cast<const uint2*>(suhp + off);
-                const bool diff = (sp.x != s0.x) || (sp.y != s0.y);
-                const uint2 rp = (__builtin_amdgcn_ballot_w32(diff) == 0u)
-                    ? r0
-                    : r4d_rotate128_bf16_x4(h2, sp, (int)lane);
+                uint2 rp;
+                if (__builtin_amdgcn_ballot_w32((sp.x != s0.x) || (sp.y != s0.y)) == 0u) {
+                    rp = r0;
+                } else if (__builtin_amdgcn_ballot_w32((sp.x != s_prev.x) || (sp.y != s_prev.y)) == 0u) {
+                    rp = r_prev;
+                } else {
+                    rp = r4d_rotate128_bf16_x4(h2, sp, (int)lane);
+                }
+                s_prev = sp;
+                r_prev = rp;
                 *reinterpret_cast<uint2*>(aqr + (size_t)p * n + off) = rp;
             }
         }
@@ -689,7 +706,7 @@ __device__ __forceinline__ void muse_ar_vec8_sandwich_tail(
         const float inv2 = rsqrtf(tot2 / (float)n + MUSE_TAIL_F32(s_tail, pre_eps_bits));
 
         if constexpr (ROT) {
-            muse_ar_rot_epilogue(s_xn, s_tail, row, n, inv2, lane, wave);
+            muse_ar_rot_epilogue<true>(s_xn, s_tail, row, n, inv2, lane, wave);
         } else {
             const void* const w_pre  = MUSE_TAIL_PTR(const void*, s_tail, w_pre);
             const int         wg_f32 = MUSE_TAIL_I32(s_tail, wg_f32);
@@ -927,7 +944,7 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
                 const float inv2 = rsqrtf(tot2 / (float)n + MUSE_TAIL_F32(&s_tail, pre_eps_bits));
 
                 if constexpr (ROT) {
-                    muse_ar_rot_epilogue(s_xn ? s_xn : xr, &s_tail, row, n, inv2, lane, wave);
+                    muse_ar_rot_epilogue<false>(s_xn ? s_xn : xr, &s_tail, row, n, inv2, lane, wave);
                 } else {
                     const void* const wg_ptr = MUSE_TAIL_PTR(const void*, &s_tail, w_pre);
                     const int         wg_f   = MUSE_TAIL_I32(&s_tail, wg_f32);
@@ -1227,7 +1244,7 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
                 const float inv2 = rsqrtf(tot2 / (float)n + MUSE_TAIL_F32(&s_tail, pre_eps_bits));
 
                 if constexpr (ROT) {
-                    muse_ar_rot_epilogue(s_br, &s_tail, row, n, inv2, lane, wave);
+                    muse_ar_rot_epilogue<true>(s_br, &s_tail, row, n, inv2, lane, wave);
                 } else {
                     const void* const wg_p = MUSE_TAIL_PTR(const void*, &s_tail, w_pre);
                     const int         wg_f = MUSE_TAIL_I32(&s_tail, wg_f32);
@@ -1295,7 +1312,7 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
                 const float inv2 = rsqrtf(tot2 / (float)n + MUSE_TAIL_F32(&s_tail, pre_eps_bits));
 
                 if constexpr (ROT) {
-                    muse_ar_rot_epilogue(s_br, &s_tail, row, n, inv2, lane, wave);
+                    muse_ar_rot_epilogue<false>(s_br, &s_tail, row, n, inv2, lane, wave);
                 } else {
                     const void* const wg_p = MUSE_TAIL_PTR(const void*, &s_tail, w_pre);
                     const int         wg_f = MUSE_TAIL_I32(&s_tail, wg_f32);
@@ -1564,7 +1581,7 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                     for (uint32_t w = 0; w < kArWaves; ++w) tot2 += s_lds[w];
                     const float inv2 = rsqrtf(tot2 / (float)n + MUSE_TAIL_F32(&s_tail, pre_eps_bits));
                     if constexpr (ROT) {
-                        muse_ar_rot_epilogue(s_xn ? s_xn : xr, &s_tail, row, n, inv2, lane, wave);
+                        muse_ar_rot_epilogue<false>(s_xn ? s_xn : xr, &s_tail, row, n, inv2, lane, wave);
                     } else {
                         const void* const wg_p = MUSE_TAIL_PTR(const void*, &s_tail, w_pre);
                         const int         wg_f = MUSE_TAIL_I32(&s_tail, wg_f32);
@@ -1661,7 +1678,7 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                     for (uint32_t w = 0; w < kArWaves; ++w) tot2 += s_lds[w];
                     const float inv2 = rsqrtf(tot2 / (float)n + MUSE_TAIL_F32(&s_tail, pre_eps_bits));
                     if constexpr (ROT) {
-                        muse_ar_rot_epilogue(s_xn ? s_xn : xr, &s_tail, row, n, inv2, lane, wave);
+                        muse_ar_rot_epilogue<false>(s_xn ? s_xn : xr, &s_tail, row, n, inv2, lane, wave);
                     } else {
                         const void* const wg_p = MUSE_TAIL_PTR(const void*, &s_tail, w_pre);
                         const int         wg_f = MUSE_TAIL_I32(&s_tail, wg_f32);

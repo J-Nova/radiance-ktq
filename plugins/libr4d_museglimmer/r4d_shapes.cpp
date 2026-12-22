@@ -296,6 +296,11 @@ extern "C" int r4d_shape_muse_ar_sandwich_norm_rot(const RadParam* p, int n_p,
     }
 }
 
+extern "C" int r4d_shape_muse_sandwich_norm_rot(const RadParam* p, int n_p,
+                                                int operand, RadOpdDesc* out) {
+    return r4d_shape_muse_ar_sandwich_norm_rot(p, n_p, operand, out);
+}
+
 extern "C" int r4d_shape_muse_logit_softcap(const RadParam* p, int n_p,
                                             int operand, RadOpdDesc* out) {
     if (!p || !out) return RAD_E_INVAL;

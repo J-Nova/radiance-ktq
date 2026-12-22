@@ -322,7 +322,8 @@ void test_ktq_trunk_declares_and_steps() {
     assert(report_lint(lint_step(b, view(passes))) == 0);
     assert(count_issued(b, *passes[0], "ktqi_dense") == 56);
     assert(count_issued(b, *passes[0], "ktqi_nt_prep") == 0);
-    assert(count_issued(b, *passes[0], "ktqi_actq") == 4 * kLayers);
+    assert(count_issued(b, *passes[0], "muse_sandwich_norm_rot") == 2 * kLayers - 1);
+    assert(count_issued(b, *passes[0], "ktqi_actq") == 2 * kLayers + 1);  /* L0 attn + L*o + L*down */
     assert(count_issued(b, *passes[0], "muse_logits_gemm_softcap") == 1);
     assert(count_issued(b, *passes[0], "logits_gemm") == 0);
     assert(count_issued(b, *passes[0], "logit_softcap") == 0);
@@ -479,7 +480,8 @@ void test_libr4d_museglimmer_fusions_tp1_tp2() {
                 assert(count_issued(b, *passes[0], "mul") == 0);
                 assert(count_issued(b, *passes[0], "add") == 0);
                 if (world == 1) {
-                    assert(count_issued(b, *passes[0], "ktqi_actq") == 4 * kLayers);
+                    assert(count_issued(b, *passes[0], "muse_sandwich_norm_rot") == 2 * kLayers - 1);
+                    assert(count_issued(b, *passes[0], "ktqi_actq") == 2 * kLayers + 1);
                     assert(count_issued(b, *passes[0], "muse_post_norm_add") == 1);
                 } else {
                     assert(count_issued(b, *passes[0], "muse_ar_sandwich_norm_rot") == 2 * kLayers - 1);
@@ -680,8 +682,8 @@ void test_mixed_bf16_kv_attention_group() {
         }
     };
 
-    /* 1. Shipped f16 activation mode (h650 profile): KtqAq form="f16" activates on ALL layers
-     * (2 planes: q + gate, emitting m.b_h for BF16 k/v; replaces standalone ktqi_nt_prep). */
+    /* 1. Shipped f16 activation mode (h650 profile): KtqAq form="f16" activates for decode/verify
+     * M <= 128 (2 planes: q + gate, emitting m.b_h for BF16 k/v), while ktqi_nt_prep covers prefill M > 128. */
     for (int world : { 1, 2, 4 }) {
         fill_mixed_bf16_kv_trunk(48);
         add_dflash2_i8_weights();
@@ -693,7 +695,7 @@ void test_mixed_bf16_kv_attention_group() {
         ctx.max_spec = 15;
         ctx.tp_wire_lossy = 0;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
-        assert(count_op(b, "ktqi_nt_prep") == 0);
+        assert(count_op(b, "ktqi_nt_prep") == kLayers);
         assert(count_op(b, "ktqi_actq") > 0);
         assert(count_op(b, "gemm_nt") >= 2 * kLayers);  /* trunk k/v + DFlash-2 conv/selector */
         assert(count_op(b, "ktqi_dense") == 5 * kLayers);
@@ -704,7 +706,10 @@ void test_mixed_bf16_kv_attention_group() {
             auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
             assert(passes.size() == 1 && passes[0]->step_fail.empty());
             assert(report_lint(lint_step(b, view(passes))) == 0);
-            assert(count_issued(b, *passes[0], "gemm_nt") == 2 * kLayers);
+            if (T < 1024 || world == 1)
+                assert(count_issued(b, *passes[0], "gemm_nt") == 2 * kLayers);
+            else
+                assert(count_issued(b, *passes[0], "gemm_nt") >= 2 * kLayers);
             if (world > 1 && T <= 128)
                 assert(count_issued(b, *passes[0], "muse_ar_sandwich_norm_rot") == 2 * kLayers - 1);
             if (T <= 32)
@@ -747,6 +752,8 @@ void test_mixed_bf16_kv_attention_group() {
             assert(report_lint(lint_step(b, view(passes))) == 0);
             if (T < 1024 || world == 1)
                 assert(count_issued(b, *passes[0], "gemm_nt") == 2 * kLayers);
+            else
+                assert(count_issued(b, *passes[0], "gemm_nt") >= 2 * kLayers);
         }
         /* FV-A3 mid-chunk prefill (n_out == 0) at T=200 (aq_attn active -> populates m.b_h for BF16 k/v). */
         {
@@ -1051,7 +1058,7 @@ void test_optimize_to_death_paths() {
         unsetenv("RADIANCE_MUSE_DRAFT_TREE");
     }
 
-    /* 3. 2-Lane TP2 prefill pipelining: default OFF, opt-in via RADIANCE_MUSE_PREFILL_PIPE=1. */
+    /* 3. 2-Lane TP2 prefill pipelining: default ON on exact wire, opt-out via RADIANCE_MUSE_PREFILL_PIPE=0. */
     {
         fill_gqa16_trunk(48);
         add_dflash2_i8_weights();
@@ -1063,21 +1070,21 @@ void test_optimize_to_death_paths() {
         ctx.max_spec = 15;
         ctx.tp_wire_lossy = 0;
 
-        /* Default (unset): overlap is OFF, b_h is not concurrent, single-lane all_reduce runs. */
-        unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
+        /* Explicit opt-out RADIANCE_MUSE_PREFILL_PIPE=0: overlap is OFF, b_h is not concurrent. */
+        setenv("RADIANCE_MUSE_PREFILL_PIPE", "0", 1);
         {
-            RadBuilder bdef;
-            assert(museglimmer_ktq::declare(&bdef, mk.meta(), &ctx) == RAD_OK);
-            assert(bdef.concurrent.empty());
-            auto pk_def = kit(bdef, {}, { 1024 });
-            auto p_def = run_passes(bdef, museglimmer_ktq::step, { pk_def.get() }, 0, 2);
-            assert(p_def.size() == 1 && p_def[0]->step_fail.empty());
-            assert(report_lint(lint_step(bdef, view(p_def))) == 0);
-            assert(count_issued(bdef, *p_def[0], "all_reduce") == 1 + 2 * (kLayers - 1));
+            RadBuilder boff;
+            assert(museglimmer_ktq::declare(&boff, mk.meta(), &ctx) == RAD_OK);
+            assert(boff.concurrent.empty());
+            auto pk_off = kit(boff, {}, { 1024 });
+            auto p_off = run_passes(boff, museglimmer_ktq::step, { pk_off.get() }, 0, 2);
+            assert(p_off.size() == 1 && p_off[0]->step_fail.empty());
+            assert(report_lint(lint_step(boff, view(p_off))) == 0);
+            assert(count_issued(boff, *p_off[0], "all_reduce") == 1 + 2 * (kLayers - 1));
         }
 
-        /* Explicit opt-in RADIANCE_MUSE_PREFILL_PIPE=1: 2-lane overlap with and without FV-A3. */
-        setenv("RADIANCE_MUSE_PREFILL_PIPE", "1", 1);
+        /* Default (unset): 2-lane overlap ON with and without FV-A3. */
+        unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
         RadBuilder b;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         assert(!b.concurrent.empty());
@@ -1110,11 +1117,11 @@ void test_optimize_to_death_paths() {
         ctx.max_spec = 15;
         ctx.tp_wire_lossy = 0;
 
-        /* Default (KTQ_FUSE_AQ_F16=1): KtqAq form="f16" supersedes ktqi_nt_prep (0 ktqi_nt_prep). */
+        /* Default (KTQ_FUSE_AQ_F16=1): KtqAq form="f16" serves M <= 128 while ktqi_nt_prep covers prefill M > 128. */
         {
             RadBuilder bdef;
             assert(museglimmer_ktq::declare(&bdef, mk.meta(), &ctx) == RAD_OK);
-            assert(count_op(bdef, "ktqi_nt_prep") == 0);
+            assert(count_op(bdef, "ktqi_nt_prep") == kLayers);
             assert(count_op(bdef, "ktqi_actq") >= 4 * kLayers);
         }
 
@@ -2015,8 +2022,8 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
         ctx2.max_tok = 512;
         ctx2.max_spec = 15;
 
-        /* 1a. Default (all fusions ON): decode T=16 uses muse_attn_paged_gate_rot + muse_ar_sandwich_norm_rot;
-         * prefill T=256 uses attn_paged + aq_o(form="f16", pre="sigmoid_mul") + aq_ffn/aq_attn sandwich! */
+        /* 1a. Default (all fusions ON): decode T=16 (<= 128) uses muse_attn_paged_gate_rot + muse_ar_sandwich_norm_rot;
+         * prefill T=256 (> 128) exits aq_f16 to keep compact 2*K scratch stride (muse_sandwich_norm + ktqi_nt_prep). */
         fill_gqa16_f16(48);
         add_dflash2_i8_weights(1, 512, 32);
         RadBuilder bon;
@@ -2042,11 +2049,31 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
             assert(report_lint(lint_step(bon, view(p256))) == 0);
             assert(count_issued(bon, *p256[0], "attn_paged") == kLayers);
             assert(count_issued(bon, *p256[0], "muse_attn_paged_gate_rot") == 0);
-            assert(count_issued(bon, *p256[0], "muse_sigmoid_mul") == 0);
-            assert(count_issued(bon, *p256[0], "silu_mul") == 0);
-            /* Last layer shrinks R=1 via fv_last_rows, so its attn->ffn junction takes muse_ar_sandwich_norm_rot. */
+            /* Prefill T=256 > 128 stays out of wide 4*E aq_f16: compact scratch + muse_sandwich_norm + ktqi_nt_prep.
+             * Only the last-layer fv_last_rows (R=1) takes aq_o(f16) + muse_ar_sandwich_norm_rot + aq_down(f16). */
             assert(count_issued(bon, *p256[0], "muse_ar_sandwich_norm_rot") == 1);
-            assert(count_issued(bon, *p256[0], "ktqi_actq") == 4 * kLayers - 1);
+            assert(count_issued(bon, *p256[0], "muse_sandwich_norm_rot") == 0);
+            assert(count_issued(bon, *p256[0], "muse_sandwich_norm") == 2 * kLayers - 2);
+            assert(count_issued(bon, *p256[0], "ktqi_nt_prep") == kLayers);
+            assert(count_issued(bon, *p256[0], "muse_sigmoid_mul") == kLayers - 1);
+            assert(count_issued(bon, *p256[0], "silu_mul") == kLayers - 1);
+            assert(count_issued(bon, *p256[0], "ktqi_actq") == 2);  /* last-layer R=1 o + down */
+        }
+        /* 1a-TP1: world=1 decode T=16 uses muse_sandwich_norm_rot across all 2*L - 1 sandwich junctions! */
+        {
+            RadBuildCtx ctx1 = build_ctx(0, 1);
+            ctx1.max_tok = 512;
+            ctx1.max_spec = 15;
+            RadBuilder b1;
+            assert(museglimmer_ktq::declare(&b1, mk.meta(), &ctx1) == RAD_OK);
+            auto pk16 = kit(b1, { 16 }, {});
+            auto p16 = run_passes(b1, museglimmer_ktq::step, { pk16.get() }, 0, 1);
+            assert(p16.size() == 1 && p16[0]->step_fail.empty());
+            assert(report_lint(lint_step(b1, view(p16))) == 0);
+            assert(count_issued(b1, *p16[0], "muse_attn_paged_gate_rot") == kLayers);
+            assert(count_issued(b1, *p16[0], "muse_sandwich_norm_rot") == 2 * kLayers - 1);
+            assert(count_issued(b1, *p16[0], "muse_post_norm_add") == 1);
+            assert(count_issued(b1, *p16[0], "ktqi_actq") == 1 + kLayers);  /* L0 attn + L*down */
         }
 
         /* 1b. RADIANCE_MUSE_ATTN_GATE_ROT=0: MUST keep muse_attn_paged_gate active at q_len <= 32
@@ -2072,6 +2099,7 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
         RadBuilder b_noar;
         assert(museglimmer_ktq::declare(&b_noar, mk.meta(), &ctx2) == RAD_OK);
         assert(count_op(b_noar, "muse_ar_sandwich_norm_rot") == 0);
+        assert(count_op(b_noar, "muse_sandwich_norm_rot") == 0);
         {
             auto pk16 = kit(b_noar, { 16 }, {});
             auto p16 = run_passes(b_noar, museglimmer_ktq::step, { pk16.get() }, 0, 2);

@@ -256,6 +256,16 @@ static const RadOperandSpec oMuseArSandwichNorm[] = {
     { "h_out",  RAD_OPD_OUT,    0 },
 };
 
+static const RadParamSpec pMuseSandwichNormRot[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("planes"),
+    P_F64("post_eps"),
+    P_F64("pre_eps"),
+    P_F64("wadd"),
+    P_STR("dtype"),
+};
+
 static const RadParamSpec pMuseArSandwichNormRot[] = {
     P_INT("world_size"),
     P_INT("M"),
@@ -338,6 +348,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("muse_sandwich_norm", pMuseSandwichNorm, oMuseSandwichNorm,
            "Chained vectorized Gemma-2 sandwich junction: post-RMSNorm(post_eps) + residual add + "
            "next pre-RMSNorm(pre_eps) in one launch (h_out may alias branch)."),
+    SCHEMA("muse_sandwich_norm_rot", pMuseSandwichNormRot, oMuseArSandwichNormRot,
+           "Chained vectorized Gemma-2 sandwich junction fused with multi-plane suh FWHT128 "
+           "rotation -> aq_f16 (and optional BF16 h_out) for local TP1 and prefill junctions."),
     SCHEMA("muse_attn_paged_gate", pAttnPaged, oMuseAttnGate,
            "Chained split-KV paged causal attention (head_dim=128, gqa=16/8, bf16/i8 KV) fused "
            "with bf16(attn_out * bf16(sigmoid(gate))) output epilogue."),
@@ -406,6 +419,15 @@ static const RadConstraint cMusePostNormAdd[] = {
 static const RadConstraint cMuseSandwichNorm[] = {
     C_GE("M", 1),
     C_GE("n", 1),
+    C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cMuseSandwichNormRot[] = {
+    C_GE("M", 1),
+    C_GE("n", 128),
+    C_DIV("n", 128),
+    C_GE("planes", 1),
+    C_LE("planes", 4),
     C_IN("dtype", "bf16"),
 };
 
@@ -621,6 +643,16 @@ static const RadKernelInfo kKernels[] = {
       ROW(cMuseSandwichNorm), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_sandwich_norm, nullptr, nullptr, nullptr,
       r4d_shape_muse_sandwich_norm, nullptr, nullptr, 0 },
+    /* 4b */
+    { "muse_sandwich_norm_rot_bf16", "muse_sandwich_norm_rot", "norm",
+      "Chained vectorized Gemma-2 sandwich norm + multi-plane suh FWHT128 -> aq_f16",
+      "M >= 1, n >= 128 (n % 128 == 0), planes 1..4, bf16 -> f16 (optional bf16 h_out)",
+      "Register-staged 128-bit single-read sandwich + LDS s_xn + SSUH-deduped FWHT128",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseSandwichNormRot), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_sandwich_norm_rot, nullptr,
+      r4d_layout_muse_ar_sandwich_norm_rot, r4d_relayout_muse_ar_sandwich_norm_rot,
+      r4d_shape_muse_sandwich_norm_rot, r4d_unrelayout_muse_ar_sandwich_norm_rot, nullptr, 0 },
     /* 5..8: Trunk chained split-KV attention + fused sigmoid gate (gqa=16 TP1/TP2, gqa=8 TP4) */
     { "muse_attn_paged_gate_h128_gqa16_bf16", "muse_attn_paged_gate", "attn",
       "Chained split-KV paged causal attention + fused sigmoid output gate (gqa=16, bf16 KV)",

@@ -107,8 +107,8 @@ int main(int argc, char** argv) {
 
     const int ns = sc_count();
     const int nk = k_count();
-    assert(ns == 17);
-    assert(nk == 48);  /* 42 base + 6 _host twins */
+    assert(ns == 18);
+    assert(nk == 49);  /* 43 base + 6 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -408,6 +408,33 @@ int main(int argc, char** argv) {
             assert(std::memcmp(src, dst, sizeof src) == 0);
         }
         {
+            const RadKernelInfo* k = by_name["muse_sandwich_norm_rot_bf16"];
+            assert(k != nullptr && std::strcmp(k->op, "muse_sandwich_norm_rot") == 0 &&
+                   k->layout != nullptr && k->relayout != nullptr && k->unrelayout != nullptr);
+            RadParam p[] = {
+                RAD_INT("M", 256), RAD_INT("n", 6656), RAD_INT("planes", 4),
+                RAD_F64("post_eps", 1e-8), RAD_F64("pre_eps", 1e-5), RAD_F64("wadd", 1.0),
+                RAD_STR("dtype", "bf16"),
+            };
+            RadOpdDesc d{};
+            assert(k->opd_shape(p, 7, 0, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[0] == 256 && d.shape[1] == 6656);
+            assert(k->opd_shape(p, 7, 4, &d) == RAD_OK && d.dtype == RAD_F16 && d.shape[0] == 1 && d.shape[1] == 6656);
+            assert(k->opd_shape(p, 7, 8, &d) == RAD_OK && d.dtype == RAD_F16 && d.shape[0] == 256 && d.shape[1] == 4 * 6656);
+            assert(k->opd_shape(p, 7, 9, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[0] == 256 && d.shape[1] == 6656);
+            RadEncoding ef16{};
+            std::strcpy(ef16.scheme, "ktqi");
+            ef16.n_planes = 1;
+            std::strcpy(ef16.plane[0].role, "suh");
+            ef16.plane[0].dtype = RAD_F16;
+            int sel = 0;
+            RadTensor pl{};
+            pl.dtype = RAD_F16; pl.rank = 2; pl.shape[0] = 1; pl.shape[1] = 6656;
+            pl.stride[0] = 6656; pl.stride[1] = 1;
+            RadLayout L{};
+            assert(k->layout(p, 7, 4, &ef16, &sel, &pl, 1, &L) == RAD_OK &&
+                   std::strcmp(L.tag, "ktqi.f16.vec") == 0 && L.bytes == 6656 * 2);
+        }
+        {
             const RadKernelInfo* k = by_name["muse_attn_paged_gate_rot_h128_gqa16_i8"];
             assert(k != nullptr && k->layout != nullptr && k->relayout != nullptr &&
                    k->unrelayout != nullptr);
@@ -454,6 +481,6 @@ int main(int argc, char** argv) {
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_museglimmer_claim_test (17 schemas, 48 chained kernels [42+6 host], 12 collectives [abi=2])\n");
+    std::printf("PASS libr4d_museglimmer_claim_test (18 schemas, 49 chained kernels [43+6 host], 12 collectives [abi=2])\n");
     return 0;
 }

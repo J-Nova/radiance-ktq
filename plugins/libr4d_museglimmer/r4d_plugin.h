@@ -34,6 +34,7 @@ int r4d_rad_muse_qk_norm_rope_kv(const RadArgs* a, RadStream s);
 int r4d_rad_muse_sigmoid_mul(const RadArgs* a, RadStream s);
 int r4d_rad_muse_post_norm_add(const RadArgs* a, RadStream s);
 int r4d_rad_muse_sandwich_norm(const RadArgs* a, RadStream s);
+int r4d_rad_muse_sandwich_norm_rot(const RadArgs* a, RadStream s);
 
 int64_t r4d_rad_muse_attn_paged_gate_scratch(const RadArgs* a);
 int r4d_rad_muse_attn_paged_gate_gqa16_bf16(const RadArgs* a, RadStream s);
@@ -77,6 +78,7 @@ int r4d_shape_muse_qk_norm_rope_kv(const RadParam* p, int n_p, int operand, RadO
 int r4d_shape_muse_sigmoid_mul(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_post_norm_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_sandwich_norm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_muse_sandwich_norm_rot(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_attn_paged_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_attn_paged_gate_rot(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_attn_paged_gate_tree(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
