@@ -200,7 +200,7 @@ void test_container_declares_ktqi_ops() {
         const bool is_o_or_dn = w->name.find(".attn_o.") != std::string::npos ||
                                 w->name.find(".ffn_down.") != std::string::npos;
         const long long aq_planes = param_i(op, "aq_planes");
-        if (is_o_or_dn) assert(aq_planes == 0);
+        if (is_o_or_dn) assert(aq_planes == LLONG_MIN || aq_planes == 0);
         else            assert(aq_planes == 2 || aq_planes == 3);
         long long N = 0, K = 0;
         for (const auto& p : op.p) { if (p.key == "N") N = p.ival; if (p.key == "K") K = p.ival; }
@@ -2031,14 +2031,23 @@ void test_aq_sites_in_dense_and_moe() {
         ctx.max_tok = 512;
         assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
 
+#ifdef KTQI_AQ_HAS_FORM_F16
+        /* With form=f16 enabled: 130 base int8/xb ops + 48 regular form=f16 + 23 sandwich form=f16 = 201;
+         * KtqNtPrep defers cleanly to form=f16 on a8g128 weights (0 ktqi_nt_prep). */
+        assert(count_op(b, KTQI_OP_ACTQ) == 201);
+        assert(count_op(b, "ktqi_nt_prep") == 0);
+#else
         /* 12 layers x (aq_qkv [int8+xb] + aq_down [int8+xb] + aq_o [int8] + aq_gu [int8+xb]) = 84
          * + sandwich ops: 12 aq_gu [sw+sw_xb] + 11 aq_qkv [sw+sw_xb] = 46 -> 130 ktqi_actq. */
         assert(count_op(b, KTQI_OP_ACTQ) == 130);
         assert(count_op(b, "ktqi_nt_prep") == 24);
+#endif
         assert(!gemma4_ktq::g_model[0].j0.active());
         int gelu_sites = 0, norm_sites = 0, sw_sites = 0, p3 = 0, p2 = 0, p1_none = 0;
         for (const auto& op : b.ops) {
-            if (op.op != KTQI_OP_ACTQ || param_s(op, "form") == "xb") continue;
+            if (op.op != KTQI_OP_ACTQ) continue;
+            const std::string form = param_s(op, "form");
+            if (form == "xb" || form == "f16") continue;
             if (param_s(op, "pre") == "gelu_mul") ++gelu_sites;
             else if (param_i(op, "post") == 1) ++sw_sites;
             else {
@@ -2071,8 +2080,13 @@ void test_aq_sites_in_dense_and_moe() {
                 n_prep += o == "ktqi_nt_prep";
             }
             if (T == 1)      assert(n_aq == 36 && n_gelu == 0 && n_rq == 1 && n_prep == 0);
+#ifdef KTQI_AQ_HAS_FORM_F16
+            else if (T == 8) assert(n_aq == 48 && n_gelu == 0 && n_rq == 1 && n_prep == 0);
+            else             assert(n_aq == 48 && n_gelu == 0 && n_rq == 1 && n_prep == 0);
+#else
             else if (T == 8) assert(n_aq == 0 && n_gelu == 12 && n_rq == 24 && n_prep == 24);
             else             assert(n_aq == 45 && n_gelu == 1 && n_rq == 2 && n_prep == 1);
+#endif
         }
 
         /* TP2 prefill overlap (T=2048, n_out=1 with FV-A3): 11 overlap layers x 2 slices x 4 sites (88)
@@ -2137,7 +2151,9 @@ void test_aq_sites_in_dense_and_moe() {
 
         int norm_sites = 0, gelu_sites = 0;
         for (const auto& op : b.ops) {
-            if (op.op != KTQI_OP_ACTQ || param_s(op, "form") == "xb") continue;
+            if (op.op != KTQI_OP_ACTQ) continue;
+            const std::string form = param_s(op, "form");
+            if (form == "xb" || form == "f16") continue;
             if (param_s(op, "pre") == "rmsnorm") ++norm_sites;
             if (param_s(op, "pre") == "gelu_mul") ++gelu_sites;
         }
@@ -2171,7 +2187,11 @@ void test_aq_sites_in_dense_and_moe() {
             }
             assert(n_ecnt_buf == kMoeLayers);
             if (T == 1)      assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
+#ifdef KTQI_AQ_HAS_FORM_F16
+            else if (T == 8) assert(n_aq == 4 * kMoeLayers && n_gelu == 0);
+#else
             else if (T == 8) assert(n_aq == 0 && n_gelu == kMoeLayers);
+#endif
             else             assert(n_aq == 4 * kMoeLayers && n_gelu == 0);
         }
 
@@ -3406,8 +3426,15 @@ void test_issue_254_moe_aq_sandwich_dng_overlap() {
                     else                    ++n_jf7;
                 }
             }
+#ifdef KTQI_AQ_HAS_FORM_F16
+            /* With form=f16 there is no T=2..16 gap band: aq_qkv.takes(8) and gu_aq.sandwich_at(8)
+             * are active, so join_add_scale uses 7-opd on layers 0..N-2 and 9-opd on the last layer. */
+            assert(n_jf7 == kMoeLayers - 1 && n_jf9 == 1 && n_fin == 0);
+            assert(n_ja == 0);
+#else
             assert(n_jf7 == 0 && n_jf9 == kMoeLayers && n_fin == 0);
             assert(n_ja == (world == 1 ? kMoeLayers : 0));
+#endif
         }
 
         /* Verify T=128 (c=8 DFlash1 verify, < 256): stays on moe_ktq_down + moe_gather;
@@ -3519,7 +3546,11 @@ void test_issue_254_moe_aq_sandwich_dng_overlap() {
                     /* j_am folds AR (42 ar_sandwich_rmsnorm), j_ma uses PLE sandwich (41), j_last (1). */
                     assert(n_arsw == kE4bLayers && n_sw == kE4bLayers - 1 && n_rq == 1);
                 } else if (T == 8 && world == 2) {
+#ifdef KTQI_AQ_HAS_FORM_F16
+                    assert(n_arsw == kE4bLayers && n_sw == kE4bLayers - 1 && n_rq == 1);
+#else
                     assert(n_arsw == kE4bLayers && n_sw == 0 && n_rq == kE4bLayers);
+#endif
                 } else if (T == 64 && world == 1) {
                     assert(n_sw == 2 * kE4bLayers - 1 && n_arsw == 0 && n_rq == 1);
                 }
@@ -3717,7 +3748,10 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
             rad::ktq::ktq_test_pins().nt_prep_off = false;
             assert(count_op(boff, "ktqi_nt_prep") == 0);
             for (const auto& op : boff.ops) {
-                if (op.op == "ktqi_dense") assert(param_i(op, "aq_planes") == 0);
+                if (op.op == "ktqi_dense") {
+                    const long long p = param_i(op, "aq_planes");
+                    assert(p == LLONG_MIN || p == 0);
+                }
             }
             RadBatch bt = decode_batch();
             RadCtx c; c.b = &boff; c.rank = 0; c.world = 1; c.batch = &bt;

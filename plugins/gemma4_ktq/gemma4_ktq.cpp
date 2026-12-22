@@ -4564,6 +4564,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.aq.name_xb  = nm.f("ktq_aq_xb");
         m.aq.rows_xb  = std::min<int64_t>(g.max_tok, KTQI_AQ_XB_ISSUE_ROWS);
         m.aq.width_xb = rad::ktq::ktq_aq_xb_row_width({ { g.n_embd, 3 }, { ff_max, 1 } });
+#ifdef KTQI_AQ_HAS_FORM_F16
+        m.aq.name_f16  = nm.f("ktq_aq_f16");
+        m.aq.rows_f16  = std::min<int64_t>(g.max_tok, rad::ktq::ktq_aq_f16_max_rows());
+        m.aq.width_f16 = rad::ktq::ktq_aq_f16_row_width({ { g.n_embd, 3 }, { ff_max, 1 }, { qd_max, 1 } });
+#endif
         m.nt_prep.name  = nm.f("ktq_nt_prep");
         m.nt_prep.rows  = g.max_tok;
         m.nt_prep.width = rad::ktq::ktq_nt_prep_row_width({ { g.n_embd, 3 } });
@@ -4694,6 +4699,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.moe) {
         if (m.aq.buf)      RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf));
         if (m.aq.buf_xb)   RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_xb));
+#ifdef KTQI_AQ_HAS_FORM_F16
+        if (m.aq.buf_f16)  RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_f16));
+#endif
         if (m.nt_prep.buf) RAD_ARCH_TRY(rad_buf_concurrent(b, m.nt_prep.buf));
     }
 
