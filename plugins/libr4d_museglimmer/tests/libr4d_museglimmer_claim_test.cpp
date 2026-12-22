@@ -107,8 +107,8 @@ int main(int argc, char** argv) {
 
     const int ns = sc_count();
     const int nk = k_count();
-    assert(ns == 14);
-    assert(nk == 34);  /* 30 base + 4 _host twins */
+    assert(ns == 17);
+    assert(nk == 48);  /* 42 base + 6 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -146,9 +146,9 @@ int main(int argc, char** argv) {
             assert(p2p == nullptr);
         }
     }
-    assert(n_coll == 8);
-    assert(n_attn_scratch == 18);  /* 4 gate + 4 gate_tree + 4 qrow_tree + 4 gqa16/16w + 2 gqa8 */
-    assert(p2p_ar.size() == 4 && host_ar.size() == 4);
+    assert(n_coll == 12);
+    assert(n_attn_scratch == 28);  /* 4 gate + 4 gate_rot + 4 gate_tree + 4 gate_tree_rot + 4 qrow_tree + 4 gqa16/16w + 4 gqa8/8w */
+    assert(p2p_ar.size() == 6 && host_ar.size() == 6);
     for (const auto& kv : p2p_ar) {
         const auto it = host_ar.find(kv.first + "_host");
         assert(it != host_ar.end());
@@ -214,18 +214,21 @@ int main(int argc, char** argv) {
         assert(by_name.count("muse_attn_paged_h128_gqa4w_i8") == 0);
     }
     {
-        /* Split gqa=16 stock attn_paged rows: window == 0 (gqa16) vs window >= 1 (gqa16w). */
+        /* Split gqa=16 and gqa=8 stock attn_paged rows: window == 0 (prio 65 < stock 70) vs
+         * window >= 1 (prio 75 > stock unchained 70). */
+        static_assert(R4D_PRIO_MUSE_ATTN_GQA16_FULL == 65, "gqa16 full must yield to stock chained 70");
+        static_assert(R4D_PRIO_MUSE_ATTN_GQA8 == 65, "gqa8 full must yield to stock chained 70");
         for (const char* nm : { "muse_attn_paged_h128_gqa16_bf16", "muse_attn_paged_h128_gqa16_i8" }) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
-                   k->priority == R4D_PRIO_MUSE_ATTN_GQA16_FULL);
+                   k->priority == R4D_PRIO_MUSE_ATTN_GQA16_FULL && k->priority < 70);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == 0);
         }
         for (const char* nm : { "muse_attn_paged_h128_gqa16w_bf16", "muse_attn_paged_h128_gqa16w_i8" }) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
-                   k->priority == R4D_PRIO_MUSE_ATTN);
+                   k->priority == R4D_PRIO_MUSE_ATTN && k->priority > 70);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
         }
@@ -233,6 +236,15 @@ int main(int argc, char** argv) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN_GQA8 && k->priority < 70);
+            const RadConstraint* cw = find_constraint(k, "window");
+            assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == 0);
+        }
+        for (const char* nm : { "muse_attn_paged_h128_gqa8w_bf16", "muse_attn_paged_h128_gqa8w_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
+                   k->priority == R4D_PRIO_MUSE_ATTN && k->priority > 70);
+            const RadConstraint* cw = find_constraint(k, "window");
+            assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
         }
         const RadKernelInfo* k_full = by_name["muse_attn_paged_h128_gqa16_i8"];
         RadParam p_full[] = {
@@ -333,10 +345,106 @@ int main(int argc, char** argv) {
             assert(k->opd_shape(p, 7, 2, &d) == RAD_OK && d.rank == 1 && d.shape[0] == 6656);
             assert(k->opd_shape(p, 7, 4, &d) == RAD_OK && d.shape[0] == 128 && d.shape[1] == 6656);
         }
+        for (const char* nm : { "muse_ar_sandwich_norm_rot_2rank_bf16",
+                                "muse_ar_sandwich_norm_rot_4rank_bf16",
+                                "muse_ar_sandwich_norm_rot_4rank_bf16_host" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && k->layout != nullptr && k->relayout != nullptr &&
+                   k->unrelayout != nullptr);
+            const int ws = std::strstr(nm, "4rank") ? 4 : 2;
+            const RadConstraint* cw = find_constraint(k, "world_size");
+            assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == ws);
+            const RadConstraint* cn = find_constraint(k, "n");
+            assert(cn != nullptr && cn->op == RAD_C_DIV && cn->ival == 128);
+            RadParam p[] = {
+                RAD_INT("world_size", ws), RAD_INT("M", 16), RAD_INT("n", 6656),
+                RAD_INT("planes", 4), RAD_F64("post_eps", 1e-8), RAD_F64("pre_eps", 1e-5),
+                RAD_F64("wadd", 1.0), RAD_STR("dtype", "bf16"),
+            };
+            RadOpdDesc d{};
+            assert(k->opd_shape(p, 8, 4, &d) == RAD_OK && d.dtype == RAD_F16 &&
+                   d.rank == 2 && d.shape[0] == 1 && d.shape[1] == 6656);
+            assert(k->opd_shape(p, 8, 8, &d) == RAD_OK && d.dtype == RAD_F16 &&
+                   d.rank == 2 && d.shape[0] == 16 && d.shape[1] == 4 * 6656);
+            assert(k->opd_shape(p, 8, 9, &d) == RAD_OK && d.dtype == RAD_BF16 &&
+                   d.rank == 2 && d.shape[0] == 16 && d.shape[1] == 6656);
+            /* Verify ktqi.f16.vec layout reconciliation on s0..s3 and pass-through on w_post/w_pre. */
+            RadEncoding ef16{};
+            std::strcpy(ef16.scheme, "plain");
+            ef16.n_planes = 1;
+            ef16.plane[0].dtype = RAD_F16;
+            int sel = 0;
+            RadTensor pl{};
+            pl.dtype = RAD_F16;
+            pl.rank = 2;
+            pl.shape[0] = 1;
+            pl.shape[1] = 6656;
+            pl.stride[0] = 6656;
+            pl.stride[1] = 1;
+            RadLayout L{};
+            assert(k->layout(p, 8, 2, &ef16, &sel, &pl, 1, &L) == RAD_E_UNSUPPORTED);
+            assert(k->layout(p, 8, 4, &ef16, &sel, &pl, 1, &L) == RAD_OK &&
+                   std::strcmp(L.tag, "ktqi.f16.vec") == 0 && L.align == 256 &&
+                   L.bytes == 6656 * 2);
+            /* relayout / unrelayout roundtrip preserves exact f16 bytes. */
+            uint16_t src[4] = { 0x3c00, 0x4000, 0xbc00, 0x4200 };
+            uint16_t mid[4] = {}, dst[4] = {};
+            RadTensor pt{};
+            pt.data = src; pt.dtype = RAD_F16; pt.rank = 2;
+            pt.shape[0] = 1; pt.shape[1] = 4; pt.stride[0] = 4; pt.stride[1] = 1;
+            RadTensor dt = pt;
+            dt.data = dst;
+            assert(k->relayout(p, 8, 4, &ef16, &sel, &pt, 1, mid, sizeof mid) == RAD_OK);
+            assert(std::memcmp(src, mid, sizeof src) == 0);
+            assert(k->unrelayout(p, 8, 4, &ef16, &sel, mid, sizeof mid, &dt, 1) == RAD_OK);
+            assert(std::memcmp(src, dst, sizeof src) == 0);
+        }
+        {
+            const RadKernelInfo* k = by_name["muse_attn_paged_gate_rot_h128_gqa16_i8"];
+            assert(k != nullptr && k->layout != nullptr && k->relayout != nullptr &&
+                   k->unrelayout != nullptr);
+            RadParam p[] = {
+                RAD_INT("q_len", 16), RAD_INT("head_dim", 128), RAD_INT("gqa", 16),
+                RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 0),
+                RAD_INT("n_head", 32), RAD_INT("max_seqs", 1), RAD_INT("max_ctx", 1024),
+                RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "i8"),
+            };
+            RadOpdDesc d{};
+            assert(k->opd_shape(p, 11, 8, &d) == RAD_OK && d.dtype == RAD_F16 && d.shape[1] == 4096);
+            assert(k->opd_shape(p, 11, 9, &d) == RAD_OK && d.dtype == RAD_F16 &&
+                   d.rank == 2 && d.shape[0] == 1 && d.shape[1] == 4096);
+            RadEncoding ef16{};
+            std::strcpy(ef16.scheme, "plain");
+            ef16.n_planes = 1;
+            ef16.plane[0].dtype = RAD_F16;
+            int sel = 0;
+            RadTensor pl{};
+            pl.dtype = RAD_F16; pl.rank = 2;
+            pl.shape[0] = 1; pl.shape[1] = 4096; pl.stride[0] = 4096; pl.stride[1] = 1;
+            RadLayout L{};
+            assert(k->layout(p, 11, 9, &ef16, &sel, &pl, 1, &L) == RAD_OK &&
+                   std::strcmp(L.tag, "ktqi.f16.vec") == 0 && L.align == 256 &&
+                   L.bytes == 4096 * 2);
+        }
+        {
+            const RadKernelInfo* k = by_name["muse_attn_paged_gate_tree_rot_h128_gqa8_bf16"];
+            assert(k != nullptr && k->layout != nullptr);
+            RadParam p[] = {
+                RAD_INT("q_len", 17), RAD_INT("head_dim", 128), RAD_INT("gqa", 8),
+                RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 512),
+                RAD_INT("n_head", 8), RAD_INT("max_seqs", 1), RAD_INT("max_ctx", 1024),
+                RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "bf16"),
+            };
+            RadOpdDesc d{};
+            assert(k->opd_shape(p, 11, 8, &d) == RAD_OK && d.dtype == RAD_F16 && d.shape[1] == 1024);
+            assert(k->opd_shape(p, 11, 9, &d) == RAD_OK && d.dtype == RAD_I32 && d.shape[0] == 17);
+            assert(k->opd_shape(p, 11, 10, &d) == RAD_OK && d.dtype == RAD_F16 &&
+                   d.rank == 2 && d.shape[0] == 1 && d.shape[1] == 1024);
+        }
     }
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_museglimmer_claim_test (14 schemas, 34 chained kernels [30+4 host], 8 collectives [abi=2])\n");
+    std::printf("PASS libr4d_museglimmer_claim_test (17 schemas, 48 chained kernels [42+6 host], 12 collectives [abi=2])\n");
     return 0;
 }

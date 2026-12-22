@@ -20,10 +20,18 @@ int r4d_rad_muse_attn_paged_gate_gqa16_bf16(const RadArgs*, RadStream) { return 
 int r4d_rad_muse_attn_paged_gate_gqa16_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_paged_gate_gqa8_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_paged_gate_gqa8_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gate_rot_gqa16_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gate_rot_gqa16_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gate_rot_gqa8_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gate_rot_gqa8_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_paged_gate_tree_gqa16_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_paged_gate_tree_gqa16_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_paged_gate_tree_gqa8_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_paged_gate_tree_gqa8_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gate_tree_rot_gqa16_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gate_tree_rot_gqa16_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gate_tree_rot_gqa8_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gate_tree_rot_gqa8_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_qrow_tree_gqa16_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_qrow_tree_gqa16_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_qrow_tree_gqa8_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
@@ -42,4 +50,5 @@ int r4d_rad_muse_ar_host_init(const RadParam*, int, int, int, void**) { return R
 void r4d_rad_muse_ar_fini(void*) {}
 int r4d_rad_muse_ar_post_norm_add(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_ar_sandwich_norm(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_ar_sandwich_norm_rot(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 }
