@@ -4944,17 +4944,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- the prefill overlap (trunk_overlap). It needs a reduction to hide, every junction fused
      * (the slices issue only the fused forms), and either the exact wire or a lossy wire (wht6 /
-     * ti8) with lane-1 overlap all_reduce resolved (RADIANCE_G4_WHT6_OVERLAP=0 opts out). The
-     * buffer the second lane reduces in place is taken out of the arena's sharing, which the
-     * runtime asks of every buffer a second lane touches; it lives across the whole trunk already. */
+     * ti8) when opted in via RADIANCE_G4_WHT6_OVERLAP=1 (default off on lossy wires because
+     * splitting KTQ chunks doubles wdec8 decodes against fast 6-bit wht6 AR at 2K..16K, helping
+     * mainly at >=32K or non-KTQ weights). The buffer the second lane reduces in place is taken out
+     * of the arena's sharing, which the runtime asks of every buffer a second lane touches; it
+     * lives across the whole trunk already. */
     /* Not with per-layer embeddings or routed experts: the slices close each
      * layer through j_ma alone and drive mlp.arm() / mlp.tail(), and slicing 128-expert routed MoE
      * batches in half streams routed expert weights twice per chunk. */
     auto g4_wht6_overlap_on = []() {
         const char* env = std::getenv("RADIANCE_G4_WHT6_OVERLAP");
-        if (!env || !*env) return true;
-        return std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0 &&
-               std::strcmp(env, "false") != 0;
+        if (!env || !*env) return false;
+        return std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 ||
+               std::strcmp(env, "true") == 0;
     };
     const bool wht6_ov_allow = g.wire_exact || g4_wht6_overlap_on();
     m.overlap = g.world > 1 && wht6_ov_allow && m.fuse && !m.moe &&
