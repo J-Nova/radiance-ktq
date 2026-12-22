@@ -225,16 +225,16 @@ void test_rmsnorm_quant_i8(const RadKernelInfo* k) {
                     RadTensor ty   = make_t2(dy.p, RAD_BF16, M, n);
                     RadTensor twp  = make_t1(dwp.p, wf32 ? RAD_F32 : RAD_BF16, n);
                     RadTensor tsc  = make_t1(dsc.p, wf32 ? RAD_F32 : RAD_BF16, 1);
-                    const RadTensor* ins[8] = {
-                        &tx, has_res ? &trs : nullptr, &tw, &tq, &ts, &ty,
-                        has_post ? &twp : nullptr, has_scl ? &tsc : nullptr,
+                    RadTensor ins[8] = {
+                        tx, has_res ? trs : RadTensor{}, tw, tq, ts, ty,
+                        has_post ? twp : RadTensor{}, has_scl ? tsc : RadTensor{},
                     };
                     RadParam ps[6] = {
                         RAD_INT("M", M), RAD_INT("n", n), RAD_F64("eps", eps),
                         RAD_STR("dtype", "bf16"), RAD_F64("wadd", wadd), RAD_INT("chain", ch),
                     };
                     RadArgs a{};
-                    a.p = ps; a.n_p = 6; a.in = ins; a.n_in = 8;
+                    a.p = ps; a.n_p = 6; a.t = ins; a.n_t = 8;
                     assert(k->launch(&a, nullptr) == RAD_OK);
                     HIP_CHECK(hipDeviceSynchronize());
 
@@ -313,13 +313,13 @@ void test_logits_gemm_i8(const RadKernelInfo* k) {
             RadTensor tx = make_t2(dx.p, RAD_BF16, tc.M, tc.K);
             RadTensor tw = make_t2(dw.p, RAD_I8, tc.N, tc.K);
             RadTensor ty = make_t2(dy.p, RAD_F32, tc.M, tc.N);
-            const RadTensor* ins[3] = { &tx, &tw, &ty };
+            RadTensor ins[3] = { tx, tw, ty };
             RadParam ps[5] = {
                 RAD_INT("M", tc.M), RAD_INT("n_vocab", tc.N), RAD_INT("n_embd", tc.K),
                 RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
             };
             RadArgs a{};
-            a.p = ps; a.n_p = 5; a.in = ins; a.n_in = 3;
+            a.p = ps; a.n_p = 5; a.t = ins; a.n_t = 3;
             assert(k->launch(&a, nullptr) == RAD_OK);
             HIP_CHECK(hipDeviceSynchronize());
             dy.d2h((ch == 0 ? y0 : y1).data(), y0.size() * 4);
@@ -368,13 +368,13 @@ void test_cast_bf16(const RadKernelInfo* k) {
             HIP_CHECK(hipMemset(dy.p, 0, dy.n));
             RadTensor tx = make_t2(dx.p, RAD_BF16, tc.M, tc.n, tc.x_ld);
             RadTensor ty = make_t2(dy.p, RAD_BF16, tc.M, tc.n, tc.y_ld);
-            const RadTensor* ins[2] = { &tx, &ty };
+            RadTensor ins[2] = { tx, ty };
             RadParam ps[5] = {
                 RAD_INT("M", tc.M), RAD_INT("n", tc.n),
                 RAD_STR("from", "bf16"), RAD_STR("to", "bf16"), RAD_INT("chain", ch),
             };
             RadArgs a{};
-            a.p = ps; a.n_p = 5; a.in = ins; a.n_in = 2;
+            a.p = ps; a.n_p = 5; a.t = ins; a.n_t = 2;
             assert(k->launch(&a, nullptr) == RAD_OK);
             HIP_CHECK(hipDeviceSynchronize());
             std::vector<uint16_t> gy((size_t)tc.M * (size_t)tc.y_ld);
@@ -448,7 +448,7 @@ void test_q_norm_rope(const std::map<std::string, const RadKernelInfo*>& by_name
             RadTensor tq = make_t2(dq.p, RAD_BF16, tc.M, cols);
             RadTensor tp = make_t1(dpos.p, RAD_I32, tc.M);
             RadTensor tw = make_t1(dqw.p, tc.wf32 ? RAD_F32 : RAD_BF16, tc.hd);
-            const RadTensor* ins[3] = { &tq, &tp, &tw };
+            RadTensor ins[3] = { tq, tp, tw };
             RadParam ps[12] = {
                 RAD_INT("M", tc.M), RAD_INT("head_dim", tc.hd), RAD_INT("n_head", tc.nh),
                 RAD_F64("theta", theta), RAD_F64("eps", eps), RAD_F64("scale", rscale),
@@ -456,7 +456,7 @@ void test_q_norm_rope(const std::map<std::string, const RadKernelInfo*>& by_name
                 RAD_F64("wadd", wadd), RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
             };
             RadArgs a{};
-            a.p = ps; a.n_p = 12; a.in = ins; a.n_in = 3;
+            a.p = ps; a.n_p = 12; a.t = ins; a.n_t = 3;
             assert(k->launch(&a, nullptr) == RAD_OK);
             HIP_CHECK(hipDeviceSynchronize());
             dq.d2h((ch == 0 ? g0 : g1).data(), dq.n);
@@ -569,7 +569,7 @@ void test_attn_case(const RadKernelInfo* k, int hd, int gqa, int kvh, int qlen, 
         RadTensor tbt = make_t2(dbt.p, RAD_I32, n_seq, nblk);
         RadTensor tsu = make_t1(dsu.p, RAD_I32, n_seq);
         RadTensor to  = make_t2(dout.p, RAD_BF16, qlen, qh * hd);
-        const RadTensor* ins[8] = { &tq, &tkv, &tbt, &tsu, nullptr, nullptr, nullptr, &to };
+        RadTensor ins[8] = { tq, tkv, tbt, tsu, RadTensor{}, RadTensor{}, RadTensor{}, to };
         RadParam ps[10] = {
             RAD_INT("q_len", qlen), RAD_INT("head_dim", hd), RAD_INT("gqa", gqa),
             RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", window),
@@ -577,7 +577,7 @@ void test_attn_case(const RadKernelInfo* k, int hd, int gqa, int kvh, int qlen, 
             RAD_F64("scale", scale), RAD_INT("chain", ch),
         };
         RadArgs a{};
-        a.p = ps; a.n_p = 10; a.in = ins; a.n_in = 8;
+        a.p = ps; a.n_p = 10; a.t = ins; a.n_t = 8;
         a.scratch = dscr.p; a.scratch_bytes = sc_bytes;
         assert(k->launch(&a, nullptr) == RAD_OK);
         HIP_CHECK(hipDeviceSynchronize());
@@ -689,8 +689,8 @@ void test_ar_collective(const RadKernelInfo* k, int world, int M, int n, bool qu
                 RadTensor tsc = make_t1(dsc.p, RAD_F32, 1);
                 RadTensor tq = make_t2(dq.p, RAD_I8, M, n);
                 RadTensor ts = make_t1(ds.p, RAD_F32, M);
-                const RadTensor* ins8[8] = { &tx, &tr, &tw, &tq, &ts, &ty, &twp, &tsc };
-                const RadTensor* ins6[6] = { &tx, &tr, &tw, &ty, &twp, &tsc };
+                RadTensor ins8[8] = { tx, tr, tw, tq, ts, ty, twp, tsc };
+                RadTensor ins6[6] = { tx, tr, tw, ty, twp, tsc };
                 RadParam ps[7] = {
                     RAD_INT("M", M), RAD_INT("n", n), RAD_F64("eps", eps),
                     RAD_INT("world_size", world), RAD_STR("dtype", "bf16"),
@@ -698,8 +698,8 @@ void test_ar_collective(const RadKernelInfo* k, int world, int M, int n, bool qu
                 };
                 RadArgs a{};
                 a.p = ps; a.n_p = 7;
-                a.in = quant_i8 ? ins8 : ins6;
-                a.n_in = quant_i8 ? 8 : 6;
+                a.t = quant_i8 ? ins8 : ins6;
+                a.n_t = quant_i8 ? 8 : 6;
                 a.instance = inst;
                 const int rc = k->launch(&a, (RadStream)st);
                 assert(rc == RAD_OK || rc == RAD_LINK_ENDED);
@@ -800,17 +800,17 @@ void run_bench(const std::map<std::string, const RadKernelInfo*>& by_name) {
     RadTensor tx = make_t2(dx.p, RAD_BF16, M, n), tr = make_t2(dr.p, RAD_BF16, M, n);
     RadTensor tw = make_t1(dw.p, RAD_F32, n), tq = make_t2(dq.p, RAD_I8, M, n);
     RadTensor ts = make_t1(ds.p, RAD_F32, M), ty = make_t2(dy.p, RAD_BF16, M, n);
-    const RadTensor* rq_in[8] = { &tx, &tr, &tw, &tq, &ts, &ty, &tw, nullptr };
+    RadTensor rq_in[8] = { tx, tr, tw, tq, ts, ty, tw, RadTensor{} };
     RadParam rq_p[6] = { RAD_INT("M", M), RAD_INT("n", n), RAD_F64("eps", 1e-6),
                          RAD_STR("dtype", "bf16"), RAD_F64("wadd", 1.0), RAD_INT("chain", 1) };
-    RadArgs rq_a{}; rq_a.p = rq_p; rq_a.n_p = 6; rq_a.in = rq_in; rq_a.n_in = 8;
+    RadArgs rq_a{}; rq_a.p = rq_p; rq_a.n_p = 6; rq_a.t = rq_in; rq_a.n_t = 8;
     const float us_rq = time_us([&]() { assert(k_rq->launch(&rq_a, nullptr) == RAD_OK); });
 
     const RadKernelInfo* k_cs = by_name.at("g4_cast_bf16_bf16");
-    const RadTensor* cs_in[2] = { &tx, &ty };
+    RadTensor cs_in[2] = { tx, ty };
     RadParam cs_p[5] = { RAD_INT("M", M), RAD_INT("n", n), RAD_STR("from", "bf16"),
                          RAD_STR("to", "bf16"), RAD_INT("chain", 1) };
-    RadArgs cs_a{}; cs_a.p = cs_p; cs_a.n_p = 5; cs_a.in = cs_in; cs_a.n_in = 2;
+    RadArgs cs_a{}; cs_a.p = cs_p; cs_a.n_p = 5; cs_a.t = cs_in; cs_a.n_t = 2;
     const float us_cs = time_us([&]() { assert(k_cs->launch(&cs_a, nullptr) == RAD_OK); });
 
     std::printf("  [BENCH] g4_rmsnorm_quant_i8(M=7,n=5376)=%.2f us  g4_cast_bf16(M=7,n=5376)=%.2f us\n",

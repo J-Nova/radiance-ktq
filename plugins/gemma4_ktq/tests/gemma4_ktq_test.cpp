@@ -153,6 +153,9 @@ int count_prefix(const RadBuilder& b, const char* prefix) {
     return n;
 }
 
+std::string param_s(const RecOp& op, const char* key);
+long long param_i(const RecOp& op, const char* key);
+
 std::string param_s(const RecOp& op, const char* key) {
     for (const auto& p : op.p)
         if (p.key == key) return p.sval;
