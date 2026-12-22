@@ -118,6 +118,7 @@ static inline int64_t ktqi_aq_row_bytes(int64_t K, int planes) { return (int64_t
  * gives the producer site and every consumer the one choice; ktqi itself reads no environment for it. */
 #define KTQI_AQ_I8V_MIN_ROWS 17
 enum { KTQI_AQ_FORM_I8 = 0, KTQI_AQ_FORM_XB = 1, KTQI_AQ_FORM_F16 = 2 };
+#define KTQI_AQ_HAS_FORM_F16 1
 #define KTQI_AQ_XB_PLANE_BYTES(K) ((4 * (int64_t)(K) + 12 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* device code too */
 static inline int64_t ktqi_aq_xb_plane_bytes(int64_t K) { return KTQI_AQ_XB_PLANE_BYTES(K); }
 static inline int64_t ktqi_aq_xb_row_bytes(int64_t K, int planes) { return (int64_t)planes * ktqi_aq_xb_plane_bytes(K); }
