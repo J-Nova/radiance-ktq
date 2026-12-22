@@ -1125,8 +1125,7 @@ __global__ void __launch_bounds__(256) ktqi_wdec_kernel(KtqiGemm q) {
         wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
       }
   }
-  constexpr bool DQ = KTQI_DEC_Q && R::CBV == KTQI_DEV_CB_MAD;
-  ((v8h*)p.raw)[tile * WAVE32 + lane] = plan.template decode<DQ>(wd);
+  ((v8h*)p.raw)[tile * WAVE32 + lane] = plan.decode(wd);
 }
 
 #ifdef KTQI_NT_SHARED_IMPL
@@ -1212,14 +1211,6 @@ ktqi_gemm_t2_kernel(KtqiGemm q) {
     store((c + 1) & 1);
     load(min(c + 2, nch - 1));
     lds_barrier();
-  }
-  constexpr bool DQ = KTQI_DEC_Q && CB == KTQI_DEV_CB_MAD;
-  if constexpr (DQ) {
-    const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)KTQI_I8_STEP);
-#pragma unroll
-    for (int t = 0; t < MT; t++)
-#pragma unroll
-      for (int j = 0; j < NPW; j++) acc[t][j] *= step;
   }
   // The epilogue: each 128-column block of the workgroup (waves wn 0..1 and 2..3) rotated as nt_pass's, per row group
   const int nl = lane & 15;

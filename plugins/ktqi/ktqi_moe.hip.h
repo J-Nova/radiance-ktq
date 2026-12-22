@@ -1231,7 +1231,10 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
                                                 float* kpart = nullptr, unsigned* kctr = nullptr, int z_slice = -1) {
   static_assert(!KS || MT == 1, "moe_pass K-split is decode (MT=1) only");
   constexpr int NW = R::NW;
-  constexpr bool DQ = (R::CBV == KTQI_DEV_CB_MAD);
+  /* Keep f16-mode moe_pass on exact codebook fp16 weights (DQ=false) so gate_up activation
+   * (gelu_tanh/silu) stays within the strict 1/256 (1 bf16 ULP) bound against moe_ref.c;
+   * production auto/dot/i8 paths use moe_dot_pass (sudot4) and moe_i8_pass (i8 WMMA). */
+  constexpr bool DQ = false;
   const int WORDS = R::words(m);
   constexpr bool FUSE_ROT = (MT == 1 && TOK_X);
   static_assert(!FUSE_ROT || NPW == 2, "FUSE_ROT assumes 4 waves/matrix (NPW == 2)");
