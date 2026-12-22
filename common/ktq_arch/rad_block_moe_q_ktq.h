@@ -894,17 +894,23 @@ struct MoeQKTQ {
     void step(RadCtx* c, const RadBatch* batch, const Beside& beside,
               const SideOps* side = nullptr) const;
     void step(RadCtx* c, const RadBatch* batch, const Beside* beside,
-              const SideOps* side) const;
+              const SideOps* side, bool routed = false) const;
+    /* The router, top-k and scatter of a pass: its first launches, which read the router's input
+     * and write only the routing buffers (logits, ids, ew, sorted, eoff, ecnt, inv). A caller may
+     * issue them ahead of a one-pass step (T <= Config::rows), e.g. on the second lane beside
+     * other work, and then passes `routed` to step(). `vl_mask`: the batch's. */
+    void route(RadCtx* c, int64_t r0, int64_t rows, const int32_t* vl_mask) const;
     /* The block over the first `T` rows of its buffers, for passes that need fewer rows than the
      * batch (the MTP head's history pass reads its output only at drafting rows). */
     void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr,
                    const int32_t* vl_mask = nullptr, const int32_t* split_tok = nullptr,
-                   const SideOps* side = nullptr) const;
+                   const SideOps* side = nullptr, bool routed = false) const;
     /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
      * all-reduce itself (issue_ar), as GdnQ::step describes. `side`: as step(). */
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
               const Beside* beside = nullptr, const int32_t* vl_mask = nullptr,
-              const int32_t* split_tok = nullptr, const SideOps* side = nullptr) const;
+              const int32_t* split_tok = nullptr, const SideOps* side = nullptr,
+              bool routed = false) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool ar_folded(int64_t T, int64_t /*rows*/) const {
@@ -3547,31 +3553,10 @@ inline void MoeQKTQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
         sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
 }
 
-/* One pass of at most `c.rows` tokens. Every op is per row (norm and quantiser within a row,
- * router and top-k per row, per-sorted-row GEMM accumulation, the gather per token), so a pass
- * computes exactly its rows.
- *
- * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
- * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
-inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
-                           const Beside* beside, const int32_t* vl_mask,
-                           const int32_t* split_tok, const SideOps* side) const {
+inline void MoeQKTQ::route(RadCtx* c_, int64_t r0, int64_t rows, const int32_t* vl_mask) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
-     * everything after the scatter is this rank's slice. */
+     * the scatter's outputs are this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
-    const bool shared = has_shared;
-
-    if (!ext_in) nq_h.step(c_, T, r0, rows);
-
-    /* The shared arm is interleaved with the routed arm on the same queue. It reads the same
-     * input and writes nothing the routed arm touches before the gather, so each of its stages
-     * (gate + gate_up, quantiser, down) is issued right behind the matching routed stage (its
-     * first stage behind the router instead where `sh_first` below says so). A recorded pass
-     * leaves each such pair unordered (Ctx::haz_mark), so they overlap without a second queue's
-     * fork/join cost. The arm's buffers are excluded from sharing (see declare), so
-     * issuing them ahead of their declared position is safe. */
-
-    /* The routed arm. */
     /* Predict the next routed layer's experts from this router's input, on the compute stream
      * (rad_expert_prefetch). A failure only loses the prediction. */
     if (xp_next && xp_next->xp.n_parts > 0)
@@ -3666,6 +3651,41 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
             RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
     }
+}
+
+/* One pass of at most `c.rows` tokens. Every op is per row (norm and quantiser within a row,
+ * router and top-k per row, per-sorted-row GEMM accumulation, the gather per token), so a pass
+ * computes exactly its rows.
+ *
+ * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
+ * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
+inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
+                           const Beside* beside, const int32_t* vl_mask,
+                           const int32_t* split_tok, const SideOps* side, bool routed) const {
+    const int64_t ne = c.n_expert, k = c.top_k;   /* this rank's experts */
+    const bool shared = has_shared;
+
+    if (!ext_in) nq_h.step(c_, T, r0, rows);
+
+    /* The shared arm is interleaved with the routed arm on the same queue. It reads the same
+     * input and writes nothing the routed arm touches before the gather, so each of its stages
+     * (gate + gate_up, quantiser, down) is issued right behind the matching routed stage (its
+     * first stage behind the router instead where `sh_first` below says so). A recorded pass
+     * leaves each such pair unordered (Ctx::haz_mark), so they overlap without a second queue's
+     * fork/join cost. The arm's buffers are excluded from sharing (see declare), so
+     * issuing them ahead of their declared position is safe. */
+
+    /* The routed arm. */
+    if (!routed) route(c_, r0, rows, vl_mask);
+    /* The shared gate, when route()'s fused launch wrote it. */
+    const bool gate_fused = [&] {
+        if (group_gemm_fused(rows, vl_mask)) return sigmoid_group_gemm_gate;
+        if (op_sigmoid_gemm_scatter && rows <= sigmoid_gemm_rows &&
+            !(glm_router.masked() && vl_mask))
+            return op_router_fused && rows <= router_fused_rows && router_fused_gate;
+        if (selection_fused(rows, vl_mask)) return sigmoid_scatter_gate;
+        return op_router_fused && rows <= router_fused_rows && router_fused_gate;
+    }();
 
     /* The rotated quantisation of the input, when the experts are rotated and the caller did not
      * write it. Unrotated, the GEMM reads `h`'s pair. */
@@ -3716,9 +3736,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         }
     };
     if (sh_first)
-        shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sggfused && sigmoid_group_gemm_gate) ||
-                  (sfused && sigmoid_scatter_gate));
+        shared_up(c_, T, r0, rows, gate_fused);
     if (side_first) side->at(0);
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
@@ -3779,9 +3797,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         issue_cohorts(0, w_gu, w_gus, brow_slice(gin_q, r0, rows, g.n_embd),
                       brow_slice(gin_s, r0, rows, g.n_embd / gin_g), brows(w.egu, rows * k));
     if (shared && !sh_first)
-        shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sggfused && sigmoid_group_gemm_gate) ||
-                  (sfused && sigmoid_scatter_gate));
+        shared_up(c_, T, r0, rows, gate_fused);
     if (side && !side_first) side->at(0);
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (!c.expert_ktqi && !c.expert_ragged && !use_gu_gated && !use_mx_up && !use_up_relu2_fp8) {
@@ -4037,7 +4053,7 @@ inline void MoeQKTQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
 }
 
 inline void MoeQKTQ::step(RadCtx* c_, const RadBatch* batch, const Beside* beside,
-                           const SideOps* side) const {
+                           const SideOps* side, bool routed) const {
     const int32_t* const vl_mask = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
@@ -4066,7 +4082,7 @@ inline void MoeQKTQ::step(RadCtx* c_, const RadBatch* batch, const Beside* besid
     /* One pass over the whole step: `split` gives the rows before the checkpoint runs of their
      * own (split_tok). */
     const int32_t* const split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-    step_rows(c_, T, eff_beside, vl_mask, split_tok, side);
+    step_rows(c_, T, eff_beside, vl_mask, split_tok, side, routed);
 }
 
 inline void MoeQKTQ::step(RadCtx* c_, const RadBatch* batch, const SideOps* side) const {
@@ -4080,12 +4096,12 @@ inline void MoeQKTQ::step(RadCtx* c_, const RadBatch* batch, const Beside& besid
 
 inline void MoeQKTQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside,
                                 const int32_t* vl_mask, const int32_t* split_tok,
-                                const SideOps* side) const {
+                                const SideOps* side, bool routed) const {
     /* `side` only where the step is one pass (step()). */
     const SideOps* one = T <= c.rows ? side : nullptr;
     for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
         const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
-        pass(c_, T, r0, n, true, beside, vl_mask, split_tok, one);
+        pass(c_, T, r0, n, true, beside, vl_mask, split_tok, one, routed);
     }
     route_report(c_);
 }

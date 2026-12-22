@@ -1096,8 +1096,25 @@ struct NemoChonkMoe {
                 op_ln_arn6_nrank != 0 || op_ln_arn6_nrank_ov != 0);
     }
 
-    void step_pre_ar(RadCtx* c, const RadBatch* batch) const {
+    /* Whether step_route() may issue this step's routing ahead of step_pre_ar(): a prefill of one
+     * MoE pass, nothing tapping it. */
+    bool can_route_ahead(int64_t T) const {
+        return T <= moe.c.rows && !moe.c.calib && !(lat_tap_on && !lat_tap_done);
+    }
+    /* The front of step_pre_ar(): fc1 (and the MXFP8 latent), router, top-k, scatter. It reads
+     * only the shortcut input, so it can run beside the mixer. step_pre_ar(c, batch, true) then
+     * starts at the experts. */
+    void step_route(RadCtx* c, const RadBatch* batch) const {
+        step_fc1(c, batch, batch->n_tok);
+        moe.route(c, 0, batch->n_tok, batch->vl_mask);
+    }
+
+    void step_pre_ar(RadCtx* c, const RadBatch* batch, bool routed = false) const {
         const int64_t T = batch->n_tok;
+        if (routed) {
+            moe.step(c, batch, nullptr, nullptr, true);
+            return;
+        }
         const bool do_tap = lat_tap_on && !lat_tap_done && batch && batch->phase != RAD_PHASE_DECODE && T > 0;
         int64_t tap_n = 0;
         if (do_tap) {

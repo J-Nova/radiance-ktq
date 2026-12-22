@@ -1151,8 +1151,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.dual_lane) {
         /* Mark only buffers genuinely touched concurrently by lane 1 (mix_write/ffn_read in
          * Overlap #1 and lat AR/norm in Overlap #2) to trim prefill-overlap decode tax. */
-        rad_buf cbufs[16];
+        rad_buf cbufs[32];
         size_t ncb = 0;
+        if (s.n_gdp) {
+            /* Overlap #0: what fc1 and the router read and write. */
+            const MoeQKTQ::Wire& mw = m.moe_wire.moe;
+            for (const rad_buf rb : { m.route.x, m.route.q8, m.route.s8, m.moe_wire.lat.q,
+                                      m.moe_wire.lat.s, mw.logits, mw.ids, mw.ew, mw.eoff,
+                                      mw.sorted, mw.inv })
+                if (rb) cbufs[ncb++] = rb;
+        }
         cbufs[ncb++] = m.S;
         cbufs[ncb++] = m.y;
         if (l1_uses_rd && m.rd) cbufs[ncb++] = m.rd;
@@ -1269,6 +1277,21 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     m.mtp.step_head(c, batch);
 }
 
+/* Issues a layer's routing on lane 1 (GdpQ::step's `beside`); `routed` says it did. */
+struct RouteAhead {
+    const Layer* l;
+    const RadBatch* batch;
+    bool routed;
+    static void issue(RadCtx* c, void* arg) {
+        auto* self = static_cast<RouteAhead*>(arg);
+        if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+            self->l->moe.step_route(c, self->batch);
+            self->routed = true;
+        }
+        rad_lane(c, 0);
+    }
+};
+
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
@@ -1304,8 +1327,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 if (l.bl.ffn == 'E') l.route_read.step(c, T);
             }
         }
-        if (l.bl.mixer == 'M') l.gdp.step(c, batch);
+        /* Overlap #0 (dual-lane prefill, GDP mixer): the routed arm's fc1 + router on lane 1 beside
+         * the mixer's gdp_chunk. Both read the block input; the scan fills a fraction of the card. */
+        RouteAhead ra{ &l, batch, false };
+        const bool route_ahead = m.dual_lane && l.bl.ffn == 'E' && T > 64 && l.moe.can_overlap() &&
+                                 !l.moe.takes_pack_ar3840(T) && l.moe.can_route_ahead(T);
+        if (l.bl.mixer == 'M') l.gdp.step(c, batch, route_ahead ? &RouteAhead::issue : nullptr, &ra);
         else                   l.sdsa.step(c, batch);
+        if (ra.routed) rad_lane_join(c, 1, 0);
         if (l.bl.ffn == 'E') {
             if (m.dual_lane && T > 64 && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)) {
                 /* Dual-lane prefill overlap (T > 64 only; decode stays 100% single-lane):
@@ -1316,11 +1345,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     l.mix_write.step(c, T, true);
                     if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
                     rad_lane(c, 0);
-                    l.moe.step_pre_ar(c, batch);
+                    l.moe.step_pre_ar(c, batch, ra.routed);
                     rad_lane_join(c, 1, 0);
                 } else {
                     rad_lane(c, 0);
-                    l.moe.step_pre_ar(c, batch);
+                    l.moe.step_pre_ar(c, batch, ra.routed);
                     l.mix_write.step(c, T, false);
                     if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
                 }
