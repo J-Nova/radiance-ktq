@@ -4993,7 +4993,8 @@ void test_wave4_v212_arch_features() {
         ctx.max_seqs = 4;
         ctx.max_spec = 3;
         ctx.kv_dtype = RAD_F8E4M3;
-        ctx.kv_resident = 2;
+        ctx.kv_resident_blocks = 2;
+        ctx.kv_stream_ok = 1;
         assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
         const auto& m = *nemochonk_ktq::models[0];
 
