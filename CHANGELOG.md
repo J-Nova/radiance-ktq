@@ -26,6 +26,11 @@ All notable changes to `radiance-ktq` are documented in this file.
   - Capped `KtqAq` `form="f16"` to `<= 128` rows (`KTQI_AQ_MIN_ROWS - 1`, saving ~201 MiB arena while preserving decode/verify fusion through `c=8`), moved vision MLP/proj weights into `grp_enc` (~340 MiB VRAM reclaimed with RAM vision placement), synced `rad_block_dflash2_ktq.h` with Radiance `v2.12`, and refreshed `examples/museglimmer-1.5-30b-tp{1,2}.yaml`.
   - Live R9700 (`300 W`, `spec=15`, `draft-coupling: on`, `draft-verify: block`): TP1 `m485` (`f16`, `i8` KV) KV `+53,520` (`+3.0%`), `4K` prefill `+1.8%`, `spec=0 c=1` `+2.5%` (`-0.71 ms`), `spec=15 c=8` `+1.5%` agg / `+3.8%` stream; TP2 `m595` (`f16`, `wht6`) KV `+19,232`, `c=1` `213.1 -> 217.0` (`+1.8%`), `c=4` `453.8 -> 467.2` (`+3.0%` agg / `+5.2%` stream), `c=8` `416.4 -> 425.8` (`+2.3%` agg / `+15.7%` stream), exact `64K` prefill `+4.3%`; TP2 `m555` (selective `a8g128`, `wht6`) `c=4` `437.4 -> 503.7` (`+15.2%` agg), `c=8` `447.5 -> 481.4` (`+7.6%` agg / `+15.0%` stream, `73.9 -> 85.0 tok/s`), bit-identical greedy hashes and `wikitext-2-raw-v1` KLD parity (`mean 0.005640 -> 0.005642`, `top1 97.09% -> 97.09%`, `ppl 7.8169 -> 7.8170`, `RAD_E=0`).
 
+### Fixed
+
+- **`Dockerfile.overlay` compatibility with non-root `stilldeadcode/radiance:2.12.1` base image (PR #461):**
+  - Switched only the throwaway staging layer (`AS stage`) to `USER 0` so unpacking and `chown`/`chmod` succeed on `stilldeadcode/radiance:2.12.1` (`USER 65532:65532`) while keeping the final runtime image non-root.
+
 ### Changed
 
 - **Target Radiance `v2.12.1` (Plugin ABI 52) sync (PR #459):**
