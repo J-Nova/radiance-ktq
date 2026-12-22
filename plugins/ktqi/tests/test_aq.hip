@@ -410,11 +410,16 @@ static int test_sandwich(const char* libr4d) {
         { 5376,  17, 3, KTQI_AQ_FORM_I8,  1, 2, 1e-6, 0.0,  0.0, 1.0f },
         { 5376, 128, 2, KTQI_AQ_FORM_I8,  0, 0, 1e-6, 0.0,  0.0, 1.0f },
         { 5376, 256, 3, KTQI_AQ_FORM_I8,  1, 0, 1e-6, 0.0,  0.0, 1.0f },
-        /* Muse-Glimmer dual-eps sandwich (K > 6144 fallback): post_eps=1e-8 != eps=1e-5. */
+        /* Muse-Glimmer dual-eps sandwich (K=6656 <= kSwCacheMaxK=8192 LDS-cached path): post_eps=1e-8 != eps=1e-5. */
         { 6656,   1, 2, KTQI_AQ_FORM_XB,  0, 0, 1e-5, 1e-8, 1.0, 2e-3f },
+        { 6656,   4, 2, KTQI_AQ_FORM_XB,  0, 1, 1e-5, 1e-8, 1.0, 2e-3f },
+        { 6656,   8, 3, KTQI_AQ_FORM_F16, 0, 2, 1e-5, 1e-8, 1.0, 2e-3f },
         { 6656,  14, 2, KTQI_AQ_FORM_F16, 0, 1, 1e-5, 1e-8, 1.0, 2e-3f },
         { 6656,  17, 2, KTQI_AQ_FORM_I8,  0, 2, 1e-5, 1e-8, 1.0, 2e-3f },
+        { 6656, 129, 2, KTQI_AQ_FORM_I8,  0, 1, 1e-5, 1e-8, 1.0, 2e-3f },
         { 6656, 256, 2, KTQI_AQ_FORM_I8,  0, 0, 1e-5, 1e-8, 1.0, 2e-3f },
+        /* K > kSwCacheMaxK=8192 uncached fallback coverage. */
+        { 8320,  17, 2, KTQI_AQ_FORM_I8,  0, 1, 1e-5, 1e-8, 1.0, 2e-3f },
     };
     auto randf = []() -> float { return ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f; };
     int n = 0;
@@ -1000,6 +1005,231 @@ static int test_f16_form() {
     return n;
 }
 
+// ---- wave-ballot SSUH dedup (all_same, single-block diff + sv_prev reuse, all_diff) across ktqi_actq
+// (f16/i8/xb, pre=none/rmsnorm) and ktqi_nt_prep, plus standalone K=6656 kSwCacheMaxK=8192 sandwich parity.
+static int test_ssuh_dedup_and_k6656() {
+    auto randf = []() -> float { return ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f; };
+    int n = 0;
+    const int K = 6656, np = 4, nkb = K / 128;
+
+    // 1. Wave-ballot SSUH dedup across all 3 patterns in ktqi_actq (f16, i8, xb; pre=none & rmsnorm) and ktqi_nt_prep.
+    for (int pat = 0; pat < 3; ++pat) {
+        std::vector<std::vector<uint16_t>> sv(np, std::vector<uint16_t>(K));
+        for (int i = 0; i < np; ++i)
+            for (auto& q : sv[i]) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+        if (pat == 0) {
+            for (int i = 1; i < np; ++i) sv[i] = sv[0];
+        } else if (pat == 1) {
+            sv[1] = sv[0];
+            sv[2] = sv[0];
+            sv[2][17 * 128 + 37] ^= 0x8000u;   // flip sign on one lane in block 17 -> ballot != 0 only in block 17
+            sv[3] = sv[2];                     // matches plane 2 everywhere -> exercises sv_prev reuse after mismatch
+        }
+        std::vector<void*> ds(np);
+        for (int i = 0; i < np; ++i) ds[i] = dput(sv[i].data(), K * 2);
+        std::vector<uint16_t> hg(K);
+        for (auto& q : hg) q = f2bf(1.f + 0.2f * randf());
+        void* dg = dput(hg.data(), K * 2);
+
+        for (int T : { 1, 17, 64 }) {
+            std::vector<uint16_t> hx((size_t)T * K);
+            for (auto& q : hx) q = f2bf(randf());
+            void* dx = dput(hx.data(), hx.size() * 2);
+
+            for (int pre_rms : { 0, 1 })
+                for (int form : { KTQI_AQ_FORM_I8, KTQI_AQ_FORM_XB, KTQI_AQ_FORM_F16 }) {
+                    if (form == KTQI_AQ_FORM_XB && T > 8) continue;
+                    const bool is_f16 = (form == KTQI_AQ_FORM_F16);
+                    const char* fstr = form == KTQI_AQ_FORM_XB ? "xb" : is_f16 ? "f16" : "int8";
+                    const int64_t rb = form == KTQI_AQ_FORM_XB ? ktqi_aq_xb_row_bytes(K, np)
+                                     : is_f16                  ? ktqi_aq_f16_row_bytes(K, np)
+                                                               : ktqi_aq_row_bytes(K, np);
+                    const int64_t out_cols = is_f16 ? ktqi_aq_f16_row_elems(K, np) : rb;
+                    const uint32_t out_dt = is_f16 ? RAD_F16 : RAD_U8;
+                    void *dout = nullptr, *dh = nullptr;
+                    HIPCHECK(hipMalloc(&dout, (size_t)T * rb));
+                    HIPCHECK(hipMemset(dout, 0x5A, (size_t)T * rb));
+                    if (pre_rms) {
+                        HIPCHECK(hipMalloc(&dh, (size_t)T * K * 2));
+                        HIPCHECK(hipMemset(dh, 0, (size_t)T * K * 2));
+                    }
+                    std::vector<RadParam> pq = { RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", np),
+                                                 RAD_STR("pre", pre_rms ? "rmsnorm" : "none"), RAD_STR("form", fstr) };
+                    if (pre_rms) { pq.push_back(f64p("eps", 1e-6)); pq.push_back(f64p("wadd", 0.0)); }
+                    RadTensor t[KTQI_AQ_N_OPD]{};
+                    t[KTQI_AQ_X] = tensor(dx, RAD_BF16, T, K);
+                    for (int i = 0; i < np; ++i) t[KTQI_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
+                    t[KTQI_AQ_OUT] = tensor(dout, out_dt, T, out_cols);
+                    if (pre_rms) { t[KTQI_AQ_G] = tensor(dg, RAD_BF16, 1, K); t[KTQI_AQ_H] = tensor(dh, RAD_BF16, T, K); }
+                    RadArgs a{}; a.p = pq.data(); a.n_p = (int)pq.size(); a.t = t; a.n_t = KTQI_AQ_N_OPD; a.world_size = 1;
+                    const int rc = RQ->launch(&a, nullptr);
+                    HIPCHECK(hipDeviceSynchronize());
+                    std::vector<uint8_t> got((size_t)T * rb);
+                    HIPCHECK(hipMemcpy(got.data(), dout, got.size(), hipMemcpyDeviceToHost));
+                    std::vector<uint16_t> href = hx;
+                    if (pre_rms) HIPCHECK(hipMemcpy(href.data(), dh, href.size() * 2, hipMemcpyDeviceToHost));
+                    long diff = 0;
+                    if (is_f16) {
+                        std::vector<uint16_t> rot(128);
+                        for (int r = 0; r < T; ++r)
+                            for (int i = 0; i < np; ++i)
+                                for (int kb = 0; kb < nkb; ++kb) {
+                                    ktqi_ref_rotate128(&href[(size_t)r * K + kb * 128], 1, &sv[i][kb * 128], rot.data());
+                                    diff += std::memcmp(got.data() + ((size_t)r * np * K + (size_t)i * K + kb * 128) * 2,
+                                                        rot.data(), 256) != 0;
+                                }
+                    } else {
+                        std::vector<int8_t> rq((size_t)T * K);
+                        std::vector<float> rs((size_t)T * nkb);
+                        const int64_t pb = ktqi_aq_xb_plane_bytes(K);
+                        for (int i = 0; i < np; ++i) {
+                            ktqi_ref_actq(href.data(), K, 1, sv[i].data(), sv[i].data(), 1, T, K, 128, rq.data(), rs.data());
+                            for (int r = 0; r < T; ++r) {
+                                if (form == KTQI_AQ_FORM_I8) {
+                                    diff += std::memcmp(got.data() + (size_t)r * rb + (size_t)i * K, rq.data() + (size_t)r * K, K) != 0;
+                                    diff += std::memcmp(got.data() + (size_t)r * rb + (size_t)np * K + (size_t)i * nkb * 4,
+                                                        rs.data() + (size_t)r * nkb, nkb * 4) != 0;
+                                } else {
+                                    const uint8_t* g = got.data() + (size_t)r * rb + (size_t)i * pb;
+                                    const int8_t* q = &rq[(size_t)r * K];
+                                    for (int k = 0; k < K; ++k) {
+                                        uint32_t v; std::memcpy(&v, g + 4 * k, 4);
+                                        diff += v != (uint32_t)(uint8_t)q[k] * 0x01010101u;
+                                    }
+                                    diff += std::memcmp(g + 4 * K, &rs[(size_t)r * nkb], nkb * 4) != 0;
+                                    for (int kb = 0; kb < nkb; ++kb)
+                                        for (int hh = 0; hh < 2; ++hh) {
+                                            int sum = 0;
+                                            for (int k = kb * 128; k < kb * 128 + 128; ++k) sum += ((k % 16) / 4) % 2 == hh ? q[k] : 0;
+                                            int32_t b; std::memcpy(&b, g + 4 * K + 4 * nkb + 4 * (2 * kb + hh), 4);
+                                            diff += b != 126 * sum;
+                                        }
+                                }
+                            }
+                        }
+                    }
+                    const bool bad = rc != RAD_OK || diff != 0;
+                    std::printf("ssuh_dedup pat %d %-7s %-4s T %2d: %ld differ%s\n", pat, pre_rms ? "rmsnorm" : "none",
+                                fstr, T, diff, bad ? "  FAIL" : "");
+                    FAILS += bad; ++n;
+                    HIPCHECK(hipFree(dout));
+                    if (dh) HIPCHECK(hipFree(dh));
+                }
+
+            // ktqi_nt_prep (chain=0 and chain=1) vs host rotate128
+            if (RP) {
+                void *dp0 = nullptr, *dp1 = nullptr;
+                const size_t bytes = (size_t)T * np * K * 2;
+                HIPCHECK(hipMalloc(&dp0, bytes));
+                HIPCHECK(hipMalloc(&dp1, bytes));
+                auto run_prep = [&](void* out_p, int ch) {
+                    RadParam pp[4] = { RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", np), RAD_INT("chain", ch) };
+                    RadTensor tp[KTQI_PREP_N_OPD]{};
+                    tp[KTQI_PREP_X] = tensor(dx, RAD_BF16, T, K);
+                    for (int i = 0; i < np; ++i) tp[KTQI_PREP_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
+                    tp[KTQI_PREP_OUT] = tensor(out_p, RAD_F16, T, np * K);
+                    RadArgs ap{}; ap.p = pp; ap.n_p = 4; ap.t = tp; ap.n_t = KTQI_PREP_N_OPD; ap.world_size = 1;
+                    return RP->launch(&ap, nullptr);
+                };
+                const int rc0 = run_prep(dp0, 0), rc1 = run_prep(dp1, 1);
+                HIPCHECK(hipDeviceSynchronize());
+                std::vector<uint8_t> g0(bytes), g1(bytes);
+                HIPCHECK(hipMemcpy(g0.data(), dp0, bytes, hipMemcpyDeviceToHost));
+                HIPCHECK(hipMemcpy(g1.data(), dp1, bytes, hipMemcpyDeviceToHost));
+                long diff = (g0 != g1) ? 1 : 0;
+                std::vector<uint16_t> rot(128);
+                for (int r = 0; r < T; ++r)
+                    for (int i = 0; i < np; ++i)
+                        for (int kb = 0; kb < nkb; ++kb) {
+                            ktqi_ref_rotate128(&hx[(size_t)r * K + kb * 128], 1, &sv[i][kb * 128], rot.data());
+                            diff += std::memcmp(g0.data() + ((size_t)r * np * K + (size_t)i * K + kb * 128) * 2,
+                                                rot.data(), 256) != 0;
+                        }
+                const bool bad = rc0 != RAD_OK || rc1 != RAD_OK || diff != 0;
+                std::printf("ssuh_dedup pat %d nt_prep T %2d: %ld differ%s\n", pat, T, diff, bad ? "  FAIL" : "");
+                FAILS += bad; ++n;
+                HIPCHECK(hipFree(dp0)); HIPCHECK(hipFree(dp1));
+            }
+            HIPCHECK(hipFree(dx));
+        }
+        HIPCHECK(hipFree(dg));
+        for (void* d : ds) HIPCHECK(hipFree(d));
+    }
+
+    // 2. Standalone K=6656 sandwich norm (kSwCacheMaxK=8192 LDS-cached path): split vs unsplit and chain=0 vs chain=1.
+    for (int T : { 1, 4, 8, 16, 129 }) {
+        const int form = T <= 4 ? KTQI_AQ_FORM_XB : (T <= 16 ? KTQI_AQ_FORM_F16 : KTQI_AQ_FORM_I8);
+        const bool is_f16 = (form == KTQI_AQ_FORM_F16);
+        const char* fstr = form == KTQI_AQ_FORM_XB ? "xb" : is_f16 ? "f16" : "int8";
+        const int pcnt = 3;
+        const int64_t rb = form == KTQI_AQ_FORM_XB ? ktqi_aq_xb_row_bytes(K, pcnt)
+                         : is_f16                  ? ktqi_aq_f16_row_bytes(K, pcnt)
+                                                   : ktqi_aq_row_bytes(K, pcnt);
+        const int64_t out_cols = is_f16 ? ktqi_aq_f16_row_elems(K, pcnt) : rb;
+        const uint32_t out_dt = is_f16 ? RAD_F16 : RAD_U8;
+        std::vector<uint16_t> hx((size_t)T * K), hr((size_t)T * K), hg(K), hwp(K);
+        for (auto& v : hx) v = f2bf(randf());
+        for (auto& v : hr) v = f2bf(randf() * 0.25f);
+        for (auto& v : hg) v = f2bf(1.f + 0.2f * randf());
+        for (auto& v : hwp) v = f2bf(1.f + 0.2f * randf());
+        std::vector<std::vector<uint16_t>> sv(pcnt, std::vector<uint16_t>(K));
+        for (auto& q : sv[0]) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+        sv[1] = sv[0];
+        for (auto& q : sv[2]) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+        void *dg = dput(hg.data(), K * 2), *dwp = dput(hwp.data(), K * 2);
+        std::vector<void*> ds(pcnt);
+        for (int i = 0; i < pcnt; ++i) ds[i] = dput(sv[i].data(), K * 2);
+        auto run_sw = [&](bool split_off, int chain, std::vector<uint8_t>& q_out, std::vector<uint16_t>& xo_out,
+                          std::vector<uint16_t>& h_out) {
+            void *dx = dput(hx.data(), hx.size() * 2), *dr = dput(hr.data(), hr.size() * 2);
+            void *dh = nullptr, *dq = nullptr;
+            HIPCHECK(hipMalloc(&dh, (size_t)T * K * 2));
+            HIPCHECK(hipMalloc(&dq, (size_t)T * rb));
+            HIPCHECK(hipMemset(dh, 0, (size_t)T * K * 2));
+            HIPCHECK(hipMemset(dq, 0, (size_t)T * rb));
+            test_pin(KTQI_PIN_AQ_RES_SPLIT_OFF, split_off ? 1 : 0);
+            RadParam p[11] = { RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", pcnt),
+                               RAD_STR("pre", "rmsnorm"), f64p("eps", 1e-5), f64p("wadd", 1.0),
+                               RAD_STR("form", fstr), RAD_INT("res", 1), RAD_INT("post", 1),
+                               f64p("post_eps", 1e-8), RAD_INT("chain", chain) };
+            RadTensor t[KTQI_AQ_N_OPD]{};
+            t[KTQI_AQ_X] = tensor(dx, RAD_BF16, T, K);
+            for (int i = 0; i < pcnt; ++i) t[KTQI_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
+            t[KTQI_AQ_OUT] = tensor(dq, out_dt, T, out_cols);
+            t[KTQI_AQ_G] = tensor(dg, RAD_BF16, 1, K);
+            t[KTQI_AQ_H] = tensor(dh, RAD_BF16, T, K);
+            t[KTQI_AQ_RES] = tensor(dr, RAD_BF16, T, K);
+            t[KTQI_AQ_XO] = tensor(dx, RAD_BF16, T, K);
+            t[KTQI_AQ_WPOST] = tensor(dwp, RAD_BF16, 1, K);
+            RadArgs a{}; a.p = p; a.n_p = 11; a.t = t; a.n_t = KTQI_AQ_N_OPD; a.world_size = 1;
+            const int rc = RQ->launch(&a, nullptr);
+            test_pin(KTQI_PIN_AQ_RES_SPLIT_OFF, 0);
+            HIPCHECK(hipDeviceSynchronize());
+            q_out.resize((size_t)T * rb);
+            xo_out.resize((size_t)T * K);
+            h_out.resize((size_t)T * K);
+            HIPCHECK(hipMemcpy(q_out.data(), dq, q_out.size(), hipMemcpyDeviceToHost));
+            HIPCHECK(hipMemcpy(xo_out.data(), dx, xo_out.size() * 2, hipMemcpyDeviceToHost));
+            HIPCHECK(hipMemcpy(h_out.data(), dh, h_out.size() * 2, hipMemcpyDeviceToHost));
+            for (void* d : { dx, dr, dh, dq }) HIPCHECK(hipFree(d));
+            return rc;
+        };
+        std::vector<uint8_t> qs, qu, qc;
+        std::vector<uint16_t> xos, xou, xoc, hs, hu, hc;
+        const int rcs = run_sw(false, 0, qs, xos, hs);
+        const int rcu = run_sw(true,  0, qu, xou, hu);
+        const int rcc = run_sw(false, T <= 128 ? 1 : 0, qc, xoc, hc);
+        const bool bad = rcs != RAD_OK || rcu != RAD_OK || rcc != RAD_OK ||
+                         qs != qu || xos != xou || hs != hu ||
+                         qs != qc || xos != xoc || hs != hc;
+        std::printf("sandwich_k6656 T %3d %-4s (kSwCacheMaxK=8192): %s\n", T, fstr, bad ? "FAIL" : "ok");
+        FAILS += bad; ++n;
+        HIPCHECK(hipFree(dg)); HIPCHECK(hipFree(dwp));
+        for (void* d : ds) HIPCHECK(hipFree(d));
+    }
+    return n;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_aq KTQI.so [LIBR4D.so] | test_aq KTQI.so --bench [REPS]\n"); return 2; }
     void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -1131,6 +1361,7 @@ int main(int argc, char** argv) {
     n += test_xb();
     n += test_nt_prep();
     n += test_f16_form();
+    n += test_ssuh_dedup_and_k6656();
     n += test_pre_v6();
     n += test_pre(argc > 2 ? argv[2] : nullptr);
     n += test_res(argc > 2 ? argv[2] : nullptr);

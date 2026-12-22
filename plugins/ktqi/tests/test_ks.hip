@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
     if (!RF) { std::fprintf(stderr, "no ktqi_gemm_nt\n"); return 2; }
     PIN = (void (*)(int, int64_t))dlsym(h, "ktqi_test_pin");
     if (!PIN) { std::fprintf(stderr, "no ktqi_test_pin\n"); return 2; }
+    auto env_reload = (void (*)())dlsym(h, "ktqi_ks_env_reload_for_test");
     std::printf("ktqi %s -- test_ks\n", inf()->version);
     auto split = [](const std::string& v) { std::vector<std::string> o; size_t p = 0;
         while (p <= v.size()) { size_t q = v.find(',', p); if (q == std::string::npos) q = v.size(); o.push_back(v.substr(p, q - p)); p = q + 1; }
@@ -121,11 +122,12 @@ int main(int argc, char** argv) {
                 for (auto& v : hx) { float f = ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f; uint32_t u; std::memcpy(&u, &f, 4); v = (uint16_t)(u >> 16); }
                 HIPCHECK(hipMemcpy(x, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
             }
-            auto run = [&](int T, int ksplit, int reps, bool dot = true, int prep = 0) {
+            auto run = [&](int T, int ksplit, int reps, bool dot = true, int prep = 0, int chain = 0) {
                 PIN(KTQI_PIN_KSPLIT, ksplit);
                 PIN(KTQI_PIN_DEC_DOT_OFF, dot ? 0 : 1);
                 PIN(KTQI_PIN_DEC_PREP, prep);
                 auto p = params(T);
+                if (chain) p.push_back(RAD_INT("chain", chain));
                 RadTensor t[6]{};
                 t[0] = tensor(x, RAD_BF16, T, s.K);
                 t[1] = tensor(drec, KTQI_DT_TILES, s.N / 16, W);
@@ -134,7 +136,7 @@ int main(int argc, char** argv) {
                 t[4] = tensor(suh1, RAD_F16, 1, s.K);
                 t[5] = tensor(y, RAD_BF16, T, s.N);
                 RadArgs a{};
-                a.t = t; a.n_t = 6; a.p = p.data(); a.n_p = 6; a.world_size = 1;
+                a.t = t; a.n_t = 6; a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 1;
                 const int64_t sb = RF->scratch(&a);
                 void* sc = nullptr;
                 if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
@@ -193,6 +195,33 @@ int main(int argc, char** argv) {
                 std::printf("%-8s %5s %-7s %3d %4d %12.4g %10.3g %8ld%s%s\n", s.name, rs.c_str(), cbn.c_str(), T, ksn, mx, rel, nd,
                             rep_ok ? "" : "  NOT REPEATABLE", row_ok ? "" : "  ROW 0 DIFFERS FROM T=1");
                 if (rel > 1.0 / 128 || !rep_ok || !row_ok) ++FAILS;
+            }
+            if (env_reload) {
+                // F16 BM=128 (NPW=1, MT=8) vs legacy BM=64 (KTQI_F16_BM128=0): bit-exact for KS=0, KS=auto, and chain=1.
+                const char* prev = std::getenv("KTQI_F16_BM128");
+                std::string saved = prev ? prev : "";
+                const bool had = prev != nullptr;
+                for (int T : { 65, 96, 128 }) {
+                    for (int ksp : { 1, 0 }) {
+                        setenv("KTQI_F16_BM128", "1", 1);
+                        env_reload();
+                        const auto y128 = run(T, ksp, 1, true, 0, 0)[0];
+                        const auto y128_ch = run(T, ksp, 1, true, 0, 1)[0];
+                        setenv("KTQI_F16_BM128", "0", 1);
+                        env_reload();
+                        const auto y64 = run(T, ksp, 1, true, 0, 0)[0];
+                        const bool exact = (y128 == y64);
+                        const bool ch_ok = (y128_ch == y128);
+                        if (!exact || !ch_ok) {
+                            ++FAILS;
+                            std::printf("%-8s %5s %-7s %3d  F16 BM128 KS=%s%s%s\n", s.name, rs.c_str(), cbn.c_str(), T,
+                                        ksp == 1 ? "off" : "auto", exact ? "" : "  != BM64", ch_ok ? "" : "  CHAIN DIFFERS");
+                        }
+                    }
+                }
+                if (had) setenv("KTQI_F16_BM128", saved.c_str(), 1);
+                else unsetenv("KTQI_F16_BM128");
+                env_reload();
             }
             {   // the decode form over the rows rotated once (PREP at MT 1) vs GSCR's in-workgroup rotation: byte for byte
                 for (int T : { 1, 2, 4, 8, 15, 16 }) {

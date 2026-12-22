@@ -3067,15 +3067,22 @@ static void test_narrow_ks_and_nt_prep(void) {
         const char* p_nar = getenv("KTQI_NARROW_MIN_BLOCKS");
         const char* p_dec = getenv("KTQI_DEC_MIN_BLOCKS");
         const char* p_ov  = getenv("KTQI_KS_OVERRIDE");
-        char sv_nar[64] = "", sv_dec[64] = "", sv_ov[64] = "";
+        const char* p_t2c = getenv("KTQI_T2_CHUNK_MB");
+        const char* p_bm  = getenv("KTQI_F16_BM128");
+        char sv_nar[64] = "", sv_dec[64] = "", sv_ov[64] = "", sv_t2c[64] = "", sv_bm[64] = "";
         const int h_nar = p_nar != NULL, h_dec = p_dec != NULL, h_ov = p_ov != NULL;
+        const int h_t2c = p_t2c != NULL, h_bm = p_bm != NULL;
         if (h_nar) snprintf(sv_nar, sizeof sv_nar, "%s", p_nar);
         if (h_dec) snprintf(sv_dec, sizeof sv_dec, "%s", p_dec);
         if (h_ov)  snprintf(sv_ov, sizeof sv_ov, "%s", p_ov);
+        if (h_t2c) snprintf(sv_t2c, sizeof sv_t2c, "%s", p_t2c);
+        if (h_bm)  snprintf(sv_bm, sizeof sv_bm, "%s", p_bm);
 
         unsetenv("KTQI_NARROW_MIN_BLOCKS");
         unsetenv("KTQI_DEC_MIN_BLOCKS");
         unsetenv("KTQI_KS_OVERRIDE");
+        unsetenv("KTQI_T2_CHUNK_MB");
+        unsetenv("KTQI_F16_BM128");
         ktqi_ks_env_reload_for_test();
 
         /* Muse-Glimmer narrow attn_k/v: TP1 (256x6656) and TP2/TP4 (128x6656) lift 13 -> 26 slices. */
@@ -3114,7 +3121,71 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(1, 6656, 2048) == 4, "V: KTQI_DEC_MIN_BLOCKS=4 lifts Muse TP2 o_proj ks 2 -> 4");
         check(ktqi_ks_slices_for_test(16, 6656, 2048) == 4, "V: KTQI_DEC_MIN_BLOCKS=4 applies through T=16");
         check(ktqi_ks_slices_for_test(17, 6656, 2048) == 3, "V: T=17 slab keeps KTQI_KS_MT_BLOCKS=5 (ks=3)");
+        /* Clamped [2, 16] bounds for KTQI_DEC_MIN_BLOCKS */
+        setenv("KTQI_DEC_MIN_BLOCKS", "1", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 8, "V: KTQI_DEC_MIN_BLOCKS=1 clamps to 2 (nkb=16 -> ks=8)");
+        setenv("KTQI_DEC_MIN_BLOCKS", "32", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 1, "V: KTQI_DEC_MIN_BLOCKS=32 clamps to 16 (nkb=16 -> ks=1)");
+        check(ktqi_ks_slices_for_test(1, 2048, 4096) == 2, "V: KTQI_DEC_MIN_BLOCKS=32 clamps to 16 (nkb=32 -> ks=2)");
+        setenv("KTQI_DEC_MIN_BLOCKS", "bad", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 2, "V: KTQI_DEC_MIN_BLOCKS=bad falls back to default 6");
         unsetenv("KTQI_DEC_MIN_BLOCKS");
+
+        /* KTQI_T2_CHUNK_MB clamping [16, 192] MiB + scratch sizing + N=128 T2 BN=128 unlock. */
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == KTQR4D_T2_CHUNK_BYTES, "V: KTQI_T2_CHUNK_MB default 192 MiB");
+        setenv("KTQI_T2_CHUNK_MB", "48", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == (48LL << 20), "V: KTQI_T2_CHUNK_MB=48 sets 48 MiB");
+        setenv("KTQI_T2_CHUNK_MB", "4", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == (16LL << 20), "V: KTQI_T2_CHUNK_MB=4 clamps to 16 MiB");
+        setenv("KTQI_T2_CHUNK_MB", "512", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == KTQR4D_T2_CHUNK_BYTES, "V: KTQI_T2_CHUNK_MB=512 clamps to 192 MiB");
+        setenv("KTQI_T2_CHUNK_MB", "nope", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == KTQR4D_T2_CHUNK_BYTES, "V: KTQI_T2_CHUNK_MB invalid falls back to 192 MiB");
+        {
+            const RadKernelInfo* rf_t2 = row_named("ktqi_gemm_nt");
+            RadArgs a_t2;
+            memset(&a_t2, 0, sizeof a_t2);
+            a_t2.p = params(1024, 34816, 6656, "4", "mad", "f16");
+            a_t2.n_p = 6;
+            unsetenv("KTQI_T2_CHUNK_MB");
+            ktqi_ks_env_reload_for_test();
+            const int64_t sb192 = rf_t2->scratch(&a_t2);
+            setenv("KTQI_T2_CHUNK_MB", "48", 1);
+            ktqi_ks_env_reload_for_test();
+            const int64_t sb48 = rf_t2->scratch(&a_t2);
+            check(sb48 < sb192 && (sb192 - sb48) == (144LL << 20),
+                  "V: ktqi_nt_scratch reflects KTQI_T2_CHUNK_MB=48 vs 192");
+            /* T2 BN=128 unlocks N=128 TP2 attn_k/v: raw scratch allocated past xr_bytes. */
+            a_t2.p = params(512, 128, 6656, "4", "mad", "f16");
+            const int64_t xr_n128 = ((512LL * 2LL * 6656LL * 2LL + 255LL) / 256LL) * 256LL;
+            const int64_t sb_n128 = rf_t2->scratch(&a_t2);
+            check(sb_n128 >= xr_n128 + 128LL * 6656LL * 2LL,
+                  "V: T2 BN=128 allocates raw plane scratch for N=128 K=6656");
+        }
+        unsetenv("KTQI_T2_CHUNK_MB");
+
+        /* KTQI_F16_BM128 toggle (0/1, default 1). */
+        unsetenv("KTQI_F16_BM128");
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_f16_bm128_on() == 1, "V: KTQI_F16_BM128 default enabled (1)");
+        setenv("KTQI_F16_BM128", "0", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_f16_bm128_on() == 0, "V: KTQI_F16_BM128=0 disables BM128");
+        setenv("KTQI_F16_BM128", "1", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_f16_bm128_on() == 1, "V: KTQI_F16_BM128=1 enables BM128");
+        setenv("KTQI_F16_BM128", "2", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_f16_bm128_on() == 1, "V: KTQI_F16_BM128 out-of-range falls back to 1");
+        unsetenv("KTQI_F16_BM128");
 
         setenv("KTQI_KS_OVERRIDE", "4", 1);
         ktqi_ks_env_reload_for_test();
@@ -3156,6 +3227,8 @@ static void test_narrow_ks_and_nt_prep(void) {
         if (h_nar) setenv("KTQI_NARROW_MIN_BLOCKS", sv_nar, 1); else unsetenv("KTQI_NARROW_MIN_BLOCKS");
         if (h_dec) setenv("KTQI_DEC_MIN_BLOCKS", sv_dec, 1); else unsetenv("KTQI_DEC_MIN_BLOCKS");
         if (h_ov)  setenv("KTQI_KS_OVERRIDE", sv_ov, 1); else unsetenv("KTQI_KS_OVERRIDE");
+        if (h_t2c) setenv("KTQI_T2_CHUNK_MB", sv_t2c, 1); else unsetenv("KTQI_T2_CHUNK_MB");
+        if (h_bm)  setenv("KTQI_F16_BM128", sv_bm, 1); else unsetenv("KTQI_F16_BM128");
         ktqi_ks_env_reload_for_test();
     }
 
