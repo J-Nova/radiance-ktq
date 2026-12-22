@@ -1,0 +1,193 @@
+# deepseek-v4.1-flash-ktq.recipe -- DeepSeek-V4.1-Flash KTQ-v1 DP layout (3.00 bpw routed,
+# asymmetric down >= gate_up, mean_gu=2.8375, mean_dn=3.325), served by deepseek41_ktq + ktqi +
+# libr4d_deepseek41.
+#
+# Layout:
+# - Trunk routed MoE experts (blk.0..39, 384 experts/layer, single-cohort per layer): KTQ-v1 (mad
+#   codebook) loaded from <levels>/K<rate> directories. Each layer keeps gate_up and down at exact
+#   1/8-step DP rates (0.125 increments) targeting ~28 GiB/card on 8x 32 GiB GPUs.
+# - DSpark speculative drafter routed experts (blk.40..42.ffn_*_exps.*.weight): intentionally left
+#   unruled so rad-convert preserves native verbatim MXFP4 (fp4_e2m1*e8m0[1x32]) for mxfp4a8.
+# - Dense trunk attention (q_a, q_b, kv, output_a), shared experts (shexp), and LM head (output):
+#   rotated symmetric group-128 int8 (fwht128, i8a8h).
+# - attn_output_b, engram_kv, DSpark dense projections, markov head, indexer, compressor, and
+#   token_embd: BF16 (deepseek41_ktq requires BF16 or GGUF blocks on token_embd.weight).
+# - Engram conditional memory (per_layer_token_embd.weight): symmetric group-32 int4 (f16 scale)
+#   served directly by libavx embed_lookup_planes in host RAM. Omit that rule to preserve the
+#   checkpoint's native fp8_e4m3*e8m0[1x32] table (~189 GiB).
+# - Vision tower and aligner (v.*): BF16 weights left unruled so v.patch.weight padding applies
+#   cleanly; vision norms cast to F32.
+# - All routers (weight, correction, correction_vl), mHC hyper-connections, sinks, norms, and
+#   engram_gate: lossless F32.
+#
+# Convert workflow (replace <levels> with your stamped level parent directory):
+#   for d in <levels>/K*; do python3 -B -I tools/ktq_level_stamp.py "$d"; done
+#   rad-convert <checkpoint> --arch deepseek41 \
+#       --add <engram-tables.safetensors> \
+#       --recipe plugins/ktquant/recipes/deepseek-v4.1-flash-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       --chat-template <chat_template.jinja> \
+#       -o deepseek-v4.1-flash-ktq-v1.rad
+#
+# Note: On builds that include libquant GGUF quantizers, you can also convert non-expert weights
+# once into a reusable bootstrap container (ggml type=iq4_nl for per_layer_token_embd.weight and
+# ggml type=q8_0 for trunk dense/engram_kv to unlock RADIANCE_DS41_E2=1 and RADIANCE_DS41_GQ=1)
+# and pass --reuse <bootstrap.rad> when assembling KTQ-v1 tiers.
+#
+# First match wins; any weight not named below stays in its source checkpoint dtype/encoding.
+
+# -- Routed MoE experts (blk.0..39, KTQ-v1 mad, single-cohort per layer, asymmetric down >= gate_up)
+blk.0.ffn_gate_up_exps.*.weight    ktqi  src=<levels>/K3.000 codebook=mad
+blk.0.ffn_down_exps.*.weight       ktqi  src=<levels>/K3.250 codebook=mad
+blk.1.ffn_gate_up_exps.*.weight    ktqi  src=<levels>/K3.000 codebook=mad
+blk.1.ffn_down_exps.*.weight       ktqi  src=<levels>/K3.500 codebook=mad
+blk.2.ffn_gate_up_exps.*.weight    ktqi  src=<levels>/K3.000 codebook=mad
+blk.2.ffn_down_exps.*.weight       ktqi  src=<levels>/K3.500 codebook=mad
+blk.3.ffn_gate_up_exps.*.weight    ktqi  src=<levels>/K3.000 codebook=mad
+blk.3.ffn_down_exps.*.weight       ktqi  src=<levels>/K3.000 codebook=mad
+blk.4.ffn_gate_up_exps.*.weight    ktqi  src=<levels>/K3.000 codebook=mad
+blk.4.ffn_down_exps.*.weight       ktqi  src=<levels>/K3.000 codebook=mad
+blk.5.ffn_gate_up_exps.*.weight    ktqi  src=<levels>/K3.000 codebook=mad
+blk.5.ffn_down_exps.*.weight       ktqi  src=<levels>/K3.000 codebook=mad
+blk.6.ffn_gate_up_exps.*.weight    ktqi  src=<levels>/K3.000 codebook=mad
+blk.6.ffn_down_exps.*.weight       ktqi  src=<levels>/K3.000 codebook=mad
+blk.7.ffn_gate_up_exps.*.weight    ktqi  src=<levels>/K3.000 codebook=mad
+blk.7.ffn_down_exps.*.weight       ktqi  src=<levels>/K3.000 codebook=mad
+blk.8.ffn_gate_up_exps.*.weight    ktqi  src=<levels>/K3.000 codebook=mad
+blk.8.ffn_down_exps.*.weight       ktqi  src=<levels>/K3.000 codebook=mad
+blk.9.ffn_gate_up_exps.*.weight    ktqi  src=<levels>/K3.000 codebook=mad
+blk.9.ffn_down_exps.*.weight       ktqi  src=<levels>/K3.000 codebook=mad
+blk.10.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K3.000 codebook=mad
+blk.10.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.125 codebook=mad
+blk.11.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K3.000 codebook=mad
+blk.11.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.125 codebook=mad
+blk.12.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K3.000 codebook=mad
+blk.12.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.125 codebook=mad
+blk.13.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K3.000 codebook=mad
+blk.13.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.125 codebook=mad
+blk.14.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K3.000 codebook=mad
+blk.14.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.125 codebook=mad
+blk.15.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K3.000 codebook=mad
+blk.15.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.750 codebook=mad
+blk.16.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.500 codebook=mad
+blk.16.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.250 codebook=mad
+blk.17.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.625 codebook=mad
+blk.17.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.250 codebook=mad
+blk.18.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.625 codebook=mad
+blk.18.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.250 codebook=mad
+blk.19.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.500 codebook=mad
+blk.19.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.250 codebook=mad
+blk.20.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.500 codebook=mad
+blk.20.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.125 codebook=mad
+blk.21.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.500 codebook=mad
+blk.21.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.250 codebook=mad
+blk.22.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.625 codebook=mad
+blk.22.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.250 codebook=mad
+blk.23.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.23.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.24.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.625 codebook=mad
+blk.24.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.250 codebook=mad
+blk.25.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.25.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.26.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.875 codebook=mad
+blk.26.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.27.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.27.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.28.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.28.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.29.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.875 codebook=mad
+blk.29.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.30.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.30.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.31.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.31.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.32.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.32.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.33.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.33.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.34.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.34.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.35.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.35.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.36.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K2.750 codebook=mad
+blk.36.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+blk.37.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K3.000 codebook=mad
+blk.37.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.750 codebook=mad
+blk.38.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K3.000 codebook=mad
+blk.38.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.750 codebook=mad
+blk.39.ffn_gate_up_exps.*.weight   ktqi  src=<levels>/K3.000 codebook=mad
+blk.39.ffn_down_exps.*.weight      ktqi  src=<levels>/K3.500 codebook=mad
+
+# -- Top-level embeddings, Engram memory table, and LM head
+per_layer_token_embd.weight        rtn   codes=i4 group=32 scale=f16 clamp=sym
+token_embd.weight                  cast  dtype=bf16
+output.weight                      rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+output_norm.weight                 cast  dtype=f32
+
+# -- Vision tower norms (BF16 vision weights stay unruled for v.patch.weight padding)
+v.blk.*.n1.weight                  cast  dtype=f32
+v.blk.*.n2.weight                  cast  dtype=f32
+v.post.weight                      cast  dtype=f32
+
+# -- DSpark drafter (blk.40..42 routed experts stay unruled as native MXFP4)
+dspark.enc.output_norm.weight      cast  dtype=f32
+dspark.output_norm.weight          cast  dtype=f32
+dspark.fc.weight                   cast  dtype=bf16
+dspark.markov_w1.weight            cast  dtype=bf16
+dspark.markov_w2.weight            cast  dtype=bf16
+blk.40.attn_kv.weight              cast  dtype=bf16
+blk.40.attn_output_a.*.weight      cast  dtype=bf16
+blk.40.attn_output_b.weight        cast  dtype=bf16
+blk.40.attn_q_a.weight             cast  dtype=bf16
+blk.40.attn_q_b.weight             cast  dtype=bf16
+blk.40.ffn_down_shexp.weight       cast  dtype=bf16
+blk.40.ffn_gate_up_shexp.weight    cast  dtype=bf16
+blk.41.attn_kv.weight              cast  dtype=bf16
+blk.41.attn_output_a.*.weight      cast  dtype=bf16
+blk.41.attn_output_b.weight        cast  dtype=bf16
+blk.41.attn_q_a.weight             cast  dtype=bf16
+blk.41.attn_q_b.weight             cast  dtype=bf16
+blk.41.ffn_down_shexp.weight       cast  dtype=bf16
+blk.41.ffn_gate_up_shexp.weight    cast  dtype=bf16
+blk.42.attn_kv.weight              cast  dtype=bf16
+blk.42.attn_output_a.*.weight      cast  dtype=bf16
+blk.42.attn_output_b.weight        cast  dtype=bf16
+blk.42.attn_q_a.weight             cast  dtype=bf16
+blk.42.attn_q_b.weight             cast  dtype=bf16
+blk.42.ffn_down_shexp.weight       cast  dtype=bf16
+blk.42.ffn_gate_up_shexp.weight    cast  dtype=bf16
+
+# -- CSA2 compressor, sparse indexer, and Engram projections
+blk.*.attn_compressor_kvg.weight   cast  dtype=bf16
+blk.*.attn_compressor_norm.weight  cast  dtype=f32
+blk.*.indexer.attn_k.weight        cast  dtype=bf16
+blk.*.indexer.attn_q_b.weight      cast  dtype=bf16
+blk.*.indexer.proj.weight          cast  dtype=bf16
+blk.*.indexer.k_norm.weight        cast  dtype=f32
+blk.*.engram_gate.weight           cast  dtype=f32
+blk.*.engram_kv.weight             cast  dtype=bf16
+
+# -- Trunk dense attention and shared experts (rotated symmetric int8, fwht128; output_b stays BF16)
+blk.*.attn_kv.weight               rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output_a.*.weight       rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output_b.weight         cast  dtype=bf16
+blk.*.attn_q_a.weight              rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_q_b.weight              rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight        rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight     rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# -- Trunk norms, sinks, MoE routers (with VL bias), and mHC hyper-connections (lossless F32)
+blk.*.attn_kv_a_norm.weight        cast  dtype=f32
+blk.*.attn_q_a_norm.weight         cast  dtype=f32
+blk.*.attn_norm.weight             cast  dtype=f32
+blk.*.attn_sinks.weight            cast  dtype=f32
+blk.*.ffn_norm.weight              cast  dtype=f32
+blk.*.glm_router.weight            cast  dtype=f32
+blk.*.glm_router.correction        cast  dtype=f32
+blk.*.glm_router.correction_vl     cast  dtype=f32
+blk.*.hc_attn_base.weight          cast  dtype=f32
+blk.*.hc_attn_fn.weight            cast  dtype=f32
+blk.*.hc_attn_scale.weight         cast  dtype=f32
+blk.*.hc_ffn_base.weight           cast  dtype=f32
+blk.*.hc_ffn_fn.weight             cast  dtype=f32
+blk.*.hc_ffn_scale.weight          cast  dtype=f32

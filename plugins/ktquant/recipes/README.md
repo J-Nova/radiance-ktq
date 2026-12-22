@@ -41,6 +41,7 @@ Pass `--draft-model <drafter-checkpoint>` when converting a recipe that includes
 
 | Recipe | Architecture Plugin | Target Checkpoint / Family | Speculation | Vision / Media | Tier |
 |---|---|---|---|---|---|
+| `deepseek-v4.1-flash-ktq.recipe` | `deepseek41_ktq` | DeepSeek-V4.1-Flash (40L MoE, CED/CSA2, Engram) | Native MXFP4 DSpark (`blk.40..42`) | BF16 Vision | Tier 3 |
 | `gemma4-12b-ktq.recipe` | `gemma4_ktq` | Gemma 4 12B Dense (48L) | Optional DFlash | BF16 Vision | Tier 1 |
 | `gemma4-26b-a4b-ktq.recipe` | `gemma4_ktq` | Gemma 4 26B-A4B MoE (padded `768` / `2560`) | Optional DFlash | BF16 Vision | Tier 2 |
 | `gemma4-31b-ktq.recipe` | `gemma4_ktq` | Gemma 4 31B Dense (60L) | Optional DFlash / MTP | BF16 Vision | Tier 1 |
