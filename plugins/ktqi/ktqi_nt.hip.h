@@ -159,10 +159,48 @@ static __host__ __device__ constexpr int ktqi_nt_i8_lds_bytes(int mt, int npw, b
 // DOT (the decode form at one row, T == 1): each tile's sums by four v_dot2_f32_f16 a lane (its eight k against row 0's)
 // instead of a WMMA whose other 15 rows are padding; after the K loop the lane pair (h 0 / 1) adds and row 0's 16 columns
 // move into the WMMA accumulator layout for the epilogue. Sums in another order than the WMMA's.
-template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false, bool PL = false>
-static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const Planes& w, int cb, int rc, int r1, float* lds,
-                                               int m, int ksn = 1, float* kpart = nullptr,
-                                               unsigned* kctr = nullptr, int r16 = 0, int cnt = 0) {
+// Shared tile-0 raw buffer weight loader for pre-chain-wait read-only weight preload.
+template <class R, int NPW, int kAux>
+static __device__ __forceinline__ void ktqi_loadw_tile(
+    __amdgpu_buffer_rsrc_t wrs, const R& plan, unsigned so, unsigned jbytes,
+    unsigned (&W)[NPW][2][R::NW]) {
+  constexpr int NW = R::NW;
+  [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
+  [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
+  [[maybe_unused]] const unsigned bwp = 4u * (unsigned)plan.woff[1][NW - 1];
+#pragma unroll
+  for (int j = 0; j < NPW; j++) {
+    if constexpr (R::K4) {
+      const unsigned m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * jbytes, so, kAux);
+      const unsigned z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * jbytes, so, kAux);
+      const unsigned q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * jbytes, so, kAux);
+      W[j][0][0] = m_; W[j][0][1] = z_; W[j][1][0] = z_; W[j][1][1] = q_;
+    } else {
+#pragma unroll
+      for (int r = 0; r < 2; r++)
+#pragma unroll
+        for (int x = 0; x < NW; x++) {
+          if constexpr (R::JOIN) {
+            if (r == 0 && x == 1) { W[j][0][1] = 0u; continue; }
+          }
+          if constexpr (R::JOIN3) {
+            if (r == 0 && x == 2) { W[j][0][2] = 0u; continue; }
+          }
+          W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(
+              wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
+        }
+    }
+  }
+}
+
+template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false, bool PL = false,
+          bool PRELOAD = false>
+static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const Planes& w, int cb,
+                                               [[maybe_unused]] int by, [[maybe_unused]] int bz,
+                                               int rc, int r1, float* lds, int m, const R& plan,
+                                               [[maybe_unused]] const unsigned (&wb_pre)[NPW][2][R::NW], int ksn = 1,
+                                               float* kpart = nullptr, unsigned* kctr = nullptr, int r16 = 0,
+                                               int cnt = 0) {
   constexpr int NW = R::NW;
   const int WORDS = R::words(m);
   constexpr int PF = MT == 1 ? KTQI_DEC_PF : KTQR4D_NT_PF;
@@ -181,7 +219,6 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   const int ntiles = cnt > 0 ? cnt : width / 16, ksteps = w.cols / 16;   // cnt: a row span's record stride
   // The seam (above): this workgroup's half of the region, and its scale vector.
   const int mat_a = (w.suh1 != w.suh && cb * 128 >= width / 2) ? 1 : 0;
-  const R plan(lane, m);
 
   // The record: one [N, K] matrix (no mat offset -- the stacked form's `mat * ksteps * ntiles * WORDS`
   // is 0 here).
@@ -190,9 +227,9 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   // KS: this slice's 128-feature blocks [kb0, kb1)
   [[maybe_unused]] int kb0 = 0, kb1 = w.cols / 128;
   if constexpr (KS) {
-    const int nkb = w.cols / 128, z = (int)blockIdx.z;
-    kb0 = nkb * z / ksn;
-    kb1 = nkb * (z + 1) / ksn;
+    const int nkb = w.cols / 128;
+    kb0 = nkb * bz / ksn;
+    kb1 = nkb * (bz + 1) / ksn;
   }
   const size_t kps = KS ? (size_t)(kb1 - kb0) * 8 : ksteps / SK;
   const size_t ks0 = KS ? (size_t)kb0 * 8 : (size_t)ksplit * kps;
@@ -406,8 +443,19 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
       }                                                                              \
     } while (0)
     unsigned wb[PF][NPW][2][NW];
+    if constexpr (PRELOAD && kBuf) {
 #pragma unroll
-    for (int u = 0; u < PF - 1; u++) NT_LOADW(u < kps ? u : kps - 1, wb[u]);
+      for (int j = 0; j < NPW; j++)
+#pragma unroll
+        for (int r = 0; r < 2; r++)
+#pragma unroll
+          for (int x = 0; x < NW; x++) wb[0][j][r][x] = wb_pre[j][r][x];
+#pragma unroll
+      for (int u = 1; u < PF - 1; u++) NT_LOADW(u < kps ? u : kps - 1, wb[u]);
+    } else {
+#pragma unroll
+      for (int u = 0; u < PF - 1; u++) NT_LOADW(u < kps ? u : kps - 1, wb[u]);
+    }
     const int nchunks = (int)kps / KC;
     slab_load(0);
     slab_store(0);
@@ -462,9 +510,28 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   // serialised it with the math.
   unsigned wb[PF][NPW][2][NW];
   v8h ab[PF][MT];
+  if constexpr (PRELOAD && kBuf) {
 #pragma unroll
-  for (int u = 0; u < PF - 1; u++)
-    NT_LOAD(u < kps ? u : kps - 1, wb[u], ab[u]);
+    for (int j = 0; j < NPW; j++)
+#pragma unroll
+      for (int r = 0; r < 2; r++)
+#pragma unroll
+        for (int x = 0; x < NW; x++) wb[0][j][r][x] = wb_pre[j][r][x];
+#pragma unroll
+    for (int t = 0; t < MT; t++) {
+      const v2u x0_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t], 0u, 0);
+      const v2u x1_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t] + 16u, 0u, 0);
+      const v4u x4_ = {x0_[0], x0_[1], x1_[0], x1_[1]};
+      ab[0][t] = __builtin_bit_cast(v8h, x4_);
+    }
+#pragma unroll
+    for (int u = 1; u < PF - 1; u++)
+      NT_LOAD(u < kps ? u : kps - 1, wb[u], ab[u]);
+  } else {
+#pragma unroll
+    for (int u = 0; u < PF - 1; u++)
+      NT_LOAD(u < kps ? u : kps - 1, wb[u], ab[u]);
+  }
   int ks = 0;
   for (; ks + PF <= kps; ks += PF) {
 #pragma unroll
@@ -502,8 +569,8 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
     // this slice's raw sums: lane (row rc + 16 t + nl, columns 16 tile + 8 h + e of the block) of [ksn][T][N], the run's
     // rows only; the counter is the (column block, workgroup row)'s
     const int nrun = r1 - rc, N = w.rows, T = p.T;
-    unsigned* const kc = kctr + cb + (int)blockIdx.y * (N / 128);
-    float* const pz = kpart + ((size_t)blockIdx.z * T + rc) * N;
+    unsigned* const kc = kctr + cb + by * (N / 128);
+    float* const pz = kpart + ((size_t)bz * T + rc) * N;
 #pragma unroll
     for (int t = 0; t < MT; t++)
 #pragma unroll
@@ -560,26 +627,63 @@ KTQR4D_NT_WPE_ATTR
 __attribute__((amdgpu_waves_per_eu((MT > 1 || R::NW == 3 || NPW == 4) ? 6 : 8, (MT > 1 || R::NW == 3 || NPW == 4) ? 6 : 8)))
 #endif
 ktqi_gemm_nt_kernel(KtqiGemm q) {
-  if constexpr (CH::on) r4d_chain_wait();
+  if constexpr (CH::on) r4d_chain_begin();
   KTQR4D_KARG_PREFETCH();
-  /* Materialize architected ttmp workgroup IDs into plain SGPRs after r4d_chain_wait() so LLVM
-   * cannot schedule a ttmp read between v_cmp and v_cndmask in nt_pass (radisa ALU_WAIT_TTMP). */
+  /* Materialize architected ttmp workgroup IDs into plain SGPRs so LLVM cannot schedule
+   * a ttmp read between v_cmp and v_cndmask in nt_pass (radisa ALU_WAIT_TTMP). */
   uint32_t cb = (uint32_t)blockIdx.x;
   uint32_t by = (uint32_t)blockIdx.y;
+  uint32_t bz = KS ? (uint32_t)blockIdx.z : 0u;
 #ifdef __HIP_DEVICE_COMPILE__
-  asm volatile("" : "+s"(cb), "+s"(by));
+  asm volatile("" : "+s"(cb), "+s"(by), "+s"(bz));
 #endif
   extern __shared__ float lds[];
   const Ktqr4dDenseGemm& p = q.g;
   const uint32_t ncb = (uint32_t)p.y_cols >> 7;
   const uint32_t rc = by * (uint32_t)(KTQ_BLOCK * MT * RG);
-  if (cb < ncb && rc < (uint32_t)p.T) {
-    const Planes w = planes_of(p, 0);   // the one weight
-    nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL>(p, w, (int)cb, (int)rc,
-                                      min((int)rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
-                                      q.part, q.kctr, q.r16, q.cnt);
+  const bool active = (cb < ncb && rc < (uint32_t)p.T);
+  if constexpr (CH::on) {
+    const int tid = (int)threadIdx.x, lane = tid % WAVE32;
+    const R plan(lane, q.m);
+    unsigned wb_pre[NPW][2][R::NW];
+    constexpr bool kBuf = KTQR4D_BUF && (R::NW == 2 || KTQI_NW3_BUF) && (R::K4 || KTQR4D_NT_KX_BUF);
+    constexpr int kAux = KTQR4D_NT && !PL ? 1 : 0;
+    if constexpr (kBuf) {
+      if (active) {
+        const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
+        constexpr int WVC = 8 / NPW;
+        const int wc = RG > 1 ? wave % WVC : wave;
+        const int col_local = wc / p.sk, ksplit = wc % p.sk;
+        const Planes w = planes_of(p, 0);
+        const int WORDS = R::words(q.m);
+        const int ntiles = q.cnt > 0 ? q.cnt : w.rows / 16;
+        const int kb0 = KS ? (w.cols / 128) * (int)bz / q.ksn : 0;
+        const size_t ks0 = KS ? (size_t)kb0 * 8 : (size_t)ksplit * ((size_t)(w.cols / 16) / p.sk);
+        const size_t tile0 = ks0 * ntiles + (int)cb * 8 + (col_local * NPW) % 8;
+        const __amdgpu_buffer_rsrc_t wrs =
+            __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
+        ktqi_loadw_tile<R, NPW, kAux>(wrs, plan, (unsigned)(tile0 * WORDS * 4), (unsigned)(WORDS * 4), wb_pre);
+      }
+    }
+    r4d_chain_wait_after_flush();
+    if (active) {
+      const Planes w = planes_of(p, 0);   // the one weight
+      nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL, true>(
+          p, w, (int)cb, (int)by, (int)bz, (int)rc, min((int)rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m,
+          plan, wb_pre, q.ksn, q.part, q.kctr, q.r16, q.cnt);
+    }
+    r4d_chain_done();
+  } else {
+    if (active) {
+      const int lane = (int)threadIdx.x % WAVE32;
+      const R plan(lane, q.m);
+      unsigned wb_pre[NPW][2][R::NW];
+      const Planes w = planes_of(p, 0);   // the one weight
+      nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL, false>(
+          p, w, (int)cb, (int)by, (int)bz, (int)rc, min((int)rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m,
+          plan, wb_pre, q.ksn, q.part, q.kctr, q.r16, q.cnt);
+    }
   }
-  if constexpr (CH::on) r4d_chain_done();
 }
 
 
@@ -608,8 +712,11 @@ ktqi_gemm_nt_kernel(KtqiGemm q) {
 #define KTQI_I8V_XL_ROWS 28   // past this many rows the rows go through LDS (XL: a block staged a block ahead, double-buffered)
 #endif
 static_assert(8 % KTQI_I8V_PF == 0 && 8 % KTQI_I8V_PFX == 0, "the stages index by a block's k step");
-template <class R, int NPW, int MT, bool KS, bool XL>
-static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Planes& w, int cb, int rc, int r1, float* lds) {
+template <class R, int NPW, int MT, bool KS, bool XL, bool PRELOAD = false>
+static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Planes& w, int cb,
+                                                  [[maybe_unused]] int by, [[maybe_unused]] int bz,
+                                                  int rc, int r1, float* lds, const R& plan,
+                                                  [[maybe_unused]] const unsigned (&wb_pre)[NPW][2][R::NW]) {
   static_assert(NPW == 1 || NPW == 2, "nt_pass_i8 supports NPW 1 (BM=128) or NPW 2");
   const Ktqr4dDenseGemm& p = q.g;
   const int m = q.m, ksn = q.ksn, r16 = q.r16;
@@ -633,15 +740,13 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
   const int mats = w.suh1 != w.suh ? 2 : 1, mat_a = (mats == 2 && cb * 128 >= N / 2) ? 1 : 0;
   int kb0 = 0, kb1 = nkb;
   if constexpr (KS) {
-    const int z = (int)blockIdx.z;
-    kb0 = nkb * z / ksn;
-    kb1 = nkb * (z + 1) / ksn;
+    kb0 = nkb * bz / ksn;
+    kb1 = nkb * (bz + 1) / ksn;
   }
   // the rows (ktqi_dev.h i8x): this matrix's int8 row r at xb + r ld, its f32 scales at + soff
   const unsigned char* const xb8 = q.i8x + (size_t)mat_a * q.i8_mx;
   const unsigned xstride = (unsigned)q.i8_ld, soff = (unsigned)(q.i8_so + mat_a * (q.i8_ms - q.i8_mx));
 
-  const R plan(lane, m);
   const int nt0 = cb * 8 + wave * NPW;
   const __amdgpu_buffer_rsrc_t wrs =
       __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
@@ -663,7 +768,7 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
   if constexpr (NPW == 2) {
     /* Interleaved 4-wave NPW=2 path (M = 17..64): minimal live VGPRs (single wf fragment in flight)
      * and full VMEM/LDS/WMMA overlap across all 8 K-steps with 128-bit LDS staging stores. */
-    constexpr int PF = KTQI_I8V_PF, PFX = KTQI_I8V_PFX;
+    constexpr int PF = KTQI_I8V_PF;
     auto loadw2 = [&](int ks, unsigned (&W)[NPW][2][NW]) {
       const unsigned so = bso + (unsigned)ks * kbytes;
 #pragma unroll
@@ -689,11 +794,11 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
         }
       }
     };
-    unsigned xo[MT], so[MT];
+    unsigned xo16[MT], so[MT];
 #pragma unroll
     for (int t = 0; t < MT; t++) {
       const unsigned r = (unsigned)(16 * t + nl < nrows ? rc + 16 * t + nl : rc);
-      xo[t] = r * xstride + (unsigned)kb0 * 128u + 4u * (unsigned)h;
+      xo16[t] = r * xstride + (unsigned)kb0 * 128u + 16u * (unsigned)h;
       so[t] = r * xstride + soff + 4u * (unsigned)kb0;
     }
     uint8_t* const s_x = (uint8_t*)lds;
@@ -716,11 +821,24 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
 #pragma unroll
       for (int i = 0; i < NXL; i++) *(v4u*)(s_x + b * XSLAB + xsl[i]) = xstg[i];
     };
-    auto loadx2 = [&](int ks, i2v (&X)[MT]) {
+    // Non-XL path: one 128-bit load per two k-steps redistributed via v_permlanex16 (4x fewer VMEM loads).
+    auto loadx2_pair = [&](int p_idx, v4u (&Xv)[MT]) {
+#pragma unroll
+      for (int t = 0; t < MT; t++)
+        Xv[t] = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, xo16[t], (unsigned)p_idx * 32u, 0));
+    };
+    auto unpack_pair = [&](const v4u (&Xv)[MT], i2v (&X0)[MT], i2v (&X1)[MT]) {
 #pragma unroll
       for (int t = 0; t < MT; t++) {
-        X[t][0] = (int)__builtin_amdgcn_raw_buffer_load_b32(xrs, xo[t], (unsigned)ks * 16u, 0);
-        X[t][1] = (int)__builtin_amdgcn_raw_buffer_load_b32(xrs, xo[t] + 8u, (unsigned)ks * 16u, 0);
+        const v4u v = Xv[t];
+        const unsigned s0 = h ? v[0] : v[1];
+        const unsigned s1 = h ? v[2] : v[3];
+        const unsigned r0 = (unsigned)__builtin_amdgcn_permlanex16((int)s0, (int)s0, 0x76543210, (int)0xFEDCBA98, false, false);
+        const unsigned r1 = (unsigned)__builtin_amdgcn_permlanex16((int)s1, (int)s1, 0x76543210, (int)0xFEDCBA98, false, false);
+        X0[t][0] = (int)(h ? r0 : v[0]);
+        X0[t][1] = (int)(h ? r1 : v[2]);
+        X1[t][0] = (int)(h ? v[1] : r0);
+        X1[t][1] = (int)(h ? v[3] : r1);
       }
     };
     auto ldsx2 = [&](int b, int u, i2v (&X)[MT]) {
@@ -736,17 +854,28 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
       for (int t = 0; t < MT; t++) S[t] = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(xrs, so[t], (unsigned)g * 4u, 0));
     };
     unsigned wb[PF][NPW][2][NW];
+    if constexpr (PRELOAD) {
 #pragma unroll
-    for (int u = 0; u < PF - 1; u++) loadw2(u < kps ? u : kps - 1, wb[u]);
-    i2v xb[PFX][MT];
+      for (int j = 0; j < NPW; j++)
+#pragma unroll
+        for (int r = 0; r < 2; r++)
+#pragma unroll
+          for (int x = 0; x < NW; x++) wb[0][j][r][x] = wb_pre[j][r][x];
+#pragma unroll
+      for (int u = 1; u < PF - 1; u++) loadw2(u < kps ? u : kps - 1, wb[u]);
+    } else {
+#pragma unroll
+      for (int u = 0; u < PF - 1; u++) loadw2(u < kps ? u : kps - 1, wb[u]);
+    }
+    const int npairs = kps / 2;
+    [[maybe_unused]] v4u xvp[2][MT];
     if constexpr (XL) {
       stage_load2(0);
       stage_store2(0);
       stage_load2(nb > 1 ? 1 : 0);
       lds_barrier();
     } else {
-#pragma unroll
-      for (int u = 0; u < PFX - 1; u++) loadx2(u < kps ? u : kps - 1, xb[u]);
+      loadx2_pair(0, xvp[0]);
     }
     float asn[MT];
     loads2(0, asn);
@@ -759,14 +888,26 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
 #pragma unroll
       for (int t = 0; t < MT; t++)
 #pragma unroll
-        for (int j = 0; j < NPW; j++) raw[t][j] = __builtin_bit_cast(v8f, (i8v)(0));
+        for (int j = 0; j < NPW; j++) raw[t][j] = __builtin_bit_cast(v8f, (i8v)(kRbBias));
+      i2v x_cur[MT];
+      [[maybe_unused]] i2v x_nxt[MT];
 #pragma unroll
       for (int u = 0; u < 8; u++) {
         const int ks = g * 8 + u;
         loadw2(ks + PF - 1 < kps ? ks + PF - 1 : kps - 1, wb[(u + PF - 1) % PF]);
-        if constexpr (XL) ldsx2(g & 1, u, xb[u % PFX]);
-        else if constexpr (PFX > 1) loadx2(ks + PFX - 1 < kps ? ks + PFX - 1 : kps - 1, xb[(u + PFX - 1) % PFX]);
-        else loadx2(ks, xb[0]);
+        if constexpr (XL) {
+          ldsx2(g & 1, u, x_cur);
+        } else {
+          if ((u & 1) == 0) {
+            const int p_i = u >> 1;
+            const int pidx = g * 4 + p_i;
+            loadx2_pair(pidx + 1 < npairs ? pidx + 1 : npairs - 1, xvp[(p_i + 1) & 1]);
+            unpack_pair(xvp[p_i & 1], x_cur, x_nxt);
+          } else {
+#pragma unroll
+            for (int t = 0; t < MT; t++) x_cur[t] = x_nxt[t];
+          }
+        }
 #pragma unroll
         for (int j = 0; j < NPW; j++) {
           unsigned d[2];
@@ -776,7 +917,7 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
           for (int t = 0; t < MT; t++)
             if (t * 16 < nrows)
               raw[t][j] = __builtin_bit_cast(v8f, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                                                      true, wf, true, xb[u % PFX][t], __builtin_bit_cast(i8v, raw[t][j]), false));
+                                                      true, wf, true, x_cur[t], __builtin_bit_cast(i8v, raw[t][j]), false));
         }
       }
       if constexpr (XL) {
@@ -784,13 +925,18 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
         stage_load2(g + 2 < nb ? g + 2 : nb - 1);
         lds_barrier();
       }
+      // Bit-exact kRbBias fold (|sum| < 2^21 < 2^22): VOPD-eligible v_add_f32 + v_fma_f32 instead of v_cvt_f32_i32.
 #pragma unroll
       for (int t = 0; t < MT; t++) {
         if (t * 16 < nrows) {
 #pragma unroll
-          for (int j = 0; j < NPW; j++)
+          for (int j = 0; j < NPW; j++) {
+            float rf[8];
 #pragma unroll
-            for (int e = 0; e < 8; e++) out[t][j][e] = fmaf((float)__builtin_bit_cast(i8v, raw[t][j])[e], as[t], out[t][j][e]);
+            for (int e = 0; e < 8; e++) rf[e] = raw[t][j][e] - kRbBiasF;
+#pragma unroll
+            for (int e = 0; e < 8; e++) out[t][j][e] = fmaf(rf[e], as[t], out[t][j][e]);
+          }
         }
       }
     }
@@ -855,7 +1001,14 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
     if (nb > 1) stage_load(1);
     lds_barrier();
     unsigned wb[2][2][NW];
-    loadw(0, 0, wb[0]);
+    if constexpr (PRELOAD) {
+#pragma unroll
+      for (int r = 0; r < 2; r++)
+#pragma unroll
+        for (int x = 0; x < NW; x++) wb[0][r][x] = wb_pre[0][r][x];
+    } else {
+      loadw(0, 0, wb[0]);
+    }
     loadw(1, 0, wb[1]);
     float corr[MT];
 #pragma unroll
@@ -926,8 +1079,8 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
 
   if constexpr (KS) {   // nt_pass's (absolute rows, a counter a column block and workgroup row)
     const int T = p.T;
-    unsigned* const kc = kctr + cb + (int)blockIdx.y * (N / 128);
-    float* const pz = kpart + ((size_t)blockIdx.z * T + rc) * N;
+    unsigned* const kc = kctr + cb + by * (N / 128);
+    float* const pz = kpart + ((size_t)bz * T + rc) * N;
 #pragma unroll
     for (int t = 0; t < MT; t++)
 #pragma unroll
@@ -972,44 +1125,96 @@ template <class R, int NPW, int MT, bool KS, bool XL, class CH = R4dUnchained>
 __global__ void __launch_bounds__(KTQR4D_NT_LB)
 __attribute__((amdgpu_waves_per_eu((MT >= 4 && R::NW == 3) ? 5 : 6, (MT >= 4 && R::NW == 3) ? 5 : 6)))
 ktqi_gemm_nt_i8_kernel(KtqiGemm q) {
-  if constexpr (CH::on) r4d_chain_wait();
+  if constexpr (CH::on) r4d_chain_begin();
   uint32_t cb = (uint32_t)blockIdx.x;
   uint32_t by = (uint32_t)blockIdx.y;
+  uint32_t bz = KS ? (uint32_t)blockIdx.z : 0u;
 #ifdef __HIP_DEVICE_COMPILE__
-  asm volatile("" : "+s"(cb), "+s"(by));
+  asm volatile("" : "+s"(cb), "+s"(by), "+s"(bz));
 #endif
   extern __shared__ float lds[];
   const Ktqr4dDenseGemm& p = q.g;
   const uint32_t ncb = (uint32_t)p.y_cols >> 7;
   const uint32_t rc = by * (uint32_t)(KTQ_BLOCK * MT);
-  if (cb < ncb && rc < (uint32_t)p.T) {
-    const Planes w = planes_of(p, 0);
-    nt_pass_i8<R, NPW, MT, KS, XL>(q, w, (int)cb, (int)rc, min((int)rc + KTQ_BLOCK * MT, (int)p.T), lds);
+  const bool active = (cb < ncb && rc < (uint32_t)p.T);
+  if constexpr (CH::on) {
+    const int tid = (int)threadIdx.x, lane = tid % WAVE32;
+    const R plan(lane, q.m);
+    unsigned wb_pre[NPW][2][R::NW];
+    if (active) {
+      const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
+      const Planes w = planes_of(p, 0);
+      const int WORDS = R::words(q.m);
+      const int ntiles = w.rows / 16;
+      const int kb0 = KS ? (w.cols / 128) * (int)bz / q.ksn : 0;
+      const int nt0 = (int)cb * 8 + wave * NPW;
+      const unsigned bso = (unsigned)(((size_t)kb0 * 8 * ntiles + nt0) * WORDS * 4);
+      const __amdgpu_buffer_rsrc_t wrs =
+          __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
+      constexpr int kAux = KTQR4D_NT ? 1 : 0;
+      ktqi_loadw_tile<R, NPW, kAux>(wrs, plan, bso, (unsigned)(WORDS * 4), wb_pre);
+    }
+    r4d_chain_wait_after_flush();
+    if (active) {
+      const Planes w = planes_of(p, 0);
+      nt_pass_i8<R, NPW, MT, KS, XL, true>(
+          q, w, (int)cb, (int)by, (int)bz, (int)rc, min((int)rc + KTQ_BLOCK * MT, (int)p.T), lds, plan, wb_pre);
+    }
+    r4d_chain_done();
+  } else {
+    if (active) {
+      const int lane = (int)threadIdx.x % WAVE32;
+      const R plan(lane, q.m);
+      unsigned wb_pre[NPW][2][R::NW];
+      const Planes w = planes_of(p, 0);
+      nt_pass_i8<R, NPW, MT, KS, XL, false>(
+          q, w, (int)cb, (int)by, (int)bz, (int)rc, min((int)rc + KTQ_BLOCK * MT, (int)p.T), lds, plan, wb_pre);
+    }
   }
-  if constexpr (CH::on) r4d_chain_done();
 }
 
 #ifdef KTQI_NT_SHARED_IMPL
-// INT8 VERIFY's rows: one wave a (row, 128-feature block, matrix) task, ktqi_a8_actq's arithmetic, row t matrix i at
-// xr + (t mats + i) KTQI_A8_ROW_BYTES(K): int8 [K], then f32 [K / 128].
+// INT8 VERIFY's rows: one wave a (row, 128-feature block) task, handling both halves of a stacked weight
+// with wave-ballot SSUH deduplication; layout xr + (t mats + i) KTQI_A8_ROW_BYTES(K): int8 [K], then f32 [K / 128].
 static __device__ __forceinline__ void ktqi_nt_prep8_body(const Ktqr4dDenseGemm& p) {
   const Planes w = planes_of(p, 0);
   const int lane = (int)threadIdx.x % WAVE32;
-  const long long task = (long long)blockIdx.x * (256 / WAVE32) + (int)threadIdx.x / WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
+  const long long task = (long long)blockIdx.x * (256 / WAVE32) + wave;
   const int K = w.cols, blocks = K / 128, mats = w.suh1 != w.suh ? 2 : 1;
-  if (task >= (long long)p.T * blocks * mats) return;
-  const int mat = (int)(task % mats), rest = (int)(task / mats), bk = rest % blocks, row = rest / blocks;
+  if (task >= (long long)p.T * blocks) return;
+  const int bk = (int)(task % blocks), row = (int)(task / blocks);
   typedef const __attribute__((address_space(1))) v2u* gv2;
   const gu8 xb = (gu8)(const unsigned char*)p.x;
-  const gu8 sx = (gu8)(const unsigned char*)(mat ? w.suh1 : w.suh);
-  const v2u bx = *(gv2)(xb + ((size_t)row * p.x_pitch + bk * 128 + 4 * lane) * 2);
-  const v2u bs = *(gv2)(sx + (size_t)(bk * 128 + 4 * lane) * 2);
-  const v2u v = rotate128_math(bx, bs, p.x_bf16 == 0, lane);
-  const float mx = wave_max(amax4(v));
-  const float inv = ktqi_a8_inv(mx), sc = ktqi_a8_scale(mx);
-  unsigned char* const rb = (unsigned char*)p.xr + ((size_t)row * mats + mat) * (size_t)KTQI_A8_ROW_BYTES(K);
-  *(unsigned*)(rb + bk * 128 + 4 * lane) = quant4(v, inv);
-  if (lane == 0) ((float*)(rb + K))[bk] = sc;
+  const size_t col_off = (size_t)bk * 128 + 4 * lane;
+  const v2u bx = *(gv2)(xb + ((size_t)row * p.x_pitch + col_off) * 2);
+  const v2u bs0 = *(gv2)((gu8)(const unsigned char*)w.suh + col_off * 2);
+  const v2u v0 = rotate128_math(bx, bs0, p.x_bf16 == 0, lane);
+  const float mx0 = wave_max(amax4(v0));
+  const float inv0 = ktqi_a8_inv(mx0), sc0 = ktqi_a8_scale(mx0);
+  const unsigned q4_0 = quant4(v0, inv0);
+  const size_t rbytes = (size_t)KTQI_A8_ROW_BYTES(K);
+  unsigned char* const rb0 = (unsigned char*)p.xr + (size_t)row * (size_t)mats * rbytes;
+  *(unsigned*)(rb0 + col_off) = q4_0;
+  if (lane == 0) ((float*)(rb0 + K))[bk] = sc0;
+  if (mats == 2) {
+    const v2u bs1 = *(gv2)((gu8)(const unsigned char*)w.suh1 + col_off * 2);
+    unsigned q4_1;
+    float sc1;
+    if (__builtin_amdgcn_ballot_w32((bs1[0] != bs0[0]) || (bs1[1] != bs0[1])) == 0u) {
+      q4_1 = q4_0;
+      sc1 = sc0;
+    } else {
+      const v2u v1 = rotate128_math(bx, bs1, p.x_bf16 == 0, lane);
+      const float mx1 = wave_max(amax4(v1));
+      const float inv1 = ktqi_a8_inv(mx1);
+      sc1 = ktqi_a8_scale(mx1);
+      q4_1 = quant4(v1, inv1);
+    }
+    unsigned char* const rb1 = rb0 + rbytes;
+    *(unsigned*)(rb1 + col_off) = q4_1;
+    if (lane == 0) ((float*)(rb1 + K))[bk] = sc1;
+  }
 }
 
 template <class CH = R4dUnchained>
@@ -1030,24 +1235,36 @@ extern "C" int ktqi_nt_prep8_go(const Ktqr4dDenseGemm* p, unsigned blocks, int c
 extern "C" int ktqi_nt_prep8_go(const Ktqr4dDenseGemm* p, unsigned blocks, int chain, void* stream);
 #endif
 
-// The prefill form's input rotation, once a row: one wave a (row, 128-feature block, half) task -- whole waves
-// (rotate128_math's DPP stages need every lane), the region [T][2K] as the GEMM reads it (half 1 only with suh.1).
+// The prefill form's input rotation, once a row: one wave per (row, 128-feature block), handling both halves
+// of a stacked weight with wave-ballot SSUH deduplication into the region [T][2K].
 // Templated on the codebook only so the codebook's kernels are distinct (the body does not read it).
 #ifdef KTQI_NT_SHARED_IMPL
 static __device__ __forceinline__ void ktqi_nt_prep_body(const Ktqr4dDenseGemm& p) {
   const Planes w = planes_of(p, 0);
   const int lane = (int)threadIdx.x % WAVE32;
-  const long long task = (long long)blockIdx.x * (256 / WAVE32) + (int)threadIdx.x / WAVE32;
-  const int blocks = w.cols / 128, mats = w.suh1 != w.suh ? 2 : 1;
-  if (task >= (long long)p.T * blocks * mats) return;
-  const int mat = (int)(task % mats), rest = (int)(task / mats), bk = rest % blocks, row = rest / blocks;
+  const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
+  const long long task = (long long)blockIdx.x * (256 / WAVE32) + wave;
+  const int blocks = w.cols / 128;
+  if (task >= (long long)p.T * blocks) return;
+  const int bk = (int)(task % blocks), row = (int)(task / blocks);
   typedef const __attribute__((address_space(1))) v2u* gv2;
   const gu8 xb = (gu8)(const unsigned char*)p.x;
-  const gu8 sx = (gu8)(const unsigned char*)(mat ? w.suh1 : w.suh);
-  const v2u bx = *(gv2)(xb + ((size_t)row * p.x_pitch + bk * 128 + 4 * lane) * 2);
-  const v2u bs = *(gv2)(sx + (size_t)(bk * 128 + 4 * lane) * 2);
-  *(v2u*)((_Float16*)p.xr + (size_t)row * p.xr_pitch + (size_t)mat * w.cols + bk * 128 + 4 * lane) =
-      rotate128_math(bx, bs, p.x_bf16 == 0, lane);
+  const size_t col_off = (size_t)bk * 128 + 4 * lane;
+  const v2u bx = *(gv2)(xb + ((size_t)row * p.x_pitch + col_off) * 2);
+  const v2u bs0 = *(gv2)((gu8)(const unsigned char*)w.suh + col_off * 2);
+  const v2u r0 = rotate128_math(bx, bs0, p.x_bf16 == 0, lane);
+  _Float16* const orow = (_Float16*)p.xr + (size_t)row * p.xr_pitch + col_off;
+  *(v2u*)orow = r0;
+  if (w.suh1 != w.suh) {
+    const v2u bs1 = *(gv2)((gu8)(const unsigned char*)w.suh1 + col_off * 2);
+    v2u r1;
+    if (__builtin_amdgcn_ballot_w32((bs1[0] != bs0[0]) || (bs1[1] != bs0[1])) == 0u) {
+      r1 = r0;
+    } else {
+      r1 = rotate128_math(bx, bs1, p.x_bf16 == 0, lane);
+    }
+    *(v2u*)(orow + w.cols) = r1;
+  }
 }
 
 template <int CB, class CH = R4dUnchained>
@@ -1058,7 +1275,7 @@ __global__ void __launch_bounds__(256) ktqi_nt_prep_kernel(Ktqr4dDenseGemm p) {
 }
 
 // Single-read multi-suh f16 input rotation (ktqi_nt_prep): reads x [M, K] once per (row, 128-K block)
-// and writes up to 6 rotated f16 planes [M, planes * K] bit-identical to ktqi_nt_prep_kernel.
+// and writes up to 6 rotated f16 planes [M, planes * K] with wave-ballot SSUH deduplication.
 // Uses a wave-strided grid loop so chained launches can cap blocks to fit v2.11 chain_room().
 template <int PLANES>
 static __device__ __forceinline__ void ktqi_nt_prep_multi_body(const KtqiPrepArgs& a) {
@@ -1077,11 +1294,19 @@ static __device__ __forceinline__ void ktqi_nt_prep_multi_body(const KtqiPrepArg
     const size_t col_off = (size_t)bk * 128u + (size_t)(4 * lane);
     const v2u bx = *(gv2)(xb + ((size_t)row * (size_t)a.x_pitch + col_off) * 2u);
     _Float16* const orow = ob + (size_t)row * (size_t)a.out_pitch + col_off;
+    const gu8 sx0 = (gu8)(const unsigned char*)a.s[0];
+    v2u bs_prev = *(gv2)(sx0 + col_off * 2u);
+    v2u r_prev = rotate128_math(bx, bs_prev, f16, lane);
+    *(v2u*)orow = r_prev;
 #pragma unroll
-    for (int i = 0; i < PLANES; ++i) {
+    for (int i = 1; i < PLANES; ++i) {
       const gu8 sx = (gu8)(const unsigned char*)a.s[i];
       const v2u bs = *(gv2)(sx + col_off * 2u);
-      *(v2u*)(orow + (size_t)i * (size_t)a.K) = rotate128_math(bx, bs, f16, lane);
+      if (__builtin_amdgcn_ballot_w32((bs[0] != bs_prev[0]) || (bs[1] != bs_prev[1])) != 0u) {
+        bs_prev = bs;
+        r_prev = rotate128_math(bx, bs, f16, lane);
+      }
+      *(v2u*)(orow + (size_t)i * (size_t)a.K) = r_prev;
     }
   }
 }
@@ -1557,8 +1782,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   if (a->T >= KTQR4D_T2_MIN && a->raw && !ktqi_pins[KTQI_PIN_T2_OFF] && a->y_cols % T2_BN == 0 && K % (16 * T2_KC) == 0 &&
       t2_chunk >= (int64_t)T2_BN * K * 2 && (!a->cls[0].suh1 || (a->y_cols / 2) % T2_BN == 0)) {
     if (!qa->xr_ext) {
-      const int mats = a->cls[0].suh1 ? 2 : 1;
-      const long long tasks = (long long)a->T * (K / 128) * mats;
+      const long long tasks = (long long)a->T * (K / 128);
       const unsigned nb = ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u);
       if (ktqi_nt_prep_go(&p, nb, 0, stream) != RAD_OK)
         return RAD_E_DEVICE;
@@ -1595,8 +1819,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
     q.i8_ms = rb;
   }
   if (!qa->xr_ext && (((mt > 1 || pre1) && !i8) || own8)) {   // the prefill form / pre1 / i8: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
-    const int mats = a->cls[0].suh1 ? 2 : 1;
-    const long long tasks = (long long)a->T * (K / 128) * mats;
+    const long long tasks = (long long)a->T * (K / 128);
     const unsigned nb = ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u);
     if ((i8 ? ktqi_nt_prep8_go(&p, nb, use_chain ? 1 : 0, stream) : ktqi_nt_prep_go(&p, nb, use_chain ? 1 : 0, stream)) != RAD_OK)
       return RAD_E_DEVICE;

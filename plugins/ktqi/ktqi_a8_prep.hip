@@ -156,8 +156,83 @@ static __device__ __forceinline__ void aq_plane(const KtqiAqArgs& a, v2u x, int 
   }
 }
 static __device__ __forceinline__ void aq_planes(const KtqiAqArgs& a, v2u x, int row, int kb, int lane, bool f16) {
+  uint8_t* const o = a.out + (size_t)row * a.out_ld;
+  const size_t soff = (size_t)kb * 128 + 4 * lane;
+  v2u sv_prev = *(const v2u*)((const _Float16*)a.s[0] + soff);
+  v2u v_prev = rotate128_math(x, sv_prev, f16, lane);
+  if (a.form == KTQI_AQ_FORM_F16) {
+    *(v2u*)((_Float16*)o + soff) = v_prev;
 #pragma unroll 1
-  for (int i = 0; i < a.planes; i++) aq_plane(a, x, row, kb, lane, f16, i);
+    for (int i = 1; i < a.planes; i++) {
+      const v2u sv = *(const v2u*)((const _Float16*)a.s[i] + soff);
+      if (__builtin_amdgcn_ballot_w32((sv[0] != sv_prev[0]) || (sv[1] != sv_prev[1])) != 0u) {
+        sv_prev = sv;
+        v_prev = rotate128_math(x, sv, f16, lane);
+      }
+      *(v2u*)((_Float16*)o + (size_t)i * a.K + soff) = v_prev;
+    }
+    return;
+  }
+  const int nkb = a.K / 128;
+  float* const so = (float*)(o + (size_t)a.planes * a.K);
+  const size_t xbp = (size_t)KTQI_AQ_XB_PLANE_BYTES(a.K);
+  float m0 = 0.0f;   // ktqi_a8_actq_kernel<1>'s fold, step for step (a NaN block included)
+  m0 = fmaxf(m0, amax4(v_prev));
+  m0 = wave_max(m0);
+  const float inv0 = ktqi_a8_inv(m0);
+  float sc_prev = ktqi_a8_scale(m0);
+  unsigned q4_prev = quant4(v_prev, inv0);
+  if (a.form == KTQI_AQ_FORM_XB) {
+    v4u xb_prev;
+#pragma unroll
+    for (int e = 0; e < 4; e++) xb_prev[e] = ((q4_prev >> (8 * e)) & 0xFFu) * 0x01010101u;
+    int s4_prev = ktqi_mad_half_sum_i32(
+        __builtin_amdgcn_sudot4(true, (int)q4_prev, true, 0x01010101, 0, false));
+    *(v4u*)(o + soff * 4) = xb_prev;
+    if (lane == 0) ((float*)(o + (size_t)4 * a.K))[kb] = sc_prev;
+    if (lane < 2) ((int*)(o + (size_t)4 * a.K + 4 * nkb))[2 * kb + lane] = 126 * s4_prev;
+#pragma unroll 1
+    for (int i = 1; i < a.planes; i++) {
+      const v2u sv = *(const v2u*)((const _Float16*)a.s[i] + soff);
+      if (__builtin_amdgcn_ballot_w32((sv[0] != sv_prev[0]) || (sv[1] != sv_prev[1])) != 0u) {
+        sv_prev = sv;
+        const v2u v = rotate128_math(x, sv, f16, lane);
+        float m = 0.0f;
+        m = fmaxf(m, amax4(v));
+        m = wave_max(m);
+        const float inv = ktqi_a8_inv(m);
+        sc_prev = ktqi_a8_scale(m);
+        const unsigned q4 = quant4(v, inv);
+#pragma unroll
+        for (int e = 0; e < 4; e++) xb_prev[e] = ((q4 >> (8 * e)) & 0xFFu) * 0x01010101u;
+        s4_prev = ktqi_mad_half_sum_i32(
+            __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
+      }
+      uint8_t* const pb = o + (size_t)i * xbp;
+      *(v4u*)(pb + soff * 4) = xb_prev;
+      if (lane == 0) ((float*)(pb + (size_t)4 * a.K))[kb] = sc_prev;
+      if (lane < 2) ((int*)(pb + (size_t)4 * a.K + 4 * nkb))[2 * kb + lane] = 126 * s4_prev;
+    }
+  } else {
+    *((unsigned*)(o + (size_t)kb * 128) + lane) = q4_prev;
+    if (lane == 0) so[kb] = sc_prev;
+#pragma unroll 1
+    for (int i = 1; i < a.planes; i++) {
+      const v2u sv = *(const v2u*)((const _Float16*)a.s[i] + soff);
+      if (__builtin_amdgcn_ballot_w32((sv[0] != sv_prev[0]) || (sv[1] != sv_prev[1])) != 0u) {
+        sv_prev = sv;
+        const v2u v = rotate128_math(x, sv, f16, lane);
+        float m = 0.0f;
+        m = fmaxf(m, amax4(v));
+        m = wave_max(m);
+        const float inv = ktqi_a8_inv(m);
+        sc_prev = ktqi_a8_scale(m);
+        q4_prev = quant4(v, inv);
+      }
+      *((unsigned*)(o + (size_t)i * a.K + (size_t)kb * 128) + lane) = q4_prev;
+      if (lane == 0) so[i * nkb + kb] = sc_prev;
+    }
+  }
 }
 
 // none / silu_mul / gelu_mul / mul / sigmoid_mul: one wave a (row, 128-feature block), read once for every consumer.
@@ -238,7 +313,7 @@ static __device__ __forceinline__ float aq_gain_at(const void* g, size_t idx, in
 
 template <bool SANDWICH>
 static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a) {
-  constexpr int kSwCacheMaxK = 6144;
+  constexpr int kSwCacheMaxK = 8192;
   __shared__ float lds[8];
   __shared__ unsigned s_arrived;
   __shared__ __attribute__((aligned(16))) unsigned short s_sw[SANDWICH ? kSwCacheMaxK : 1];
