@@ -5,8 +5,8 @@
 # Notes:
 #   - Omits server.kernels so Radiance auto-loads ktqi and libr4d_museglimmer (chained TP2
 #     all-reduce sandwich fusions) alongside stock kernels (no stock ops are shadowed).
-#   - Targets TP2 flagship containers such as m595 (26.75 GiB) or m600 (29.36 GiB) with pure
-#     BF16 token_embd, lm_head, 50-layer BF16 vision tower, and official DFlash-2 drafter.
+#   - Targets TP2 flagship containers such as m595 (26.75 GiB; i8_g128 lm_head) or m600 (29.36 GiB;
+#     BF16 lm_head) with pure BF16 token_embd, 50-layer BF16 vision tower, and official DFlash-2 drafter.
 #   - Supports both p2p: on (direct peer-to-peer AR) and p2p: off (host-mailbox AR twins in
 #     libr4d_museglimmer).
 #   - With 64 GiB across 2 cards, 1M context fits with lossless bf16 KV cache (13 full-attention
