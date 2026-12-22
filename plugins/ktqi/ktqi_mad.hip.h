@@ -247,10 +247,7 @@ template <class R, int NPW, int TT, bool KS, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256)
 ktqi_mad_gemv_kernel(KtqiGemm q) {
   if constexpr (CH::on) r4d_chain_wait();
-  uint32_t cb = (uint32_t)blockIdx.x;
-#ifdef __HIP_DEVICE_COMPILE__
-  asm volatile("" : "+s"(cb));
-#endif
+  const uint32_t cb = (uint32_t)blockIdx.x;
   extern __shared__ float lds[];
   if (cb < ((uint32_t)q.g.y_cols >> 7))
     ktqi_mad_gemv_body<R, NPW, TT, KS>(q, lds, (int)cb);

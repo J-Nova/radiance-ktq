@@ -2427,12 +2427,12 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
   const gi32 sorted = (gi32)ktqi_uniform_ptr(p.sorted);
   float* const epi_lds = (CBG == 2) ? (lds + (size_t)grp * 2048) : lds;
   [[maybe_unused]] v2u dn_sr = (v2u)(0u);
-  [[maybe_unused]] const v2u* dn_sr_p = nullptr;
+  [[maybe_unused]] bool has_dn_sr = false;
   if constexpr (MATS == 2 || RELU2) {
     if (p.h_rot && cb_active) {
       typedef const __attribute__((address_space(1))) v2u* gv2;
       dn_sr = *(gv2)((const unsigned char*)ktqi_uniform_ptr(w.dn_suh) + (size_t)(cb_load * 128 + 4 * lane) * 2);
-      dn_sr_p = &dn_sr;
+      has_dn_sr = true;
     }
   }
 #pragma unroll
@@ -2446,12 +2446,12 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
         epilogue_block<NPW, MATS, USE_SVH_EARLY, false, true, RELU2, true, ACC_OUT>(
             p, w, out[t], w_loc, 0, lane, cb_load, row, in_run, live, epi_lds,
             USE_SVH_EARLY ? svp : nullptr, 0,
-            ew, ew_pitch, ew_f32, acc_i32, ovf, inv_k, M_tok, slot, dn_sr_p);
+            ew, ew_pitch, ew_f32, acc_i32, ovf, inv_k, M_tok, slot, has_dn_sr, dn_sr);
       } else {
         epilogue_block<NPW, MATS, USE_SVH_EARLY, false, true, RELU2, false, ACC_OUT>(
             p, w, out[t], w_loc, 0, lane, cb_load, row, in_run, live, epi_lds,
             USE_SVH_EARLY ? svp : nullptr, 0,
-            ew, ew_pitch, ew_f32, acc_i32, ovf, inv_k, M_tok, slot, dn_sr_p);
+            ew, ew_pitch, ew_f32, acc_i32, ovf, inv_k, M_tok, slot, has_dn_sr, dn_sr);
       }
     }
   }
