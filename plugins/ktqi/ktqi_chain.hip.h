@@ -34,9 +34,7 @@ struct R4dUnchained { static constexpr bool on = false; };
 
 #if !defined(__HIP__)
 __device__ __forceinline__ void r4d_chain_flush_scalar() {}
-__device__ __forceinline__ void r4d_chain_begin() {}
 __device__ __forceinline__ void r4d_chain_wait() {}
-__device__ __forceinline__ void r4d_chain_wait_after_flush() {}
 __device__ __forceinline__ void r4d_chain_wait_vec() {}
 __device__ __forceinline__ void r4d_chain_done() {}
 #else
@@ -88,17 +86,11 @@ __device__ __forceinline__ void r4d_chain_acquire(bool scalar = true) {
     if (scalar) asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
 }
 
-/* Entry scalar-cache flush before reading kernarg or RadChainRec under GFX12 kernarg-ring reuse. */
-__device__ __forceinline__ void r4d_chain_begin() {
+template <bool Scalar>
+__device__ __forceinline__ void r4d_chain_wait_impl() {
 #ifndef R4D_CHAIN_SURVEY_NO_SCALAR
     r4d_chain_flush_scalar();
 #endif
-}
-
-/* Spin-wait and acquire when r4d_chain_begin() already flushed K$ at kernel entry (allows hoisting
- * read-only weight plan setup and tile-0 weight loads ahead of the chain spin-wait). */
-template <bool Scalar>
-__device__ __forceinline__ void r4d_chain_wait_after_flush_impl() {
     const R4dChainRec* r = r4d_chain_rec();
     if (!r) return;
     /* All ktqi kernels launch 1D blocks (blockDim.y == 1, blockDim.z == 1); checking only
@@ -125,18 +117,10 @@ __device__ __forceinline__ void r4d_chain_wait_after_flush_impl() {
     r4d_chain_acquire(Scalar);
 }
 
-template <bool Scalar>
-__device__ __forceinline__ void r4d_chain_wait_impl() {
-    r4d_chain_begin();
-    r4d_chain_wait_after_flush_impl<Scalar>();
-}
-
 #ifdef R4D_CHAIN_SURVEY_NO_SCALAR
 __device__ __forceinline__ void r4d_chain_wait() { r4d_chain_wait_impl<false>(); }
-__device__ __forceinline__ void r4d_chain_wait_after_flush() { r4d_chain_wait_after_flush_impl<false>(); }
 #else
 __device__ __forceinline__ void r4d_chain_wait() { r4d_chain_wait_impl<true>(); }
-__device__ __forceinline__ void r4d_chain_wait_after_flush() { r4d_chain_wait_after_flush_impl<true>(); }
 #endif
 
 #ifdef R4D_CHAIN_SCINV_ALWAYS

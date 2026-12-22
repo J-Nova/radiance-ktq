@@ -45,10 +45,9 @@
 static_assert(8 % KTQI_MAD_PF == 0, "KTQI_MAD_PF divides a block's 8 k steps");
 static_assert(8 % KTQI_MAD_PF_FRAC == 0, "KTQI_MAD_PF_FRAC divides a block's 8 k steps");
 
-template <class R, int NPW, int TT, bool KS, bool PRELOAD = false>
+template <class R, int NPW, int TT, bool KS>
 static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, float* lds, int cb,
-                                                          [[maybe_unused]] int bz, const R& plan,
-                                                          [[maybe_unused]] const unsigned (&wb_pre)[NPW][2][R::NW]) {
+                                                          [[maybe_unused]] int bz) {
   static_assert(R::CBV == KTQI_DEV_CB_MAD, "the byte-sum GEMV is mad's");
   constexpr int NW = R::NW, WV = 8 / NPW, PF = (R::FRAC && NW == 2) ? KTQI_MAD_PF_FRAC : KTQI_MAD_PF;
 #ifdef KTQI_MAD_PFX
@@ -63,6 +62,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
   const int WORDS = R::words(q.m);
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
+  const R plan(lane, q.m);
   const int h = lane >> 4, nl = lane & 15;
   const int T = p.T;
   const int N = w.rows, K = w.cols, ntiles = q.cnt > 0 ? q.cnt : N / 16, nkb = K / 128;   // cnt: a row span's stride
@@ -118,19 +118,8 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
     }
   };
   unsigned wb[PF][NPW][2][NW];
-  if constexpr (PRELOAD) {
 #pragma unroll
-    for (int j = 0; j < NPW; j++)
-#pragma unroll
-      for (int r = 0; r < 2; r++)
-#pragma unroll
-        for (int x = 0; x < NW; x++) wb[0][j][r][x] = wb_pre[j][r][x];
-#pragma unroll
-    for (int u = 1; u < PF - 1; u++) loadw(u < kps ? u : kps - 1, wb[u]);
-  } else {
-#pragma unroll
-    for (int u = 0; u < PF - 1; u++) loadw(u < kps ? u : kps - 1, wb[u]);
-  }
+  for (int u = 0; u < PF - 1; u++) loadw(u < kps ? u : kps - 1, wb[u]);
 
   // ---- the K loop
   // the rows' offsets (a row past T reads row 0: valid memory, never stored)
@@ -268,42 +257,16 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
 template <class R, int NPW, int TT, bool KS, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256)
 ktqi_mad_gemv_kernel(KtqiGemm q) {
-  if constexpr (CH::on) r4d_chain_begin();
+  if constexpr (CH::on) r4d_chain_wait();
   uint32_t cb = (uint32_t)blockIdx.x;
   uint32_t bz = KS ? (uint32_t)blockIdx.z : 0u;
 #ifdef __HIP_DEVICE_COMPILE__
   asm volatile("" : "+s"(cb), "+s"(bz));
 #endif
   extern __shared__ float lds[];
-  const bool active = cb < ((uint32_t)q.g.y_cols >> 7);
-  if constexpr (CH::on) {
-    const int tid = (int)threadIdx.x, lane = tid % WAVE32;
-    const R plan(lane, q.m);
-    unsigned wb_pre[NPW][2][R::NW];
-    if (active) {
-      const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
-      const Planes w = planes_of(q.g, 0);
-      const int WORDS = R::words(q.m);
-      const int ntiles = q.cnt > 0 ? q.cnt : w.rows / 16;
-      const int kb0 = KS ? (w.cols / 128) * (int)bz / q.ksn : 0;
-      const size_t tile0 = (size_t)kb0 * 8 * ntiles + (int)cb * 8 + wave * NPW;
-      const __amdgpu_buffer_rsrc_t wrs =
-          __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
-      constexpr int kAux = KTQR4D_NT ? 1 : 0;
-      ktqi_loadw_tile<R, NPW, kAux>(wrs, plan, (unsigned)(tile0 * WORDS * 4), (unsigned)(WORDS * 4), wb_pre);
-    }
-    r4d_chain_wait_after_flush();
-    if (active)
-      ktqi_mad_gemv_body<R, NPW, TT, KS, true>(q, lds, (int)cb, (int)bz, plan, wb_pre);
-    r4d_chain_done();
-  } else {
-    if (active) {
-      const int lane = (int)threadIdx.x % WAVE32;
-      const R plan(lane, q.m);
-      unsigned wb_pre[NPW][2][R::NW];
-      ktqi_mad_gemv_body<R, NPW, TT, KS, false>(q, lds, (int)cb, (int)bz, plan, wb_pre);
-    }
-  }
+  if (cb < ((uint32_t)q.g.y_cols >> 7))
+    ktqi_mad_gemv_body<R, NPW, TT, KS>(q, lds, (int)cb, (int)bz);
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 // The rows quantised once, before the GEMV when no producer wrote them (AQ form xb): one wave a (matrix,
