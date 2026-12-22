@@ -28,11 +28,13 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <mutex>
 #include <map>
 #include <string>
 #include <thread>
@@ -657,12 +659,26 @@ void test_ar_collective(const RadKernelInfo* k, int world, int M, int n, bool qu
     std::vector<std::vector<uint16_t>> out_y((size_t)world);
     std::vector<std::vector<uint16_t>> out_x((size_t)world);
     std::vector<std::vector<int8_t>>   out_q((size_t)world);
+    std::mutex bmu;
+    std::condition_variable bcv;
+    int barrived = 0, bepoch = 0;
+    auto rank_barrier = [&]() {
+        std::unique_lock<std::mutex> lk(bmu);
+        const int e = bepoch;
+        if (++barrived == world) {
+            barrived = 0;
+            ++bepoch;
+            bcv.notify_all();
+        } else {
+            bcv.wait(lk, [&]() { return bepoch != e; });
+        }
+    };
     std::vector<std::thread> ths;
     for (int r = 0; r < world; ++r) {
         ths.emplace_back([&, r]() {
             HIP_CHECK(hipSetDevice(multi_gpu ? r : 0));
             hipStream_t st = nullptr;
-            HIP_CHECK(hipStreamCreate(&st));
+            HIP_CHECK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
             RadParam ip[4] = {
                 RAD_INT("world_size", world), RAD_INT("M", M),
                 RAD_INT("n", n), RAD_INT("tp_group", tp_group),
@@ -673,14 +689,19 @@ void test_ar_collective(const RadKernelInfo* k, int world, int M, int n, bool qu
             DevBuf dx((size_t)(M * n) * 2), dr((size_t)(M * n) * 2), dy((size_t)(M * n) * 2);
             DevBuf dw((size_t)n * 4), dwp((size_t)n * 4), dsc(4);
             DevBuf dq(quant_i8 ? (size_t)(M * n) : 0u), ds(quant_i8 ? (size_t)M * 4 : 0u);
-            dw.h2d(hw.data(), dw.n); dwp.h2d(hwp.data(), dwp.n); dsc.h2d(&hsc, 4);
+            HIP_CHECK(hipMemcpyAsync(dw.p, hw.data(), dw.n, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(dwp.p, hwp.data(), dwp.n, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(dsc.p, &hsc, 4, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipStreamSynchronize(st));
 
             std::vector<uint16_t> y0((size_t)(M * n)), y1((size_t)(M * n));
             std::vector<uint16_t> x0((size_t)(M * n));
             std::vector<int8_t>   q0(quant_i8 ? (size_t)(M * n) : 0u);
             for (int ch : { 0, 1 }) {
-                dx.h2d(hx[(size_t)r].data(), dx.n);
-                dr.h2d(hres.data(), dr.n);
+                HIP_CHECK(hipMemcpyAsync(dx.p, hx[(size_t)r].data(), dx.n, hipMemcpyHostToDevice, st));
+                HIP_CHECK(hipMemcpyAsync(dr.p, hres.data(), dr.n, hipMemcpyHostToDevice, st));
+                HIP_CHECK(hipStreamSynchronize(st));
+                rank_barrier();
                 RadTensor tx = make_t2(dx.p, RAD_BF16, M, n);
                 RadTensor tr = make_t2(dr.p, RAD_BF16, M, n);
                 RadTensor tw = make_t1(dw.p, RAD_F32, n);
@@ -704,11 +725,13 @@ void test_ar_collective(const RadKernelInfo* k, int world, int M, int n, bool qu
                 const int rc = k->launch(&a, (RadStream)st);
                 assert(rc == RAD_OK || rc == RAD_LINK_ENDED);
                 HIP_CHECK(hipStreamSynchronize(st));
-                dy.d2h((ch == 0 ? y0 : y1).data(), dy.n);
+                HIP_CHECK(hipMemcpyAsync((ch == 0 ? y0 : y1).data(), dy.p, dy.n, hipMemcpyDeviceToHost, st));
                 if (ch == 0) {
-                    dx.d2h(x0.data(), dx.n);
-                    if (quant_i8) dq.d2h(q0.data(), dq.n);
+                    HIP_CHECK(hipMemcpyAsync(x0.data(), dx.p, dx.n, hipMemcpyDeviceToHost, st));
+                    if (quant_i8) HIP_CHECK(hipMemcpyAsync(q0.data(), dq.p, dq.n, hipMemcpyDeviceToHost, st));
                 }
+                HIP_CHECK(hipStreamSynchronize(st));
+                rank_barrier();
             }
             assert(y0 == y1);
             out_y[(size_t)r] = std::move(y0);
@@ -740,17 +763,18 @@ void test_collectives(const std::map<std::string, const RadKernelInfo*>& by_name
     int dev_count = 0;
     HIP_CHECK(hipGetDeviceCount(&dev_count));
 
-    /* TP2 loopback P2P + _host at M=7 (THR=512) and M=40 (THR=256). */
+    /* TP2 loopback P2P + _host at M=7 (THR=512) and M=17 (THR=256; 34 blocks fit on 1 GPU). */
     test_ar_collective(by_name.at("g4_ar_sandwich_rmsnorm_2rank_bf16"),      2,  7, 5376, false, false, 101);
-    test_ar_collective(by_name.at("g4_ar_sandwich_rmsnorm_2rank_bf16"),      2, 40, 5376, false, false, 102);
+    test_ar_collective(by_name.at("g4_ar_sandwich_rmsnorm_2rank_bf16"),      2, 17, 5376, false, false, 102);
     test_ar_collective(by_name.at("g4_ar_sandwich_rmsnorm_2rank_bf16_host"), 2,  7, 5376, false, false, 103);
 
-    /* Real 2-GPU P2P test when >= 2 cards are visible. */
+    /* Real 2-GPU P2P test when >= 2 cards are visible (exercises both THR=512 M=7 and THR=256 M=40). */
     if (dev_count >= 2) {
         int can = 0;
         if (hipDeviceCanAccessPeer(&can, 0, 1) == hipSuccess && can) {
-            test_ar_collective(by_name.at("g4_ar_sandwich_rmsnorm_2rank_bf16"), 2, 7, 5376, false, true, 104);
-            std::printf("  [PASS] g4_ar_sandwich_rmsnorm 2-GPU P2P (dev 0 <-> dev 1, 0-ULP)\n");
+            test_ar_collective(by_name.at("g4_ar_sandwich_rmsnorm_2rank_bf16"), 2,  7, 5376, false, true, 104);
+            test_ar_collective(by_name.at("g4_ar_sandwich_rmsnorm_2rank_bf16"), 2, 40, 5376, false, true, 105);
+            std::printf("  [PASS] g4_ar_sandwich_rmsnorm 2-GPU P2P (dev 0 <-> dev 1, M=7 & M=40, 0-ULP)\n");
         }
     }
 
