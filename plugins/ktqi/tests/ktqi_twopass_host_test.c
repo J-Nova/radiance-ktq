@@ -3045,9 +3045,10 @@ static void test_issue_306_audit_fixes(void) {
         or16.scratch = amalloc((size_t)a.scratch_bytes);
         a.t = or16.t; a.n_t = 6; a.scratch = or16.scratch; a.world_size = 1;
         reset_calls();
+        const int64_t exp_tail = T - (KTQI_A8_MIN_ROWS - 1);
         check(ra->launch(&a, NULL) == RAD_OK && n_nt[3] == 2, "U: R16 total_T=160 launches 2 slices");
-        check(last_nt.g.T == 32 && last_nt.chain == 0 && last_nt.kctr_key == or16.t[5].data,
-              "U: R16 tail slice tc=32 forces chain=0 and shares base kctr_key");
+        check(last_nt.g.T == exp_tail && last_nt.chain == 0 && last_nt.kctr_key == or16.t[5].data,
+              "U: R16 tail slice forces chain=0 and shares base kctr_key");
         free_ops(&or16);
         ktqi_test_pin(KTQI_PIN_A8_CHUNK_MB, 0);
     }

@@ -82,17 +82,25 @@ __device__ __forceinline__ i2v frag_of(const Stage8& s, uint32_t t) {
     return f;
 }
 
-typedef const __attribute__((address_space(1))) uint4* gu4;
+typedef uint32_t u4v __attribute__((ext_vector_type(4)));
+typedef const __attribute__((address_space(1))) u4v* gu4v;
 
 __device__ __forceinline__ Stage8 stage8_load(const uint8_t* __restrict__ src, bool live) {
     Stage8 r;
     r.v = make_uint4(0, 0, 0, 0);
     r.w = make_uint4(0, 0, 0, 0);
+#ifdef __HIP_DEVICE_COMPILE__
     if (live) {
-        const gu4 p = (gu4)src;
-        r.v = p[0];
-        r.w = p[1];
+        const gu4v p = (gu4v)src;
+        const u4v a = p[0];
+        const u4v b = p[1];
+        r.v = make_uint4(a[0], a[1], a[2], a[3]);
+        r.w = make_uint4(b[0], b[1], b[2], b[3]);
     }
+#else
+    (void)src;
+    (void)live;
+#endif
     return r;
 }
 
