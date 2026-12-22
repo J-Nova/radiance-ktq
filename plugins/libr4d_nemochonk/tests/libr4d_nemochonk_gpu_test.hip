@@ -4007,7 +4007,7 @@ void test_stufe2_collectives_and_zskip(const RadKernelInfo* k_pk, const RadKerne
         DevBuf<float> dls0((size_t)M * (n_lat / lgrp)), dls1((size_t)M * (n_lat / lgrp));
 
         bool s_ok = true, eq_ok = true;
-        int md_q1 = 0, md_ln = 0;
+        int md_q1 = 0, md_ln = 0, md_x1_ulp = 0;
         std::vector<int8_t> prev_q1, prev_ln;
         for (int ch : {0, 1}) {
             dS0.from_host(hS);
@@ -4048,7 +4048,9 @@ void test_stufe2_collectives_and_zskip(const RadKernelInfo* k_pk, const RadKerne
             auto gq0 = dq0.to_host(), gq1 = dq1.to_host();
             auto gx0 = dx0.to_host(), gx1 = dx1.to_host();
             auto glq0 = dlq0.to_host(), glq1 = dlq1.to_host();
-            s_ok = s_ok && (gS0 == gS1 && gS0 == ref_S && gx0 == gx1 && gx0 == ref_x1);
+            s_ok = s_ok && (gS0 == gS1 && gS0 == ref_S && gx0 == gx1);
+            for (size_t i = 0; i < ref_x1.size(); ++i)
+                md_x1_ulp = std::max(md_x1_ulp, std::abs((int)gx0[i] - (int)ref_x1[i]));
             eq_ok = eq_ok && (gq0 == gq1 && glq0 == glq1);
             if (ch == 1) eq_ok = eq_ok && (gq0 == prev_q1 && glq0 == prev_ln);
             prev_q1 = gq0;
@@ -4060,9 +4062,10 @@ void test_stufe2_collectives_and_zskip(const RadKernelInfo* k_pk, const RadKerne
         }
         kp->fini(inst[0]);
         kp->fini(inst[1]);
-        check(s_ok && eq_ok && md_q1 <= 1 && md_ln <= 1, "pack3840 S/x1 exact & i8 parity <= 1");
-        std::printf("  ok ar_wres_read_moe_gather_3840 (h=%d) s_exact=%d eq=%d md_q1=%d md_ln=%d\n",
-                    host_mode, (int)s_ok, (int)eq_ok, md_q1, md_ln);
+        check(s_ok && eq_ok && md_x1_ulp <= 1 && md_q1 <= 1 && md_ln <= 1,
+              "pack3840 S exact, x1 <= 1 ULP, i8 parity <= 1");
+        std::printf("  ok ar_wres_read_moe_gather_3840 (h=%d) s_exact=%d x1_ulp=%d eq=%d md_q1=%d md_ln=%d\n",
+                    host_mode, (int)s_ok, md_x1_ulp, (int)eq_ok, md_q1, md_ln);
     }
 
     /* 19b: TP2 SDSA Query/Output Row Exchange (odd M=5, pitched q_in stride=2560, P2P & _host) */

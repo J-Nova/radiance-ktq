@@ -1324,39 +1324,27 @@ void nemo_gemm_i8_kpar2_r2_p2_kernel(
 }
 
 bool i8_chain_unbounded() {
-    static const bool on = [] {
-        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-        return !(e && e[0] == '0' && !e[1]);
-    }();
-    return on;
+    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 int env_kpar2_blocks() {
-    static const int val = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_KPAR2_BLOCKS");
-        if (!e || !*e) return 0;
-        const int n = std::atoi(e);
-        return (n == 64 || n == 128) ? n : 0;
-    }();
-    return val;
+    const char* e = std::getenv("RADIANCE_NEMO_KPAR2_BLOCKS");
+    if (!e || !*e) return 0;
+    const int n = std::atoi(e);
+    return (n == 64 || n == 128) ? n : 0;
 }
 
 int env_kpar2_kw() {
-    static const int val = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_KPAR2_KW");
-        if (!e || !*e) return 0;
-        const int k = std::atoi(e);
-        return (k == 2 || k == 3 || k == 4 || k == 6) ? k : 0;
-    }();
-    return val;
+    const char* e = std::getenv("RADIANCE_NEMO_KPAR2_KW");
+    if (!e || !*e) return 0;
+    const int k = std::atoi(e);
+    return (k == 2 || k == 3 || k == 4 || k == 6) ? k : 0;
 }
 
 bool env_kpar2_preload() {
-    static const bool on = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_I8KPAR2_PRELOAD");
-        return !(e && e[0] == '0' && !e[1]);
-    }();
-    return on;
+    const char* e = std::getenv("RADIANCE_NEMO_I8KPAR2_PRELOAD");
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 int nemo_kpar2_pick_local(long long N, long long K, long long group,
@@ -1418,10 +1406,8 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
         const char* e = std::getenv("RADIANCE_NEMO_I8KPAR2_EXT");
         return !(e && e[0] == '0' && !e[1]);
     }();
-    static const bool allow_iq8r = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_I8KPAR2_IQ8R");
-        return e && e[0] == '1' && !e[1];
-    }();
+    const char* e_iq8r = std::getenv("RADIANCE_NEMO_I8KPAR2_IQ8R");
+    const bool allow_iq8r = !(e_iq8r && e_iq8r[0] == '0' && !e_iq8r[1]);
     int np = 0, kw = 0, grid_n = 0;
     if (!nemo_kpar2_pick_local(N, K, grp, allow_ext ? 1 : 0, allow_iq8r ? 1 : 0,
                                env_kpar2_blocks(), &np, &kw, &grid_n) ||

@@ -129,57 +129,42 @@ static_assert((sizeof(NemoGdpFusedArgs) % 8u) == 0u,
               "NemoGdpFusedArgs must have zero tail padding for tape memcmp");
 
 static bool want_gdp_fuse_replay() {
-    static const bool on = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSE_REPLAY");
-        return !(e && e[0] == '0' && !e[1]);
-    }();
-    return on;
+    const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSE_REPLAY");
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 static bool gdp_chain_unbounded() {
-    static const bool on = [] {
-        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-        return !(e && e[0] == '0' && !e[1]);
-    }();
-    return on;
+    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 static int gdp_vs_pref() {
-    static const int pref = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_GDP_VS");
-        if (e && *e) {
-            const int v = std::atoi(e);
-            if (v == 1 || v == 4 || v == 8) return v;
-        }
-        return 0; /* auto */
-    }();
-    return pref;
+    const char* e = std::getenv("RADIANCE_NEMO_GDP_VS");
+    if (e && *e) {
+        const int v = std::atoi(e);
+        if (v == 1 || v == 4 || v == 8) return v;
+    }
+    return 0; /* auto */
 }
 
 static int gdp_fused22_vsplit_pref() {
-    static const int pref = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSED22_VSPLIT");
-        if (e && *e) {
-            if (e[0] == '0' && !e[1]) return 0;
-            const int v = std::atoi(e);
-            if (v == 4 || v == 8) return v;
-            if (v == 1) return 1;
-        }
-        return 1; /* default ON */
-    }();
-    return pref;
+    const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSED22_VSPLIT");
+    if (e && *e) {
+        if (e[0] == '0' && !e[1]) return 0;
+        const int v = std::atoi(e);
+        if (v == 4 || v == 8) return v;
+        if (v == 1) return 1;
+    }
+    return 1; /* default ON */
 }
 
 static int gdp_dec_wgs_pref() {
-    static const int pref = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_GDP_DEC_WGS");
-        if (e && *e) {
-            const int v = std::atoi(e);
-            if (v == 64 || v == 96 || v == 128) return v;
-        }
-        return 64;
-    }();
-    return pref;
+    const char* e = std::getenv("RADIANCE_NEMO_GDP_DEC_WGS");
+    if (e && *e) {
+        const int v = std::atoi(e);
+        if (v == 64 || v == 96 || v == 128) return v;
+    }
+    return 64;
 }
 
 __device__ __forceinline__ float bfv(uint16_t h) {

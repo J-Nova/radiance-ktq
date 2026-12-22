@@ -1394,21 +1394,15 @@ void nemo_mqa_sparse_h32_bq1_h256_kernel(const MqaArgs a) {
 bool mqa_h32_bq1_on() {
     /* Barrier-free 16 KiB LDS BQ=1 default (4 WGs/CU, 2 waves/WG share KV in L1);
      * RADIANCE_NEMO_MQA_H32_BQ1=0 falls back to split-D BQ=2 for A/B benching. */
-    static const bool on = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_MQA_H32_BQ1");
-        return !(e && e[0] == '0' && e[1] == '\0');
-    }();
-    return on;
+    const char* e = std::getenv("RADIANCE_NEMO_MQA_H32_BQ1");
+    return !(e && e[0] == '0' && e[1] == '\0');
 }
 
 bool mqa_h16_bq2_on() {
     /* Silicon A/B on gfx1201 showed barrier-free BQ=1 beats split-D BQ=2 by 2.85x..3.46x
      * at H=16 (16 heads already fill all 16 WMMA M-rows). Keep BQ=2 opt-in via env. */
-    static const bool on = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_MQA_H16_BQ2");
-        return e && e[0] == '1' && e[1] == '\0';
-    }();
-    return on;
+    const char* e = std::getenv("RADIANCE_NEMO_MQA_H16_BQ2");
+    return e && e[0] == '1' && e[1] == '\0';
 }
 
 bool head_mat(const RadTensor* t, long rows, long heads, long* rs, long* hs) {

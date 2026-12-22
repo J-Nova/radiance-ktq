@@ -1920,18 +1920,15 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
     /* Default stays GVS=16 because gfx1201 silicon A/B proved GVS=16 beats GVS=8 by 1.53x..1.59x
      * on Flash TP4 H=10 (693.6 us vs 1102.9 us at M=4096) and 1.26x on TP8 H=5. Support explicit
      * "8", "16", and "auto" (GVS=8 for H <= 12, N == 1, V == 64, n == 3) for A/B benching. */
-    static const int gvs_pref = [] {
-        const char* env_gvs = std::getenv("RADIANCE_NEMO_GDP_CHUNK_GVS");
-        if (!env_gvs || !*env_gvs) return 16;
-        if (!std::strcmp(env_gvs, "8")) return 8;
-        if (!std::strcmp(env_gvs, "auto")) return 0;
-        return 16;
-    }();
     bool use_gvs8 = false;
-    if (gvs_pref == 8 && V == 64 && n == 3) {
-        use_gvs8 = true;
-    } else if (gvs_pref == 0 && H <= 12 && N == 1 && V == 64 && n == 3) {
-        use_gvs8 = true;
+    if (const char* env_gvs = std::getenv("RADIANCE_NEMO_GDP_CHUNK_GVS")) {
+        if (!std::strcmp(env_gvs, "8") && V == 64 && n == 3) {
+            use_gvs8 = true;
+        } else if (!std::strcmp(env_gvs, "auto") && H <= 12 && N == 1 && V == 64 && n == 3) {
+            use_gvs8 = true;
+        } else if (!std::strcmp(env_gvs, "16")) {
+            use_gvs8 = false;
+        }
     }
 
     if (use_gvs8) {
