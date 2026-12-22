@@ -2,6 +2,51 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.12.1-r0.7.6 (2026-12-22)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.12.1` (Plugin ABI 52):** Targets unmodified `stilldeadcode/radiance:2.12.1` (Plugin ABI 52, also drop-in compatible with `2.12.0`) across all 23 plugins. Replace your plugin folder or tarball and restart. Both current KTQ-v1 models and existing legacy EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Built and verified for Radiance 2.12.1 (ABI 52):** Rebuilds and verifies all 23 plugins against unmodified `stilldeadcode/radiance:2.12.1` (Plugin ABI 52; byte-identical SDK headers to `2.12.0`), preserving full KTQ-v1 and legacy EXL3-V3 `.rad` compatibility.
+- **Muse-Glimmer-1.5-30B multi-stream speedups and extra KV headroom (+15% faster c=4/c=8 decode, +53K KV tokens on 1 card):** On 2x RDNA 4 (`300 W`) with selective 8-bit activations, generation speeds up by +15.2% aggregate at `c=4` (`437.4 -> 503.7 tok/s`) and +7.6% aggregate / +15.0% per-stream median at `c=8` (`447.5 -> 481.4 tok/s`, `73.9 -> 85.0 tok/s` per stream) with bit-identical greedy output and zero quality regression. Standard 16-bit serving also speeds up across `c=1` (+1.8%), `c=4` (+3.0%), `c=8` (+15.7% per stream), and 64K prefill (+4.3%), while trimming arena and vision VRAM (~340 MiB freed when placing vision weights in RAM, +53.5K KV tokens on 1 card / +19.2K on 2 cards) and aligning DFlash-2 speculation with Radiance 2.12.
+- **NemoChonk-Nano-95B and shared MoE speedups (+3% to +4.6% faster prefill, -5.4% shorter c=1 decode):** Contribution by `@Hero422` accelerates 2-card NemoChonk-Nano-95B prompt processing by +2.7% to +4.6% (`2K-32K`: `10.4K-11.8K -> 10.7K-12.3K tok/s` at `210 W`) and shortens generation steps by -5.4% at `c=1` (`10.28 -> 9.72 ms`) and -2.0% at `c=4` and `c=8`, with shared short-batch MoE decode gains benefiting other KTQ MoE models as well.
+
+### Performance
+
+- **NemoChonk TP2 prefill and shared 1-2 row KTQ MoE decode tuning (PR #456, `@Hero422`):**
+  - `libr4d_nemochonk`: Added streaming MXFP4 down-projection decode kernel (`<= 12` routed rows, prefetching weights before activations arrive), byte-scale MXFP4 up-projection (`<= 8` rows, 4 WGs/CU), and wider 2-rank WHT6 all-reduce grids (`256` WGs, `32` WGs for latent AR beside the shared expert).
+  - `nemochonk_ktq`: Scheduled the prefill MoE router on lane 1 beside the GDP scan.
+  - `ktqi`: Optimized 1-2 row MoE decode (`up` and `down`) in shared `ktqi_moe.hip.h` (single activation staging, 4-step weight prefetch, short epilogue), accelerating all KTQ MoE models.
+  - Live 2x R9700 (`210 W`, 12 interleaved starts, `nemochonk-nano-tp2-fast.yaml` at 512K): `2K` prefill `10,430 -> 10,706 tok/s` (`+2.7%`), `8K` `11,703 -> 12,276 tok/s` (`+4.6%`), `32K` `11,770 -> 12,292 tok/s` (`+4.5%`), decode step `c=1` `10.28 -> 9.72 ms` (`-5.4%`), `c=4` `16.78 -> 16.53 ms` (`-2.0%`), `c=8` `24.74 -> 24.21 ms` (`-2.0%`), identical outputs.
+- **Core `ktqi` dense prefill/verify tuning, SSUH dedup, and `K=6656` LDS sandwich cache (PR #457):**
+  - Added wave-ballot SSUH deduplication in `nt_prep`, `nt_prep8`, `nt_prep_multi`, `mad_rows`, and `aq_planes`; raised `kSwCacheMaxK=8192` in `ktqi_aq_rmsnorm_body<SANDWICH>` (keeping Muse-Glimmer `K=6656` fully in LDS for `a8g128`); added decode weight preload, `kRbBias` VOPD fold, `b128` `nt_pass_i8` loads, `DQ` + `r4d_chain_wait` ordering hardening, cliff-padded T2 guard, and tuning knobs (`KTQI_T2_CHUNK_MB`, `KTQI_T2_GROUP`, `KTQI_F16_BM128`, `KTQI_DEC_MIN_BLOCKS`).
+- **Muse-Glimmer-1.5-30B rotated fusions, capped `aq_f16` band, VRAM savings, and DFlash-2 parity (PR #458):**
+  - Added fused chained kernels in `libr4d_museglimmer`: `muse_attn_paged_gate_rot`, `muse_attn_paged_tree_rot`, `muse_sandwich_norm_rot` (128-bit single-read + FWHT128), and `muse_ar_sandwich_norm_rot` (exact + vectorized WHT6, `kArMaxBlocks2Rank=48`, `float4` gain loads, `s_prev` SSUH dedup, LDS tail staging with `0` SGPR spills).
+  - Capped `KtqAq` `form="f16"` to `<= 128` rows (`KTQI_AQ_MIN_ROWS - 1`, saving ~201 MiB arena while preserving decode/verify fusion through `c=8`), moved vision MLP/proj weights into `grp_enc` (~340 MiB VRAM reclaimed with RAM vision placement), synced `rad_block_dflash2_ktq.h` with Radiance `v2.12`, and refreshed `examples/museglimmer-1.5-30b-tp{1,2}.yaml`.
+  - Live R9700 (`300 W`, `spec=15`, `draft-coupling: on`, `draft-verify: block`): TP1 `m485` (`f16`, `i8` KV) KV `+53,520` (`+3.0%`), `4K` prefill `+1.8%`, `spec=0 c=1` `+2.5%` (`-0.71 ms`), `spec=15 c=8` `+1.5%` agg / `+3.8%` stream; TP2 `m595` (`f16`, `wht6`) KV `+19,232`, `c=1` `213.1 -> 217.0` (`+1.8%`), `c=4` `453.8 -> 467.2` (`+3.0%` agg / `+5.2%` stream), `c=8` `416.4 -> 425.8` (`+2.3%` agg / `+15.7%` stream), exact `64K` prefill `+4.3%`; TP2 `m555` (selective `a8g128`, `wht6`) `c=4` `437.4 -> 503.7` (`+15.2%` agg), `c=8` `447.5 -> 481.4` (`+7.6%` agg / `+15.0%` stream, `73.9 -> 85.0 tok/s`), bit-identical greedy hashes and `wikitext-2-raw-v1` KLD parity (`mean 0.005640 -> 0.005642`, `top1 97.09% -> 97.09%`, `ppl 7.8169 -> 7.8170`, `RAD_E=0`).
+
+### Changed
+
+- **Target Radiance `v2.12.1` (Plugin ABI 52) sync (PR #459):**
+  - Updated `radiance-target.json`, `CMakeLists.txt`, `cmake/KtqOotHelpers.cmake`, Dockerfiles, `.forgejo/workflows/ci.yml`, templates, and release scripts to target stock `stilldeadcode/radiance:2.12.1` (Plugin ABI 52; SDK headers byte-identical to `v2.12.0`).
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.12.1` SDK (Plugin ABI 52, `gfx1201`):**
+  - `378/378` targets built cleanly (`23/23` shipped OOT plugins verified via `readelf -p .comment`), `53/53` host unit and ABI 52 claim tests PASS (`99/99` Python tool tests with `-W error::ResourceWarning`), stock `stilldeadcode/radiance:2.12.1` `rad-info --plugins` (`23` OOT plugins loaded, stock retained, canonical `ktq` + legacy `exl3` claims active) and `rad-schemas` (`435` shared ops, `0` disagree across all `10/10` OOT kernel libraries and stock `v2.12.1`), `chain_scalar_audit_oot.py --check` (`#1414` CFG) `2,230` chained kernels (`1,892` keep `s_dcache_inv`, `338` skip, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py` `4,526` kernels across all `10` kernel libraries (`ktqi.so` `2,190`, `libr4d_nemochonk.so` `882`, `libr4d_qwen4moe.so` `410`, `libr4d_gemma4.so` `270`, `libr4d_deepseek41.so` `258`, `libr4d_museglimmer.so` `230`, `libr4d_hy4flash.so` `212`, `libr4d_bailing.so` `48`, `libr4d_ricursive.so` `18`, `libr4d_qwen4_prefill.so` `8`; `0` VGPR spills, `0` private scratch, `0` waterfalls; `9/9` pure-OOT libraries `0` SGPR spills), `tools/validate_ci_configs.py` (`21` examples, `3` workflows, `27` recipes), `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **Live R9700 silicon GPU suites, KLD, and BetterBench A/B (`stilldeadcode/radiance:2.12.x`):** `test_twopass --quick` (`644`), `ktqi_gpu_test` (`212/212`), `libr4d_museglimmer_gpu_test` (`49/49`), full-vocab `wikitext-2-raw-v1` KLD parity (`287,883` positions, `0` regression), bit-identical greedy hashes on Muse-Glimmer TP1/TP2 (`300 W`, PR #457 + PR #458), and 12-start interleaved NemoChonk-Nano TP2 A/B (`210 W`, PR #456).
+- **Clang and GCC host CI (`-DKTQ_BUILD_HIP=OFF` against Radiance `v2.12.1` ABI 52):** Full host build, CTest suite, `rad-schemas` probe (`0` disagree across all `10/10` OOT kernel probes), isolated per-plugin matrix (`16` plugins), and automated ELF `.comment` check PASS on Codeberg CI.
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py --strict`) across all `10` packaged `gfx1201` kernel libraries:** `71` unique ELF objects (`62` cached), `4,718` kernels + `142` functions (`16,753,331/16,753,331` instructions decoded, `100.0%`), **`0` errors, `0` warnings, `0` incomplete**.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.12.1`):** verified on `radiance-ktq-ktq-2.12.1-r0.7.6-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `23` OOT plugins active, stock retained, `435` shared ops `0` disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@Hero422](https://codeberg.org/Hero422): Accelerated NemoChonk-Nano-95B TP2 prompt processing (`+2.7%` to `+4.6%`) and short-batch decode (`-5.4%` at `c=1`, `-2.0%` at `c=4`/`c=8`), plus shared 1-2 row KTQ MoE decode speedups across all MoE models (PR #456).
+- [@keptn42](https://codeberg.org/keptn42): Delivered the Muse-Glimmer-1.5-30B and core KTQ dense prefill/verify optimization wave (`+15.2%` `c=4` and `+15.0%` per-stream `c=8` decode, `+53K` TP1 KV capacity, DFlash-2 parity, PRs #457 and #458), updated the target SDK to stock Radiance `v2.12.1` (PR #459), and verified and packaged `ktq-2.12.1-r0.7.6`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.12.0-r0.7.5...ktq-2.12.1-r0.7.6
+
 ## ktq-2.12.0-r0.7.5 (2026-12-22)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.12.0` (Plugin ABI 52):** Targets unmodified `stilldeadcode/radiance:2.12.0` (Plugin ABI 52) across all 23 plugins. Replace your plugin folder or tarball and restart. Both current KTQ-v1 models and existing legacy EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.

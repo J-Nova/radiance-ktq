@@ -1,7 +1,7 @@
 # radiance-ktq
 
 Out-of-tree **KTQ** (**Knapsack Trellis Quant**, `mad` codebook in 1/8-bit steps) plugins for unmodified stock [Radiance](https://codeberg.org/StillDeadcode/radiance) on AMD RDNA 4 (`gfx12`) GPUs.
-`main` targets stock Radiance **`v2.12.0`** (**Plugin ABI 52**) with zero core patches, BF16 multimodal towers, speculative decoding, and unbounded GPU kernel chaining (legacy EXL3-V3 `.rad` containers load unchanged).
+`main` targets stock Radiance **`v2.12.1`** (**Plugin ABI 52**) with zero core patches, BF16 multimodal towers, speculative decoding, and unbounded GPU kernel chaining (legacy EXL3-V3 `.rad` containers load unchanged).
 See [Releases](https://codeberg.org/keptn42/radiance-ktq/releases) for prebuilt `gfx1201` tarballs matching each Radiance version.
 
 ## Quick Start
@@ -18,7 +18,7 @@ tar -xzf radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz --strip-components=1 -C 
 docker run --rm --entrypoint rad-info \
   -v "$(pwd)/oot-plugins:/plugins:ro" \
   -e RADIANCE_HOME=/plugins:/opt/radiance/share/radiance \
-  stilldeadcode/radiance:2.12.0 --plugins
+  stilldeadcode/radiance:2.12.1 --plugins
 
 # Local Radiance installation:
 RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
@@ -30,11 +30,11 @@ RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
 ```bash
 docker build -f Dockerfile.overlay \
   --build-arg PLUGIN_SRC=radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz \
-  -t radiance-ktq:2.12.0 .
-docker run --rm --entrypoint rad-info radiance-ktq:2.12.0 --plugins
+  -t radiance-ktq:2.12.1 .
+docker run --rm --entrypoint rad-info radiance-ktq:2.12.1 --plugins
 ```
 
-### Option C: Build From Source (Radiance `v2.12.0` SDK)
+### Option C: Build From Source (Radiance `v2.12.1` SDK)
 
 ```bash
 ./install.sh --prefix /path/to/radiance-sdk --home ~/.local/share/radiance
@@ -49,7 +49,7 @@ Models use four support tiers toward `r1.0.0` (see [CONTRIBUTING.md](CONTRIBUTIN
 |---|---|---|---|
 | **Tier 1** | **Qwen 4 MoE** | [qwen4-35b-a3b](https://huggingface.co/keptn/qwen4-35b-a3b-ktq) (TP1/2/4, DFlash2, MTP, RAM PLE, BF16 Vision/Video) | `qwen4_ktq`, `libr4d_qwen4_prefill`, `libr4d_qwen4moe`, `ktqi` |
 | **Tier 1** | **Qwen 3.8 Dense / Ornith 9B** | [qwen3.8-27b](https://huggingface.co/Hero422/qwen3.8-27b-exl3-v3-rad), [ornith-1.5-9b](https://huggingface.co/keptn/ornith-1.5-9b-exl3), Qwen 3.5-3.8 dense | `qwen35_ktq`, `ktqi` |
-| **Tier 1** | **Gemma 4 Dense / Edge / MoE & MedGemma 2** | [gemma4-31b](https://huggingface.co/keptn/gemma4-31b-exl3), [gemma4-12b](https://huggingface.co/keptn/gemma4-12b-exl3), [gemma-4-26b-a4b](https://huggingface.co/keptn/gemma-4-26b-a4b-exl3), [nemotron-3.5-bolt-e4b](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3), MedGemma 2 (`26B-A4B`, `E4B`), Gemma 4 `E4B` / `E2B` | `gemma4_ktq`, `ktqi` |
+| **Tier 1** | **Gemma 4 Dense / Edge / MoE & MedGemma 2** | [gemma4-31b](https://huggingface.co/keptn/gemma4-31b-exl3), [gemma4-12b](https://huggingface.co/keptn/gemma4-12b-exl3), [gemma-4-26b-a4b](https://huggingface.co/keptn/gemma-4-26b-a4b-exl3), [nemotron-3.5-bolt-e4b](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3), MedGemma 2 (`26B-A4B`, `E4B`), Gemma 4 `E4B` / `E2B` | `gemma4_ktq`, `libr4d_gemma4`, `ktqi` |
 | **Tier 1** | **Mistral / NemoChonk `95B` & `422B`** | NemoChonk-Nano-95B-A7B and NemoChonk-Flash-422B-A24B hybrid KTQ-v1 + Ragged-KTQ-v1 + MXFP4 + coupled 2-bit MTP (TP2/TP4/TP8) | `nemochonk_ktq`, `libr4d_nemochonk`, `ktqi` |
 | **Tier 2** | **Meta Muse Glimmer 1.0 / 1.5 30B** | Muse Glimmer 1.5 / 1.0 30B dense KTQ, BF16 vision tower, DFlash2 / DFlash1 | `museglimmer_ktq`, `libr4d_museglimmer`, `ktqi` |
 | **Tier 2** | **Ling / Bailing MoE** | [ling-3.0-flash-sante](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3), [ling-3.1-air-vl](https://huggingface.co/keptn/lingsante-3.1-air-vl-ktq), [ling-3.2-air](https://huggingface.co/keptn/ling-3.2-air-ktq) (KDA + MLA + MTP, Vision) | `bailing_ktq`, `libr4d_bailing`, `ktqi` |
@@ -71,6 +71,7 @@ Models use four support tiers toward `r1.0.0` (see [CONTRIBUTING.md](CONTRIBUTIN
 | [`kernels/libr4d_qwen4_prefill.so`](plugins/libr4d_qwen4_prefill/README.md) | RDNA 4 zero-LDS paired/quad-row sparse QSA prefill kernel for Qwen 4 | Tier 1 |
 | [`kernels/libr4d_qwen4moe.so`](plugins/libr4d_qwen4moe/README.md) | Qwen 4 delta kernels (16-head `qsa_score`, chained BF16 HyperConn junctions, opt-in f32 router/residual) | Tier 1 / 4 |
 | `kernels/libr4d_nemochonk.so` | NemoChonk-Nano and Flash-422B RDNA 4 delta kernels (F32 WMMA, sparse MQA `h256`, fused GDP, wide-resid TP2/TP4/TP8, sigmoid router, MXFP4 decode) | Tier 1 |
+| `kernels/libr4d_gemma4.so` | Gemma 4 RDNA 4 delta kernels (chained TP2 AR-sandwich, fused RMSNorm+INT8 quant, attention, logits, elementwise ops) | Tier 1 |
 | [`kernels/libr4d_museglimmer.so`](plugins/libr4d_museglimmer/README.md) | Muse Glimmer RDNA 4 delta kernels (chained QK-norm/RoPE/KV, sigmoid gate, sandwich norms, TP2/TP4 AR-sandwich, BF16 rerank) | Tier 2 |
 | [`kernels/libr4d_bailing.so`](plugins/libr4d_bailing/README.md) | Ling / Bailing delta kernel plugin (chained fused grouped sigmoid router GEMM + top-k scatter; stock `libr4d` provides MLA expand on `v2.12.0`) | Tier 2 |
 | [`kernels/libr4d_hy4flash.so`](plugins/libr4d_hy4flash/README.md) | Hy4-flash delta kernels (16-head/i8 DSA, i8 latent KV, QSA select, 2-rank AR iHC junctions) | Tier 3 |
