@@ -3328,7 +3328,7 @@ static void test_narrow_ks_and_nt_prep(void) {
                 free_ops(&o);
             }
 
-            /* act=a8g128: aq_f16 accepted at T=2,16 (and T=32 when int8_verify=0), refused at T=32 int8_verify=1 and T=129. */
+            /* act=a8g128: aq_f16 accepted at T=2,16 (and T=32,127 when int8_verify=0), refused at T=32 int8_verify=1 and T=128/129. */
             {
                 const int64_t ld = 4 * K;
                 const int64_t cases[][3] = {
@@ -3336,10 +3336,14 @@ static void test_narrow_ks_and_nt_prep(void) {
                     { 16,  1, 1 },
                     { 32,  0, 1 },
                     { 32,  1, 0 },
+                    { 127, 0, 1 },
+                    { 127, 1, 0 },
+                    { 128, 0, 0 },
+                    { 128, 1, 0 },
                     { 129, 0, 0 },
                     { 129, 1, 0 },
                 };
-                for (int ci = 0; ci < 6; ++ci) {
+                for (int ci = 0; ci < (int)(sizeof cases / sizeof cases[0]); ++ci) {
                     const int64_t curT = cases[ci][0];
                     const int i8v = (int)cases[ci][1];
                     const int want_ok = (int)cases[ci][2];
@@ -3375,6 +3379,48 @@ static void test_narrow_ks_and_nt_prep(void) {
                     free(pbuf);
                     free_ops(&o);
                 }
+            }
+        }
+
+        /* 4. ktqi_actq form="f16": shape returns RAD_F16 [M, planes*K], launch sets out_ld = stride*2 and refuses RAD_U8. */
+        {
+            const RadKernelInfo* rq = row_named("ktqi_actq");
+            check(rq != NULL, "V: found ktqi_actq for form=f16 check");
+            if (rq) {
+                RadParam paq[5] = { RAD_INT("M", 16), RAD_INT("K", K), RAD_INT("planes", 3),
+                                    RAD_STR("pre", "none"), RAD_STR("form", "f16") };
+                RadOpdDesc od;
+                check(rq->opd_shape(paq, 5, KTQI_AQ_OUT, &od) == RAD_OK && od.dtype == RAD_F16 &&
+                      od.rank == 2 && od.shape[0] == 16 && od.shape[1] == ktqi_aq_f16_row_elems(K, 3),
+                      "V: ktqi_actq form=f16 opd_shape returns RAD_F16 [M, planes*K]");
+                void* xbuf = amalloc((size_t)(14 * K * 2));
+                void* obuf = amalloc((size_t)(14 * (3 * K + 8) * 2));
+                void* sbuf = amalloc((size_t)(K * 2));
+                RadTensor ta[KTQI_AQ_N_OPD];
+                memset(ta, 0, sizeof ta);
+                ta[KTQI_AQ_X].data = xbuf; ta[KTQI_AQ_X].dtype = RAD_BF16; ta[KTQI_AQ_X].rank = 2;
+                ta[KTQI_AQ_X].shape[0] = 14; ta[KTQI_AQ_X].shape[1] = K; ta[KTQI_AQ_X].stride[0] = K; ta[KTQI_AQ_X].stride[1] = 1;
+                for (int i = 0; i < 3; ++i) {
+                    ta[KTQI_AQ_S0 + i].data = sbuf; ta[KTQI_AQ_S0 + i].dtype = RAD_F16;
+                    ta[KTQI_AQ_S0 + i].rank = 1; ta[KTQI_AQ_S0 + i].shape[0] = K; ta[KTQI_AQ_S0 + i].stride[0] = 1;
+                }
+                ta[KTQI_AQ_OUT].data = obuf; ta[KTQI_AQ_OUT].dtype = RAD_F16; ta[KTQI_AQ_OUT].rank = 2;
+                ta[KTQI_AQ_OUT].shape[0] = 14; ta[KTQI_AQ_OUT].shape[1] = 3 * K;
+                ta[KTQI_AQ_OUT].stride[0] = 3 * K + 8; ta[KTQI_AQ_OUT].stride[1] = 1;
+                RadArgs aa;
+                memset(&aa, 0, sizeof aa);
+                aa.p = paq; aa.n_p = 5; aa.t = ta; aa.n_t = KTQI_AQ_N_OPD; aa.world_size = 1;
+                reset_calls();
+                n_aq = 0;
+                check(rq->launch(&aa, 0) == RAD_OK && n_aq == 1 && last_aq.form == KTQI_AQ_FORM_F16 &&
+                      last_aq.out_ld == (3 * K + 8) * 2 && last_aq.M == 14 && last_aq.planes == 3,
+                      "V: ktqi_actq form=f16 launches with out_ld = stride * 2");
+                ta[KTQI_AQ_OUT].dtype = RAD_U8;
+                check(rq->launch(&aa, 0) == RAD_E_DTYPE, "V: ktqi_actq form=f16 refuses RAD_U8 out");
+                ta[KTQI_AQ_OUT].dtype = RAD_F16;
+                ta[KTQI_AQ_OUT].stride[0] = 3 * K + 4;
+                check(rq->launch(&aa, 0) == RAD_E_SHAPE, "V: ktqi_actq form=f16 refuses unaligned stride");
+                free(xbuf); free(obuf); free(sbuf);
             }
         }
 
@@ -3905,11 +3951,11 @@ static void test_replay_stability_across_model_unload(void) {
         }
     }
 
-    /* 3. Large prefill (M > KTQI_CHAIN_MAX_M): SSUH activates and invalidates cleanly on rad_plugin_freed(). */
+    /* 3. Large prefill (M > KTQI_MOE_CHAIN_MAX_M): SSUH activates and invalidates cleanly on rad_plugin_freed(). */
     if (rgu && rur) {
-        /* 3a. gate_up ne=64 M=65 (first row count past KTQI_CHAIN_MAX_M): SSUH active + gen bumps on unload. */
+        /* 3a. gate_up ne=64 M=65 (first row count past KTQI_MOE_CHAIN_MAX_M): SSUH active + gen bumps on unload. */
         const KtqiMoePos* at = ktqi_moe_positions(KTQI_MOE_GATE_UP);
-        const int64_t E = 64, top_k = 8, D = 2048, W = 512, N = 2 * W, M = KTQI_CHAIN_MAX_M + 1, T = M * top_k;
+        const int64_t E = 64, top_k = 8, D = 2048, W = 512, N = 2 * W, M = KTQI_MOE_CHAIN_MAX_M + 1, T = M * top_k;
         const int64_t rw_w = ktqi_row_words(D, 48);
         RadTensor t[16];
         memset(t, 0, sizeof t);
@@ -3952,7 +3998,7 @@ static void test_replay_stability_across_model_unload(void) {
         n_moe = 0;
         check(rgu->launch(&a, NULL) == RAD_OK && n_moe == 1 &&
               last_moe.ew_f32 == 1 && last_moe.ew_pitch != 0,
-              "X: gate_up M=65 (> KTQI_CHAIN_MAX_M) enables SSUH and sets ssuh_gen");
+              "X: gate_up M=65 (> KTQI_MOE_CHAIN_MAX_M) enables SSUH and sets ssuh_gen");
         const uint32_t gen0 = (uint32_t)last_moe.ew_pitch;
         rad_plugin_freed(other_m1, 4096);
         n_moe = 0;
@@ -4013,7 +4059,7 @@ static void test_replay_stability_across_model_unload(void) {
         n_moe = 0;
         check(rur->launch(&aur, NULL) == RAD_OK && n_moe == 1 &&
               last_moe.ew_f32 == 1 && last_moe.ew_pitch != 0,
-              "X: up_ragged M=65 (> KTQI_CHAIN_MAX_M) enables SSUH and sets ssuh_gen");
+              "X: up_ragged M=65 (> KTQI_MOE_CHAIN_MAX_M) enables SSUH and sets ssuh_gen");
         const uint32_t rgen0 = (uint32_t)last_moe.ew_pitch;
         rad_plugin_freed(other_m1, 4096);
         n_moe = 0;

@@ -684,7 +684,9 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
     int rc = ktqi_aq_parse(a->p, a->n_p, &M, &K, &planes, &pre);
     if (rc != RAD_OK) return rc;
     const int form = ktqi_aq_form_parse(rad_param_gets(a->p, a->n_p, "form", 0));
-    const int64_t rowb = form == KTQI_AQ_FORM_XB ? ktqi_aq_xb_row_bytes(K, planes) : ktqi_aq_row_bytes(K, planes);
+    const int64_t row_min = form == KTQI_AQ_FORM_XB  ? ktqi_aq_xb_row_bytes(K, planes)
+                          : form == KTQI_AQ_FORM_F16 ? ktqi_aq_f16_row_elems(K, planes)
+                                                     : ktqi_aq_row_bytes(K, planes);
     if (a->n_t < KTQI_AQ_N_OPD_MIN) return RAD_E_INVAL;
     const RadTensor* x = rad_arg_in(a, KTQI_AQ_X);
     const RadTensor* o = rad_arg_in(a, KTQI_AQ_OUT);
@@ -698,16 +700,22 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
     if (!x || !o || !x->data || !o->data) return RAD_E_INVAL;
     if (x->dtype != RAD_BF16 && x->dtype != RAD_F16) return RAD_E_DTYPE;
     if (pre != KTQI_AQ_PRE_NONE && x->dtype != RAD_BF16) return RAD_E_DTYPE;
-    if (rad_dtype_bytes(o->dtype, 1) != 1) return RAD_E_DTYPE;
+    if (form == KTQI_AQ_FORM_F16) {
+        if (o->dtype != RAD_F16) return RAD_E_DTYPE;
+    } else if (rad_dtype_bytes(o->dtype, 1) != 1) {
+        return RAD_E_DTYPE;
+    }
     const int64_t xw = flat_width(x), T = x->shape[0];
     const int stacked_pre = (pre == KTQI_AQ_PRE_SILU_MUL || pre == KTQI_AQ_PRE_GELU_MUL ||
                              pre == KTQI_AQ_PRE_SWIGLU_CLAMPED);
     const int x2_pre = (pre == KTQI_AQ_PRE_MUL || pre == KTQI_AQ_PRE_SIGMOID_MUL);
+    const int64_t stride_align = form == KTQI_AQ_FORM_XB ? 256 : form == KTQI_AQ_FORM_F16 ? 8 : 4;
     if (xw < (stacked_pre ? 2 * K : K) || T < 1 || o->rank != 2 || o->shape[0] < T ||
-        o->stride[0] < rowb || o->stride[0] % (form == KTQI_AQ_FORM_XB ? 256 : 4) ||
+        o->stride[0] < row_min || o->stride[0] % stride_align ||
         (form == KTQI_AQ_FORM_XB && T > KTQI_AQ_XB_MAX_ROWS))
         return RAD_E_SHAPE;
-    if (!rad_ptr_aligned(x->data, 8) || (x->stride[0] * 2) % 8 || !rad_ptr_aligned(o->data, form == KTQI_AQ_FORM_XB ? 256 : 16))
+    if (!rad_ptr_aligned(x->data, 8) || (x->stride[0] * 2) % 8 ||
+        !rad_ptr_aligned(o->data, form == KTQI_AQ_FORM_XB ? 256 : 16))
         return RAD_E_ALIGN;
     KtqiAqArgs q;
     memset(&q, 0, sizeof q);
@@ -778,7 +786,7 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
     q.x = x->data;
     q.out = (uint8_t*)o->data;
     q.x_pitch = x->stride[0];
-    q.out_ld = o->stride[0];
+    q.out_ld = form == KTQI_AQ_FORM_F16 ? o->stride[0] * 2 : o->stride[0];
     q.M = (int32_t)T;
     q.K = (int32_t)K;
     q.planes = planes;
@@ -883,11 +891,16 @@ int ktqi_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     }
     else if (operand == KTQI_AQ_OUT) {
         const int form = ktqi_aq_form_parse(rad_param_gets(p, n_p, "form", 0));
-        const int64_t rb = form == KTQI_AQ_FORM_XB
-                               ? ktqi_aq_xb_row_bytes(K, planes)
-                               : ((ktqi_aq_row_bytes(K, planes) + 15) & ~15LL);
-        out->dtype = RAD_U8; out->rank = 2; out->shape[0] = M;
-        out->shape[1] = rb;
+        if (form == KTQI_AQ_FORM_F16) {
+            out->dtype = RAD_F16; out->rank = 2; out->shape[0] = M;
+            out->shape[1] = ktqi_aq_f16_row_elems(K, planes);
+        } else {
+            const int64_t rb = form == KTQI_AQ_FORM_XB
+                                   ? ktqi_aq_xb_row_bytes(K, planes)
+                                   : ((ktqi_aq_row_bytes(K, planes) + 15) & ~15LL);
+            out->dtype = RAD_U8; out->rank = 2; out->shape[0] = M;
+            out->shape[1] = rb;
+        }
     }
     else {
         out->dtype = RAD_F16; out->rank = 1; out->shape[0] = K; out->fill = RAD_FILL_NORMAL;

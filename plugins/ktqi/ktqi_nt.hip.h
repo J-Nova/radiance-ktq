@@ -138,6 +138,14 @@ static __host__ __device__ constexpr int ktqi_nt_lds_bytes(int mt, int rg) {
   return slab > tiles ? slab : tiles;
 }
 
+static __host__ __device__ constexpr int ktqi_nt_i8_lds_bytes(int mt, int npw, bool xl) {
+  const int bufs = !xl ? 0 : (mt >= 8 ? 1 : 2);
+  const int slab = bufs * 16 * mt * (136 + 4);
+  const int epi = 8 * 256 * 4;
+  (void)npw;
+  return slab > epi ? slab : epi;
+}
+
 // PREP at MT 1: the decode form over rows ktqi_nt_prep_kernel rotated once before the dispatch (the region GSCR would
 // write, the same function and bits), so the workgroups skip GSCR's rotation -- every column block repeats it for every
 // row of its K slice: 12 / 20 / 30 % of the 48 : 16 layer at T 4 / 8 / 16 (gfx1201, K2). Otherwise the decode form, the
@@ -250,10 +258,9 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   [[maybe_unused]] float dacc[NPW];                     /* DOT: this lane's column (n = lane % 16) over its k half */
 #pragma unroll
   for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
-  // DQ (mad, KTQI_DEC_Q): the WMMAs take the grid indices q, the sums are scaled by the step once after the K loop
-  // (ktqi_fin16q) -- the decode form, and the slab form's KS instances (17..128 rows; the 48 : 16 layer x0.96 at 17..48
-  // rows on gfx1201 K2, w256). The prefill forms past 128 rows keep the codebook's fp16 values.
-  constexpr bool DQ = KTQI_DEC_Q && (MT == 1 || KS) && R::CBV == KTQI_DEV_CB_MAD;
+  // DQ (mad, KTQI_DEC_Q): the WMMAs take the exact fp16 grid indices q and scale sums once by step after the K loop
+  // (ktqi_fin16q), skipping per-weight fp16 multiply across both decode and slab/T2 paths.
+  constexpr bool DQ = KTQI_DEC_Q && R::CBV == KTQI_DEV_CB_MAD;
 
   // The K loop: the buffer form with KTQR4D_NT_PF stages; K = 4 takes three words a run, every other K four.
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =
@@ -577,12 +584,19 @@ ktqi_gemm_nt_kernel(KtqiGemm q) {
 static_assert(8 % KTQI_I8V_PF == 0 && 8 % KTQI_I8V_PFX == 0, "the stages index by a block's k step");
 template <class R, int NPW, int MT, bool KS, bool XL>
 static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Planes& w, int cb, int rc, int r1, float* lds) {
-  static_assert(NPW == 2, "the shipped arm");
+  static_assert(NPW == 1 || NPW == 2, "nt_pass_i8 supports NPW 1 (BM=128) or NPW 2");
   const Ktqr4dDenseGemm& p = q.g;
   const int m = q.m, ksn = q.ksn, r16 = q.r16;
   float* const kpart = q.part;
   unsigned* const kctr = q.kctr;
-  constexpr int NW = R::NW, PF = KTQI_I8V_PF, PFX = KTQI_I8V_PFX;
+  constexpr int NW = R::NW, WV = 8 / NPW, NTH = WV * WAVE32;
+  constexpr int RBLK = 16 * MT, XP = 136, XSLAB = RBLK * XP, BUFB = XSLAB + RBLK * 4;
+  constexpr int BUFS = !XL ? 0 : (MT >= 8 ? 1 : 2);
+  constexpr int LOAD_ROWS = NTH / 8;
+  constexpr int NXL = XL ? (RBLK * 8 / NTH) : 1;
+  static_assert(!XL || (RBLK * 8) % NTH == 0, "uniform staging across threads");
+  constexpr int kRbBias = 0x4B400000;
+  constexpr float kRbBiasF = 12582912.0f;
   typedef int i2v __attribute__((ext_vector_type(2)));
   typedef int i8v __attribute__((ext_vector_type(8)));
   const int WORDS = R::words(m);
@@ -613,156 +627,233 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
   [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
   [[maybe_unused]] const unsigned bwp = 4u * (unsigned)plan.woff[1][NW - 1];
   constexpr int kAux = KTQR4D_NT ? 1 : 0;
-  const int kps = (kb1 - kb0) * 8, nb = kb1 - kb0;
-  auto loadw = [&](int ks, unsigned (&W)[NPW][2][NW]) {
-    const unsigned so = bso + (unsigned)ks * kbytes;
+  const int nb = kb1 - kb0;
+  auto loadw = [&](int kstep, int j, unsigned (&W)[2][NW]) {
+    const unsigned so = bso + (unsigned)kstep * kbytes;
+    if constexpr (R::K4) {
+      const unsigned m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * jbytes, so, kAux);
+      const unsigned z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * jbytes, so, kAux);
+      const unsigned q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * jbytes, so, kAux);
+      W[0][0] = m_; W[0][1] = z_; W[1][0] = z_; W[1][1] = q_;
+    } else {
 #pragma unroll
-    for (int j = 0; j < NPW; j++) {
-      if constexpr (R::K4) {
-        const unsigned m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * jbytes, so, kAux);
-        const unsigned z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * jbytes, so, kAux);
-        const unsigned q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * jbytes, so, kAux);
-        W[j][0][0] = m_; W[j][0][1] = z_; W[j][1][0] = z_; W[j][1][1] = q_;
-      } else {
+      for (int r = 0; r < 2; r++)
 #pragma unroll
-        for (int r = 0; r < 2; r++)
-#pragma unroll
-          for (int x = 0; x < NW; x++) {
-            if constexpr (R::JOIN) {
-              if (r == 0 && x == 1) { W[j][0][1] = 0u; continue; }
-            }
-            if constexpr (R::JOIN3) {
-              if (r == 0 && x == 2) { W[j][0][2] = 0u; continue; }
-            }
-            W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
+        for (int x = 0; x < NW; x++) {
+          if constexpr (R::JOIN) {
+            if (r == 0 && x == 1) { W[0][1] = 0u; continue; }
           }
-      }
+          if constexpr (R::JOIN3) {
+            if (r == 0 && x == 2) { W[0][2] = 0u; continue; }
+          }
+          W[r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
+        }
     }
   };
-  // tile t's rows: rc + 16 t + nl (a row past the run reads the run's first: valid memory, never stored); the lane's eight
-  // bytes of a k step are the dwords at 4 h and 8 + 4 h of its 16 (the decode's element order: loadx below)
-  unsigned xo[MT], so[MT];
+  // Direct row offsets (!XL): row r's bytes at 4 h and 8 + 4 h of each 16-byte k step, f32 scale at + soff.
+  [[maybe_unused]] unsigned xo[XL ? 1 : MT], so[XL ? 1 : MT];
+  if constexpr (!XL) {
 #pragma unroll
-  for (int t = 0; t < MT; t++) {
-    const unsigned r = (unsigned)(16 * t + nl < nrows ? rc + 16 * t + nl : rc);
-    xo[t] = r * xstride + (unsigned)kb0 * 128u + 4u * (unsigned)h;
-    so[t] = r * xstride + soff + 4u * (unsigned)kb0;
+    for (int t = 0; t < MT; t++) {
+      const unsigned r = (unsigned)(16 * t + nl < nrows ? rc + 16 * t + nl : rc);
+      xo[t] = r * xstride + (unsigned)kb0 * 128u + 4u * (unsigned)h;
+      so[t] = r * xstride + soff + 4u * (unsigned)kb0;
+    }
   }
-  // XL: the rows of a block staged in LDS ([2][16 MT][XP] bytes), the next block's loaded into registers a block ahead
-  constexpr int XP = 136, XSLAB = 16 * MT * XP, NXL = XL ? MT : 1;   // 16-B chunks a thread: 16 MT rows x 8 / 128 threads
-  uint8_t* const s_x = (uint8_t*)lds;
+  // XL: stage rows + scales in LDS ([BUFS][RBLK * XP + RBLK * 4] bytes).
+  // Remap {d0, d1, d2, d3} -> {d0, d2, d1, d3} on store so each WMMA lane reads one conflict-free ds_load_b64.
+  uint8_t* const s_a = (uint8_t*)lds;
   [[maybe_unused]] v4u xstg[NXL];
   [[maybe_unused]] unsigned xso[NXL], xsl[NXL];
+  [[maybe_unused]] unsigned sc_off = 0u;
+  [[maybe_unused]] float nas = 0.0f;
   if constexpr (XL) {
+    const int sr0 = tid / 8, sc = (tid % 8) * 16;
 #pragma unroll
     for (int i = 0; i < NXL; i++) {
-      const int idx = tid + 128 * i, r = idx / 8, c = idx % 8;
-      xso[i] = (unsigned)(r < nrows ? rc + r : rc) * xstride + (unsigned)kb0 * 128u + 16u * (unsigned)c;
-      xsl[i] = (unsigned)(r * XP + 16 * c);
+      const int sr = i * LOAD_ROWS + sr0;
+      xso[i] = (unsigned)(sr < nrows ? rc + sr : rc) * xstride + (unsigned)kb0 * 128u + (unsigned)sc;
+      xsl[i] = (unsigned)(sr * XP + sc);
     }
+    sc_off = (unsigned)(tid < nrows ? rc + tid : rc) * xstride + soff + 4u * (unsigned)kb0;
   }
   auto stage_load = [&](int g) {
 #pragma unroll
-    for (int i = 0; i < NXL; i++) xstg[i] = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, xso[i], (unsigned)g * 128u, 0));
+    for (int i = 0; i < NXL; i++)
+      xstg[i] = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, xso[i], (unsigned)g * 128u, 0));
+    if (tid < RBLK)
+      nas = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(xrs, sc_off, (unsigned)g * 4u, 0));
   };
   auto stage_store = [&](int b) {
 #pragma unroll
-    for (int i = 0; i < NXL; i++) *(v4u*)(s_x + b * XSLAB + xsl[i]) = xstg[i];
-  };
-  // The A fragment is the decode's own (no lane exchange): lane (n, h) holds positions 4 h .. 4 h + 3 and 8 + 4 h .. 8 + 4 h + 3
-  // of the k step (the f16 fragment's), which the iu8 WMMA reads as k 8 h .. 8 h + 7; the B fragment takes the rows' bytes
-  // in the same order (the two dwords at 4 h and 8 + 4 h), so every product pairs the same position and the int sums are
-  // the exchanged form's exactly.
-  auto loadx = [&](int ks, i2v (&X)[MT]) {
-#pragma unroll
-    for (int t = 0; t < MT; t++) {
-      X[t][0] = (int)__builtin_amdgcn_raw_buffer_load_b32(xrs, xo[t], (unsigned)ks * 16u, 0);
-      X[t][1] = (int)__builtin_amdgcn_raw_buffer_load_b32(xrs, xo[t] + 8u, (unsigned)ks * 16u, 0);
+    for (int i = 0; i < NXL; i++) {
+      const v4u v = xstg[i];
+      uint8_t* const dst = s_a + (size_t)b * BUFB + xsl[i];
+      *(v2u*)dst = (v2u){v[0], v[2]};
+      *(v2u*)(dst + 8) = (v2u){v[1], v[3]};
     }
-  };
-  auto ldsx = [&](int b, int u, i2v (&X)[MT]) {
-#pragma unroll
-    for (int t = 0; t < MT; t++) {
-      const uint8_t* const q_ = s_x + b * XSLAB + (16 * t + nl) * XP + 16 * u + 4 * h;
-      X[t][0] = *(const int*)q_;
-      X[t][1] = *(const int*)(q_ + 8);
-    }
-  };
-  auto loads = [&](int g, float (&S)[MT]) {
-#pragma unroll
-    for (int t = 0; t < MT; t++) S[t] = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(xrs, so[t], (unsigned)g * 4u, 0));
+    if (tid < RBLK) *(float*)(s_a + (size_t)b * BUFB + XSLAB + (size_t)tid * 4u) = nas;
   };
 
-  unsigned wb[PF][NPW][2][NW];
-#pragma unroll
-  for (int u = 0; u < PF - 1; u++) loadw(u < kps ? u : kps - 1, wb[u]);
-  i2v xb[PFX][MT];
-  if constexpr (XL) {
+  if constexpr (BUFS >= 1) {
     stage_load(0);
     stage_store(0);
-    stage_load(nb > 1 ? 1 : 0);
+    if (nb > 1) stage_load(1);
     lds_barrier();
-  } else {
-#pragma unroll
-    for (int u = 0; u < PFX - 1; u++) loadx(u < kps ? u : kps - 1, xb[u]);
   }
-  float asn[MT];
-  loads(0, asn);
+  unsigned wb[2][2][NW];
+  loadw(0, 0, wb[0]);
+  loadw(1, 0, wb[1]);
 
   v8f out[MT][NPW];
+  float corr[MT];
 #pragma unroll
-  for (int t = 0; t < MT; t++)
+  for (int t = 0; t < MT; t++) {
+    corr[t] = 0.0f;
 #pragma unroll
     for (int j = 0; j < NPW; j++) out[t][j] = (v8f)(0.0f);
+  }
   for (int g = 0; g < nb; g++) {
-    float as[MT];
+    const int buf = (BUFS == 2) ? (g & 1) : 0;
+    const uint8_t* const c_a = s_a + (size_t)buf * BUFB;
+    const float* const c_as = (const float*)(c_a + XSLAB);
+    constexpr bool T_OUTER = (NPW == 2) && (R::NW <= 2);
+    if constexpr (T_OUTER) {
+      i2v wf[2][8];
 #pragma unroll
-    for (int t = 0; t < MT; t++) as[t] = asn[t];
-    loads(g + 1 < nb ? g + 1 : g, asn);
-    v8f raw[MT][NPW];
+      for (int j = 0; j < 2; j++) {
 #pragma unroll
-    for (int t = 0; t < MT; t++)
+        for (int ks = 0; ks < 8; ks++) {
+          unsigned d[2];
+          plan.decode8(wb[ks & 1], d);
+          if (ks + 2 < 8) {
+            loadw(g * 8 + ks + 2, j, wb[ks & 1]);
+          } else {
+            const int j2 = (j + 1) % 2, g2 = g + (j + 1) / 2;
+            if (g2 < nb) loadw(g2 * 8 + ks - 6, j2, wb[ks & 1]);
+          }
+          wf[j][ks][0] = (int)d[0];
+          wf[j][ks][1] = (int)d[1];
+        }
+      }
 #pragma unroll
-      for (int j = 0; j < NPW; j++) raw[t][j] = __builtin_bit_cast(v8f, (i8v)(0));
+      for (int t = 0; t < MT; t++) {
+        if (t * 16 < nrows) {
+          v8f raw0 = __builtin_bit_cast(v8f, (i8v)(kRbBias));
+          v8f raw1 = __builtin_bit_cast(v8f, (i8v)(kRbBias));
 #pragma unroll
-    for (int u = 0; u < 8; u++) {
-      const int ks = g * 8 + u;
-      loadw(ks + PF - 1 < kps ? ks + PF - 1 : kps - 1, wb[(u + PF - 1) % PF]);
-      if constexpr (XL) ldsx(g & 1, u, xb[u % PFX]);
-      else if constexpr (PFX > 1) loadx(ks + PFX - 1 < kps ? ks + PFX - 1 : kps - 1, xb[(u + PFX - 1) % PFX]);
-      else loadx(ks, xb[0]);
+          for (int ks = 0; ks < 8; ks++) {
+            i2v bf;
+            if constexpr (XL) {
+              const uint8_t* const ap = c_a + (size_t)(t * 16 + nl) * XP + ks * 16 + h * 8;
+              bf = __builtin_bit_cast(i2v, *(const v2u*)ap);
+            } else {
+              const unsigned ko = (unsigned)(g * 8 + ks) * 16u;
+              bf[0] = (int)__builtin_amdgcn_raw_buffer_load_b32(xrs, xo[t], ko, 0);
+              bf[1] = (int)__builtin_amdgcn_raw_buffer_load_b32(xrs, xo[t] + 8u, ko, 0);
+            }
+            raw0 = __builtin_bit_cast(v8f, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                                              true, wf[0][ks], true, bf, __builtin_bit_cast(i8v, raw0), false));
+            raw1 = __builtin_bit_cast(v8f, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                                              true, wf[1][ks], true, bf, __builtin_bit_cast(i8v, raw1), false));
+          }
+          float as;
+          if constexpr (XL) as = c_as[t * 16 + nl];
+          else as = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(xrs, so[t], (unsigned)g * 4u, 0));
+          corr[t] += as;
+#pragma unroll
+          for (int e = 0; e < 8; e++) {
+            out[t][0][e] = fmaf(raw0[e], as, out[t][0][e]);
+            out[t][1][e] = fmaf(raw1[e], as, out[t][1][e]);
+          }
+        }
+      }
+    } else {
 #pragma unroll
       for (int j = 0; j < NPW; j++) {
-        unsigned d[2];
-        plan.decode8(wb[u % PF][j], d);
-        const i2v wf = {(int)d[0], (int)d[1]};
+        i2v wf[8];
 #pragma unroll
-        for (int t = 0; t < MT; t++)
-          if (t * 16 < nrows)   // workgroup-uniform
-            raw[t][j] = __builtin_bit_cast(v8f, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                                                    true, wf, true, xb[u % PFX][t], __builtin_bit_cast(i8v, raw[t][j]), false));
+        for (int ks = 0; ks < 8; ks++) {
+          unsigned d[2];
+          plan.decode8(wb[ks & 1], d);
+          if (ks + 2 < 8) {
+            loadw(g * 8 + ks + 2, j, wb[ks & 1]);
+          } else {
+            const int j2 = (j + 1) % NPW, g2 = g + (j + 1) / NPW;
+            if (g2 < nb) loadw(g2 * 8 + ks - 6, j2, wb[ks & 1]);
+          }
+          wf[ks][0] = (int)d[0];
+          wf[ks][1] = (int)d[1];
+        }
+#pragma unroll
+        for (int t = 0; t < MT; t++) {
+          if (t * 16 < nrows) {
+            v8f raw = __builtin_bit_cast(v8f, (i8v)(kRbBias));
+#pragma unroll
+            for (int ks = 0; ks < 8; ks++) {
+              i2v bf;
+              if constexpr (XL) {
+                const uint8_t* const ap = c_a + (size_t)(t * 16 + nl) * XP + ks * 16 + h * 8;
+                bf = __builtin_bit_cast(i2v, *(const v2u*)ap);
+              } else {
+                const unsigned ko = (unsigned)(g * 8 + ks) * 16u;
+                bf[0] = (int)__builtin_amdgcn_raw_buffer_load_b32(xrs, xo[t], ko, 0);
+                bf[1] = (int)__builtin_amdgcn_raw_buffer_load_b32(xrs, xo[t] + 8u, ko, 0);
+              }
+              raw = __builtin_bit_cast(v8f, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                                                true, wf[ks], true, bf, __builtin_bit_cast(i8v, raw), false));
+            }
+            float as;
+            if constexpr (XL) as = c_as[t * 16 + nl];
+            else as = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(xrs, so[t], (unsigned)g * 4u, 0));
+            if (j == 0) corr[t] += as;
+#pragma unroll
+            for (int e = 0; e < 8; e++) out[t][j][e] = fmaf(raw[e], as, out[t][j][e]);
+          }
+        }
       }
     }
-    if constexpr (XL) {   // the next block's rows into the other buffer (read two blocks ago), the one after into registers
-      stage_store((g + 1) & 1);
-      stage_load(g + 2 < nb ? g + 2 : nb - 1);
+    if ((g & 7) == 7) {
+#pragma unroll
+      for (int t = 0; t < MT; t++) {
+        if (t * 16 < nrows) {
+#pragma unroll
+          for (int j = 0; j < NPW; j++)
+#pragma unroll
+            for (int e = 0; e < 8; e++) out[t][j][e] = fmaf(-kRbBiasF, corr[t], out[t][j][e]);
+          corr[t] = 0.0f;
+        }
+      }
+    }
+    if constexpr (BUFS == 2) {
+      if (g + 1 < nb) {
+        stage_store(buf ^ 1);
+        if (g + 2 < nb) stage_load(g + 2);
+      }
+      lds_barrier();
+    } else if constexpr (BUFS == 1) {
+      if (g + 1 < nb) {
+        lds_barrier();
+        stage_store(0);
+        if (g + 2 < nb) stage_load(g + 2);
+      }
       lds_barrier();
     }
+  }
+  if ((nb & 7) != 0) {
 #pragma unroll
-    for (int t = 0; t < MT; t++) {
-      if (t * 16 < nrows) {
+    for (int t = 0; t < MT; t++)
+      if (t * 16 < nrows)
 #pragma unroll
         for (int j = 0; j < NPW; j++)
 #pragma unroll
-          for (int e = 0; e < 8; e++) out[t][j][e] = fmaf((float)__builtin_bit_cast(i8v, raw[t][j])[e], as[t], out[t][j][e]);
-      }
-    }
+          for (int e = 0; e < 8; e++) out[t][j][e] = fmaf(-kRbBiasF, corr[t], out[t][j][e]);
   }
-  v8f acc[MT][NPW];
 #pragma unroll
   for (int t = 0; t < MT; t++)
+    if (t * 16 < nrows)
 #pragma unroll
-    for (int j = 0; j < NPW; j++) acc[t][j] = out[t][j] * KTQI_A8_WS;
+      for (int j = 0; j < NPW; j++) out[t][j] *= KTQI_A8_WS;
 
   if constexpr (KS) {   // nt_pass's (absolute rows, a counter a column block and workgroup row)
     const int T = p.T;
@@ -774,10 +865,10 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
       for (int j = 0; j < NPW; j++)
         if (16 * t + nl < nrows) {
           float* const d = pz + (size_t)(16 * t + nl) * N + cb * 128 + 16 * (wave * NPW + j) + 8 * h;
-          *(v4f*)d = (v4f){acc[t][j][0], acc[t][j][1], acc[t][j][2], acc[t][j][3]};
-          *(v4f*)(d + 4) = (v4f){acc[t][j][4], acc[t][j][5], acc[t][j][6], acc[t][j][7]};
+          *(v4f*)d = (v4f){out[t][j][0], out[t][j][1], out[t][j][2], out[t][j][3]};
+          *(v4f*)(d + 4) = (v4f){out[t][j][4], out[t][j][5], out[t][j][6], out[t][j][7]};
         }
-    unsigned* const s_arrived = (unsigned*)lds + ktqi_nt_lds_bytes(MT, 1) / 4;
+    unsigned* const s_arrived = (unsigned*)lds + ktqi_nt_i8_lds_bytes(MT, NPW, XL) / 4;
     __threadfence();
     __syncthreads();
     if (tid == 0) *s_arrived = __hip_atomic_fetch_add(kc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
@@ -796,22 +887,21 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
             const v4f a = *(const v4f*)d, b = *(const v4f*)(d + 4);
             s += (v8f){a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]};
           }
-        acc[t][j] = s;
+        out[t][j] = s;
       }
   }
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     const int row = rc + 16 * t + nl;
-    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC>(p, w, acc[t], wave, 0, lane, cb, row, 16 * t + nl < nrows, true, lds,
+    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC>(p, w, out[t], wave, 0, lane, cb, row, 16 * t + nl < nrows, true, lds,
                                                         nullptr, r16);
   }
 }
 
-// Waves a SIMD: 6, but 5 for the four-tile instance at the three-word rates (K7, K5.125-7.875), which spilled at 6
-// (240 VGPRs, 44-96 B of scratch read in the K loop).
+// Waves a SIMD: 6, or 5 for MT >= 4 at three-word rates (K7, K5.375-7.875) to guarantee 0 spills.
 template <class R, int NPW, int MT, bool KS, bool XL, class CH = R4dUnchained>
 __global__ void __launch_bounds__(KTQR4D_NT_LB)
-__attribute__((amdgpu_waves_per_eu(MT == 4 && R::NW == 3 ? 5 : 6, MT == 4 && R::NW == 3 ? 5 : 6)))
+__attribute__((amdgpu_waves_per_eu((MT >= 4 && R::NW == 3) ? 5 : 6, (MT >= 4 && R::NW == 3) ? 5 : 6)))
 ktqi_gemm_nt_i8_kernel(KtqiGemm q) {
   if constexpr (CH::on) r4d_chain_wait();
   uint32_t cb = (uint32_t)blockIdx.x;
@@ -1035,7 +1125,8 @@ __global__ void __launch_bounds__(256) ktqi_wdec_kernel(KtqiGemm q) {
         wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
       }
   }
-  ((v8h*)p.raw)[tile * WAVE32 + lane] = plan.decode(wd);
+  constexpr bool DQ = KTQI_DEC_Q && R::CBV == KTQI_DEV_CB_MAD;
+  ((v8h*)p.raw)[tile * WAVE32 + lane] = plan.template decode<DQ>(wd);
 }
 
 #ifdef KTQI_NT_SHARED_IMPL
@@ -1121,6 +1212,14 @@ ktqi_gemm_t2_kernel(KtqiGemm q) {
     store((c + 1) & 1);
     load(min(c + 2, nch - 1));
     lds_barrier();
+  }
+  constexpr bool DQ = KTQI_DEC_Q && CB == KTQI_DEV_CB_MAD;
+  if constexpr (DQ) {
+    const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)KTQI_I8_STEP);
+#pragma unroll
+    for (int t = 0; t < MT; t++)
+#pragma unroll
+      for (int j = 0; j < NPW; j++) acc[t][j] *= step;
   }
   // The epilogue: each 128-column block of the workgroup (waves wn 0..1 and 2..3) rotated as nt_pass's, per row group
   const int nl = lane & 15;
@@ -1247,6 +1346,7 @@ static const void* nt_i8_fn_ch(int mt, bool ks, bool xl) {
   if (mt == 2) return ks ? (const void*)ktqi_gemm_nt_i8_kernel<R, 2, 2, true, false, CH> : (const void*)ktqi_gemm_nt_i8_kernel<R, 2, 2, false, false, CH>;
   if (mt == 3) return ks ? (const void*)ktqi_gemm_nt_i8_kernel<R, 2, 3, true, true, CH> : (const void*)ktqi_gemm_nt_i8_kernel<R, 2, 3, false, true, CH>;
   if (mt == 4) return ks ? (const void*)ktqi_gemm_nt_i8_kernel<R, 2, 4, true, true, CH> : (const void*)ktqi_gemm_nt_i8_kernel<R, 2, 4, false, true, CH>;
+  if (mt == 8) return ks ? (const void*)ktqi_gemm_nt_i8_kernel<R, 1, 8, true, true, CH> : (const void*)ktqi_gemm_nt_i8_kernel<R, 1, 8, false, true, CH>;
   return nullptr;
 }
 template <class R>
@@ -1321,10 +1421,19 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   Ktqr4dDenseGemm& p = q.g;
   void* args[] = {&p};    // the prep and T2 GEMM kernels: the same block
   void* qargs[] = {&q};   // the nt and wdec kernels: the block and the rate
+  // INT8 VERIFY (nt.c sets q.i8): nt_pass_i8 over the rows quantised once (ktqi_nt_prep8_kernel).
+  // At 65..128 rows use BM=128 (NPW=1, MT=8, 8 waves/WG, 17.5 KiB single-buffered LDS) to halve weight decode/HBM.
+  const bool i8 = qa->i8 && npw == 2 && rg == 1 && mt >= 2 && mt <= 4;
+  if (qa->i8x && !i8) return RAD_E_SHAPE;   // a producer's int8 rows: no bf16 rows to fall back on
+  const bool i8_bm128 = i8 && a->T > 64 && a->T <= 128;
+  const int eff_npw = i8_bm128 ? 1 : npw;
+  const int eff_mt = i8_bm128 ? 8 : mt;
+  const int eff_wv = 8 / eff_npw;
+  const int eff_rows_wg = 16 * eff_mt * rg;
   // KS: the decode form's K split across workgroups (nt.c chose ksn and placed the partial sums)
   // and the staged-slab form at up to KTQI_KS_MAX_ROWS rows (a counter a column block and workgroup row)
   bool ks = (mt == 1 ? a->T <= 16 : a->T <= KTQI_KS_MAX_ROWS && rg == 1) && qa->ksn > 1 && qa->part &&
-            (int64_t)(a->y_cols / 128) * ((a->T + rows_wg - 1) / rows_wg) <= KTQI_KCTR_N;
+            (int64_t)(a->y_cols / 128) * ((a->T + eff_rows_wg - 1) / eff_rows_wg) <= KTQI_KCTR_N;
   if (ks && !(q.kctr = ktqi_kctr_for(stream, qa->kctr_key ? qa->kctr_key : a->y))) ks = false;   // no counter block: the unsplit form
   // DOT: one row (the test pin KTQI_PIN_DEC_DOT_OFF: the WMMA form)
   const bool dot = !ktqi_pins[KTQI_PIN_DEC_DOT_OFF] && mt == 1 && a->T == 1 && npw == 2;
@@ -1333,13 +1442,10 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   const int64_t prep_min = use_chain ? KTQI_DEC_PREP_MIN_WORK_CHAIN : KTQI_DEC_PREP_MIN_WORK;
   const bool pre1 = mt == 1 && npw == 2 &&
                     (qa->xr_ext || pp == 2 || (pp != 1 && (long long)(a->y_cols / 128) * a->T * K >= prep_min));
-  // INT8 VERIFY (nt.c sets q.i8): nt_pass_i8 over the rows quantised once (ktqi_nt_prep8_kernel), the grid as nt_pass's
-  const bool i8 = qa->i8 && npw == 2 && rg == 1 && mt >= 2 && mt <= 4;
-  if (qa->i8x && !i8) return RAD_E_SHAPE;   // a producer's int8 rows: no bf16 rows to fall back on
   // ... its rows through an LDS slab from 3 tiles, and at 2 tiles past KTQI_I8V_XL_ROWS rows (direct loads cost ~7.5 us a
   // valid row of the second tile there: K2.75 gate_up 186 -> 216 us from 28 to 32 rows); the same bits either way
-  const bool xl = mt >= 3 || a->T > KTQI_I8V_XL_ROWS;
-  const void* fn = i8 ? nt_i8_fn<R>(mt, ks, xl, use_chain)
+  const bool xl = i8_bm128 || eff_mt >= 3 || a->T > KTQI_I8V_XL_ROWS;
+  const void* fn = i8 ? nt_i8_fn<R>(eff_mt, ks, xl, use_chain)
                       : nt_fn<R>(npw, mt, ks, dot, use_chain, pre1, ktqi_plain_loads<R>(qa->m, a->T));
   if (!fn) return RAD_E_SHAPE;
 #if KTQR4D_T2
@@ -1375,7 +1481,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
     return RAD_OK;
   }
 #endif
-  smem = ktqi_nt_lds_bytes(mt, rg) + 16;
+  smem = (i8 ? ktqi_nt_i8_lds_bytes(eff_mt, eff_npw, xl) : ktqi_nt_lds_bytes(mt, rg)) + 16;
   const bool own8 = i8 && !q.i8x;   // INT8 VERIFY without a producer's rows (nt.c sets i8x for those: no prep pass)
   if (own8) {   // its rows quantised once into the region (ktqi_dev.h i8x)
     const int64_t rb = KTQI_A8_ROW_BYTES(K);
@@ -1393,12 +1499,12 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
       return RAD_E_DEVICE;
   }
   const unsigned ncb = (unsigned)(a->y_cols / 128);
-  const unsigned gy = (unsigned)((a->T + rows_wg - 1) / rows_wg);
+  const unsigned gy = (unsigned)((a->T + eff_rows_wg - 1) / eff_rows_wg);
   const unsigned gz = ks ? (unsigned)qa->ksn : 1u;
-  const unsigned wg_waves = (unsigned)(wv * sk * rg);
+  const unsigned wg_waves = (unsigned)(eff_wv * sk * rg);
   const unsigned gx = ktqi_cliff_rows(ncb, gy * gz, wg_waves);
   dim3 grid(gx, gy, gz);
-  dim3 block((unsigned)(wv * sk * WAVE32 * rg));
+  dim3 block((unsigned)(eff_wv * sk * WAVE32 * rg));
   if (hipLaunchKernel(fn, grid, block, qargs, (size_t)smem, (hipStream_t)stream) != hipSuccess)
     return RAD_E_DEVICE;
   return RAD_OK;

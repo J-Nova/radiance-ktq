@@ -987,7 +987,7 @@ extern "C" int ktqi_moe_units_prep_go_ssuh(const KtqiMoe* a, void* stream) {
       (decode && up && rot && a->moe_mode == KTQI_MOE_MODE_AUTO && g.T > KTQI_MOE_DOT_ROWS);
   const bool need_prep = !skip_prep && (can_dot || use_i8 || rot);
   const int64_t m_est = ((int64_t)g.T + g.top_k - 1) / g.top_k;
-  const bool use_chain = a->chain != 0 && m_est <= KTQI_CHAIN_MAX_M;
+  const bool use_chain = a->chain != 0 && m_est <= KTQI_MOE_CHAIN_MAX_M;
   const bool chain_unbounded = use_chain && ktqi_chain_unbounded();
   if (decode && !need_prep && !acc_gather) return RAD_OK;
   KtqiMoe q;
@@ -2566,7 +2566,7 @@ static const void* moe_i8_fn_ch(bool gate_up, bool up, bool decode, bool wide = 
   return (const void*)ktqi_moe_i8_kernel<R, NPW, 1, 1, true, false, CH, 1>;
 }
 
-// BM=128 (NPW=1, MT=8) prefill kernel for down only: unchained only (strictly M > KTQI_CHAIN_MAX_M).
+// BM=128 (NPW=1, MT=8) prefill kernel for down only: unchained only (strictly M > KTQI_MOE_CHAIN_MAX_M).
 template <class R>
 static const void* moe_i8_bm128_fn() {
   static_assert(KTQI_MOE_I8_BM128_MT == 8, "BM=128 kernels require MT=8");
@@ -2706,7 +2706,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   const bool can_dot = is_auto || is_dot;
   const bool use_i8 = is_auto || is_i8;
   const int64_t m_est = ((int64_t)g.T + g.top_k - 1) / g.top_k;
-  const bool use_chain = a->chain != 0 && m_est <= KTQI_CHAIN_MAX_M;
+  const bool use_chain = a->chain != 0 && m_est <= KTQI_MOE_CHAIN_MAX_M;
   if (gate_up && up) return RAD_E_INVAL;
   if ((gate_up || up) && !a->rot) return RAD_E_INVAL;
   const int mats = gate_up ? 2 : 1;
@@ -2748,7 +2748,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   std::memcpy(&q, a, sizeof q);
   if (rk_compact) q.q.g.rk.cb_step = use_cbg2 ? 2 : 1;
   unsigned* ssuh_host = nullptr;
-  if (is_i8 && !decode && m_est > KTQI_CHAIN_MAX_M && (gate_up || up) && ktqi_moe_shared_suh(&q)) {
+  if (is_i8 && !decode && m_est > KTQI_MOE_CHAIN_MAX_M && (gate_up || up) && ktqi_moe_shared_suh(&q)) {
     const void* ssuh_key = is_rk ? g.rk.up_blob[0] : g.cls[0].suh;
     if (ssuh_key) q.ew = (const void*)ktqi_moe_ssuh_slot_for_shared(stream, ssuh_key, &ssuh_host);
   }

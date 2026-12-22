@@ -117,13 +117,17 @@ static inline int64_t ktqi_aq_row_bytes(int64_t K, int planes) { return (int64_t
  * AQ from KTQI_AQ_I8V_MIN_ROWS rows. The architecture chooses the value for the whole model (its kernel options) and
  * gives the producer site and every consumer the one choice; ktqi itself reads no environment for it. */
 #define KTQI_AQ_I8V_MIN_ROWS 17
-enum { KTQI_AQ_FORM_I8 = 0, KTQI_AQ_FORM_XB = 1 };
+enum { KTQI_AQ_FORM_I8 = 0, KTQI_AQ_FORM_XB = 1, KTQI_AQ_FORM_F16 = 2 };
 #define KTQI_AQ_XB_PLANE_BYTES(K) ((4 * (int64_t)(K) + 12 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* device code too */
 static inline int64_t ktqi_aq_xb_plane_bytes(int64_t K) { return KTQI_AQ_XB_PLANE_BYTES(K); }
 static inline int64_t ktqi_aq_xb_row_bytes(int64_t K, int planes) { return (int64_t)planes * ktqi_aq_xb_plane_bytes(K); }
+/* form f16: pre-rotated f16 planes [planes][K] (2 * planes * K bytes, ktqi_nt_prep's layout). */
+static inline int64_t ktqi_aq_f16_row_elems(int64_t K, int planes) { return (int64_t)planes * K; }
+static inline int64_t ktqi_aq_f16_row_bytes(int64_t K, int planes) { return (int64_t)planes * K * 2; }
 static inline int ktqi_aq_form_parse(const char* s) {
     if (!s || !strcmp(s, "int8")) return KTQI_AQ_FORM_I8;
     if (!strcmp(s, "xb")) return KTQI_AQ_FORM_XB;
+    if (!strcmp(s, "f16")) return KTQI_AQ_FORM_F16;
     return -1;
 }
 
