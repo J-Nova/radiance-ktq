@@ -447,9 +447,10 @@ static void test_shapes() {
                 "padded pitch, stacked, GDN 3-D), %d failed\n", n, bad);
 }
 
-// ============================================================================= D: T2 and nt_pass byte-identical
+// ============================================================================= D: T2 vs nt_pass parity
 static void test_t2() {
     int n = 0, bad = 0;
+    double worst = 0;
     for (int m : { 8, 36, 40, 64, 100, 128 })
         for (int cb : { KTQI_CB_MAD }) {
             const uint64_t seed = RNG;
@@ -460,11 +461,27 @@ static void test_t2() {
             test_pin(KTQI_PIN_T2_OFF, 1);
             const bool b = gemm_case(m, cb, 512, 512, cb == KTQI_CB_MAD, Run{600, RAD_F16, RAD_BF16, 0, false}, &yb);
             test_pin(KTQI_PIN_T2_OFF, 0);
-            const bool same = a && b && ya == yb;
-            if (!same) fail("D m " + std::to_string(m) + " cb " + std::to_string(cb) + ": T2 and nt_pass differ");
-            bad += !same; ++n;
+            // T2 decodes exact fp16 codebook values in wdec while nt_pass uses DQ (grid q scaled once after K loop).
+            double mx = 0, ref = 0;
+            bool ok = a && b && ya.size() == yb.size() && !ya.empty();
+            if (ok) {
+                for (size_t i = 0; i < ya.size() / 2; ++i) {
+                    uint16_t ua, ub;
+                    std::memcpy(&ua, ya.data() + 2 * i, 2);
+                    std::memcpy(&ub, yb.data() + 2 * i, 2);
+                    const double fa = bf2f(ua), fb = bf2f(ub);
+                    if (!std::isfinite(fa) || !std::isfinite(fb)) { ok = false; break; }
+                    mx = std::max(mx, std::fabs(fa - fb));
+                    ref = std::max(ref, std::fabs(fa));
+                }
+                const double rel = ref > 0 ? mx / ref : 0.0;
+                worst = std::max(worst, rel);
+                ok = ok && mx <= ref / 128.0;
+            }
+            if (!ok) fail("D m " + std::to_string(m) + " cb " + std::to_string(cb) + ": T2 and nt_pass exceed DQ bound");
+            bad += !ok; ++n;
         }
-    std::printf("D T2 vs nt_pass at M 600: %d pairs, %d not byte-identical\n", n, bad);
+    std::printf("D T2 vs nt_pass at M 600: %d pairs, %d failed (worst rel %.3g, DQ vs wdec)\n", n, bad, worst);
 }
 
 // ============================================================================= G: TP slices

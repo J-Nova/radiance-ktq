@@ -133,7 +133,9 @@ static_assert(16 * KTQR4D_NT_MT == KTQI_KS_SLAB_ROWS, "nt.c's KS slices count th
 // __shared__ in these kernels: a static word ahead of the dynamic region ran the slab form's K loop 3x slower on gfx1201
 // (w256: the same instructions, down T 64 in two slices 690 vs 201 us).
 static __host__ __device__ constexpr int ktqi_nt_lds_bytes(int mt, int rg) {
-  const int slab = mt > 1 && KTQR4D_NT_ALDS ? 2 * 16 * mt * rg * KTQR4D_NT_AP * 2 : 0;
+  const int slab = (mt == 8 && rg == 1 && KTQR4D_NT_ALDS)
+                       ? (2 * 16 * 8 * 2 * 16 * 2)   // 16384 B: double-buffered [8 rt][2 kc][32][8] f16
+                       : (mt > 1 && KTQR4D_NT_ALDS ? 2 * 16 * mt * rg * KTQR4D_NT_AP * 2 : 0);
   const int tiles = mt > 1 && KTQR4D_NT_ALDS && rg > 1 ? 16384 * rg : mt > 1 && KTQR4D_NT_ALDS ? 16384 : 8 * 256 * 4;
   return slab > tiles ? slab : tiles;
 }
@@ -238,18 +240,6 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
     __syncthreads();   // the workgroup's release/acquire on global: its rows are visible to its reads
   }
 
-  // Tile t's rows: rc + 16 t + nl; a row past the run reads the run's first row (valid memory) and is not stored.
-  int row[MT];
-  bool in_run[MT];
-  unsigned avo[MT];
-#pragma unroll
-  for (int t = 0; t < MT; t++) {
-    row[t] = rc + KTQ_BLOCK * (MT * rg + t) + nl;
-    in_run[t] = KTQ_BLOCK * (MT * rg + t) + nl < r1 - rc;
-    avo[t] = (unsigned)((size_t)(in_run[t] ? row[t] : rc) * p.xr_pitch + 4 * h) * 2;
-  }
-  gu8 abase = (gu8)(const unsigned char*)((const _Float16*)p.xr + (size_t)mat_a * w.cols + (size_t)ks0 * 16);
-
   v8f acc[MT][NPW];
 #pragma unroll
   for (int t = 0; t < MT; t++)
@@ -258,15 +248,13 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   [[maybe_unused]] float dacc[NPW];                     /* DOT: this lane's column (n = lane % 16) over its k half */
 #pragma unroll
   for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
-  // DQ (mad, KTQI_DEC_Q): the WMMAs take the exact fp16 grid indices q and scale sums once by step after the K loop
-  // (ktqi_fin16q), skipping per-weight fp16 multiply on the decode (MT == 1) and KS slab paths.
-  constexpr bool DQ = KTQI_DEC_Q && (MT == 1 || KS) && R::CBV == KTQI_DEV_CB_MAD;
+  // DQ (mad, KTQI_DEC_Q): WMMAs take exact fp16 grid indices q and scale sums once by step after the K loop
+  // (ktqi_fin16q), skipping per-weight fp16 multiply across all nt_pass forms (decode, verify slab, and BM=128).
+  constexpr bool DQ = KTQI_DEC_Q && R::CBV == KTQI_DEV_CB_MAD;
 
   // The K loop: the buffer form with KTQR4D_NT_PF stages; K = 4 takes three words a run, every other K four.
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =
       __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(wexp), (short)0, 0x7fffffff, 0x31004000);
-  [[maybe_unused]] const __amdgpu_buffer_rsrc_t ars =
-      __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr((const void*)abase), (short)0, 0x7fffffff, 0x31004000);
   [[maybe_unused]] const unsigned bso = (unsigned)(tile0 * WORDS * 4);
   [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
   [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
@@ -346,11 +334,17 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   } while (0)
 
   if constexpr (PREP && MT > 1 && KTQR4D_NT_ALDS) {
-    constexpr int KC = KTQR4D_NT_KC, AP = KTQR4D_NT_AP, ROWS = 16 * MT * RG, SLAB = ROWS * AP;
+    constexpr bool kFragLds = (MT == 8 && RG == 1);
+    constexpr int KC = kFragLds ? 2 : KTQR4D_NT_KC;
+    constexpr int AP = 16 * KC + 8;
+    constexpr int ROWS = 16 * MT * RG;
+    constexpr int RT = ROWS / 16;
+    constexpr int SLAB = kFragLds ? (RT * KC * WAVE32 * 8) : (ROWS * AP);
     static_assert(KC % PF == 0, "the weight stages index by the slab's step");
-    _Float16* const abuf = (_Float16*)lds;          // [2][16 MT][AP] (the epilogue reuses it after the loop)
+    _Float16* const abuf = (_Float16*)lds;          // [2][SLAB] f16 (the epilogue reuses it after the loop)
     constexpr int nth = WVC * RG * WAVE32;
     constexpr int NLD = (ROWS * KC * 2 + nth - 1) / nth;   // 16-B loads a thread
+    static_assert(!kFragLds || (ROWS * KC * 2 == nth * NLD), "uniform staging for BM=128");
     const _Float16* const xrow = (const _Float16*)p.xr + (size_t)mat_a * w.cols + (size_t)ks0 * 16;   // KS: the slice's
     v4u stg[NLD];
     auto slab_load = [&](int c) {
@@ -365,7 +359,14 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
 #pragma unroll
       for (int i = 0; i < NLD; i++) {
         const int idx = tid + nth * i, r = idx / (2 * KC), q = idx % (2 * KC);
-        if (idx < ROWS * 2 * KC) *(v4u*)(abuf + b * SLAB + r * AP + q * 8) = stg[i];
+        if constexpr (kFragLds) {
+          const int rt = r / 16, n = r % 16, u = q / 2, qh = q % 2;
+          _Float16* const t0 = abuf + b * SLAB + (rt * KC + u) * WAVE32 * 8 + qh * 4;
+          *(v2u*)(t0 + n * 8) = (v2u){stg[i][0], stg[i][1]};
+          *(v2u*)(t0 + (n + 16) * 8) = (v2u){stg[i][2], stg[i][3]};
+        } else {
+          if (idx < ROWS * 2 * KC) *(v4u*)(abuf + b * SLAB + r * AP + q * 8) = stg[i];
+        }
       }
     };
 #define NT_LOADW(ks, W_)                                                           \
@@ -419,14 +420,26 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
         const int ks = c * KC + u;
         const int ls = ks + PF - 1 < (int)kps ? ks + PF - 1 : (int)kps - 1;
         NT_LOADW(ls, wb[(u + PF - 1) % PF]);
-        v8h af[MT];
+        if constexpr (kFragLds && NPW == 1) {
+          const v8h* const abv = (const v8h*)ab_;
+          const v8h wf = plan.template decode<DQ>(wb[u % PF][0]);
+          v8h af_nxt = abv[(0 * KC + u) * WAVE32 + lane];
 #pragma unroll
-        for (int t = 0; t < MT; t++) af[t] = frag_lds(ab_ + (16 * (MT * rg + t) + nl) * AP + u * 16 + 4 * h);
+          for (int t = 0; t < MT; t++) {
+            const v8h af_cur = af_nxt;
+            if (t + 1 < MT) af_nxt = abv[((t + 1) * KC + u) * WAVE32 + lane];
+            acc[t][0] = mma(wf, af_cur, acc[t][0]);
+          }
+        } else {
+          v8h af[MT];
 #pragma unroll
-        for (int j = 0; j < NPW; j++) {
-          const v8h wf = plan.template decode<DQ>(wb[u % PF][j]);
+          for (int t = 0; t < MT; t++) af[t] = frag_lds(ab_ + (16 * (MT * rg + t) + nl) * AP + u * 16 + 4 * h);
 #pragma unroll
-          for (int t = 0; t < MT; t++) acc[t][j] = mma(wf, af[t], acc[t][j]);
+          for (int j = 0; j < NPW; j++) {
+            const v8h wf = plan.template decode<DQ>(wb[u % PF][j]);
+#pragma unroll
+            for (int t = 0; t < MT; t++) acc[t][j] = mma(wf, af[t], acc[t][j]);
+          }
         }
       }
       if (c + 1 < nchunks) slab_store((c + 1) & 1);
@@ -434,6 +447,17 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
     }
 #undef NT_LOADW
   } else {
+  // Tile t's rows: rc + 16 t + nl; a row past the run reads the run's first row (valid memory) and is not stored.
+  unsigned avo[MT];
+#pragma unroll
+  for (int t = 0; t < MT; t++) {
+    const int row_t = rc + KTQ_BLOCK * (MT * rg + t) + nl;
+    const bool in_t = KTQ_BLOCK * (MT * rg + t) + nl < r1 - rc;
+    avo[t] = (unsigned)((size_t)(in_t ? row_t : rc) * p.xr_pitch + 4 * h) * 2;
+  }
+  const gu8 abase = (gu8)(const unsigned char*)((const _Float16*)p.xr + (size_t)mat_a * w.cols + (size_t)ks0 * 16);
+  [[maybe_unused]] const __amdgpu_buffer_rsrc_t ars =
+      __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr((const void*)abase), (short)0, 0x7fffffff, 0x31004000);
   // The loads are unconditional (the step index clamps to the last one) -- a branch around the prefetch
   // serialised it with the math.
   unsigned wb[PF][NPW][2][NW];
@@ -516,8 +540,10 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     if (SK > 1) splitk_reduce<NPW>(acc[t], lds, col_local, ksplit, SK, lane);
-    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC, false, (MT > 1)>(p, w, acc[t], col_local, ksplit, lane, cb, row[t],
-                                                        in_run[t], true, lds + rg * 4096, nullptr, r16);   // 16 KB a group
+    const int row_t = rc + KTQ_BLOCK * (MT * rg + t) + nl;
+    const bool in_t = KTQ_BLOCK * (MT * rg + t) + nl < r1 - rc;
+    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC, false, (MT > 1)>(p, w, acc[t], col_local, ksplit, lane, cb, row_t,
+                                                        in_t, true, lds + rg * 4096, nullptr, r16);   // 16 KB a group
   }
 }
 
@@ -1357,6 +1383,10 @@ static inline unsigned* ktqi_kctr_for(void* stream, const void* key) {
 
 template <class R, class CH, bool PL>
 static const void* nt_fn_pl(int npw, int mt, bool ks, bool dot, bool pre) {
+  if (mt == 8 && npw == 1 && !dot && KTQR4D_NT_MT == 4 && KTQR4D_NT_RG == 1) {
+    return ks ? (const void*)ktqi_gemm_nt_kernel<R, 1, 8, true, 1, true, false, CH, PL>
+              : (const void*)ktqi_gemm_nt_kernel<R, 1, 8, true, 1, false, false, CH, PL>;
+  }
   if (mt == KTQR4D_NT_MT && KTQR4D_NT_MT != 1) {
     if (npw != 2 || dot) return nullptr;
     if (ks)   // the staged-slab form split across workgroups (KTQI_KS_MAX_ROWS rows, one row group a workgroup)
@@ -1491,12 +1521,14 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   void* args[] = {&p};    // the prep and T2 GEMM kernels: the same block
   void* qargs[] = {&q};   // the nt and wdec kernels: the block and the rate
   // INT8 VERIFY (nt.c sets q.i8): nt_pass_i8 over the rows quantised once (ktqi_nt_prep8_kernel).
-  // At 65..128 rows use BM=128 (NPW=1, MT=8, 8 waves/WG, 17.5 KiB single-buffered LDS) to halve weight decode/HBM.
+  // At 65..128 rows use BM=128 (NPW=1, MT=8, 8 waves/WG, gy=1) on both i8 (17.5 KiB LDS) and f16 (16 KiB LDS)
+  // to avoid streaming and decoding weights twice per step (disable F16 BM=128 via KTQI_F16_BM128=0).
   const bool i8 = qa->i8 && npw == 2 && rg == 1 && mt >= 2 && mt <= 4;
   if (qa->i8x && !i8) return RAD_E_SHAPE;   // a producer's int8 rows: no bf16 rows to fall back on
   const bool i8_bm128 = i8 && a->T > 64 && a->T <= 128;
-  const int eff_npw = i8_bm128 ? 1 : npw;
-  const int eff_mt = i8_bm128 ? 8 : mt;
+  const bool f16_bm128 = !i8 && npw == 2 && rg == 1 && a->T > 64 && a->T <= 128 && ktqi_f16_bm128_on();
+  const int eff_npw = (i8_bm128 || f16_bm128) ? 1 : npw;
+  const int eff_mt = (i8_bm128 || f16_bm128) ? 8 : mt;
   const int eff_wv = 8 / eff_npw;
   const int eff_rows_wg = 16 * eff_mt * rg;
   // KS: the decode form's K split across workgroups (nt.c chose ksn and placed the partial sums)
@@ -1515,7 +1547,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   // valid row of the second tile there: K2.75 gate_up 186 -> 216 us from 28 to 32 rows); the same bits either way
   const bool xl = i8_bm128 || eff_mt >= 3 || a->T > KTQI_I8V_XL_ROWS;
   const void* fn = i8 ? nt_i8_fn<R>(eff_mt, ks, xl, use_chain)
-                      : nt_fn<R>(npw, mt, ks, dot, use_chain, pre1, ktqi_plain_loads<R>(qa->m, a->T));
+                      : nt_fn<R>(eff_npw, eff_mt, ks, dot, use_chain, pre1, ktqi_plain_loads<R>(qa->m, a->T));
   if (!fn) return RAD_E_SHAPE;
 #if KTQR4D_T2
   // The two-pass form: needs the decoded chunk's scratch past the GSCR region (ktqi_nt_scratch sizes both).
@@ -1552,7 +1584,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
     return RAD_OK;
   }
 #endif
-  smem = (i8 ? ktqi_nt_i8_lds_bytes(eff_mt, eff_npw, xl) : ktqi_nt_lds_bytes(mt, rg)) + 16;
+  smem = (i8 ? ktqi_nt_i8_lds_bytes(eff_mt, eff_npw, xl) : ktqi_nt_lds_bytes(eff_mt, rg)) + 16;
   const bool own8 = i8 && !q.i8x;   // INT8 VERIFY without a producer's rows (nt.c sets i8x for those: no prep pass)
   if (own8) {   // its rows quantised once into the region (ktqi_dev.h i8x)
     const int64_t rb = KTQI_A8_ROW_BYTES(K);
