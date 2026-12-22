@@ -193,26 +193,36 @@ struct G4Linear {
                  const G4Linear* in_from = nullptr,
                  bool defer_ktq_proj = false,
                  int64_t span_lo = 0, int64_t span_hi = 0, int64_t span_total = 0);
-    /* Declare the deferred KTQ projection op once a shared KtqAq site exists. */
+    /* Declare the deferred KTQ projection op once a shared KtqAq / KtqNtPrep site exists. */
     int  finalize_ktq_proj(RadBuilder* b, const Geom& g, rad_buf a, rad_buf y,
-                            const rad::ktq::KtqAq* site = nullptr, int aq_plane = 0);
+                            const rad::ktq::KtqAq* site = nullptr, int aq_plane = 0,
+                            const rad::ktq::KtqNtPrep* prep = nullptr);
     void step(RadCtx* c, rad_buf a, rad_buf y, int64_t T,
-              const rad::ktq::KtqAq* aq = nullptr) const;
+              const rad::ktq::KtqAq* aq = nullptr,
+              const rad::ktq::KtqNtPrep* prep = nullptr,
+              bool i8h_ready = false) const;
     /* the GEMM alone, for a caller that wrote the int8 pair itself (a fused norm + quantiser); an
      * a4 linear's decode band reads the bf16 input row instead, which that caller then wrote */
     void gemm(RadCtx* c, rad_buf y, int64_t T,
-              const rad::ktq::KtqAq* aq = nullptr) const;
+              const rad::ktq::KtqAq* aq = nullptr,
+              const rad::ktq::KtqNtPrep* prep = nullptr,
+              bool i8h_ready = false) const;
     /* The same two over rows [r0, r0 + n) of the step: a slice of the prefill overlap. The
      * quantiser and the GEMM are a row at a time above their bands, so a slice's rows are the
      * whole step's (see "the prefill overlap" below). */
     void step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n,
-                   const rad::ktq::KtqAq* aq = nullptr, int64_t out_r0 = -1) const;
+                   const rad::ktq::KtqAq* aq = nullptr, int64_t out_r0 = -1,
+                   const rad::ktq::KtqNtPrep* prep = nullptr,
+                   bool i8h_ready = false) const;
     void gemm_rows(RadCtx* c, rad_buf y, int64_t r0, int64_t n,
-                   const rad::ktq::KtqAq* aq = nullptr, int64_t out_r0 = -1) const;
+                   const rad::ktq::KtqAq* aq = nullptr, int64_t out_r0 = -1,
+                   const rad::ktq::KtqNtPrep* prep = nullptr,
+                   bool i8h_ready = false) const;
     /* The dense KTQ op over rows [r0, r0 + n) of `a`: issue_ktq_proj's operand order
      * (ktq_dense_op.h) over this rank's slices of the prefill overlap. */
     void ktq_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n,
-                   const rad::ktq::KtqAq* aq = nullptr, int64_t out_r0 = -1) const;
+                   const rad::ktq::KtqAq* aq = nullptr, int64_t out_r0 = -1,
+                   const rad::ktq::KtqNtPrep* prep = nullptr) const;
     /* The primary weight handle read from memory during decode, for prefetch_beside. */
     rad_weight pf_weight() const { return ktq ? xw.w_codes : w; }
     /* This rank's rows of each row part where they are not an even share (a replicated KV head),
@@ -439,18 +449,20 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
 }
 
 inline int G4Linear::finalize_ktq_proj(RadBuilder* b, const Geom& g, rad_buf a, rad_buf y,
-                                        const rad::ktq::KtqAq* site, int aq_plane) {
+                                        const rad::ktq::KtqAq* site, int aq_plane,
+                                        const rad::ktq::KtqNtPrep* prep) {
     if (!ktq) return RAD_OK;
-    op = rad::ktq::decl_ktq_proj(b, g.max_tok, N, K, g.dtype, xw, a, y, site, aq_plane);
+    op = rad::ktq::decl_ktq_proj(b, g.max_tok, N, K, g.dtype, xw, a, y, site, aq_plane, prep);
     return op ? RAD_OK : RAD_E_INVAL;
 }
 
 inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T,
-                           const rad::ktq::KtqAq* aq) const {
+                           const rad::ktq::KtqAq* aq, const rad::ktq::KtqNtPrep* prep,
+                           bool i8h_ready) const {
     if (ktq) {
-        rad::ktq::issue_ktq_proj(c, op, T, xw, a, y, aq);
+        rad::ktq::issue_ktq_proj(c, op, T, xw, a, y, aq, prep);
     } else if (i8h) {
-        if (!shared_in)
+        if (!shared_in && !i8h_ready)
             RAD_ISSUE_N(c, op_q, T, brows(a, T), brows(q8, T), brows(s8, T));
         RAD_ISSUE_N(c, op, T, brows(q8, T), brows(s8, T), RAD_W(w), RAD_W(ws),
                     brows(y, T), RAD_NONE, RAD_NONE);
@@ -476,13 +488,14 @@ inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T,
 }
 
 inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T,
-                           const rad::ktq::KtqAq* aq) const {
+                           const rad::ktq::KtqAq* aq, const rad::ktq::KtqNtPrep* prep,
+                           bool i8h_ready) const {
     if (ktq) {   /* the norm output is `in`: a junction or the block's own norm wrote it */
-        rad::ktq::issue_ktq_proj(c, op, T, xw, in, y, aq);
+        rad::ktq::issue_ktq_proj(c, op, T, xw, in, y, aq, prep);
         return;
     }
     if (i8h) {
-        if (!shared_in)
+        if (!shared_in && !i8h_ready)
             RAD_ISSUE_N(c, op_q, T, brows(in, T), brows(q8, T), brows(s8, T));
         RAD_ISSUE_N(c, op, T, brows(q8, T), brows(s8, T), RAD_W(w), RAD_W(ws),
                     brows(y, T), RAD_NONE, RAD_NONE);
@@ -500,19 +513,21 @@ inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T,
 }
 
 inline void G4Linear::ktq_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n,
-                                const rad::ktq::KtqAq* aq, int64_t out_r0) const {
-    rad::ktq::issue_ktq_proj_rows(c, op, n, r0, xw, a, K, y, N, aq, out_r0);
+                                const rad::ktq::KtqAq* aq, int64_t out_r0,
+                                const rad::ktq::KtqNtPrep* prep) const {
+    rad::ktq::issue_ktq_proj_rows(c, op, n, r0, xw, a, K, y, N, aq, out_r0, prep);
 }
 
 inline void G4Linear::step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n,
-                                const rad::ktq::KtqAq* aq, int64_t out_r0) const {
+                                const rad::ktq::KtqAq* aq, int64_t out_r0,
+                                const rad::ktq::KtqNtPrep* prep, bool i8h_ready) const {
     const int64_t yr0 = out_r0 >= 0 ? out_r0 : r0;
     if (ktq) {
-        ktq_rows(c, a, y, r0, n, aq, yr0);
+        ktq_rows(c, a, y, r0, n, aq, yr0, prep);
         return;
     }
     if (i8h) {
-        if (!shared_in)
+        if (!shared_in && !i8h_ready)
             RAD_ISSUE_N(c, op_q, n, brow_slice(a, r0, n, K), brow_slice(q8, r0, n, K),
                         brow_slice(s8, r0, n, scale_w()));
         RAD_ISSUE_N(c, op, n, brow_slice(q8, r0, n, K), brow_slice(s8, r0, n, scale_w()),
@@ -540,14 +555,15 @@ inline void G4Linear::step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int
 
 /* A slice of the prefill overlap only, which is above every decode band (kOverlapRows). */
 inline void G4Linear::gemm_rows(RadCtx* c, rad_buf y, int64_t r0, int64_t n,
-                                const rad::ktq::KtqAq* aq, int64_t out_r0) const {
+                                const rad::ktq::KtqAq* aq, int64_t out_r0,
+                                const rad::ktq::KtqNtPrep* prep, bool i8h_ready) const {
     const int64_t yr0 = out_r0 >= 0 ? out_r0 : r0;
     if (ktq) {
-        ktq_rows(c, in, y, r0, n, aq, yr0);
+        ktq_rows(c, in, y, r0, n, aq, yr0, prep);
         return;
     }
     if (i8h) {
-        if (!shared_in)
+        if (!shared_in && !i8h_ready)
             RAD_ISSUE_N(c, op_q, n, brow_slice(in, r0, n, K), brow_slice(q8, r0, n, K),
                         brow_slice(s8, r0, n, scale_w()));
         RAD_ISSUE_N(c, op, n, brow_slice(q8, r0, n, K), brow_slice(s8, r0, n, scale_w()),
@@ -565,6 +581,7 @@ struct Gemma4Attn {
     struct Wire {
         rad_buf x = 0, h = 0, q = 0, k = 0, v = 0, attn = 0, qkv = 0;
         rad::ktq::KtqAqBuf* aq = nullptr;
+        rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
         bool aq_norm_pre = false;   /* true when G4Junction is off: fold rmsnorm into aq_qkv */
     };
 
@@ -583,14 +600,17 @@ struct Gemma4Attn {
     G4Linear   ln_q{}, ln_k{}, ln_v{}, ln_o{};              /* the GEMM weights (bf16 or w4a8) */
     rad::ktq::KtqAq aq_qkv{};                             /* shared KTQ A8/xb quantiser for q/k/v */
     rad::ktq::KtqAq aq_o{};                               /* KTQ A8/int8_verify quantiser for o_proj (no xb) */
+    rad::ktq::KtqNtPrep prep_qkv{};                       /* single-read multi-suh f16 rotation for q/k[/v] */
     /* q, k and v as one linear, where the container holds them so (blk.N.attn_qkv): one GEMM a
      * layer instead of three. q, k and v are then column slices of `w.qkv`. */
     G4Linear   ln_qkv{};
     bool       fused = false;
-    rad_op op_norm = 0, op_vn = 0, op_qn = 0, op_kn = 0,
+    rad_op op_norm = 0, op_norm_i8h = 0, op_vn = 0, op_qn = 0, op_kn = 0,
            op_rq = 0, op_rk = 0, op_attn = 0, op_kv = 0, op_post = 0, op_ar = 0, op_add = 0;
     /* the five prologue ops (v norm, q norm, k norm, two rotaries) as one, where it resolves */
     rad_op op_qnr = 0;
+    /* fused per-head Q RMSNorm + RoPE (q_norm_rope) on KV-shared layers, where it resolves */
+    rad_op op_qnr_only = 0;
     /* ...and that with kv_store folded in (qkv_norm_rope_kv_store), issued in place of op_qnr and
      * op_kv where it resolves; op_kv is then not declared */
     rad_op op_qnr_kv = 0;
@@ -653,23 +673,24 @@ struct Gemma4Attn {
      * `tail_fused`: the caller issues the post-norm and the add as a junction op. */
     void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false,
               bool ar_fused = false, const rad::ktq::KtqAq* aq_in = nullptr,
-              bool norm_done = false) const;
+              bool norm_done = false, bool i8h_ready = false) const;
     /* step()'s two halves for FV-A3 last-layer output-rows-only prefill elision:
      * step_front runs Q/K/V, KV store, and attention over all batch->n_tok rows;
      * step_back runs o_proj, AR, post-norm, and residual add over the first T rows. */
     void step_front(RadCtx* c, const RadBatch* batch, bool entry_done = false,
-                    const rad::ktq::KtqAq* aq_in = nullptr, bool norm_done = false) const;
+                    const rad::ktq::KtqAq* aq_in = nullptr, bool norm_done = false,
+                    bool i8h_ready = false) const;
     void step_back(RadCtx* c, const RadBatch* batch, int64_t T, bool tail_fused = false,
                    bool ar_fused = false) const;
     /* FV-A3 mid-prefill chunk (n_out == 0): store K and V into the cache only, skipping Q,
      * attention, o_proj, and the residual close. */
     void store_kv(RadCtx* c, const RadBatch* batch, bool entry_done = false,
-                  const rad::ktq::KtqAq* aq_in = nullptr) const;
+                  const rad::ktq::KtqAq* aq_in = nullptr, bool i8h_ready = false) const;
     /* step()'s parts, for the prefill overlap: the projections over rows [r0, r0 + n) from the
      * pair a junction wrote, everything between the projections and o_proj over the whole step
      * (it reads every row's keys), and o_proj over rows [r0, r0 + n). */
     void project(RadCtx* c, int64_t r0, int64_t n, bool entry_done = true,
-                 const rad::ktq::KtqAq* aq_in = nullptr) const;
+                 const rad::ktq::KtqAq* aq_in = nullptr, bool i8h_ready = false) const;
     void attend(RadCtx* c, const RadBatch* batch) const;
     void out_proj(RadCtx* c, int64_t r0, int64_t n) const;
     /* The prologue and the attention over rows [r0, r0 + n) of a one-sequence step alone (the
@@ -809,18 +830,30 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                 rad_note(b, "layer %d attn_q/k%s: mixed KTQ act modes keep shared ktqi_actq off",
                          l, cls.has_v ? "/v" : "");
         }
+        if (w.nt_prep && ln_q.ktq && ln_k.ktq && (!cls.has_v || ln_v.ktq)) {
+            if (cls.has_v)
+                RAD_ARCH_TRY(prep_qkv.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                              { &ln_q.xw, &ln_k.xw, &ln_v.xw }, w.nt_prep, w.h,
+                                              aq_qkv.op ? &aq_qkv : nullptr));
+            else
+                RAD_ARCH_TRY(prep_qkv.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                              { &ln_q.xw, &ln_k.xw }, w.nt_prep, w.h,
+                                              aq_qkv.op ? &aq_qkv : nullptr));
+        }
         const rad::ktq::KtqAq* site = aq_qkv.op ? &aq_qkv : nullptr;
-        const int pq = site ? (cls.has_v ? rad::ktq::KtqAq::plane_of({ &ln_q.xw, &ln_k.xw, &ln_v.xw }, &ln_q.xw)
-                                         : rad::ktq::KtqAq::plane_of({ &ln_q.xw, &ln_k.xw }, &ln_q.xw))
-                            : 0;
-        const int pk = site ? (cls.has_v ? rad::ktq::KtqAq::plane_of({ &ln_q.xw, &ln_k.xw, &ln_v.xw }, &ln_k.xw)
-                                         : rad::ktq::KtqAq::plane_of({ &ln_q.xw, &ln_k.xw }, &ln_k.xw))
-                            : 0;
-        const int pv = (site && cls.has_v) ? rad::ktq::KtqAq::plane_of({ &ln_q.xw, &ln_k.xw, &ln_v.xw }, &ln_v.xw) : 0;
-        RAD_ARCH_TRY(ln_q.finalize_ktq_proj(b, g, w.h, w.q, site, pq));
-        RAD_ARCH_TRY(ln_k.finalize_ktq_proj(b, g, w.h, w.k, site, pk));
+        const rad::ktq::KtqNtPrep* psite = prep_qkv.op ? &prep_qkv : nullptr;
+        const bool has_planes = site != nullptr || psite != nullptr;
+        const int pq = has_planes ? (cls.has_v ? rad::ktq::KtqAq::plane_of({ &ln_q.xw, &ln_k.xw, &ln_v.xw }, &ln_q.xw)
+                                               : rad::ktq::KtqAq::plane_of({ &ln_q.xw, &ln_k.xw }, &ln_q.xw))
+                                  : 0;
+        const int pk = has_planes ? (cls.has_v ? rad::ktq::KtqAq::plane_of({ &ln_q.xw, &ln_k.xw, &ln_v.xw }, &ln_k.xw)
+                                               : rad::ktq::KtqAq::plane_of({ &ln_q.xw, &ln_k.xw }, &ln_k.xw))
+                                  : 0;
+        const int pv = (has_planes && cls.has_v) ? rad::ktq::KtqAq::plane_of({ &ln_q.xw, &ln_k.xw, &ln_v.xw }, &ln_v.xw) : 0;
+        RAD_ARCH_TRY(ln_q.finalize_ktq_proj(b, g, w.h, w.q, site, pq, psite));
+        RAD_ARCH_TRY(ln_k.finalize_ktq_proj(b, g, w.h, w.k, site, pk, psite));
         if (cls.has_v)
-            RAD_ARCH_TRY(ln_v.finalize_ktq_proj(b, g, w.h, w.v, site, pv));
+            RAD_ARCH_TRY(ln_v.finalize_ktq_proj(b, g, w.h, w.v, site, pv, psite));
     }
     RAD_ARCH_TRY(ln_o.declare(b, nm, g, nm.f("blk.%d.attn_o", l),
                               { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
@@ -849,12 +882,27 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
         }
     }
 
-    /* input norm: x_hat * w over the residual stream. */
+    /* input norm: x_hat * w over the residual stream, or fused rmsnorm_had_quant_i8g on i8h. */
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                              RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                   RAD_WEIGHTS(w_norm)),
                  {w.x}, {w.h});
+    {
+        const G4Linear& lin = ln_in();
+        if (lin.i8h && !lin.shared_in && std::strcmp(g.dtype, "bf16") == 0 &&
+            (g.n_embd % lin.i8h_group) == 0 && rad_op_declared(b, "rmsnorm_had_quant_i8g")) {
+            op_norm_i8h = RAD_OP_OPT(b, "rmsnorm_had_quant_i8g",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                         RAD_F64("eps", g.eps), RAD_INT("group", lin.i8h_group),
+                                         RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                              RAD_WEIGHTS(w_norm));
+            if (op_norm_i8h && rad_op_resolved(b, op_norm_i8h))
+                op_norm_i8h = rw(b, op_norm_i8h, {w.x}, {lin.q8, lin.s8});
+            else
+                op_norm_i8h = 0;
+        }
+    }
 
     /* Gemma normalises the value with a weightless RMS norm (the checkpoint has no v_norm gain).
      * A sliding class normalises v in place; a k_eq_v class derives v from the raw k into its own
@@ -1136,6 +1184,18 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                              RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                   RAD_WEIGHTS(w_norm)),
                  {w.x}, {w.h});
+    if (ln_q.i8h && !ln_q.shared_in && std::strcmp(g.dtype, "bf16") == 0 &&
+        (g.n_embd % ln_q.i8h_group) == 0 && rad_op_declared(b, "rmsnorm_had_quant_i8g")) {
+        op_norm_i8h = RAD_OP_OPT(b, "rmsnorm_had_quant_i8g",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                     RAD_F64("eps", g.eps), RAD_INT("group", ln_q.i8h_group),
+                                     RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                          RAD_WEIGHTS(w_norm));
+        if (op_norm_i8h && rad_op_resolved(b, op_norm_i8h))
+            op_norm_i8h = rw(b, op_norm_i8h, {w.x}, {ln_q.q8, ln_q.s8});
+        else
+            op_norm_i8h = 0;
+    }
     op_qn = rw(b, RAD_OP(b, "rmsnorm",
                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * cls.n_head), RAD_INT("n", cls.head_dim),
                           RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
@@ -1149,6 +1209,22 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                             RAD_STR("ladder", cls.head_ladder ? "head" : "rotary")),
                  RAD_NOWEIGHTS),
                 {w.q}, {w.q});
+    const bool qnr_hd_ok = cls.head_dim == 128 || cls.head_dim == 256 || cls.head_dim == 512;
+    if (!g.rope_mc && g.yarn.factor == 0.0f && std::strcmp(g.dtype, "bf16") == 0 && qnr_hd_ok &&
+        rad_op_declared(b, "q_norm_rope")) {
+        op_qnr_only = RAD_OP_OPT(b, "q_norm_rope",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", cls.head_dim),
+                                     RAD_INT("n_head", cls.n_head), RAD_F64("theta", cls.theta),
+                                     RAD_F64("eps", g.eps), RAD_F64("scale", cls.scale),
+                                     RAD_STR("mode", "neox"), RAD_INT("rotary_dim", cls.n_rot),
+                                     RAD_STR("ladder", cls.head_ladder ? "head" : "rotary"),
+                                     RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
+                          RAD_WEIGHTS(w_qn));
+        if (op_qnr_only && rad_op_resolved(b, op_qnr_only))
+            op_qnr_only = rw(b, op_qnr_only, {w.q}, {w.q});
+        else
+            op_qnr_only = 0;
+    }
     auto decl_shared_attn = [&](const char* op) {
         return rw(b, RAD_OP(b, op,
                             RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
@@ -1221,22 +1297,27 @@ static int64_t prefetch_height(const RadBatch* batch) {
 }
 
 void Gemma4Attn::step(RadCtx* c, const RadBatch* batch, bool entry_done, bool tail_fused,
-                      bool ar_fused, const rad::ktq::KtqAq* aq_in, bool norm_done) const {
-    step_front(c, batch, entry_done, aq_in, norm_done);
+                      bool ar_fused, const rad::ktq::KtqAq* aq_in, bool norm_done,
+                      bool i8h_ready) const {
+    step_front(c, batch, entry_done, aq_in, norm_done, i8h_ready);
     step_back(c, batch, batch->n_tok, tail_fused, ar_fused);
 }
 
 void Gemma4Attn::step_front(RadCtx* c, const RadBatch* batch, bool entry_done,
-                            const rad::ktq::KtqAq* aq_in, bool norm_done) const {
+                            const rad::ktq::KtqAq* aq_in, bool norm_done, bool i8h_ready) const {
     const int64_t T = batch->n_tok;
 
     if (shared) {
         if (entry_done) {
             const rad::ktq::KtqAq* aqi = aq_in ? aq_in : (aq_qkv.g == 0 ? aq_qkv.issue(c, T) : nullptr);
-            ln_q.gemm(c, w.q, T, aqi);
+            ln_q.gemm(c, w.q, T, aqi, nullptr, i8h_ready);
         } else if (norm_done) {
             const rad::ktq::KtqAq* aqi = aq_in ? aq_in : (aq_qkv.g == 0 ? aq_qkv.issue(c, T) : nullptr);
             ln_q.step(c, w.h, w.q, T, aqi);
+        } else if (op_norm_i8h) {
+            RAD_ISSUE_N(c, op_norm_i8h, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm),
+                        brows(ln_q.q8, T), brows(ln_q.s8, T), RAD_NONE);
+            ln_q.gemm(c, w.q, T, nullptr, nullptr, /*i8h_ready=*/true);
         } else if (aq_qkv.g != 0) {
             const rad::ktq::KtqAq* aqi = aq_qkv.issue(c, T);
             if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
@@ -1247,19 +1328,33 @@ void Gemma4Attn::step_front(RadCtx* c, const RadBatch* batch, bool entry_done,
             ln_q.step(c, w.h, w.q, T, aqi);
         }
     } else if (fused) {
-        if (!entry_done && !norm_done) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-        if (entry_done) ln_qkv.gemm(c, w.qkv, T);
-        else            ln_qkv.step(c, w.h, w.qkv, T);
+        if (!entry_done && !norm_done && op_norm_i8h) {
+            RAD_ISSUE_N(c, op_norm_i8h, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm),
+                        brows(ln_qkv.q8, T), brows(ln_qkv.s8, T), RAD_NONE);
+            ln_qkv.gemm(c, w.qkv, T, nullptr, nullptr, /*i8h_ready=*/true);
+        } else {
+            if (!entry_done && !norm_done) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+            if (entry_done) ln_qkv.gemm(c, w.qkv, T, nullptr, nullptr, i8h_ready);
+            else            ln_qkv.step(c, w.h, w.qkv, T);
+        }
     } else if (entry_done) {
         const rad::ktq::KtqAq* aqi = aq_in ? aq_in : (aq_qkv.g == 0 ? aq_qkv.issue(c, T) : nullptr);
-        ln_q.gemm(c, w.q, T, aqi);
-        ln_k.gemm(c, w.k, T, aqi);
-        if (cls.has_v) ln_v.gemm(c, w.v, T, aqi);
+        const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : prep_qkv.issue(c, T);
+        ln_q.gemm(c, w.q, T, aqi, prepi, i8h_ready);
+        ln_k.gemm(c, w.k, T, aqi, prepi, i8h_ready);
+        if (cls.has_v) ln_v.gemm(c, w.v, T, aqi, prepi, i8h_ready);
     } else if (norm_done) {
         const rad::ktq::KtqAq* aqi = aq_in ? aq_in : (aq_qkv.g == 0 ? aq_qkv.issue(c, T) : nullptr);
-        ln_q.step(c, w.h, w.q, T, aqi);
-        ln_k.step(c, w.h, w.k, T, aqi);
-        if (cls.has_v) ln_v.step(c, w.h, w.v, T, aqi);
+        const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : prep_qkv.issue(c, T);
+        ln_q.step(c, w.h, w.q, T, aqi, prepi);
+        ln_k.step(c, w.h, w.k, T, aqi, prepi);
+        if (cls.has_v) ln_v.step(c, w.h, w.v, T, aqi, prepi);
+    } else if (op_norm_i8h) {
+        RAD_ISSUE_N(c, op_norm_i8h, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm),
+                    brows(ln_q.q8, T), brows(ln_q.s8, T), RAD_NONE);
+        ln_q.gemm(c, w.q, T, nullptr, nullptr, /*i8h_ready=*/true);
+        ln_k.gemm(c, w.k, T, nullptr, nullptr, /*i8h_ready=*/true);
+        if (cls.has_v) ln_v.gemm(c, w.v, T, nullptr, nullptr, /*i8h_ready=*/true);
     } else {
         const rad::ktq::KtqAq* aqi = nullptr;
         if (aq_qkv.g != 0) {
@@ -1269,9 +1364,10 @@ void Gemma4Attn::step_front(RadCtx* c, const RadBatch* batch, bool entry_done,
             RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
             aqi = aq_qkv.issue(c, T);
         }
-        ln_q.step(c, w.h, w.q, T, aqi);
-        ln_k.step(c, w.h, w.k, T, aqi);
-        if (cls.has_v) ln_v.step(c, w.h, w.v, T, aqi);
+        const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : prep_qkv.issue(c, T);
+        ln_q.step(c, w.h, w.q, T, aqi, prepi);
+        ln_k.step(c, w.h, w.k, T, aqi, prepi);
+        if (cls.has_v) ln_v.step(c, w.h, w.v, T, aqi, prepi);
     }
     prefetch_beside(c, op_pfd, pfd_w, prefetch_height(batch));
     attend(c, batch);
@@ -1291,16 +1387,22 @@ void Gemma4Attn::step_back(RadCtx* c, const RadBatch* batch, int64_t T, bool tai
 }
 
 void Gemma4Attn::store_kv(RadCtx* c, const RadBatch* batch, bool entry_done,
-                          const rad::ktq::KtqAq* aq_in) const {
+                          const rad::ktq::KtqAq* aq_in, bool i8h_ready) const {
     if (shared) return;
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
     const int64_t T = batch->n_tok;
     const int64_t qd = cls.q_dim(), kvd = cls.kv_dim();
     if (fused) {
-        if (!entry_done) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-        if (entry_done) ln_qkv.gemm(c, w.qkv, T);
-        else            ln_qkv.step(c, w.h, w.qkv, T);
+        if (!entry_done && op_norm_i8h) {
+            RAD_ISSUE_N(c, op_norm_i8h, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm),
+                        brows(ln_qkv.q8, T), brows(ln_qkv.s8, T), RAD_NONE);
+            ln_qkv.gemm(c, w.qkv, T, nullptr, nullptr, /*i8h_ready=*/true);
+        } else {
+            if (!entry_done) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+            if (entry_done) ln_qkv.gemm(c, w.qkv, T, nullptr, nullptr, i8h_ready);
+            else            ln_qkv.step(c, w.h, w.qkv, T);
+        }
         const bool row = op_qnr != 0;
         const RadOperand Q = row ? bcol(w.qkv, 0, qd, T) : brows(w.q, T);
         const RadOperand K = row ? bcol(w.qkv, qd, kvd, T) : brows(w.k, T);
@@ -1324,10 +1426,16 @@ void Gemma4Attn::store_kv(RadCtx* c, const RadBatch* batch, bool entry_done,
     }
     if (entry_done) {
         const rad::ktq::KtqAq* aqi = aq_in ? aq_in : (aq_qkv.g == 0 ? aq_qkv.issue(c, T) : nullptr);
-        if (ln_q.i8h && !ln_q.shared_in)
+        const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : prep_qkv.issue(c, T);
+        if (ln_q.i8h && !ln_q.shared_in && !i8h_ready)
             RAD_ISSUE_N(c, ln_q.op_q, T, brows(w.h, T), brows(ln_q.q8, T), brows(ln_q.s8, T));
-        ln_k.gemm(c, w.k, T, aqi);
-        if (cls.has_v) ln_v.gemm(c, w.v, T, aqi);
+        ln_k.gemm(c, w.k, T, aqi, prepi, /*i8h_ready=*/true);
+        if (cls.has_v) ln_v.gemm(c, w.v, T, aqi, prepi, /*i8h_ready=*/true);
+    } else if (op_norm_i8h) {
+        RAD_ISSUE_N(c, op_norm_i8h, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm),
+                    brows(ln_q.q8, T), brows(ln_q.s8, T), RAD_NONE);
+        ln_k.gemm(c, w.k, T, nullptr, nullptr, /*i8h_ready=*/true);
+        if (cls.has_v) ln_v.gemm(c, w.v, T, nullptr, nullptr, /*i8h_ready=*/true);
     } else {
         const rad::ktq::KtqAq* aqi = nullptr;
         if (aq_qkv.g != 0) {
@@ -1337,10 +1445,11 @@ void Gemma4Attn::store_kv(RadCtx* c, const RadBatch* batch, bool entry_done,
             RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
             aqi = aq_qkv.issue(c, T);
         }
+        const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : prep_qkv.issue(c, T);
         if (ln_q.i8h && !ln_q.shared_in)
             RAD_ISSUE_N(c, ln_q.op_q, T, brows(w.h, T), brows(ln_q.q8, T), brows(ln_q.s8, T));
-        ln_k.step(c, w.h, w.k, T, aqi);
-        if (cls.has_v) ln_v.step(c, w.h, w.v, T, aqi);
+        ln_k.step(c, w.h, w.k, T, aqi, prepi);
+        if (cls.has_v) ln_v.step(c, w.h, w.v, T, aqi, prepi);
     }
     /* Normalise v first: on a k_eq_v class v derives from the raw k, before k_norm rewrites it. */
     RAD_ISSUE_N(c, op_vn, T * cls.n_head_kv, brows(cls.has_v ? w.v : w.k, T), brows(w.v, T));
@@ -1350,12 +1459,29 @@ void Gemma4Attn::store_kv(RadCtx* c, const RadBatch* batch, bool entry_done,
 }
 
 void Gemma4Attn::project(RadCtx* c, int64_t r0, int64_t n, bool entry_done,
-                         const rad::ktq::KtqAq* aq_in) const {
+                         const rad::ktq::KtqAq* aq_in, bool i8h_ready) const {
     if (fused) {
+        if (!entry_done && op_norm_i8h) {
+            RAD_ISSUE_N(c, op_norm_i8h, n, brow_slice(w.x, r0, n, g.n_embd), RAD_NONE,
+                        RAD_W(w_norm), brow_slice(ln_qkv.q8, r0, n, g.n_embd),
+                        brow_slice(ln_qkv.s8, r0, n, ln_qkv.scale_w()), RAD_NONE);
+            ln_qkv.gemm_rows(c, w.qkv, r0, n, nullptr, -1, nullptr, /*i8h_ready=*/true);
+            return;
+        }
         if (!entry_done)
             RAD_ISSUE_N(c, op_norm, n, brow_slice(w.x, r0, n, g.n_embd), RAD_W(w_norm),
                         brow_slice(w.h, r0, n, g.n_embd));
-        ln_qkv.gemm_rows(c, w.qkv, r0, n);
+        ln_qkv.gemm_rows(c, w.qkv, r0, n, nullptr, -1, nullptr, i8h_ready);
+        return;
+    }
+    if (!entry_done && !aq_in && op_norm_i8h) {
+        RAD_ISSUE_N(c, op_norm_i8h, n, brow_slice(w.x, r0, n, g.n_embd), RAD_NONE,
+                    RAD_W(w_norm), brow_slice(ln_q.q8, r0, n, g.n_embd),
+                    brow_slice(ln_q.s8, r0, n, ln_q.scale_w()), RAD_NONE);
+        ln_q.gemm_rows(c, w.q, r0, n, nullptr, -1, nullptr, /*i8h_ready=*/true);
+        if (shared) return;
+        ln_k.gemm_rows(c, w.k, r0, n, nullptr, -1, nullptr, /*i8h_ready=*/true);
+        if (cls.has_v) ln_v.gemm_rows(c, w.v, r0, n, nullptr, -1, nullptr, /*i8h_ready=*/true);
         return;
     }
     const rad::ktq::KtqAq* aqi = aq_in;
@@ -1372,12 +1498,13 @@ void Gemma4Attn::project(RadCtx* c, int64_t r0, int64_t n, bool entry_done,
         aqi = aq_qkv.issue_rows(c, r0, n);
     }
     if (shared) {
-        ln_q.gemm_rows(c, w.q, r0, n, aqi);
+        ln_q.gemm_rows(c, w.q, r0, n, aqi, -1, nullptr, i8h_ready);
         return;
     }
-    ln_q.gemm_rows(c, w.q, r0, n, aqi);
-    ln_k.gemm_rows(c, w.k, r0, n, aqi);
-    if (cls.has_v) ln_v.gemm_rows(c, w.v, r0, n, aqi);
+    const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : prep_qkv.issue_rows(c, r0, n);
+    ln_q.gemm_rows(c, w.q, r0, n, aqi, -1, prepi, i8h_ready);
+    ln_k.gemm_rows(c, w.k, r0, n, aqi, -1, prepi, i8h_ready);
+    if (cls.has_v) ln_v.gemm_rows(c, w.v, r0, n, aqi, -1, prepi, i8h_ready);
 }
 
 void Gemma4Attn::out_proj(RadCtx* c, int64_t r0, int64_t n) const {
@@ -1393,9 +1520,14 @@ void Gemma4Attn::attend(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
     const int64_t qd = cls.q_dim(), kvd = cls.kv_dim();
     if (shared) {
-        /* q only: its norm and rotary, then attention over the source layer's cache. */
-        RAD_ISSUE_N(c, op_qn, T * cls.n_head, brows(w.q, T), RAD_W(w_qn), brows(w.q, T));
-        RAD_ISSUE(c, op_rq, brows(w.q, T), rope_posmc(g, batch, T));
+        /* q only: fused q_norm_rope where served, else separate q_norm + rotary, then attention
+         * over the source layer's cache. */
+        if (op_qnr_only) {
+            RAD_ISSUE_N(c, op_qnr_only, T, brows(w.q, T), rope_posmc(g, batch, T), RAD_W(w_qn));
+        } else {
+            RAD_ISSUE_N(c, op_qn, T * cls.n_head, brows(w.q, T), RAD_W(w_qn), brows(w.q, T));
+            RAD_ISSUE(c, op_rq, brows(w.q, T), rope_posmc(g, batch, T));
+        }
         RAD_ISSUE_N(c, op_attn, batch->max_q_len,
                     brows(w.q, T), kv_cache(kv, kv_layer),
                     praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
@@ -1563,6 +1695,7 @@ struct Gemma4Mlp {
     struct Wire {
         rad_buf x = 0, h = 0, gu = 0, ffn = 0;
         rad::ktq::KtqAqBuf* aq = nullptr;
+        rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
         bool aq_norm_pre = false;   /* true when G4Junction is off: fold rmsnorm into aq_gu */
     };
 
@@ -1572,7 +1705,8 @@ struct Gemma4Mlp {
     rad_weight w_norm = 0, w_post = 0;   /* the norms (always bf16) */
     G4Linear   ln_gu{}, ln_down{};      /* the GEMM weights (bf16 or w4a8) */
     rad::ktq::KtqAq aq_gu{}, aq_down{};   /* KTQ A8/xb quantisers for gate_up and down */
-    rad_op op_norm = 0, op_act = 0, op_post = 0, op_ar = 0, op_add = 0;
+    rad::ktq::KtqNtPrep prep_gu{};        /* single-read 2-plane f16 rotation for stacked gate_up */
+    rad_op op_norm = 0, op_norm_i8h = 0, op_act = 0, op_post = 0, op_ar = 0, op_add = 0;
     /* gelu_mul and down's quantiser as one, where it resolves (libr4d `gelu_mul_quant_i8`, or its
      * `_i8g` twin before a down_proj on quant_act_i8g's grid); not in an a4 down_proj's decode
      * band, which reads bf16 (gq_lo: the most rows that band takes, else 0) */
@@ -1586,20 +1720,24 @@ struct Gemma4Mlp {
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire, const char* pre,
                  int64_t n_ff);
     void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false,
-              bool ar_fused = false, const rad::ktq::KtqAq* aq_in = nullptr) const;
+              bool ar_fused = false, const rad::ktq::KtqAq* aq_in = nullptr,
+              bool i8h_ready = false) const;
     void step_rows(RadCtx* c, const RadBatch* batch, int64_t T, bool entry_done = false,
                    bool tail_fused = false, bool ar_fused = false,
-                   const rad::ktq::KtqAq* aq_in = nullptr) const;
+                   const rad::ktq::KtqAq* aq_in = nullptr, bool i8h_ready = false) const;
     /* For the prefill overlap, over rows [r0, r0 + n): the arm from the pair a junction wrote to
      * down_proj's partial in `h`, and the post-norm and add the last layer takes unfused. */
-    void arm(RadCtx* c, int64_t r0, int64_t n, const rad::ktq::KtqAq* aq_in = nullptr) const;
+    void arm(RadCtx* c, int64_t r0, int64_t n, const rad::ktq::KtqAq* aq_in = nullptr,
+             bool i8h_ready = false) const;
     void tail(RadCtx* c, int64_t r0, int64_t n) const;
 };
 
-void Gemma4Mlp::arm(RadCtx* c, int64_t r0, int64_t n, const rad::ktq::KtqAq* aq_in) const {
+void Gemma4Mlp::arm(RadCtx* c, int64_t r0, int64_t n, const rad::ktq::KtqAq* aq_in,
+                    bool i8h_ready) const {
     const int64_t F = g.n_ff;
     const rad::ktq::KtqAq* aqi = aq_in ? aq_in : (aq_gu.g == 0 ? aq_gu.issue_rows(c, r0, n) : nullptr);
-    ln_gu.gemm_rows(c, w.gu, r0, n, aqi);
+    const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : prep_gu.issue_rows(c, r0, n);
+    ln_gu.gemm_rows(c, w.gu, r0, n, aqi, -1, prepi, i8h_ready);
     const rad::ktq::KtqAq* aqd = aq_down.issue_rows(c, r0, n);
     if (aqd) {
         ln_down.step_rows(c, w.ffn, w.h, r0, n, aqd);
@@ -1640,9 +1778,9 @@ int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                                  nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, (long long)l) },
                                2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu,
                                { g.n_ff, g.n_ff }, nullptr, true));
-    /* gate_up is stacked (2 suh planes): with aq_norm_pre fold rmsnorm + xb; otherwise declare
-     * pre="none" without xb (zero overhead at T=1..16) so int8_verify (17..128) and single-read
-     * 2-plane prefill actq (>= 129) work on all 60 ffn_gate_up layers. */
+    /* gate_up is stacked (2 suh planes): with aq_norm_pre fold rmsnorm + xb; otherwise allow
+     * 2-plane xb at T=1 when AR-fused junctions skip sandwich AQ (eliminating per-layer internal
+     * ktqi_nt_prep launches on TP2/TP4 T=1), plus int8_verify (17..128) and prefill actq (>= 129). */
     if (w.aq && ln_gu.ktq) {
         if (w.aq_norm_pre) {
             RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
@@ -1650,10 +1788,18 @@ int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
         } else if (rad::ktq::ktq_kernel_opts().int8_verify || ln_gu.xw.w_suh1) {
             RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
                                        { &ln_gu.xw }, w.aq, w.h, 0, 0, 0,
-                                       /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true));
+                                       /*allow_xb=*/(ln_gu.xw.w_suh1 != 0), /*limit=*/0.0,
+                                       /*reserve_xb=*/true));
         }
     }
-    RAD_ARCH_TRY(ln_gu.finalize_ktq_proj(b, g, w.h, w.gu, aq_gu.op ? &aq_gu : nullptr, 0));
+    if (w.nt_prep && ln_gu.ktq && ln_gu.xw.w_suh1 != 0) {
+        RAD_ARCH_TRY(prep_gu.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                     { &ln_gu.xw }, w.nt_prep, w.h,
+                                     aq_gu.op ? &aq_gu : nullptr));
+    }
+    RAD_ARCH_TRY(ln_gu.finalize_ktq_proj(b, g, w.h, w.gu,
+                                         aq_gu.op ? &aq_gu : nullptr, 0,
+                                         prep_gu.op ? &prep_gu : nullptr));
 
     RAD_ARCH_TRY(ln_down.declare(b, nm, g, nm.f("blk.%d.ffn_down", l),
                                  { nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, (long long)l) },
@@ -1669,6 +1815,18 @@ int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                            RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                 RAD_WEIGHTS(w_norm)),
                {w.x}, {w.h});
+    if (ln_gu.i8h && !ln_gu.shared_in && std::strcmp(g.dtype, "bf16") == 0 &&
+        (g.n_embd % ln_gu.i8h_group) == 0 && rad_op_declared(b, "rmsnorm_had_quant_i8g")) {
+        op_norm_i8h = RAD_OP_OPT(b, "rmsnorm_had_quant_i8g",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                     RAD_F64("eps", g.eps), RAD_INT("group", ln_gu.i8h_group),
+                                     RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                          RAD_WEIGHTS(w_norm));
+        if (op_norm_i8h && rad_op_resolved(b, op_norm_i8h))
+            op_norm_i8h = rw(b, op_norm_i8h, {w.x}, {ln_gu.q8, ln_gu.s8});
+        else
+            op_norm_i8h = 0;
+    }
     op_act = rw(b, RAD_OP(b, "gelu_mul",
                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff), RAD_STR("dtype", g.dtype)),
                RAD_NOWEIGHTS),
@@ -1705,23 +1863,31 @@ int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
 }
 
 void Gemma4Mlp::step(RadCtx* c, const RadBatch* batch, bool entry_done, bool tail_fused,
-                     bool ar_fused, const rad::ktq::KtqAq* aq_in) const {
-    step_rows(c, batch, batch->n_tok, entry_done, tail_fused, ar_fused, aq_in);
+                     bool ar_fused, const rad::ktq::KtqAq* aq_in, bool i8h_ready) const {
+    step_rows(c, batch, batch->n_tok, entry_done, tail_fused, ar_fused, aq_in, i8h_ready);
 }
 
 void Gemma4Mlp::step_rows(RadCtx* c, const RadBatch* batch, int64_t T, bool entry_done,
-                          bool tail_fused, bool ar_fused, const rad::ktq::KtqAq* aq_in) const {
+                          bool tail_fused, bool ar_fused, const rad::ktq::KtqAq* aq_in,
+                          bool i8h_ready) const {
     if (entry_done) {
         const rad::ktq::KtqAq* aqi = aq_in ? aq_in : (aq_gu.g == 0 ? aq_gu.issue(c, T) : nullptr);
-        ln_gu.gemm(c, w.gu, T, aqi);
+        const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : prep_gu.issue(c, T);
+        ln_gu.gemm(c, w.gu, T, aqi, prepi, i8h_ready);
+    } else if (op_norm_i8h) {
+        RAD_ISSUE_N(c, op_norm_i8h, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm),
+                    brows(ln_gu.q8, T), brows(ln_gu.s8, T), RAD_NONE);
+        ln_gu.gemm(c, w.gu, T, nullptr, nullptr, /*i8h_ready=*/true);
     } else if (aq_gu.g != 0) {
         const rad::ktq::KtqAq* aqi = aq_gu.issue(c, T);
         if (!aqi) RAD_ISSUE_N(c, op_norm, T, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-        ln_gu.step(c, w.h, w.gu, T, aqi);
+        const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : prep_gu.issue(c, T);
+        ln_gu.step(c, w.h, w.gu, T, aqi, prepi);
     } else {
         RAD_ISSUE_N(c, op_norm, T, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
         const rad::ktq::KtqAq* aqi = aq_gu.issue(c, T);
-        ln_gu.step(c, w.h, w.gu, T, aqi);
+        const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : prep_gu.issue(c, T);
+        ln_gu.step(c, w.h, w.gu, T, aqi, prepi);
     }
     const rad::ktq::KtqAq* aqd = aq_down.issue(c, T);
     if (aqd) {
@@ -1768,11 +1934,31 @@ static constexpr int64_t kAr4FoldRows = 16;
 static constexpr int64_t kArSpMinRows = 4;
 static constexpr int64_t kArSpMaxRows = 16;
 
+/* TP2 lossy-wire (wht6) crossover floor for fused chained AR junctions:
+ * keep c=2 verify (for example M=14 x 5376 = 150,528 B < 160 KiB) on chained
+ * ar_sandwich_rmsnorm while M=16 (172,032 B >= 160 KiB) and above use compressed wht6.
+ * RADIANCE_G4_WHT6_EXACT_KB overrides the floor in KiB (0 = use g.wire_min_bytes). */
+static int64_t g4_wht6_exact_floor_bytes(const Geom& g) {
+    int64_t floor_b = std::max<int64_t>(g.wire_min_bytes, (int64_t)163840);
+    const char* env = std::getenv("RADIANCE_G4_WHT6_EXACT_KB");
+    if (env && *env) {
+        char* end = nullptr;
+        const long kb = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && kb >= 0 && kb <= 65536)
+            floor_b = std::max<int64_t>(g.wire_min_bytes, (int64_t)kb * 1024);
+    }
+    return floor_b;
+}
+
 /* Whether the exact fused AR+junction kernel can absorb the all-reduce at T rows:
- * always on --tp-wire exact, and under lossy wires (e.g. wht6) whenever the standalone
- * all_reduce would take the exact wire anyway (message under min_bytes or untiled). */
+ * always on --tp-wire exact, and under lossy wires (e.g. wht6) whenever the message sits below
+ * the TP2 fused crossover floor (or TP4 exact wire threshold / untiled). */
 static bool g4_junc_ar_exact(const Geom& g, int64_t T) {
-    if (g.world == 2) return ar_wire_is_exact(g, T);
+    if (g.world == 2) {
+        if (ar_wire_is_exact(g, T)) return true;
+        const int64_t numel = T * g.n_embd;
+        return numel > 0 && numel * 2 < g4_wht6_exact_floor_bytes(g);
+    }
     if (g.world == 4) {
         const int64_t numel = T * g.n_embd;
         if (numel <= 0) return false;
@@ -1785,20 +1971,28 @@ static bool g4_junc_ar_exact(const Geom& g, int64_t T) {
 
 struct G4Junction {
     rad_op     op = 0;
-    rad_op     op_ar = 0;   /* the same with the exact all-reduce of `x` in front, or 0 */
-    int64_t    ar_rows = 0; /* the most rows op_ar serves: the step's at two ranks, a band at four */
-    rad_op     op_sp = 0;   /* ...with the all-reduce split around it (four ranks), or 0 */
-    int64_t    sp_hi = 0;   /* the most rows op_sp serves, from kArSpMinRows */
+    rad_op     op_ar = 0;     /* exact AR + rmsnorm_quant_i8[g] fallback, or 0 */
+    rad_op     op_ar_sw = 0;  /* pure-BF16 ar_sandwich_rmsnorm (zero dead q8/s8), or 0 */
+    rad_op     op_rhq = 0;    /* entry rmsnorm_had_quant_i8g for i8h (no residual/post), or 0 */
+    rad_op     op_ar_phq = 0; /* TP2/TP4 ar_rmsnorm_post_had_quant_i8g for i8h (group=256), or 0 */
+    int64_t    ar_rows = 0;   /* max rows AR-fused junction serves */
+    rad_op     op_sp = 0;     /* ...with the all-reduce split around it (four ranks), or 0 */
+    int64_t    sp_hi = 0;     /* the most rows op_sp serves, from kArSpMinRows */
     rad_buf    x = 0, res = 0, q8 = 0, s8 = 0;
+    rad_buf    i8_q8 = 0, i8_s8 = 0;   /* i8h activation pair written by op_rhq / op_ar_phq */
     rad_weight w = 0, wp = 0, sc = 0;
-    int64_t    sw = 1;      /* the pair's scales a row (G4Linear::scale_w) */
-    rad_buf    y = 0;       /* bf16 norm output (KTQ always, a4 in decode band), or 0 */
-    int64_t    y_hi = 0;    /* ...that band's most rows */
+    int64_t    sw = 1;        /* the pair's scales a row (G4Linear::scale_w) */
+    rad_buf    y = 0;         /* bf16 norm output (KTQ always, a4 in decode band), or 0 */
+    int64_t    y_hi = 0;      /* ...that band's most rows */
+
+    bool active() const { return op != 0 || op_rhq != 0; }
+    bool has_ar() const { return op_ar_sw != 0 || op_ar_phq != 0 || op_ar != 0; }
+    bool feeds_i8h() const { return op_rhq != 0; }
 
     int declare_raw(RadBuilder* b, const Geom& g, rad_buf x_, rad_buf res_, rad_weight w_,
                     rad_weight wp_, rad_weight sc_, bool grp, rad_buf q8_, rad_buf s8_,
                     int64_t sw_, rad_buf y_, int64_t y_hi_, bool full_res = false,
-                    bool allow_ar = true) {
+                    bool allow_ar = true, bool pure_bf16 = false) {
         x = x_; res = res_; w = w_; wp = wp_; sc = sc_; q8 = q8_; s8 = s8_;
         sw = sw_; y = y_; y_hi = y_hi_;
         if (!q8 || !s8 || !w || (sc && !wp) || ((wp || sc) && !res)) return RAD_E_INVAL;
@@ -1821,38 +2015,58 @@ struct G4Junction {
         if (y)   wr[nwr++] = y;
         rad_op_reads (b, op, rd, res ? 2 : 1);
         rad_op_writes(b, op, wr, nwr);
-        /* Declare op_ar whenever the 2-rank or 4-rank exact kernel exists; step() gates its use
-         * on g4_junc_ar_exact(g, T) so lossy wires (e.g. wht6) still fuse small decode/verify
-         * messages that run exact anyway while keeping compressed all_reduce for larger steps. */
+        /* Declare AR-fused junction whenever the 2-rank or 4-rank exact kernel exists; step()
+         * gates its use on g4_junc_ar_exact(g, T). For pure-BF16 consumers (KTQ, i8h, j_last,
+         * Gemma4Head), prefer ar_sandwich_rmsnorm (zero dead q8/s8 writes) and fall back cleanly
+         * to ar_rmsnorm_quant_i8 when ar_sandwich_rmsnorm is absent or unresolved. */
         const bool four = g.world == 4;
         const int64_t hi = four ? std::min<int64_t>(kAr4FoldRows, g.max_tok) : g.max_tok;
-        if (allow_ar && res && (g.world == 2 || (four && !grp)) && hi >= 1 && rad_op_declared(b, arq)) {
-            const RadParam pa[] = { RAD_RANGE("M", 1, hi), RAD_INT("n", g.n_embd),
-                                    RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
-                                    RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd) };
-            op_ar = rad_decl_op(b, arq, pa, (int)(sizeof pa / sizeof pa[0]), ws, nw);
-            if (op_ar) {
-                const bool y_distinct = y && y != x;
-                const rad_buf wa[5] = { x, q8, s8, res, y };
-                rad_op_reads (b, op_ar, rd, 2);
-                rad_op_writes(b, op_ar, wa, y_distinct ? 5 : 4);
-                ar_rows = hi;
+        if (allow_ar && res && (g.world == 2 || (four && !grp)) && hi >= 1) {
+            if (pure_bf16 && y && std::strcmp(g.dtype, "bf16") == 0 && (g.n_embd % 8) == 0 &&
+                g.n_embd <= 30720 && rad_op_declared(b, "ar_sandwich_rmsnorm")) {
+                const RadParam psw[] = { RAD_RANGE("M", 1, hi), RAD_INT("n", g.n_embd),
+                                         RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
+                                         RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd) };
+                op_ar_sw = rad_decl_op_optional(b, "ar_sandwich_rmsnorm", psw,
+                                                (int)(sizeof psw / sizeof psw[0]), ws, nw);
+                if (op_ar_sw && rad_op_resolved(b, op_ar_sw)) {
+                    const bool y_distinct = y != x;
+                    const rad_buf wsw[3] = { x, res, y };
+                    rad_op_reads (b, op_ar_sw, rd, 2);
+                    rad_op_writes(b, op_ar_sw, wsw, y_distinct ? 3 : 2);
+                    ar_rows = hi;
+                } else {
+                    op_ar_sw = 0;
+                }
             }
-            /* The split form from kArSpMinRows to kArSpMaxRows rows (only when y == 0, because
-             * ar_rmsnorm_quant_i8_sp_kernel does not write out_bf16). */
-            const int64_t top = std::min<int64_t>(g.max_tok, kArSpMaxRows);
-            if (op_ar && four && wp && !grp && !y && top >= kArSpMinRows) {
-                const RadParam ps[] = { RAD_RANGE("M", 1, top), RAD_INT("n", g.n_embd),
+            if (!op_ar_sw && rad_op_declared(b, arq)) {
+                const RadParam pa[] = { RAD_RANGE("M", 1, hi), RAD_INT("n", g.n_embd),
                                         RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
-                                        RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
-                                        RAD_INT("sp", full_res ? 2 : 1) };
-                op_sp = rad_decl_op(b, "ar_rmsnorm_quant_i8", ps, (int)(sizeof ps / sizeof ps[0]),
-                                    ws, nw);
-                if (op_sp) {
-                    const rad_buf wa[4] = { x, q8, s8, res };
-                    rad_op_reads (b, op_sp, rd, 2);
-                    rad_op_writes(b, op_sp, wa, 4);
-                    sp_hi = top;
+                                        RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd) };
+                op_ar = rad_decl_op(b, arq, pa, (int)(sizeof pa / sizeof pa[0]), ws, nw);
+                if (op_ar) {
+                    const bool y_distinct = y && y != x;
+                    const rad_buf wa[5] = { x, q8, s8, res, y };
+                    rad_op_reads (b, op_ar, rd, 2);
+                    rad_op_writes(b, op_ar, wa, y_distinct ? 5 : 4);
+                    ar_rows = hi;
+                }
+                /* The split form from kArSpMinRows to kArSpMaxRows rows (only when y == 0, because
+                 * ar_rmsnorm_quant_i8_sp_kernel does not write out_bf16). */
+                const int64_t top = std::min<int64_t>(g.max_tok, kArSpMaxRows);
+                if (op_ar && four && wp && !grp && !y && top >= kArSpMinRows) {
+                    const RadParam ps[] = { RAD_RANGE("M", 1, top), RAD_INT("n", g.n_embd),
+                                            RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
+                                            RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                            RAD_INT("sp", full_res ? 2 : 1) };
+                    op_sp = rad_decl_op(b, "ar_rmsnorm_quant_i8", ps, (int)(sizeof ps / sizeof ps[0]),
+                                        ws, nw);
+                    if (op_sp) {
+                        const rad_buf wa[4] = { x, q8, s8, res };
+                        rad_op_reads (b, op_sp, rd, 2);
+                        rad_op_writes(b, op_sp, wa, 4);
+                        sp_hi = top;
+                    }
                 }
             }
         }
@@ -1861,37 +2075,104 @@ struct G4Junction {
 
     /* `full_res`: something besides the next junction reads the residual stream after this one,
      * so the split form must leave it on every row. `jq8` / `js8`: the model's scratch pair for a
-     * junction into a KTQ linear, which reads the bf16 norm row and no pair. Using non-grouped
-     * rmsnorm_quant_i8 (grp = false) for KTQ unlocks 4-rank ar_rmsnorm_quant_i8_4rank at TP4
-     * and shrinks junction.s8 to [max_tok, 1]. */
+     * junction into a KTQ or i8h linear (used only when ar_sandwich_rmsnorm / rmsnorm_had_quant_i8g
+     * are not active). */
     int declare(RadBuilder* b, const Geom& g, rad_buf x_, rad_buf res_, rad_weight w_,
                 rad_weight wp_, rad_weight sc_, const G4Linear& into, bool full_res = false,
                 rad_buf jq8 = 0, rad_buf js8 = 0, bool allow_ar = true) {
+        if (into.shared_in) return RAD_E_INVAL;
+        /* Entry norm (no residual/post/scalar) directly into rotated int8 (i8h): fuse rmsnorm
+         * + had_quant_act_i8g into stock rmsnorm_had_quant_i8g without touching jq8/js8. */
+        if (into.i8h && !res_ && !wp_ && !sc_) {
+            if (std::strcmp(g.dtype, "bf16") == 0 && (g.n_embd % into.i8h_group) == 0 &&
+                rad_op_declared(b, "rmsnorm_had_quant_i8g")) {
+                const RadParam pr[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                        RAD_F64("eps", g.eps), RAD_INT("group", into.i8h_group),
+                                        RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd) };
+                op_rhq = rad_decl_op_optional(b, "rmsnorm_had_quant_i8g", pr,
+                                              (int)(sizeof pr / sizeof pr[0]), &w_, 1);
+                if (op_rhq && rad_op_resolved(b, op_rhq)) {
+                    x = x_; w = w_; i8_q8 = into.q8; i8_s8 = into.s8;
+                    const rad_buf rd[1] = { x };
+                    const rad_buf wr[2] = { i8_q8, i8_s8 };
+                    rad_op_reads (b, op_rhq, rd, 1);
+                    rad_op_writes(b, op_rhq, wr, 2);
+                } else {
+                    op_rhq = 0;
+                }
+            }
+            return RAD_OK;
+        }
         rad_buf q8_ = into.q8, s8_ = into.s8, y_ = 0;
         int64_t sw_ = into.scale_w(), y_hi_ = 0;
-        if (into.ktq || into.i8h) {
+        const bool pure_bf16 = into.ktq || into.i8h;
+        if (pure_bf16) {
             q8_ = jq8; s8_ = js8; sw_ = 1;
             y_ = into.in; y_hi_ = g.max_tok;
             if (!y_) return RAD_E_INVAL;
         } else if (!into.pair()) {
             return RAD_E_INVAL;
         }
-        if (into.shared_in) return RAD_E_INVAL;
         if (into.a4) {
             y_ = into.in; y_hi_ = into.a4_split;
             if (!y_) return RAD_E_INVAL;
         }
         const bool grp = into.grouped();
-        return declare_raw(b, g, x_, res_, w_, wp_, sc_, grp, q8_, s8_, sw_, y_, y_hi_, full_res,
-                           allow_ar);
+        RAD_ARCH_TRY(declare_raw(b, g, x_, res_, w_, wp_, sc_, grp, q8_, s8_, sw_, y_, y_hi_,
+                                 full_res, allow_ar, pure_bf16));
+        /* TP2/TP4 attention -> i8h(group=256) sandwich junction (no scalar): fuse AR + post-norm +
+         * residual add + next norm + Hadamard + int8 quant via stock ar_rmsnorm_post_had_quant_i8g. */
+        const bool four = g.world == 4;
+        const int64_t hi = four ? std::min<int64_t>(kAr4FoldRows, g.max_tok) : g.max_tok;
+        if (op && allow_ar && res && wp && !sc && into.i8h && into.i8h_group == 256 &&
+            (g.world == 2 || four) && (g.n_embd % 256) == 0 && g.n_embd <= 28672 &&
+            std::strcmp(g.dtype, "bf16") == 0 && hi >= 1 &&
+            rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) {
+            const RadParam pp[] = { RAD_RANGE("M", 1, hi), RAD_INT("n", g.n_embd),
+                                    RAD_F64("eps", g.eps), RAD_F64("post_eps", g.eps),
+                                    RAD_INT("group", into.i8h_group), RAD_INT("world_size", g.world),
+                                    RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                    RAD_INT("wire", 0) };
+            const rad_weight pw[2] = { w, wp };
+            op_ar_phq = rad_decl_op_optional(b, "ar_rmsnorm_post_had_quant_i8g", pp,
+                                             (int)(sizeof pp / sizeof pp[0]), pw, 2);
+            if (op_ar_phq && rad_op_resolved(b, op_ar_phq)) {
+                i8_q8 = into.q8; i8_s8 = into.s8;
+                const rad_buf rd[2] = { x, res };
+                const rad_buf wr[4] = { x, res, i8_q8, i8_s8 };
+                rad_op_reads (b, op_ar_phq, rd, 2);
+                rad_op_writes(b, op_ar_phq, wr, 4);
+                ar_rows = hi;
+            } else {
+                op_ar_phq = 0;
+            }
+        }
+        return RAD_OK;
     }
     /* The most rows a step may have for step(..., true): the fold's band, and the split form's. */
     int64_t ar_top() const { return op_sp ? std::max(ar_rows, sp_hi) : ar_rows; }
-    void step(RadCtx* c, int64_t T, bool with_ar = false) const {
+    /* Returns true when the junction already populated the downstream i8h (q8, s8) pair. */
+    bool step(RadCtx* c, int64_t T, bool with_ar = false) const {
+        if (op_rhq) {
+            RAD_ISSUE_N(c, op_rhq, T, brows(x, T), RAD_NONE, RAD_W(w),
+                        brows(i8_q8, T), brows(i8_s8, T), RAD_NONE);
+            return true;
+        }
+        if (with_ar && op_ar_phq) {
+            RAD_ISSUE_N(c, op_ar_phq, T, brows(x, T), brows(res, T), RAD_W(w),
+                        brows(i8_q8, T), brows(i8_s8, T), RAD_NONE, RAD_W(wp));
+            return true;
+        }
+        if (with_ar && op_ar_sw && y && T <= y_hi) {
+            RAD_ISSUE_N(c, op_ar_sw, T, brows(x, T), res ? brows(res, T) : RAD_NONE, RAD_W(w),
+                        brows(y, T), wp ? RAD_W(wp) : RAD_NONE, sc ? RAD_W(sc) : RAD_NONE);
+            return false;
+        }
         const rad_op o = !with_ar ? op : (op_sp && T >= kArSpMinRows && T <= sp_hi) ? op_sp : op_ar;
         RAD_ISSUE_N(c, o, T, brows(x, T), res ? brows(res, T) : RAD_NONE, RAD_W(w),
                     brows(q8, T), brows(s8, T), y && T <= y_hi ? brows(y, T) : RAD_NONE,
                     wp ? RAD_W(wp) : RAD_NONE, sc ? RAD_W(sc) : RAD_NONE);
+        return false;
     }
     /* Rows [r0, r0 + n), without the all-reduce: a slice of the prefill overlap, whose reduction
      * rode the second lane. A slice is above every decode band, so an a4 linear reads no bf16 row
@@ -2157,7 +2438,7 @@ struct Gemma4Head {
         rad_buf     q = 0, attn = 0;   /* the class's own rows: the two widths differ */
         rad_weight  w_norm = 0, w_qn = 0, w_post = 0, w_fnorm = 0, w_fpost = 0, w_scalar = 0;
         G4Linear    ln_q{}, ln_o{}, ln_gu{}, ln_down{};
-        rad_op      op_norm = 0, op_qn = 0, op_rq = 0, op_attn = 0, op_ar = 0, op_post = 0,
+        rad_op      op_norm = 0, op_qn = 0, op_rq = 0, op_qnr = 0, op_attn = 0, op_ar = 0, op_post = 0,
                     op_add = 0, op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0,
                     op_scale = 0;
         G4Junction  j_am{}, j_ma{};
@@ -2463,6 +2744,22 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                                   RAD_STR("ladder", L.cls.head_ladder ? "head" : "rotary")),
                        RAD_NOWEIGHTS),
                      {L.q}, {L.q});
+        const bool qnr_hd_ok = L.cls.head_dim == 128 || L.cls.head_dim == 256 || L.cls.head_dim == 512;
+        if (!g.rope_mc && g.yarn.factor == 0.0f && std::strcmp(g.dtype, "bf16") == 0 && qnr_hd_ok &&
+            rad_op_declared(b, "q_norm_rope")) {
+            L.op_qnr = RAD_OP_OPT(b, "q_norm_rope",
+                           RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", L.cls.head_dim),
+                                      RAD_INT("n_head", L.cls.n_head), RAD_F64("theta", L.cls.theta),
+                                      RAD_F64("eps", eps), RAD_F64("scale", L.cls.scale),
+                                      RAD_STR("mode", "neox"), RAD_INT("rotary_dim", L.cls.n_rot),
+                                      RAD_STR("ladder", L.cls.head_ladder ? "head" : "rotary"),
+                                      RAD_F64("wadd", 0.0), RAD_STR("dtype", g.dtype)),
+                           RAD_WEIGHTS(L.w_qn));
+            if (L.op_qnr && rad_op_resolved(b, L.op_qnr))
+                L.op_qnr = rw(b, L.op_qnr, {L.q}, {L.q});
+            else
+                L.op_qnr = 0;
+        }
         /* One query row per sequence over the trunk's cache, at scale 1 like the trunk. Global
          * h512 layers use attn_paged_qrow so libr4d chains them (matching the trunk). */
         const char* head_attn_op =
@@ -2547,12 +2844,14 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
         for (size_t l = 0; ok && l < layers.size(); ++l) {
             HLayer& L = layers[l];
             RAD_ARCH_TRY(L.j_am.declare_raw(b, hg, b_h, b_x, L.w_fnorm, L.w_post, 0,
-                                            /*grp=*/false, jq8, js8, 1, b_h, rows, /*full_res=*/true));
+                                            /*grp=*/false, jq8, js8, 1, b_h, rows, /*full_res=*/true,
+                                            /*allow_ar=*/true, /*pure_bf16=*/true));
             ok = L.j_am.op != 0;
             if (ok && l + 1 < layers.size()) {
                 RAD_ARCH_TRY(L.j_ma.declare_raw(b, hg, b_h, b_x, layers[l + 1].w_norm, L.w_fpost,
                                                 L.w_scalar, /*grp=*/false, jq8, js8, 1, b_h, rows,
-                                                /*full_res=*/true));
+                                                /*full_res=*/true, /*allow_ar=*/true,
+                                                /*pure_bf16=*/true));
                 ok = L.j_ma.op != 0;
             }
         }
@@ -2560,7 +2859,8 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
             const HLayer& last_l = layers.back();
             RAD_ARCH_TRY(j_last.declare_raw(b, hg, b_h, b_x, w_norm, last_l.w_fpost,
                                             last_l.w_scalar, /*grp=*/false, jq8, js8, 1, b_hd,
-                                            rows, /*full_res=*/true));
+                                            rows, /*full_res=*/true, /*allow_ar=*/true,
+                                            /*pure_bf16=*/true));
             ok = j_last.op != 0;
         }
         fuse = ok;
@@ -2568,12 +2868,12 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
         int64_t rlim = rows;
         for (size_t l = 0; ar && l < layers.size(); ++l) {
             const HLayer& L = layers[l];
-            ar = L.j_am.op_ar != 0 && (l + 1 >= layers.size() || L.j_ma.op_ar != 0);
+            ar = L.j_am.has_ar() && (l + 1 >= layers.size() || L.j_ma.has_ar());
             if (ar) rlim = std::min(rlim, L.j_am.ar_top());
             if (ar && l + 1 < layers.size()) rlim = std::min(rlim, L.j_ma.ar_top());
         }
         if (ar) {
-            ar = j_last.op_ar != 0;
+            ar = j_last.has_ar();
             if (ar) rlim = std::min(rlim, j_last.ar_top());
         }
         fuse_ar = ar;
@@ -2693,8 +2993,12 @@ void Gemma4Head::step(RadCtx* c, const RadBatch* batch) const {
         if (!fuse || li == 0)
             RAD_ISSUE(c, L.op_norm, brows(b_x, T), RAD_W(L.w_norm), brows(b_h, T));
         L.ln_q.step(c, b_h, L.q, T);
-        RAD_ISSUE_N(c, L.op_qn, T * L.cls.n_head, brows(L.q, T), RAD_W(L.w_qn), brows(L.q, T));
-        RAD_ISSUE(c, L.op_rq, brows(L.q, T), rope_posmc(g, batch, T));
+        if (L.op_qnr) {
+            RAD_ISSUE_N(c, L.op_qnr, T, brows(L.q, T), rope_posmc(g, batch, T), RAD_W(L.w_qn));
+        } else {
+            RAD_ISSUE_N(c, L.op_qn, T * L.cls.n_head, brows(L.q, T), RAD_W(L.w_qn), brows(L.q, T));
+            RAD_ISSUE(c, L.op_rq, brows(L.q, T), rope_posmc(g, batch, T));
+        }
         RAD_ISSUE_N(c, L.op_attn, batch->max_q_len,
                     brows(L.q, T), kv_cache(L.kv, L.trunk_layer),
                     praw2(kvb ? kvb->block_table : nullptr, RAD_I32, batch->n_seq,
@@ -2882,6 +3186,7 @@ struct Gemma4Moe {
         rad_buf rn = 0, hx = 0, logit = 0, ids = 0, ew = 0, es = 0;
         rad_buf sorted = 0, eoff = 0, ecnt = 0, x3h = 0, edn = 0;
         rad::ktq::KtqAqBuf* aq = nullptr;
+        rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
         bool aq_norm_pre = false;   /* true when G4Junction j_am is off: fold rmsnorm into aq_gu */
     };
 
@@ -2893,6 +3198,7 @@ struct Gemma4Moe {
         int64_t          T = 0;
         bool             entry_done = false;
         bool             norm_done = false;
+        bool             i8h_ready = false;
         const rad::ktq::KtqAq* aq_in = nullptr;
         const rad::ktq::KtqAq* aqd = nullptr;
         int              next = 0;
@@ -2901,21 +3207,30 @@ struct Gemma4Moe {
                 if (entry_done) {
                     const rad::ktq::KtqAq* aqi =
                         aq_in ? aq_in : (self->aq_gu.g == 0 ? self->aq_gu.issue(c, T) : nullptr);
-                    self->ln_gu.gemm(c, self->w.gu, T, aqi);
+                    const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : self->prep_gu.issue(c, T);
+                    self->ln_gu.gemm(c, self->w.gu, T, aqi, prepi, i8h_ready);
                 } else if (norm_done) {
                     const rad::ktq::KtqAq* aqi =
                         aq_in ? aq_in : (self->aq_gu.g == 0 ? self->aq_gu.issue(c, T) : nullptr);
-                    self->ln_gu.step(c, self->w.h, self->w.gu, T, aqi);
+                    const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : self->prep_gu.issue(c, T);
+                    self->ln_gu.step(c, self->w.h, self->w.gu, T, aqi, prepi);
+                } else if (self->op_norm_i8h) {
+                    RAD_ISSUE_N(c, self->op_norm_i8h, T, brows(self->w.x, T), RAD_NONE,
+                                RAD_W(self->w_norm), brows(self->ln_gu.q8, T),
+                                brows(self->ln_gu.s8, T), RAD_NONE);
+                    self->ln_gu.gemm(c, self->w.gu, T, nullptr, nullptr, /*i8h_ready=*/true);
                 } else if (self->aq_gu.g != 0) {
                     const rad::ktq::KtqAq* aqi = self->aq_gu.issue(c, T);
                     if (!aqi) RAD_ISSUE(c, self->op_norm, brows(self->w.x, T), RAD_W(self->w_norm),
                                         brows(self->w.h, T));
-                    self->ln_gu.step(c, self->w.h, self->w.gu, T, aqi);
+                    const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : self->prep_gu.issue(c, T);
+                    self->ln_gu.step(c, self->w.h, self->w.gu, T, aqi, prepi);
                 } else {
                     RAD_ISSUE(c, self->op_norm, brows(self->w.x, T), RAD_W(self->w_norm),
                               brows(self->w.h, T));
                     const rad::ktq::KtqAq* aqi = self->aq_gu.issue(c, T);
-                    self->ln_gu.step(c, self->w.h, self->w.gu, T, aqi);
+                    const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : self->prep_gu.issue(c, T);
+                    self->ln_gu.step(c, self->w.h, self->w.gu, T, aqi, prepi);
                 }
             } else if (s == 1) {
                 aqd = self->aq_down.issue(c, T);
@@ -2938,8 +3253,9 @@ struct Gemma4Moe {
     rad_weight w_rscale = 0, w_enorm = 0, w_router = 0, w_escale = 0;
     G4Linear   ln_gu{}, ln_down{};   /* the dense arm */
     rad::ktq::KtqAq aq_gu{}, aq_down{};   /* KTQ A8/xb quantisers for the dense arm */
-    rad_op op_norm = 0, op_act = 0, op_ar = 0, op_post1 = 0, op_post2 = 0, op_sum = 0, op_post = 0,
-           op_add = 0;
+    rad::ktq::KtqNtPrep prep_gu{};        /* single-read 2-plane f16 rotation for stacked gate_up */
+    rad_op op_norm = 0, op_norm_i8h = 0, op_act = 0, op_ar = 0, op_post1 = 0, op_post2 = 0,
+           op_sum = 0, op_post = 0, op_add = 0;
     rad_op op_rnorm = 0, op_router = 0, op_topk = 0, op_escale = 0, op_emul = 0, op_expert_scale = 0,
            op_enorm = 0, op_scatter = 0, op_gather = 0, op_dn_gather = 0;
     /* libr4d's fused forms of the router, its top-k and the sort, where they resolve (the same two
@@ -2958,7 +3274,8 @@ struct Gemma4Moe {
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire, const char* pre,
                  const MoeGeom& mg, bool ext_join_a = false, bool ext_join_f = false);
     void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false,
-              const rad::ktq::KtqAq* aq_in = nullptr, bool norm_done = false) const;
+              const rad::ktq::KtqAq* aq_in = nullptr, bool norm_done = false,
+              bool i8h_ready = false) const;
     void routed(RadCtx* c, int64_t T, const SideOps* side = nullptr) const;
 };
 
@@ -3036,9 +3353,9 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                                  nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, ll) },
                                2 * g.n_ff, E, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu,
                                { g.n_ff, g.n_ff }, nullptr, true));
-    /* gate_up is stacked (2 suh planes): with aq_norm_pre fold rmsnorm + xb; otherwise declare
-     * pre="none" without xb (zero overhead at T=1..16) so sandwich junctions, int8_verify (17..128),
-     * and single-read 2-plane prefill actq (>= 129) work on all MoE dense-arm layers. */
+    /* gate_up is stacked (2 suh planes): with aq_norm_pre fold rmsnorm + xb; otherwise allow
+     * 2-plane xb at T=1 when AR-fused junctions skip sandwich AQ, plus int8_verify (17..128) and
+     * single-read 2-plane prefill actq (>= 129) on all MoE dense-arm layers. */
     if (w.aq && ln_gu.ktq) {
         if (w.aq_norm_pre) {
             RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, E, "rmsnorm", g.eps, g.wadd, g.act_dtype,
@@ -3046,10 +3363,30 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
         } else if (rad::ktq::ktq_kernel_opts().int8_verify || ln_gu.xw.w_suh1) {
             RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, E, "none", 0.0, 0.0, g.act_dtype,
                                        { &ln_gu.xw }, w.aq, w.h, 0, 0, 0,
-                                       /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true));
+                                       /*allow_xb=*/(ln_gu.xw.w_suh1 != 0), /*limit=*/0.0,
+                                       /*reserve_xb=*/true));
         }
     }
-    RAD_ARCH_TRY(ln_gu.finalize_ktq_proj(b, g, w.h, w.gu, aq_gu.op ? &aq_gu : nullptr, 0));
+    if (w.nt_prep && ln_gu.ktq && ln_gu.xw.w_suh1 != 0) {
+        RAD_ARCH_TRY(prep_gu.declare(b, g.max_tok, E, g.act_dtype,
+                                     { &ln_gu.xw }, w.nt_prep, w.h,
+                                     aq_gu.op ? &aq_gu : nullptr));
+    }
+    RAD_ARCH_TRY(ln_gu.finalize_ktq_proj(b, g, w.h, w.gu,
+                                         aq_gu.op ? &aq_gu : nullptr, 0,
+                                         prep_gu.op ? &prep_gu : nullptr));
+    if (!ext_join_a && ln_gu.i8h && !ln_gu.shared_in && std::strcmp(g.dtype, "bf16") == 0 &&
+        (E % ln_gu.i8h_group) == 0 && rad_op_declared(b, "rmsnorm_had_quant_i8g")) {
+        op_norm_i8h = RAD_OP_OPT(b, "rmsnorm_had_quant_i8g",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", E),
+                                     RAD_F64("eps", g.eps), RAD_INT("group", ln_gu.i8h_group),
+                                     RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                          RAD_WEIGHTS(w_norm));
+        if (op_norm_i8h && rad_op_resolved(b, op_norm_i8h))
+            op_norm_i8h = rw(b, op_norm_i8h, {w.x}, {ln_gu.q8, ln_gu.s8});
+        else
+            op_norm_i8h = 0;
+    }
     op_act = rw(b, RAD_OP(b, "gelu_mul",
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff), RAD_STR("dtype", g.dtype)),
                           RAD_NOWEIGHTS),
@@ -3261,9 +3598,9 @@ void Gemma4Moe::routed(RadCtx* c, int64_t T, const SideOps* side) const {
 }
 
 void Gemma4Moe::step(RadCtx* c, const RadBatch* batch, bool entry_done, bool tail_fused,
-                     const rad::ktq::KtqAq* aq_in, bool norm_done) const {
+                     const rad::ktq::KtqAq* aq_in, bool norm_done, bool i8h_ready) const {
     const int64_t T = batch->n_tok, E = g.n_embd;
-    DenseSide sd{ this, c, T, entry_done, norm_done, aq_in, nullptr, 0 };
+    DenseSide sd{ this, c, T, entry_done, norm_done, i8h_ready, aq_in, nullptr, 0 };
     if (T <= mo.rows) {
         const SideOps so{ DenseSide::at, &sd };
         routed(c, T, &so);
@@ -3435,7 +3772,8 @@ struct Model {
     SliceTrim       trim[2]{};
     int             n_trim = 0;
     bool            slice_attn = false;
-    rad::ktq::KtqAqBuf aq{};   /* shared AQ / xb scratch buffers for a8g128 KTQ sites */
+    rad::ktq::KtqAqBuf aq{};           /* shared AQ / xb scratch buffers for a8g128 KTQ sites */
+    rad::ktq::KtqNtPrepBuf nt_prep{};  /* shared multi-suh f16 rotation buffer for ktqi_nt_prep */
     /* FV-A3: on prefill steps with fewer output rows than tokens, run the last layer past K/V
      * on the output rows only (or K/V only when n_out == 0). Disabled for MoE, PLE, or a tapped
      * or steered last layer. With the Assistant Head, op_fv_sh scatters the R output rows back
@@ -4216,7 +4554,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* ---- shared KTQ AQ buffers (allocated lazily only if an a8g128 site turns on). */
+    /* ---- shared KTQ AQ and NT-prep buffers (allocated lazily only if sites turn on). */
     {
         const int64_t ff_max = wide_mlp ? n_ff_wide : g.n_ff;
         const int64_t qd_max = std::max(m.cs.q_dim(), m.cg.q_dim());
@@ -4226,8 +4564,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.aq.name_xb  = nm.f("ktq_aq_xb");
         m.aq.rows_xb  = std::min<int64_t>(g.max_tok, KTQI_AQ_XB_ISSUE_ROWS);
         m.aq.width_xb = rad::ktq::ktq_aq_xb_row_width({ { g.n_embd, 3 }, { ff_max, 1 } });
+        m.nt_prep.name  = nm.f("ktq_nt_prep");
+        m.nt_prep.rows  = g.max_tok;
+        m.nt_prep.width = rad::ktq::ktq_nt_prep_row_width({ { g.n_embd, 3 } });
     }
-    if (m.moe) moew.aq = &m.aq;
+    if (m.moe) { moew.aq = &m.aq; moew.nt_prep = &m.nt_prep; }
 
     /* ---- the layers. */
     const bool has_join_a = m.moe && rad_op_declared(b, "norm_add_norm") != 0;
@@ -4236,9 +4577,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              (!rad_op_declared(b, "rmsnorm_quant_i8") &&
                               !rad_op_declared(b, "rmsnorm_quant_i8g"));
     if (m.moe) moew.aq_norm_pre = !has_join_a && aq_norm_pre;
-    Gemma4Attn::Wire sw{}; sw.x = m.b_x; sw.h = m.b_h; sw.q = m.b_qs; sw.k = m.b_ks; sw.v = m.b_vs;        sw.attn = m.b_attns; sw.aq = &m.aq; sw.aq_norm_pre = aq_norm_pre;
-    Gemma4Attn::Wire gw{}; gw.x = m.b_x; gw.h = m.b_h; gw.q = m.b_qg; gw.k = m.b_kg; gw.v = m.b_vg;        gw.attn = m.b_atting; gw.aq = &m.aq; gw.aq_norm_pre = aq_norm_pre;
-    Gemma4Mlp::Wire  mw{}; mw.x = m.b_x; mw.h = m.b_h; mw.gu = m.b_gu; mw.ffn = m.b_ffn; mw.aq = &m.aq; mw.aq_norm_pre = aq_norm_pre;
+    Gemma4Attn::Wire sw{}; sw.x = m.b_x; sw.h = m.b_h; sw.q = m.b_qs; sw.k = m.b_ks; sw.v = m.b_vs;        sw.attn = m.b_attns; sw.aq = &m.aq; sw.nt_prep = &m.nt_prep; sw.aq_norm_pre = aq_norm_pre;
+    Gemma4Attn::Wire gw{}; gw.x = m.b_x; gw.h = m.b_h; gw.q = m.b_qg; gw.k = m.b_kg; gw.v = m.b_vg;        gw.attn = m.b_atting; gw.aq = &m.aq; gw.nt_prep = &m.nt_prep; gw.aq_norm_pre = aq_norm_pre;
+    Gemma4Mlp::Wire  mw{}; mw.x = m.b_x; mw.h = m.b_h; mw.gu = m.b_gu; mw.ffn = m.b_ffn; mw.aq = &m.aq; mw.nt_prep = &m.nt_prep; mw.aq_norm_pre = aq_norm_pre;
 
     /* Tree verification for a DFlash2 drafter (RadBuildCtx::draft_tree, which the engine sets
      * from this plugin's probe; rad_drafter_tree): asked of every layer's attention here, before
@@ -4351,8 +4692,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
     }
     if (m.moe) {
-        if (m.aq.buf)    RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf));
-        if (m.aq.buf_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_xb));
+        if (m.aq.buf)      RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf));
+        if (m.aq.buf_xb)   RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_xb));
+        if (m.nt_prep.buf) RAD_ARCH_TRY(rad_buf_concurrent(b, m.nt_prep.buf));
     }
 
     /* ---- Stock MoE norm_add_norm and join_add_scale fusions (arch/gemma4 parity). */
@@ -4464,11 +4806,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ok = jq8 && js8;
         }
         if (ok) {
-            /* KTQ/i8h layer 0 skips m.j0 so attn_norm / aq_qkv runs directly on m.b_x. */
-            if (!m.layers[0].attn.ln_in().ktq && !m.layers[0].attn.ln_in().i8h) {
+            /* KTQ layer 0 skips m.j0 so attn_norm / aq_qkv runs directly on m.b_x.
+             * i8h layer 0 declares optional rmsnorm_had_quant_i8g via m.j0 (skips if absent). */
+            if (!m.layers[0].attn.ln_in().ktq) {
+                const bool i8_entry = m.layers[0].attn.ln_in().i8h;
                 RAD_ARCH_TRY(m.j0.declare(b, g, m.b_x, 0, m.layers[0].attn.w_norm, 0, 0,
                                           m.layers[0].attn.ln_in(), false, jq8, js8));
-                ok = m.j0.op != 0;
+                if (!i8_entry) ok = m.j0.active();
             }
             for (int64_t l = 0; ok && l < m.n_main; ++l) {
                 Layer& lay = m.layers[(size_t)l];
@@ -4507,7 +4851,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(m.j_last.declare_raw(b, g, m.b_h, m.b_x, m.w_out, last_post,
                                                   last_l.w_scalar, /*grp=*/false, jq8, js8, 1,
                                                   m.b_h, g.max_tok, /*full_res=*/true,
-                                                  /*allow_ar=*/!m.moe && !ple_active));
+                                                  /*allow_ar=*/!m.moe && !ple_active,
+                                                  /*pure_bf16=*/true));
             }
         }
         /* Fuse Gemma 4 sandwich norms directly into ktqi_actq (KTQI_IFACE_VERSION 10):
@@ -4536,14 +4881,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (int64_t l = 0; ar && l < m.n_main; ++l) {
             const Layer& lay = m.layers[(size_t)l];
             const bool last = (l + 1 == m.n_main);
-            ar = lay.j_am.op_ar != 0 &&
-                 (m.moe || ple_active || has_join_f || last || lay.j_ma.op_ar != 0);
+            ar = lay.j_am.has_ar() &&
+                 (m.moe || ple_active || has_join_f || last || lay.j_ma.has_ar());
             if (ar) rows = std::min(rows, lay.j_am.ar_top());
             if (ar && !m.moe && !ple_active && !has_join_f && !last)
                 rows = std::min(rows, lay.j_ma.ar_top());
         }
         if (ar && m.j_last.op && !m.moe && !ple_active) {
-            ar = m.j_last.op_ar != 0;
+            ar = m.j_last.has_ar();
             if (ar) rows = std::min(rows, m.j_last.ar_top());
         }
         m.fuse_ar = ar;
@@ -4590,37 +4935,55 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* ---- the prefill overlap (trunk_overlap). It needs a reduction to hide, every junction fused
-     * (the slices issue only the fused forms), and the exact wire, the one shown to give a slice
-     * the bits it gives the whole. The buffer the second lane reduces in place is taken out of the
-     * arena's sharing, which the runtime asks of every buffer a second lane touches; it lives
-     * across the whole trunk already. */
+     * (the slices issue only the fused forms), and either the exact wire or a lossy wire (wht6 /
+     * ti8) with lane-1 overlap all_reduce resolved (RADIANCE_G4_WHT6_OVERLAP=0 opts out). The
+     * buffer the second lane reduces in place is taken out of the arena's sharing, which the
+     * runtime asks of every buffer a second lane touches; it lives across the whole trunk already. */
     /* Not with per-layer embeddings or routed experts: the slices close each
      * layer through j_ma alone and drive mlp.arm() / mlp.tail(), and slicing 128-expert routed MoE
      * batches in half streams routed expert weights twice per chunk. */
-    m.overlap = g.world > 1 && g.wire_exact && m.fuse && !m.moe &&
+    auto g4_wht6_overlap_on = []() {
+        const char* env = std::getenv("RADIANCE_G4_WHT6_OVERLAP");
+        if (!env || !*env) return true;
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0 &&
+               std::strcmp(env, "false") != 0;
+    };
+    const bool wht6_ov_allow = g.wire_exact || g4_wht6_overlap_on();
+    m.overlap = g.world > 1 && wht6_ov_allow && m.fuse && !m.moe &&
                 m.n_ple == 0 && g.max_tok >= 2 * kOverlapRows;
     for (const Layer& lay : m.layers) {
         m.overlap = m.overlap && lay.attn.op_ar && lay.mlp.op_ar;
     }
-    if (m.overlap) RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_h));
-    /* The reductions the overlap runs on lane 1 are their own ops at `overlap` 1. */
+    /* The reductions the overlap runs on lane 1 are their own ops at `overlap` 1. Under lossy
+     * wires (wht6/ti8), declare them optional so a backend without lane-1 compressed all_reduce
+     * falls back cleanly to non-overlapping prefill. */
+    bool lane_ar_ok = true;
     if (m.overlap) {
         auto lane_ar = [&]() {
-            return rw(b, RAD_OP(b, "all_reduce",
-                         RAD_PARAMS(RAD_INT("world_size", g.world),
+            const RadParam lp[] = { RAD_INT("world_size", g.world),
                                     RAD_RANGE("numel", kOverlapRows * g.n_embd,
                                               g.max_tok * g.n_embd),
                                     RAD_STR("dtype", g.dtype), RAD_INT("exact", g.wire_exact),
                                     RAD_INT("min_bytes", g.wire_min_bytes),
-                                    RAD_INT("overlap", 1)),
-                         RAD_NOWEIGHTS),
-                      {m.b_h}, {m.b_h});
+                                    RAD_INT("overlap", 1) };
+            const rad_op o = g.wire_exact
+                ? rad_decl_op(b, "all_reduce", lp, (int)(sizeof lp / sizeof lp[0]), nullptr, 0)
+                : rad_decl_op_optional(b, "all_reduce", lp, (int)(sizeof lp / sizeof lp[0]),
+                                       nullptr, 0);
+            if (!o || !rad_op_resolved(b, o)) return (rad_op)0;
+            return rw(b, o, {m.b_h}, {m.b_h});
         };
         for (Layer& lay : m.layers) {
             lay.op_ar_att_ov = lane_ar();
             lay.op_ar_ff_ov  = lane_ar();
+            if (!lay.op_ar_att_ov || !lay.op_ar_ff_ov) lane_ar_ok = false;
+        }
+        if (!lane_ar_ok) {
+            for (Layer& lay : m.layers) lay.op_ar_att_ov = lay.op_ar_ff_ov = 0;
+            m.overlap = false;
         }
     }
+    if (m.overlap) RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_h));
     /* ...and with attention per slice. Run whole between the slices, a layer's attention leaves
      * slice A's attention-side reduction only slice B's o_proj to hide behind, and slice B's
      * feed-forward reduction only slice A's junction and q|k|v. Per slice (A's projection,
@@ -4872,12 +5235,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  (long long)first_shared, (long long)g.n_layer);
     }
     {
-        int64_t n_owned = 0, n_fused = 0, n_row = 0, n_dec = 0, dec_hi = 0, n_ktq_q = 0;
+        int64_t n_owned = 0, n_fused = 0, n_row = 0, n_dec = 0, dec_hi = 0, n_ktq_q = 0, n_prep = 0;
         for (const Layer& lay : m.layers) {
             ++n_owned;
             n_fused  += lay.attn.fused ? 1 : 0;
             n_row    += lay.attn.op_attn_row ? 1 : 0;
-            n_ktq_q += lay.attn.ln_q.ktq ? 1 : 0;
+            n_ktq_q  += lay.attn.ln_q.ktq ? 1 : 0;
+            n_prep   += (lay.attn.prep_qkv.op ? 1 : 0) +
+                        (m.moe ? (lay.moe.prep_gu.op ? 1 : 0) : (lay.mlp.prep_gu.op ? 1 : 0));
             if (lay.attn.op_attn_dec) { ++n_dec; dec_hi = lay.attn.dec_hi; }
         }
         if (n_fused)
@@ -4888,25 +5253,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (long long)dec_hi, (long long)n_dec);
         else if (n_ktq_q)
             rad_note(b, "q, k and v as separate linears (%lld of %lld KTQ layers share input "
-                        "quantisation through ktqi_actq where active)",
-                     (long long)n_ktq_q, (long long)n_owned);
+                        "quantisation through ktqi_actq; %lld ktqi_nt_prep site(s))",
+                     (long long)n_ktq_q, (long long)n_owned, (long long)n_prep);
         else
             rad_note(b, "q, k and v as three linears (a container converted before attn_qkv, or "
                         "bf16 weights): convert with a recipe naming blk.*.attn_qkv.weight for one");
     }
     if (g.world > 1) {
         if (m.overlap)
-            rad_note(b, "prefill overlap: a step of %lld rows or more runs as two slices, each "
-                        "slice's all-reduces on a second stream beside the other's compute",
-                     (long long)(2 * kOverlapRows));
+            rad_note(b, "prefill overlap: a step of %lld rows or more runs as two slices (%s wire), "
+                        "each slice's all-reduces on a second stream beside the other's compute",
+                     (long long)(2 * kOverlapRows), g.wire_exact ? "exact" : "lossy");
         else
             rad_note(b, "prefill overlap: off (%s)",
-                     !g.wire_exact          ? "the lossy all-reduce wire"
+                     !wht6_ov_allow         ? "disabled via RADIANCE_G4_WHT6_OVERLAP=0"
+                     : !lane_ar_ok          ? "overlap lane all_reduce unavailable"
                      : !m.fuse              ? "the residual junctions are not fused"
                      : m.n_ple > 0          ? "the per-layer branch is not split into slices"
                                             : "a step holds fewer than two slices");
     }
     if (m.fuse && (g.world == 2 || g.world == 4)) {
+        const bool any_ar_sw = !m.layers.empty() && m.layers[0].j_am.op_ar_sw != 0;
         if (!m.fuse_ar)
             rad_note(b, "residual junctions: the all-reduce in front of each issued apart");
         else if (g.world == 4 && m.layers[0].j_am.op_sp)
@@ -4916,10 +5283,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (long long)m.ar_rows, (long long)kArSpMinRows - 1, (long long)kArSpMinRows);
         else if (g.world == 4)
             rad_note(b, "residual junctions: the all-reduce in front of each folded in at steps of "
-                        "%lld rows or fewer (the four-rank one-shot), issued apart above",
-                     (long long)m.ar_rows);
+                        "%lld rows or fewer (%s), issued apart above",
+                     (long long)m.ar_rows,
+                     any_ar_sw ? "ar_sandwich_rmsnorm" : "the four-rank one-shot");
         else
-            rad_note(b, "residual junctions: the all-reduce in front of each folded in");
+            rad_note(b, "residual junctions: the all-reduce in front of each folded in (%s)",
+                     any_ar_sw ? "ar_sandwich_rmsnorm" : "ar_rmsnorm_quant_i8");
     }
     if (m.fv_kv_only || m.fv_on)
         rad_note(b, "FV-A3: last layer skips compute on non-output prefill rows (kv_only=%d, sparse_rows=%d)",
@@ -5024,7 +5393,7 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
         y.mlp.arm(c, r0, n, maq);
     };
 
-    if (m.j0.op) m.j0.step(c, T);
+    const bool j0_i8_ready = m.j0.active() ? m.j0.step(c, T) : false;
     const size_t L_all = m.layers.size();
     const size_t L = stop_before_last && L_all > 0 ? L_all - 1 : L_all;
     if (L == 0) return;
@@ -5044,17 +5413,18 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
         }
         for (size_t li = 0; li < L; ++li) {
             const Layer& y = m.layers[li];
-            const bool attn_entry = li > 0 || m.j0.op != 0;
+            const bool attn_entry = li > 0 || m.j0.active();
+            const bool attn_i8_ready = (li == 0 && j0_i8_ready);
             const rad_op ar_att = y.op_ar_att_ov ? y.op_ar_att_ov : y.attn.op_ar;
             const rad_op ar_ff  = y.op_ar_ff_ov ? y.op_ar_ff_ov : y.mlp.op_ar;
             const rad::ktq::KtqAq* aq_a = li > 0 ? join_ff(li - 1, a0, an, true) : nullptr;
-            y.attn.project(c, a0, an, attn_entry, aq_a);
+            y.attn.project(c, a0, an, attn_entry, aq_a, attn_i8_ready);
             y.attn.attend_rows(c, batch, a0, an, used_of(y.attn.kv, true));
             y.attn.out_proj(c, a0, an);
             if (li > 0) join_back();                 /* the last layer's feed-forward, slice B */
             reduce(ar_att, a0, an);
             const rad::ktq::KtqAq* aq_b = li > 0 ? join_ff(li - 1, b0, bn, true) : nullptr;
-            y.attn.project(c, b0, bn, attn_entry, aq_b);
+            y.attn.project(c, b0, bn, attn_entry, aq_b, attn_i8_ready);
             y.attn.attend_rows(c, batch, b0, bn, used_of(y.attn.kv, false));
             y.attn.out_proj(c, b0, bn);
             join_back();                             /* attention, slice A */
@@ -5076,10 +5446,11 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
     }
     for (size_t li = 0; li < L; ++li) {
         const Layer& y = m.layers[li];
-        const bool attn_entry = li > 0 || m.j0.op != 0;
+        const bool attn_entry = li > 0 || m.j0.active();
+        const bool attn_i8_ready = (li == 0 && j0_i8_ready);
         if (li == 0) {
-            y.attn.project(c, a0, an, attn_entry);
-            y.attn.project(c, b0, bn, attn_entry);
+            y.attn.project(c, a0, an, attn_entry, nullptr, attn_i8_ready);
+            y.attn.project(c, b0, bn, attn_entry, nullptr, attn_i8_ready);
         } else {
             const rad::ktq::KtqAq* aq_a = join_ff(li - 1, a0, an, true);
             y.attn.project(c, a0, an, attn_entry, aq_a);
@@ -5208,8 +5579,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const bool fv_kv = fv_takes_kv(m, batch);
     const bool fv_rows = !fv_kv && fv_takes_rows(m, batch);
     const bool fv = fv_kv || fv_rows;
+    bool j0_i8_ready = false;
     if (cut > 0) trunk_overlap(c, m, batch, cut, fv);
-    else if (m.fuse && m.j0.op) m.j0.step(c, T);
+    else if (m.fuse && m.j0.active()) j0_i8_ready = m.j0.step(c, T);
     /* the junctions carry the reductions in front of them when the exact wire runs */
     const bool far = m.fuse_ar && T <= m.ar_rows && g4_junc_ar_exact(m.g, T);
     const bool use_jlast = m.fuse && m.j_last.op != 0;
@@ -5226,11 +5598,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
         next_norm_done = false;
         const bool attn_entry = !li_norm_done &&
             (next_attn_aq != nullptr ||
-             (m.fuse && ((li == lo && m.j0.op != 0) ||
-                         (li > lo && m.layers[(size_t)(li - 1)].j_ma.op != 0))));
+             (m.fuse && ((li == lo && m.j0.active()) ||
+                         (li > lo && m.layers[(size_t)(li - 1)].j_ma.active()))));
+        const bool attn_i8_ready = (li == lo && j0_i8_ready);
         const bool attn_tail_fused = m.fuse || l.op_join_a != 0;
         const bool attn_ar_fused   = m.fuse && far;
-        l.attn.step(c, batch, attn_entry, attn_tail_fused, attn_ar_fused, next_attn_aq, li_norm_done);
+        l.attn.step(c, batch, attn_entry, attn_tail_fused, attn_ar_fused, next_attn_aq,
+                    li_norm_done, attn_i8_ready);
         next_attn_aq = nullptr;
         const bool ple = m.n_ple > 0;
         const rad::ktq::KtqAq& gu_aq = m.moe ? l.moe.aq_gu : l.mlp.aq_gu;
@@ -5239,22 +5613,24 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 ? gu_aq.issue_sandwich(c, T) : nullptr;
         bool moe_entry_done = (mlp_aq != nullptr);
         bool moe_norm_done = false;
+        bool mlp_i8_ready = false;
         if (!mlp_aq) {
             if (attn_ar_fused) {
-                l.j_am.step(c, T, true);
+                mlp_i8_ready = l.j_am.step(c, T, true);
                 moe_entry_done = true;
             } else if (l.op_join_a) {
                 RAD_ISSUE(c, l.op_join_a, brows(m.b_h, T), RAD_W(l.w_apost_f32), brows(m.b_x, T),
                           RAD_W(l.w_fnorm_f32), brows(m.b_h, T));
                 moe_norm_done = true;
             } else if (m.fuse) {
-                l.j_am.step(c, T, far);
+                mlp_i8_ready = l.j_am.step(c, T, far);
                 moe_entry_done = true;
             }
         }
         const bool mlp_tail_fused = m.fuse && !ple && (!last || use_jlast);
-        if (m.moe) l.moe.step(c, batch, moe_entry_done, mlp_tail_fused, mlp_aq, moe_norm_done);
-        else       l.mlp.step(c, batch, moe_entry_done, mlp_tail_fused, far, mlp_aq);
+        if (m.moe) l.moe.step(c, batch, moe_entry_done, mlp_tail_fused, mlp_aq, moe_norm_done,
+                              mlp_i8_ready);
+        else       l.mlp.step(c, batch, moe_entry_done, mlp_tail_fused, far, mlp_aq, mlp_i8_ready);
         if (ple) {
             l.ln_pg.step(c, m.b_x, m.b_pg, T);
             RAD_ISSUE(c, l.op_ple_act, brows(m.b_pg, T),
@@ -5310,13 +5686,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     if (fv && hi > lo) {
         const Layer& l = m.layers[(size_t)(hi - 1)];
-        const bool attn_entry = m.fuse && (hi - lo > 1 || m.j0.op != 0);
+        const bool attn_entry = m.fuse && (hi - lo > 1 || m.j0.active());
+        const bool attn_i8_ready = (hi - lo == 1 && j0_i8_ready);
         if (fv_kv) {
-            l.attn.store_kv(c, batch, attn_entry, next_attn_aq);
+            l.attn.store_kv(c, batch, attn_entry, next_attn_aq, attn_i8_ready);
             return;
         }
         const int64_t R = batch->n_out;
-        l.attn.step_front(c, batch, attn_entry, next_attn_aq);
+        l.attn.step_front(c, batch, attn_entry, next_attn_aq, false, attn_i8_ready);
         RAD_ISSUE_N(c, m.op_fv_gx, R, brows(m.b_x, T), praw(batch->out_ids, RAD_I32, R),
                     brows(m.b_fv_x, R));
         RAD_ISSUE_N(c, m.op_fv_ga, R, brows(l.attn.w.attn, T), praw(batch->out_ids, RAD_I32, R),
@@ -5328,9 +5705,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const rad::ktq::KtqAq* mlp_aq_r =
             (m.fuse && !far_r && l.mlp.aq_gu.sandwich_at(R))
                 ? l.mlp.aq_gu.issue_sandwich(c, R) : nullptr;
-        if (m.fuse && !mlp_aq_r) l.j_am.step(c, R, far_r);
+        bool mlp_i8_ready_r = false;
+        if (m.fuse && !mlp_aq_r) mlp_i8_ready_r = l.j_am.step(c, R, far_r);
         const bool mlp_tail_fused = m.fuse && use_jlast;
-        l.mlp.step_rows(c, batch, R, m.fuse, mlp_tail_fused, far_r, mlp_aq_r);
+        l.mlp.step_rows(c, batch, R, m.fuse, mlp_tail_fused, far_r, mlp_aq_r, mlp_i8_ready_r);
         if (use_jlast) {
             const bool ple_r = m.n_ple > 0;
             m.j_last.step(c, R, far_r && !ple_r && !m.moe);

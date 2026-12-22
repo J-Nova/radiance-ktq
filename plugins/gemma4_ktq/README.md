@@ -1,6 +1,6 @@
 # gemma4_ktq
 
-Output plugin: `architectures/gemma4_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
+Output plugin: `architectures/gemma4_ktq.so` (Plugin ABI 52, stock Radiance `v2.12.0`).
 
 KTQ architecture plugin (`mad` codebook) for the Gemma 4 and MedGemma 2 family. Registers canonical `("gemma4", "ktq")` and legacy `("gemma4", "exl3")`:
 
@@ -11,9 +11,9 @@ KTQ architecture plugin (`mad` codebook) for the Gemma 4 and MedGemma 2 family. 
 
 ## Capabilities
 
-- **KTQ trunk linears and rotated int8 (`i8a8h`):** Serves every KTQ weight at any 1/8-bit rate with codebook `mad` and the activation mode in `ktq.act.<weight>` (`f16`, `a8t`, `a8g<N>`). Unknown activation modes fail load by name. Also serves per-tensor stock rotated int8 (`i8a8h`) trunk linears via `had_quant_act_i8g` + `gemm_nt_q`. Plain BF16 weights fall back cleanly to stock ops, so mixed containers load and run.
-- **Residual junctions and sandwich AQ:** Fused residual junctions write the BF16 norm row (`into.in`) alongside a shared scratch int8 pair (`junction.q8` / `junction.s8`), replacing five unfused dispatches between blocks. Prefill overlap slices also write the BF16 row so TP > 1 never reads stale activations. On KTQ trunks, sandwich-norm `ktqi_actq` fuses post-norm, residual add, layer scalar, next norm, and input quantization into one launch at TP1 and non-AR-fused TP2/TP4 steps.
-- **Tensor parallelism (TP1 / TP2 / TP4):** Row-shards `q`, `k`, `v`, and `ffn_gate_up` and column-shards `attn_o` and `ffn_down`. Replicates shared global KV heads (for example Gemma 4 12B's single global KV head, or 2 global KV heads on 26B-A4B and E4B at TP4 via `decl_ktq_weight_span`). Refuses uneven row shares by name.
+- **KTQ trunk linears and rotated int8 (`i8a8h`):** Serves every KTQ weight at any 1/8-bit rate with codebook `mad` and the activation mode in `ktq.act.<weight>` (`f16`, `a8t`, `a8g<N>`). Unknown activation modes fail load by name. Shares multi-plane FP16 input rotation through `ktqi_nt_prep` (`KtqNtPrep`) across `attn_q/k[/v]` and stacked `ffn_gate_up` whenever `KtqAq` is not active (`M = 2..16` on `a8g128`, or all `M` on `f16`), and enables `aq_gu` 2-plane `xb` at `T = 1` on TP2/TP4. Also serves per-tensor stock rotated int8 (`i8a8h`) trunk linears via `had_quant_act_i8g` + `gemm_nt_q`, fusing entry norms with `rmsnorm_had_quant_i8g` and TP2/TP4 `group=256` attention junctions with `ar_rmsnorm_post_had_quant_i8g`. Plain BF16 weights fall back cleanly to stock ops, so mixed containers load and run.
+- **Residual junctions, sandwich AQ, and optional `libr4d_gemma4` delta kernels:** On TP2/TP4 pure-BF16 junctions (`ktq`, `i8h`, `j_last`, and Assistant Head), prefers `ar_sandwich_rmsnorm` (zero dead `junction.q8`/`s8` writes, served by `libr4d_gemma4` for TP2 and TP4, or stock `libv20` for TP2) and falls back cleanly to `ar_rmsnorm_quant_i8` when absent. Uses `q_norm_rope` on KV-shared layers (`E2B`/`E4B`) and Assistant Head (`31B`/`12B`), falling back to `rmsnorm` + `rope` when absent. At TP1 and non-AR-fused steps, sandwich-norm `ktqi_actq` fuses post-norm, residual add, layer scalar, next norm, and input quantization into one launch, and `libr4d_gemma4` provides chained RDNA 4 `rmsnorm_quant_i8`, `logits_gemm` (`i8g128`), `cast` (`bf16`), and windowed/qrow decode attention. `gemma4_ktq.so` stays self-contained and falls back gracefully when `libr4d_gemma4.so` is not loaded.
+- **Tensor parallelism (TP1 / TP2 / TP4) and `wht6` overlap:** Row-shards `q`, `k`, `v`, and `ffn_gate_up` and column-shards `attn_o` and `ffn_down`. Replicates shared global KV heads (for example Gemma 4 12B's single global KV head, or 2 global KV heads on 26B-A4B and E4B at TP4 via `decl_ktq_weight_span`). Enables 2-lane prefill overlap (`trunk_overlap`) under both `--tp-wire exact` and `--tp-wire wht6` (`RADIANCE_G4_WHT6_OVERLAP=0` opts out), and uses a 160 KiB TP2 fused-junction crossover floor (`RADIANCE_G4_WHT6_EXACT_KB` overrides) so `c=2` verify (`M = 14`) stays fused and chained on `ar_sandwich_rmsnorm`. Refuses uneven row shares by name.
 - **Token and per-layer embeddings:** Supports BF16 (`embed_lookup`, vocabulary-sharded), table-quantized `fwht128` (`embed_tq`), KTQ trellis (`embed_ktqi`), and host tables (`embed_lookup_planes` / `embed_lookup_packed` for per-row int8 and `ktq_hpack`).
   - Quantized tables replicate on every rank. Rank 0 scales gathered rows by `bf16(sqrt(n_embd))` (`fill` + `mul`); ranks `> 0` write `+0` over their rows so the all-reduce preserves media rows and avoids `NaN * 0`.
   - Under `--embedding-placement ram`, every plane of a quantized table pins in host RAM.
@@ -33,7 +33,7 @@ KTQ architecture plugin (`mad` codebook) for the Gemma 4 and MedGemma 2 family. 
 
 ```bash
 cmake -S . -B build-gemma4-ktq -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.12.0-sdk> \
   -DKTQ_BUILD_HIP=OFF
 cmake --build build-gemma4-ktq --target gemma4_ktq gemma4_ktq_test gemma4_ktq_embed_test gemma4_ktq_claim_test -j
 ctest --test-dir build-gemma4-ktq -R '^gemma4_ktq' -L host --output-on-failure
