@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_gemma4.
+ *
+ * Pure host C++ (no <hip/hip_runtime.h>), so host claim tests and schema checks build without ROCm.
+ * Exports chained RDNA 4 (gfx1201) delta kernels accelerating Gemma 4 Dense (31B, 12B, E4B, E2B):
+ *   - ar_sandwich_rmsnorm:   TP2/TP4 pure-BF16 AR + [post-norm + add + scalar] + pre-norm (0 q8/s8)
+ *   - ar_rmsnorm_quant_i8:   TP4 M=1..4 wide chained AR + sandwich norm + per-row int8 quant
+ *   - rmsnorm_quant_i8:      TP1 chained sandwich norm + per-row int8 quant (M=1..64)
+ *   - logits_gemm:           chained int8 lm_head (M=1..2 MVM + M>=3 WMMA + 2048-wave cliff guard)
+ *   - cast:                  chained vectorized bf16->bf16 copy (replaces SDMA blit for M<=64)
+ *   - q_norm_rope:           chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE (h128/256/512)
+ *   - attn_paged[_qrow]:     chained 0-spill WMMA split-KV (h256 gqa=4/8 window>=1) and
+ *                            chained scalar split-KV (h512 gqa=4/8/16 decode)
+ */
+
+#include "r4d_plugin.h"
+#include "rad_abi_layout.h"
+
+#include <dirent.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
+#define SCHEMA(op, p, o, doc) { (op), ROW(p), ROW(o), (doc) }
+#define NOTUNE nullptr, 0, nullptr
+
+#define P_INT(k)  { (k), RAD_P_INT, RAD_REQUIRED, 0 }
+#define P_INTO(k) { (k), RAD_P_INT, RAD_OPTIONAL, 0 }
+#define P_INTD(k) { (k), RAD_P_INT, RAD_DERIVED,  0 }
+#define P_F64(k)  { (k), RAD_P_F64, RAD_REQUIRED, 0 }
+#define P_F64O(k) { (k), RAD_P_F64, RAD_OPTIONAL, 0 }
+#define P_STR(k)  { (k), RAD_P_STR, RAD_REQUIRED, 0 }
+#define P_STRO(k) { (k), RAD_P_STR, RAD_OPTIONAL, 0 }
+
+#define C_GE(k, v)  { (k), RAD_C_GE,  (long long)(v), nullptr }
+#define C_LE(k, v)  { (k), RAD_C_LE,  (long long)(v), nullptr }
+#define C_EQ(k, v)  { (k), RAD_C_EQ,  (long long)(v), nullptr }
+#define C_DIV(k, v) { (k), RAD_C_DIV, (long long)(v), nullptr }
+#define C_IN(k, s)  { (k), RAD_C_IN,  0, (s) }
+#define C_P2P       C_EQ(RAD_FACT_P2P, 1)
+
+/* ==================================================================================== schemas */
+/* Every schema below matches Radiance v2.12.0 abi/rad_op_schemas.h verbatim (0 rad-schemas disagree). */
+
+/* kRadSp_9 + kRadSo_292 */
+static const RadParamSpec pArSandwichRmsNorm[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("eps"),
+    P_INT("world_size"),
+    P_STR("dtype"),
+    P_F64O("wadd"),
+};
+static const RadOperandSpec oArSandwichRmsNorm[] = {
+    { "x",        RAD_OPD_INOUT,  0 },
+    { "residual", RAD_OPD_INOUT,  1 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "y",        RAD_OPD_OUT,    0 },
+    { "w_post",   RAD_OPD_WEIGHT, 1 },
+    { "scalar",   RAD_OPD_WEIGHT, 1 },
+};
+
+/* kRadSp_10 + kRadSo_12 */
+static const RadParamSpec pArRmsNormQuantI8[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("eps"),
+    P_INT("world_size"),
+    P_STR("dtype"),
+    P_F64O("wadd"),
+    P_INTO("sp"),
+};
+static const RadOperandSpec oArRmsNormQuantI8[] = {
+    { "x",        RAD_OPD_INOUT,  0 },
+    { "residual", RAD_OPD_INOUT,  1 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+    { "w_post",   RAD_OPD_WEIGHT, 1 },
+    { "scalar",   RAD_OPD_WEIGHT, 1 },
+};
+
+/* kRadSp_185 + kRadSo_206 */
+static const RadParamSpec pRmsNormQuantI8[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("eps"),
+    P_STR("dtype"),
+    P_F64O("wadd"),
+};
+static const RadOperandSpec oRmsNormQuantI8[] = {
+    { "x",        RAD_OPD_IN,     0 },
+    { "residual", RAD_OPD_INOUT,  1 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+    { "w_post",   RAD_OPD_WEIGHT, 1 },
+    { "scalar",   RAD_OPD_WEIGHT, 1 },
+};
+
+/* kRadSp_260 + kRadSo_294 */
+static const RadParamSpec pQNormRope[] = {
+    P_INT("M"),
+    P_INT("head_dim"),
+    P_INT("n_head"),
+    P_F64("theta"),
+    P_F64("eps"),
+    P_F64O("scale"),
+    P_STRO("mode"),
+    P_INTO("rotary_dim"),
+    P_STRO("ladder"),
+    P_F64O("wadd"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oQNormRope[] = {
+    { "q",         RAD_OPD_INOUT,  0 },
+    { "positions", RAD_OPD_IN,     0 },
+    { "q_w",       RAD_OPD_WEIGHT, 0 },
+};
+
+/* kRadSp_129 + kRadSo_142 */
+static const RadParamSpec pLogitsGemm[] = {
+    P_INT("M"),
+    P_INT("n_vocab"),
+    P_INT("n_embd"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oLogitsGemm[] = {
+    { "x",       RAD_OPD_IN,     0 },
+    { "lm_head", RAD_OPD_WEIGHT, 0 },
+    { "logits",  RAD_OPD_OUT,    0 },
+};
+
+/* kRadSp_25 + kRadSo_2 */
+static const RadParamSpec pCast[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_STR("from"),
+    P_STR("to"),
+};
+static const RadOperandSpec oCast[] = {
+    { "x", RAD_OPD_IN,  0 },
+    { "y", RAD_OPD_OUT, 0 },
+};
+
+/* kRadSp_15 + kRadSo_18 */
+static const RadParamSpec pAttnPaged[] = {
+    P_INT("q_len"),
+    P_INT("head_dim"),
+    P_INT("gqa"),
+    P_INTD("block_size"),
+    P_INT("causal"),
+    P_INT("window"),
+    P_STR("q_dtype"),
+    P_STR("kv_dtype"),
+    P_F64O("scale"),
+    P_INTO("max_ctx"),
+    P_INTO("n_head"),
+    P_INTO("max_seqs"),
+    P_INTO("prefill_fp8"),
+};
+static const RadOperandSpec oAttnPaged[] = {
+    { "q",           RAD_OPD_IN,  0 },
+    { "kv_cache",    RAD_OPD_IN,  0 },
+    { "block_table", RAD_OPD_IN,  0 },
+    { "seqused",     RAD_OPD_IN,  0 },
+    { "k_descale",   RAD_OPD_IN,  1 },
+    { "v_descale",   RAD_OPD_IN,  1 },
+    { "cu_seqlens",  RAD_OPD_IN,  1 },
+    { "out",         RAD_OPD_OUT, 0 },
+};
+
+static const RadOpSchema kSchemas[] = {
+    SCHEMA("ar_sandwich_rmsnorm", pArSandwichRmsNorm, oArSandwichRmsNorm,
+           "Exact all-reduce of x with optional post-norm, residual add, scalar multiply, "
+           "and RMSNorm into bf16 y in one launch."),
+    SCHEMA("ar_rmsnorm_quant_i8", pArRmsNormQuantI8, oArRmsNormQuantI8,
+           "Two- or four-rank exact all-reduce of x fused with sandwich RMSNorm and per-row "
+           "w4a8 fragment-order int8 activation quantiser."),
+    SCHEMA("rmsnorm_quant_i8", pRmsNormQuantI8, oRmsNormQuantI8,
+           "Sandwich RMSNorm and per-row w4a8 fragment-order int8 activation quantiser in one "
+           "pass, with optional bf16 norm output."),
+    SCHEMA("q_norm_rope", pQNormRope, oQNormRope,
+           "Per-head Q RMSNorm and NeoX or proportional rotary embedding in place (bf16)."),
+    SCHEMA("logits_gemm", pLogitsGemm, oLogitsGemm,
+           "logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T into f32 logits."),
+    SCHEMA("cast", pCast, oCast,
+           "Copy or convert y = x across row-pitched or inner-strided 2D tensors."),
+    SCHEMA("attn_paged", pAttnPaged, oAttnPaged,
+           "Paged attention over kv_cache[num_blocks, kv_heads, block_size, 2*head_dim] with "
+           "f32 online softmax, causal and sliding-window masking."),
+    SCHEMA("attn_paged_qrow", pAttnPaged, oAttnPaged,
+           "Paged attention with q read at its own row pitch (column slice of a wider row)."),
+};
+
+/* ==================================================================================== kernels */
+
+static const RadConstraint cArSandwich2[] = {
+    C_GE("M", 1), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 30720),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_P2P,
+};
+static const RadConstraint cArSandwich4[] = {
+    C_GE("M", 1), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 30720),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+};
+static const RadConstraint cArQuantI84[] = {
+    C_GE("M", 1), C_LE("M", 4), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 30720),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+};
+static const RadConstraint cRmsNormQuantI8[] = {
+    C_GE("M", 1), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 30720),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLogitsGemmI8[] = {
+    C_GE("M", 1), C_DIV("n_embd", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCastBf16[] = {
+    C_GE("M", 1), C_LE("M", 64), C_GE("n", 1), C_LE("n", 16384),
+    C_IN("from", "bf16"), C_IN("to", "bf16"),
+};
+static const RadConstraint cQNormRopeH128[] = {
+    C_GE("M", 1), C_EQ("head_dim", 128), C_GE("n_head", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQNormRopeH256[] = {
+    C_GE("M", 1), C_EQ("head_dim", 256), C_GE("n_head", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQNormRopeH512[] = {
+    C_GE("M", 1), C_EQ("head_dim", 512), C_GE("n_head", 1), C_IN("dtype", "bf16"),
+};
+
+/* h256 windowed WMMA split-KV (E4B gqa=4 W=512, E2B gqa=8 W=512; window=0 stays on stock). */
+static const RadConstraint cAttnH256Gqa4WinBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH256Gqa4WinI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnH256Gqa8WinBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 8), C_EQ("head_dim", 256), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH256Gqa8WinI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 8), C_EQ("head_dim", 256), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+
+/* h512 scalar split-KV decode/verify (12B TP1 gqa=16 qrow/paged, E4B/E2B global gqa=4/8 paged). */
+static const RadConstraint cAttnH512Gqa16Bf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH512Gqa16I8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnH512Gqa8Bf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH512Gqa8I8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnH512Gqa4Bf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH512Gqa4I8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+
+static const RadKernelInfo kKernels[] = {
+    /* 0..2: Collective AR + sandwich norm / quant (auto-paired with _host twins below) */
+    { "g4_ar_sandwich_rmsnorm_2rank_bf16", "ar_sandwich_rmsnorm", "ar",
+      "Chained TP2 collective AR + [post-norm + residual add + scalar] + pre-RMSNorm into bf16 y",
+      "world_size=2, M >= 1 (chained M <= 64), n % 16 == 0 (16..30720), bf16",
+      "Pure-BF16 junction (zero dead q8/s8 writes), exact 256-lane sumsq across thr=256/512",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cArSandwich2), NOTUNE,
+      r4d_rad_g4_ar_init, r4d_rad_g4_ar_fini,
+      r4d_rad_g4_ar_sandwich_rmsnorm, nullptr, nullptr, nullptr,
+      r4d_shape_g4_ar_sandwich_rmsnorm, nullptr, nullptr, 0 },
+    { "g4_ar_sandwich_rmsnorm_4rank_bf16", "ar_sandwich_rmsnorm", "ar",
+      "Chained TP4 collective AR + [post-norm + residual add + scalar] + pre-RMSNorm into bf16 y",
+      "world_size=4, M >= 1 (chained M <= 64), n % 16 == 0 (16..30720), bf16",
+      "One-shot M<=4 / two-shot 1.5x wire M>=5, ascending-rank fold, zero dead q8/s8 writes",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cArSandwich4), NOTUNE,
+      r4d_rad_g4_ar_init, r4d_rad_g4_ar_fini,
+      r4d_rad_g4_ar_sandwich_rmsnorm, nullptr, nullptr, nullptr,
+      r4d_shape_g4_ar_sandwich_rmsnorm, nullptr, nullptr, 0 },
+    { "g4_ar_rmsnorm_quant_i8_4rank_bf16", "ar_rmsnorm_quant_i8", "ar",
+      "Chained TP4 collective AR + sandwich RMSNorm + per-row w4a8 int8 quant (M=1..4)",
+      "world_size=4, M 1..4, n % 16 == 0 (16..30720), bf16",
+      "Chained one-shot 4-rank junction closing TP4 M=1..4 wide chain breaks",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_AR4,
+      ROW(cArQuantI84), NOTUNE,
+      r4d_rad_g4_ar_init, r4d_rad_g4_ar_fini,
+      r4d_rad_g4_ar_rmsnorm_quant_i8_4rank, nullptr, nullptr, nullptr,
+      r4d_shape_g4_ar_rmsnorm_quant_i8, nullptr, nullptr, 0 },
+
+    /* 3: Standalone chained RMSNorm + per-row w4a8 int8 quant */
+    { "g4_rmsnorm_quant_i8_bf16", "rmsnorm_quant_i8", "norm",
+      "Chained Wave32 sandwich RMSNorm + per-row w4a8 fragment-order int8 quantiser",
+      "M >= 1 (chained M <= 64), n % 16 == 0 (16..30720), bf16",
+      "Bit-identical to libgeneric rmsnorm_quant_i8; eliminates TP1 and j_last chain breaks",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cRmsNormQuantI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_rmsnorm_quant_i8, nullptr, nullptr, nullptr,
+      r4d_shape_g4_rmsnorm_quant_i8, nullptr, nullptr, 0 },
+
+    /* 4: Chained int8 lm_head logits_gemm with 2048-wave cliff guard */
+    { "g4_logits_gemm_i8", "logits_gemm", "vocab",
+      "Chained int8 lm_head logits_gemm (M=1..2 MVM, M>=3 WMMA, 2048-wave cliff guard)",
+      "M >= 1 (chained M <= 64), n_embd % 128 == 0, bf16 x, r4d.i8lm.r128 weight, f32 logits",
+      "Chains M=1..2 MVM and M=3..64 WMMA under RADIANCE_CHAIN_UNBOUNDED with cliff guard",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_LOGITS,
+      ROW(cLogitsGemmI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_logits_gemm_i8, nullptr,
+      r4d_rad_g4_layout_i8_logits, r4d_rad_g4_relayout_i8_logits,
+      r4d_shape_g4_logits_gemm, r4d_rad_g4_unrelayout_i8_logits, nullptr, 0 },
+
+    /* 5: Chained vectorized bf16->bf16 copy (replaces SDMA blit for M <= 64) */
+    { "g4_cast_bf16_bf16", "cast", "elem",
+      "Chained coalesced vectorized bf16->bf16 2D row/inner-strided copy",
+      "M 1..64, n 1..16384, bf16 -> bf16",
+      "Eliminates hipMemcpy2DAsync SDMA chain drains in MTP head and DFlash taps",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cCastBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_cast_bf16, nullptr, nullptr, nullptr,
+      r4d_shape_g4_cast_bf16, nullptr, nullptr, 0 },
+
+    /* 6..8: Chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE */
+    { "g4_q_norm_rope_h128_bf16", "q_norm_rope", "attn",
+      "Chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE in place (head_dim=128)",
+      "M >= 1 (chained M <= 64), head_dim=128, neox, rotary/head ladder, bf16",
+      "Exact match to stock q_norm_rope with 1-D grid and 256-lane sumsq",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cQNormRopeH128), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_q_norm_rope, nullptr, nullptr, nullptr,
+      r4d_shape_g4_q_norm_rope, nullptr, nullptr, 0 },
+    { "g4_q_norm_rope_h256_bf16", "q_norm_rope", "attn",
+      "Chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE in place (head_dim=256)",
+      "M >= 1 (chained M <= 64), head_dim=256, neox, rotary/head ladder, bf16",
+      "Exact match to stock q_norm_rope with 1-D grid and 256-lane sumsq",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cQNormRopeH256), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_q_norm_rope, nullptr, nullptr, nullptr,
+      r4d_shape_g4_q_norm_rope, nullptr, nullptr, 0 },
+    { "g4_q_norm_rope_h512_bf16", "q_norm_rope", "attn",
+      "Chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE in place (head_dim=512)",
+      "M >= 1 (chained M <= 64), head_dim=512, neox, rotary/head ladder, bf16",
+      "Exact match to stock q_norm_rope with 1-D grid and 256-lane sumsq",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cQNormRopeH512), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_q_norm_rope, nullptr, nullptr, nullptr,
+      r4d_shape_g4_q_norm_rope, nullptr, nullptr, 0 },
+
+    /* 9..16: Chained 0-spill WMMA split-KV windowed decode (h256, gqa=4/8, window>=1) */
+    { "g4_attn_paged_h256_gqa4w_bf16", "attn_paged", "attn",
+      "Chained 0-spill WMMA split-KV windowed causal attention (h256, gqa=4, bf16 KV)",
+      "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len 1..16, bf16 KV",
+      "NS=2 DQ=128 split-KV WMMA replacing unchained scalar attn_window on E4B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa4WinBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa4_bf16,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h256_gqa4w_i8", "attn_paged", "attn",
+      "Chained 0-spill WMMA split-KV windowed causal attention (h256, gqa=4, i8 KV)",
+      "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len 1..16, i8 KV",
+      "NS=2 DQ=128 split-KV WMMA replacing unchained scalar attn_window on E4B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa4WinI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa4_i8,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_h256_gqa4w_bf16", "attn_paged_qrow", "attn",
+      "Chained 0-spill WMMA split-KV windowed causal qrow attention (h256, gqa=4, bf16 KV)",
+      "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len 1..16, bf16 KV",
+      "NS=2 DQ=128 split-KV WMMA with pitched q for E4B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa4WinBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa4_bf16,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_h256_gqa4w_i8", "attn_paged_qrow", "attn",
+      "Chained 0-spill WMMA split-KV windowed causal qrow attention (h256, gqa=4, i8 KV)",
+      "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len 1..16, i8 KV",
+      "NS=2 DQ=128 split-KV WMMA with pitched q for E4B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa4WinI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa4_i8,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h256_gqa8w_bf16", "attn_paged", "attn",
+      "Chained 0-spill WMMA split-KV windowed causal attention (h256, gqa=8, bf16 KV)",
+      "head_dim=256, gqa=8, block_size=16, causal=1, window >= 1, q_len 1..8, bf16 KV",
+      "NS=2 DQ=128 split-KV WMMA replacing unchained scalar attn_window on E2B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa8WinBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa8_bf16,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h256_gqa8w_i8", "attn_paged", "attn",
+      "Chained 0-spill WMMA split-KV windowed causal attention (h256, gqa=8, i8 KV)",
+      "head_dim=256, gqa=8, block_size=16, causal=1, window >= 1, q_len 1..8, i8 KV",
+      "NS=2 DQ=128 split-KV WMMA replacing unchained scalar attn_window on E2B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa8WinI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa8_i8,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_h256_gqa8w_bf16", "attn_paged_qrow", "attn",
+      "Chained 0-spill WMMA split-KV windowed causal qrow attention (h256, gqa=8, bf16 KV)",
+      "head_dim=256, gqa=8, block_size=16, causal=1, window >= 1, q_len 1..8, bf16 KV",
+      "NS=2 DQ=128 split-KV WMMA with pitched q for E2B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa8WinBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa8_bf16,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_h256_gqa8w_i8", "attn_paged_qrow", "attn",
+      "Chained 0-spill WMMA split-KV windowed causal qrow attention (h256, gqa=8, i8 KV)",
+      "head_dim=256, gqa=8, block_size=16, causal=1, window >= 1, q_len 1..8, i8 KV",
+      "NS=2 DQ=128 split-KV WMMA with pitched q for E2B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa8WinI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa8_i8,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+
+    /* 17..24: Chained scalar split-KV h512 decode/verify (12B TP1 gqa=16 + E4B/E2B global) */
+    { "g4_attn_qrow_h512_gqa16_bf16", "attn_paged_qrow", "attn",
+      "Chained split-KV causal qrow attention (head_dim=512, gqa=16, bf16 KV)",
+      "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "Eliminates 12B TP1 global-layer chain drains on attn_paged_qrow",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa16Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa16_bf16,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_h512_gqa16_i8", "attn_paged_qrow", "attn",
+      "Chained split-KV causal qrow attention (head_dim=512, gqa=16, i8 KV)",
+      "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "Eliminates 12B TP1 global-layer chain drains on attn_paged_qrow (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa16I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa16_i8,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h512_gqa16_bf16", "attn_paged", "attn",
+      "Chained split-KV causal paged attention (head_dim=512, gqa=16, bf16 KV)",
+      "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "Chained h512 gqa=16 paged decode/verify for 12B TP1",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa16Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa16_bf16,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h512_gqa16_i8", "attn_paged", "attn",
+      "Chained split-KV causal paged attention (head_dim=512, gqa=16, i8 KV)",
+      "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "Chained h512 gqa=16 paged decode/verify for 12B TP1 (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa16I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa16_i8,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h512_gqa8_bf16", "attn_paged", "attn",
+      "Chained split-KV causal paged attention (head_dim=512, gqa=8, bf16 KV)",
+      "head_dim=512, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "Chained h512 gqa=8 paged decode/verify for E2B global and 12B/31B fallback",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa8Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa8_bf16,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h512_gqa8_i8", "attn_paged", "attn",
+      "Chained split-KV causal paged attention (head_dim=512, gqa=8, i8 KV)",
+      "head_dim=512, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "Chained h512 gqa=8 paged decode/verify for E2B global and 12B/31B fallback (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa8I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa8_i8,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h512_gqa4_bf16", "attn_paged", "attn",
+      "Chained split-KV causal paged attention (head_dim=512, gqa=4, bf16 KV)",
+      "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "Chained h512 gqa=4 paged decode/verify for E4B global layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa4Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa4_bf16,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h512_gqa4_i8", "attn_paged", "attn",
+      "Chained split-KV causal paged attention (head_dim=512, gqa=4, i8 KV)",
+      "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "Chained h512 gqa=4 paged decode/verify for E4B global layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa4I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa4_i8,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+};
+
+/* ==================================================================================== exports */
+
+static const RadPluginInfo kInfo = {
+    RAD_PLUGIN_KERNEL,
+    "libr4d_gemma4",
+    "0.1.0",
+    "RDNA4 (gfx1201) OOT delta kernel library for Gemma 4 Dense",
+    "gfx1201",
+};
+
+extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
+RAD_PLUGIN_ABI_LAYOUT_EXPORT
+extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
+
+extern "C" int r4d_gemma4_check_kfd_topology(const char* root) {
+    if (!root || !*root) return RAD_OK;
+    DIR* d = opendir(root);
+    if (!d) return RAD_OK;
+    int card = 0;
+    int gfx12 = 0;
+    while (const dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        char path[512];
+        const int n = std::snprintf(path, sizeof path, "%s/%s/properties", root, e->d_name);
+        if (n <= 0 || (size_t)n >= sizeof path) continue;
+        FILE* f = std::fopen(path, "r");
+        if (!f) continue;
+        char line[512];
+        while (std::fgets(line, sizeof line, f) != nullptr) {
+            char key[64];
+            unsigned long long v = 0;
+            if (std::sscanf(line, "%63s %llu", key, &v) != 2) continue;
+            if (std::strcmp(key, "gfx_target_version") != 0 || v == 0) continue;
+            card = 1;
+            if (v >= 120000ull && v < 130000ull) gfx12 = 1;
+        }
+        std::fclose(f);
+    }
+    closedir(d);
+    if (card && !gfx12) {
+        std::fprintf(stderr, "libr4d_gemma4: requires AMD RDNA4 (gfx12xx); refusing to load\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    return RAD_OK;
+}
+
+extern "C" int rad_plugin_open(void) {
+    return r4d_gemma4_check_kfd_topology("/sys/class/kfd/kfd/topology/nodes");
+}
+
+extern "C" int rad_kernel_schema_count(void) {
+    return (int)(sizeof(kSchemas) / sizeof(kSchemas[0]));
+}
+
+extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
+    if (i < 0 || i >= rad_kernel_schema_count()) return nullptr;
+    return &kSchemas[i];
+}
+
+/* ================================================================================= host twins */
+
+namespace {
+
+struct HostTwin {
+    RadKernelInfo              info;
+    std::string                name, computes, shape;
+    std::vector<RadConstraint> c;
+};
+
+RadInitFn host_init_for(RadInitFn f) {
+    if (f == r4d_rad_g4_ar_init) return r4d_rad_g4_ar_host_init;
+    return nullptr;
+}
+
+std::string replaced(std::string s, const char* from, const char* to) {
+    const size_t at = s.find(from);
+    if (at != std::string::npos) s.replace(at, std::strlen(from), to);
+    return s;
+}
+
+const std::vector<HostTwin>& host_twins() {
+    static const std::vector<HostTwin> v = [] {
+        std::vector<HostTwin> t;
+        for (const RadKernelInfo& k : kKernels) {
+            const RadInitFn init = host_init_for(k.init);
+            if (!init) continue;
+            HostTwin h;
+            h.c.assign(k.constraints, k.constraints + k.n_constraints);
+            int p2p = 0;
+            for (RadConstraint& c : h.c) {
+                if (!std::strcmp(c.key, RAD_FACT_P2P) && c.op == RAD_C_EQ && c.ival == 1) {
+                    c.ival = 0;
+                    ++p2p;
+                }
+            }
+            if (p2p != 1) continue;
+            h.info = k;
+            h.info.init = init;
+            h.name = std::string(k.name) + "_host";
+            h.computes = k.computes;
+            if (h.computes.find("TP2 collective AR") != std::string::npos)
+                h.computes = replaced(h.computes, "TP2 collective AR", "TP2 host-mailbox AR");
+            else if (h.computes.find("TP4 collective AR") != std::string::npos)
+                h.computes = replaced(h.computes, "TP4 collective AR", "TP4 host-mailbox AR");
+            else
+                h.computes += ", exchanged through a pinned host-memory mailbox";
+            h.shape = std::string(k.shape) + ", no peer access needed";
+            t.push_back(std::move(h));
+        }
+        for (HostTwin& h : t) {
+            h.info.name          = h.name.c_str();
+            h.info.computes      = h.computes.c_str();
+            h.info.shape         = h.shape.c_str();
+            h.info.constraints   = h.c.data();
+            h.info.n_constraints = (int)h.c.size();
+        }
+        return t;
+    }();
+    return v;
+}
+
+bool is_collective_kernel(const RadKernelInfo* k) {
+    return k && (k->init == r4d_rad_g4_ar_init || k->init == r4d_rad_g4_ar_host_init);
+}
+
+}  /* namespace */
+
+extern "C" int rad_kernel_count(void) {
+    return (int)(sizeof(kKernels) / sizeof(kKernels[0])) + (int)host_twins().size();
+}
+
+extern "C" const RadKernelInfo* rad_kernel_at(int i) {
+    if (i < 0 || i >= rad_kernel_count()) return nullptr;
+    const int n = (int)(sizeof(kKernels) / sizeof(kKernels[0]));
+    if (i < n) return &kKernels[(size_t)i];
+    return &host_twins()[(size_t)(i - n)].info;
+}
+
+extern "C" int rad_kernel_concurrent(int i) {
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k) return 0;
+    return is_collective_kernel(k) ? 0 : 1;
+}
+
+extern "C" int rad_kernel_chain(int i) {
+    return (i >= 0 && i < rad_kernel_count()) ? 2 : 0;
+}
+
+extern "C" int rad_kernel_collective(int i) {
+    /* Return 2: every P2P launch releases the engine's DMA link gate early via r4d_ar_link_landed
+     * right after peer arrival (before the trailing norm/quant passes) and returns RAD_LINK_ENDED;
+     * _host twins leave the gate untouched and return RAD_OK (ABI 52 rad_abi.h). */
+    return is_collective_kernel(rad_kernel_at(i)) ? 2 : 0;
+}

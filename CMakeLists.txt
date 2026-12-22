@@ -30,7 +30,7 @@ option(KTQ_BUILD_HIP       "Build HIP device kernels when ROCm gfx12 is availabl
 option(KTQ_BUILD_KERNELS   "Build ktqi gfx12 kernel plugin" ON)
 option(KTQ_BUILD_QUANT     "Build ktqquant quantizer importer plugin" ON)
 option(KTQ_BUILD_QWEN35    "Build qwen35_ktq multi-claim plugin (qwen35 + qwen35moe)" ON)
-option(KTQ_BUILD_GEMMA4    "Build gemma4_ktq plugin" ON)
+option(KTQ_BUILD_GEMMA4    "Build gemma4_ktq architecture plugin and libr4d_gemma4 gfx12 kernel plugin" ON)
 option(KTQ_BUILD_BAILING         "Build bailing_ktq plugin" ON)
 option(KTQ_BUILD_BAILING_KERNELS "Build libr4d_bailing gfx12 kernel plugin" ${KTQ_BUILD_HIP})
 option(KTQ_BUILD_NEMOTRONH "Build nemotronh_ktq plugin" ON)
@@ -50,7 +50,7 @@ endif()
 
 # Enable HIP at root scope when the installed Radiance SDK has HIP and gfx12 targets.
 set(KTQ_OOT_HIP OFF)
-if((KTQ_BUILD_KERNELS OR KTQ_BUILD_HY4 OR KTQ_BUILD_RICURSIVE OR KTQ_BUILD_QWEN4 OR KTQ_BUILD_BAILING_KERNELS OR KTQ_BUILD_QWEN4_PREFILL_KERNELS OR KTQ_BUILD_DEEPSEEK41 OR KTQ_BUILD_MUSEGLIMMER OR KTQ_BUILD_NEMOCHONK) AND KTQ_BUILD_HIP)
+if((KTQ_BUILD_KERNELS OR KTQ_BUILD_GEMMA4 OR KTQ_BUILD_HY4 OR KTQ_BUILD_RICURSIVE OR KTQ_BUILD_QWEN4 OR KTQ_BUILD_BAILING_KERNELS OR KTQ_BUILD_QWEN4_PREFILL_KERNELS OR KTQ_BUILD_DEEPSEEK41 OR KTQ_BUILD_MUSEGLIMMER OR KTQ_BUILD_NEMOCHONK) AND KTQ_BUILD_HIP)
   if(RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
     if(NOT DEFINED KTQ_OOT_GFX12_TARGETS OR NOT KTQ_OOT_GFX12_TARGETS)
       rad_plugin_gpu_targets(KTQ_OOT_GFX12_TARGETS "^gfx12")
@@ -147,6 +147,7 @@ if(KTQ_BUILD_QWEN35)
 endif()
 if(KTQ_BUILD_GEMMA4)
   add_subdirectory(plugins/gemma4_ktq)
+  add_subdirectory(plugins/libr4d_gemma4)
 endif()
 if(KTQ_BUILD_BAILING)
   add_subdirectory(plugins/bailing_ktq)
@@ -214,7 +215,8 @@ foreach(_ktq_plugin IN ITEMS
   libr4d_bailing
   libr4d_deepseek41
   libr4d_museglimmer
-  libr4d_nemochonk)
+  libr4d_nemochonk
+  libr4d_gemma4)
   if(TARGET ${_ktq_plugin})
     ktq_add_binary_ident(${_ktq_plugin})
   endif()

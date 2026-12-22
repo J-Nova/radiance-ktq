@@ -58,7 +58,7 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$PKG"/{kernels,architectures,quantizers,examples,docs,LICENSES}
 mkdir -p "$OUT"
 
-# Copy only our 22 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
+# Copy only our 23 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
 # Fail fast if any required plugin is missing so we never ship an incomplete release tarball.
 for rel in \
   kernels/ktqi.so \
@@ -70,6 +70,7 @@ for rel in \
   kernels/libr4d_deepseek41.so \
   kernels/libr4d_museglimmer.so \
   kernels/libr4d_nemochonk.so \
+  kernels/libr4d_gemma4.so \
   quantizers/ktqquant.so \
   architectures/qwen35_ktq.so \
   architectures/qwen4_ktq.so \
