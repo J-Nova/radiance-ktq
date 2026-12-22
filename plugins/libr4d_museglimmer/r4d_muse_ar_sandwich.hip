@@ -490,11 +490,67 @@ __device__ __forceinline__ void muse_ar4_handshake(const MuseArPeers4& peers,
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 }
 
+struct MuseArRotArgs {
+    const uint16_t* suh[4];
+    uint16_t*       aq_out;
+    uint32_t        aq_ld;
+    int             planes;
+};
+
+/* Contiguous 128-element per-wave pre-RMSNorm + multi-plane suh + FWHT128 -> aq_f16 epilogue.
+ * Reads updated BF16 residual xn_src (from LDS when n <= 16384, avoiding HBM re-reads), writes
+ * optional BF16 h_out (when hr != nullptr), and writes planes in [1..4] of rotated FP16 output
+ * with wave-ballot SSUH dedup so identical suh planes skip redundant FWHT128 math. */
+__device__ __forceinline__ void muse_ar_rot_epilogue(
+    const uint16_t* __restrict__ xn_src, const void* __restrict__ w_pre,
+    uint16_t* __restrict__ hr, const MuseArRotArgs& rot,
+    uint32_t row, uint32_t n, float inv2, float wadd, int wg_f32,
+    uint32_t lane, uint32_t wave) {
+    const uint32_t n_blks = n >> 7;
+    uint16_t* const aqr = rot.aq_out + (size_t)row * rot.aq_ld;
+    for (uint32_t blk = wave; blk < n_blks; blk += kArWaves) {
+        const uint32_t off = (blk << 7) + (lane << 2);
+        const uint2 vx = *reinterpret_cast<const uint2*>(xn_src + off);
+        float gg[4];
+        if (wg_f32) {
+            const float* const gp = reinterpret_cast<const float*>(w_pre) + off;
+            gg[0] = gp[0]; gg[1] = gp[1]; gg[2] = gp[2]; gg[3] = gp[3];
+        } else {
+            const uint2 g2 = *reinterpret_cast<const uint2*>(
+                reinterpret_cast<const uint16_t*>(w_pre) + off);
+            gg[0] = bf16w_lo(g2.x); gg[1] = bf16w_hi(g2.x);
+            gg[2] = bf16w_lo(g2.y); gg[3] = bf16w_hi(g2.y);
+        }
+        const uint2 h2 = make_uint2(
+            bf16x2_rne_nan((bf16w_lo(vx.x) * inv2) * (gg[0] + wadd),
+                           (bf16w_hi(vx.x) * inv2) * (gg[1] + wadd)),
+            bf16x2_rne_nan((bf16w_lo(vx.y) * inv2) * (gg[2] + wadd),
+                           (bf16w_hi(vx.y) * inv2) * (gg[3] + wadd)));
+        if (hr) *reinterpret_cast<uint2*>(hr + off) = h2;
+
+        const uint2 s0 = *reinterpret_cast<const uint2*>(rot.suh[0] + off);
+        const uint2 r0 = r4d_rotate128_bf16_x4(h2, s0, (int)lane);
+        *reinterpret_cast<uint2*>(aqr + off) = r0;
+#pragma unroll
+        for (int p = 1; p < 4; ++p) {
+            if (p < rot.planes) {
+                const uint2 sp = *reinterpret_cast<const uint2*>(rot.suh[p] + off);
+                const bool diff = (sp.x != s0.x) || (sp.y != s0.y);
+                const uint2 rp = (__builtin_amdgcn_ballot_w32(diff) == 0u)
+                    ? r0
+                    : r4d_rotate128_bf16_x4(h2, sp, (int)lane);
+                *reinterpret_cast<uint2*>(aqr + (size_t)p * n + off) = rp;
+            }
+        }
+    }
+}
+
 /* Shared register-staged Pass 1 / Pass 2 / Pass 3 sandwich norm over v_br[k] and v_x[k]. */
-template <bool WITH_PRE>
+template <bool WITH_PRE, bool ROT = false>
 __device__ __forceinline__ void muse_ar_vec8_sandwich_tail(
     uint4 (&v_br)[kArMaxVec], uint4 (&v_x)[kArMaxVec],
-    uint4* __restrict__ x4, uint4* __restrict__ h4,
+    uint4* __restrict__ x4, uint4* __restrict__ h4, uint16_t* __restrict__ hr,
+    uint16_t* __restrict__ s_xn, const MuseArRotArgs& rot, uint32_t row,
     const void* __restrict__ w_post, const void* __restrict__ w_pre,
     uint32_t n, uint32_t wpr, float post_eps, float pre_eps, float wadd,
     int wp_f32, int wg_f32, uint32_t tid, uint32_t lane, uint32_t wave,
@@ -513,6 +569,7 @@ __device__ __forceinline__ void muse_ar_vec8_sandwich_tail(
     for (uint32_t w = 0; w < kArWaves; ++w) tot1 += s_lds[w];
     const float inv1 = rsqrtf(tot1 / (float)n + post_eps);
 
+    uint4* const s_xn4 = ROT ? reinterpret_cast<uint4*>(s_xn) : nullptr;
     float ss2 = 0.0f;
 #pragma unroll
     for (uint32_t k = 0; k < kArMaxVec; ++k) {
@@ -534,7 +591,8 @@ __device__ __forceinline__ void muse_ar_vec8_sandwich_tail(
             const uint4 vxn = make_uint4(dn[0], dn[1], dn[2], dn[3]);
             x4[q] = vxn;
             if constexpr (WITH_PRE) {
-                v_x[k] = vxn;
+                if constexpr (ROT) s_xn4[q] = vxn;
+                else               v_x[k] = vxn;
                 ss2 += muse_ar_sumsq_u4(vxn);
             }
         }
@@ -550,21 +608,25 @@ __device__ __forceinline__ void muse_ar_vec8_sandwich_tail(
         for (uint32_t w = 0; w < kArWaves; ++w) tot2 += s_lds[w];
         const float inv2 = rsqrtf(tot2 / (float)n + pre_eps);
 
+        if constexpr (ROT) {
+            muse_ar_rot_epilogue(s_xn, w_pre, hr, rot, row, n, inv2, wadd, wg_f32, lane, wave);
+        } else {
 #pragma unroll
-        for (uint32_t k = 0; k < kArMaxVec; ++k) {
-            const uint32_t q = tid + k * kArThr;
-            if (q < wpr) {
-                float gg[8];
-                muse_ar_load_gain8(w_pre, q, wg_f32, gg);
-                const uint4 vx = v_x[k];
-                const uint32_t dx[4] = { vx.x, vx.y, vx.z, vx.w };
-                uint32_t dh[4];
+            for (uint32_t k = 0; k < kArMaxVec; ++k) {
+                const uint32_t q = tid + k * kArThr;
+                if (q < wpr) {
+                    float gg[8];
+                    muse_ar_load_gain8(w_pre, q, wg_f32, gg);
+                    const uint4 vx = v_x[k];
+                    const uint32_t dx[4] = { vx.x, vx.y, vx.z, vx.w };
+                    uint32_t dh[4];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    dh[j] = bf16x2_rne_nan((bf16w_lo(dx[j]) * inv2) * (gg[2 * j] + wadd),
-                                           (bf16w_hi(dx[j]) * inv2) * (gg[2 * j + 1] + wadd));
+                    for (int j = 0; j < 4; ++j) {
+                        dh[j] = bf16x2_rne_nan((bf16w_lo(dx[j]) * inv2) * (gg[2 * j] + wadd),
+                                               (bf16w_hi(dx[j]) * inv2) * (gg[2 * j + 1] + wadd));
+                    }
+                    h4[q] = make_uint4(dh[0], dh[1], dh[2], dh[3]);
                 }
-                h4[q] = make_uint4(dh[0], dh[1], dh[2], dh[3]);
             }
         }
     }
@@ -605,13 +667,13 @@ __device__ __forceinline__ void w6_wht(float* v, int lig) {
     for (int i = 0; i < kW6Epl; ++i) v[i] *= nrm;
 }
 
-/* ---- TP2 Exact BF16 wire (WIRE=0): zero dynamic LDS, persistent for M <= 128 ---- */
+/* ---- TP2 Exact BF16 wire (WIRE=0): zero dynamic LDS when !ROT, persistent for M <= 128 ---- */
 
-template <bool WITH_PRE, bool VEC8>
+template <bool WITH_PRE, bool VEC8, bool ROT = false>
 __device__ __forceinline__ void muse_ar_sandwich_exact_body(
     uint16_t* __restrict__ x, const uint16_t* __restrict__ br,
     const void* __restrict__ w_post, const void* __restrict__ w_pre,
-    uint16_t* __restrict__ h_out,
+    uint16_t* __restrict__ h_out, MuseArRotArgs rot,
     uint32_t M, uint32_t n, uint32_t x_ld, uint32_t br_ld, uint32_t h_ld,
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     int4* peer_base, const int4* my_base,
@@ -620,10 +682,12 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
     long long* gate, unsigned int* gate_ctr) {
     if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
+    extern __shared__ unsigned char s_dyn[];
     __shared__ unsigned int s_seq, s_slot;
     __shared__ long long    s_gate_word;
     __shared__ float        s_lds[kArWaves];
 
+    uint16_t* const s_xn = (ROT && n <= 16384u) ? reinterpret_cast<uint16_t*>(s_dyn) : nullptr;
     const uint32_t b       = blockIdx.x;
     const uint32_t nb      = gridDim.x;
     const uint32_t tid     = threadIdx.x;
@@ -641,7 +705,7 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
         const unsigned int sq  = s_seq + it;
         const uint16_t* const brr = br + (size_t)row * br_ld;
         uint16_t* const xr        = x + (size_t)row * x_ld;
-        uint16_t* const hr        = WITH_PRE ? (h_out + (size_t)row * h_ld) : nullptr;
+        uint16_t* const hr        = (WITH_PRE && h_out) ? (h_out + (size_t)row * h_ld) : nullptr;
         const int4* const br4     = reinterpret_cast<const int4*>(brr);
 
         int4*       const ps = peer_base + (size_t)s_slot * slot_stride16 + (size_t)row * wpr;
@@ -650,7 +714,7 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
 
         if constexpr (VEC8) {
             uint4* const x4 = reinterpret_cast<uint4*>(xr);
-            uint4* const h4 = WITH_PRE ? reinterpret_cast<uint4*>(hr) : nullptr;
+            uint4* const h4 = (WITH_PRE && !ROT) ? reinterpret_cast<uint4*>(hr) : nullptr;
             uint4 v_br[kArMaxVec];
             uint4 v_x[kArMaxVec];
             uint4 v_peer[kArMaxVec];
@@ -696,9 +760,9 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
                 const uint32_t q = tid + k * kArThr;
                 if (q < wpr) v_br[k] = muse_ar_add_bf16x8(v_br[k], v_peer[k]);
             }
-            muse_ar_vec8_sandwich_tail<WITH_PRE>(
-                v_br, v_x, x4, h4, w_post, w_pre, n, wpr, post_eps, pre_eps, wadd,
-                wp_f32, wg_f32, tid, lane, wave, s_lds);
+            muse_ar_vec8_sandwich_tail<WITH_PRE, ROT>(
+                v_br, v_x, x4, h4, hr, s_xn, rot, row, w_post, w_pre, n, wpr, post_eps, pre_eps,
+                wadd, wp_f32, wg_f32, tid, lane, wave, s_lds);
         } else {
             const long md = r4d_archk_md(stage, my_base);
             r4d_ar_word_handshake(
@@ -747,6 +811,9 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
                 const uint16_t xn_h   = f32_to_bf16(bf16_to_f32(xr[i]) + bf16_to_f32(post_h));
                 xr[i] = xn_h;
                 if constexpr (WITH_PRE) {
+                    if constexpr (ROT) {
+                        if (s_xn) s_xn[i] = xn_h;
+                    }
                     const float vf = bf16_to_f32(xn_h);
                     ss2 += vf * vf;
                 }
@@ -754,6 +821,9 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
 
             if constexpr (WITH_PRE) {
                 ss2 = r4d_wave_sum(ss2);
+                if constexpr (ROT) {
+                    if (!s_xn) __threadfence_block();
+                }
                 lds_barrier();
                 if (lane == 0u) s_lds[wave] = ss2;
                 lds_barrier();
@@ -762,9 +832,14 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
                 for (uint32_t w = 0; w < kArWaves; ++w) tot2 += s_lds[w];
                 const float inv2 = rsqrtf(tot2 / (float)n + pre_eps);
 
-                for (uint32_t i = tid; i < n; i += kArThr) {
-                    const float gg = muse_ar_gain_at(w_pre, i, wg_f32) + wadd;
-                    hr[i] = f32_to_bf16((bf16_to_f32(xr[i]) * inv2) * gg);
+                if constexpr (ROT) {
+                    muse_ar_rot_epilogue(s_xn ? s_xn : xr, w_pre, hr, rot, row, n, inv2, wadd,
+                                         wg_f32, lane, wave);
+                } else {
+                    for (uint32_t i = tid; i < n; i += kArThr) {
+                        const float gg = muse_ar_gain_at(w_pre, i, wg_f32) + wadd;
+                        hr[i] = f32_to_bf16((bf16_to_f32(xr[i]) * inv2) * gg);
+                    }
                 }
             }
         }
@@ -772,11 +847,11 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
     }
 }
 
-template <bool WITH_PRE, bool VEC8, class CH>
+template <bool WITH_PRE, bool VEC8, bool ROT, class CH>
 __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_exact_kernel(
     uint16_t* __restrict__ x, const uint16_t* __restrict__ br,
     const void* __restrict__ w_post, const void* __restrict__ w_pre,
-    uint16_t* __restrict__ h_out,
+    uint16_t* __restrict__ h_out, MuseArRotArgs rot,
     uint32_t M, uint32_t n, uint32_t x_ld, uint32_t br_ld, uint32_t h_ld,
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     int4* peer_base, const int4* my_base,
@@ -784,8 +859,8 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_exact_kernel(
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
     long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
-    muse_ar_sandwich_exact_body<WITH_PRE, VEC8>(
-        x, br, w_post, w_pre, h_out, M, n, x_ld, br_ld, h_ld,
+    muse_ar_sandwich_exact_body<WITH_PRE, VEC8, ROT>(
+        x, br, w_post, w_pre, h_out, rot, M, n, x_ld, br_ld, h_ld,
         post_eps, pre_eps, wadd, wp_f32, wg_f32,
         peer_base, my_base, peer_flags, my_flags, seq_ctrs, slot_stride16, nbw, stage,
         gate, gate_ctr);
@@ -794,11 +869,11 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_exact_kernel(
 
 /* ---- TP2 Rotated 6-bit WHT6 wire (WIRE=6, n % 512 == 0, n <= 16384): 2.6x less PCIe I/O ---- */
 
-template <bool WITH_PRE>
+template <bool WITH_PRE, bool VEC8, bool ROT = false>
 __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
     uint16_t* __restrict__ x, const uint16_t* __restrict__ br,
     const void* __restrict__ w_post, const void* __restrict__ w_pre,
-    uint16_t* __restrict__ h_out,
+    uint16_t* __restrict__ h_out, MuseArRotArgs rot,
     uint32_t M, uint32_t n, uint32_t x_ld, uint32_t br_ld, uint32_t h_ld,
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     int4* peer_base, const int4* my_base,
@@ -817,6 +892,7 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
     const uint32_t tid     = threadIdx.x;
     const uint32_t lane    = tid & 31u;
     const uint32_t wave    = tid >> 5;
+    const uint32_t wpr     = n >> 3;
     const uint32_t my_rows = (M - 1u - b) / nb + 1u;
     const long long link_w = r4d_ar_link_word(gate, tid);
     if (tid == 0u) s_gate_word = link_w;
@@ -847,9 +923,11 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
 
         const uint16_t* const brr = br + (size_t)row * br_ld;
         uint16_t* const xr        = x + (size_t)row * x_ld;
-        uint16_t* const hr        = WITH_PRE ? (h_out + (size_t)row * h_ld) : nullptr;
+        uint16_t* const hr        = (WITH_PRE && h_out) ? (h_out + (size_t)row * h_ld) : nullptr;
+        uint4*    const x4        = VEC8 ? reinterpret_cast<uint4*>(xr) : nullptr;
+        uint4 v_x[VEC8 ? kArMaxVec : 1];
 
-        r4d_ar_word_handshake(
+        r4d_ar_word_handshake_prefetch(
             peer_flags, my_flags, nbw, sq & 1u, b, sq,
             [&](unsigned int& hh) {
                 for (int ci = (int)wave; ci < cpr; ci += (int)kArWaves) {
@@ -861,9 +939,11 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
                     for (int t = 0; t < kW6Iters; ++t) {
                         const int gl  = t * kW6Gpw + gw;
                         const int off = (ci * kW6Cg + gl) * kW6Group + lig * kW6Epl;
-                        float v[kW6Epl];
-#pragma unroll
-                        for (int i = 0; i < kW6Epl; ++i) v[i] = bf16_to_f32(brr[off + i]);
+                        const uint4 bv4 = *reinterpret_cast<const uint4*>(brr + off);
+                        float v[kW6Epl] = {
+                            bf16w_lo(bv4.x), bf16w_hi(bv4.x), bf16w_lo(bv4.y), bf16w_hi(bv4.y),
+                            bf16w_lo(bv4.z), bf16w_hi(bv4.z), bf16w_lo(bv4.w), bf16w_hi(bv4.w),
+                        };
                         w6_wht(v, lig);
                         float am = 0.0f;
 #pragma unroll
@@ -900,6 +980,15 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
 #pragma unroll
                     for (int w = 0; w < kW6Nword; ++w)
                         l_pk[((size_t)ci * kW6Nword + w) * kW6Wave + lane] = acc[w];
+                }
+            },
+            [&]() {
+                if constexpr (VEC8) {
+#pragma unroll
+                    for (uint32_t k = 0; k < kArMaxVec; ++k) {
+                        const uint32_t q = tid + k * kArThr;
+                        if (q < wpr) v_x[k] = x4[q];
+                    }
                 }
             },
             [&](unsigned int& hh) {
@@ -968,61 +1057,147 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
                     v[i] = (float)ql * lsc + (float)qp * psc;
                 }
                 w6_wht(v, lig);
-#pragma unroll
-                for (int i = 0; i < kW6Epl; ++i) s_br[off + i] = f32_to_bf16(v[i]);
+                *reinterpret_cast<uint4*>(s_br + off) = make_uint4(
+                    bf16x2_rne_nan(v[0], v[1]), bf16x2_rne_nan(v[2], v[3]),
+                    bf16x2_rne_nan(v[4], v[5]), bf16x2_rne_nan(v[6], v[7]));
             }
         }
         lds_barrier();
 
-        float ss1 = 0.0f;
-        for (uint32_t i = tid; i < n; i += kArThr) {
-            const float vf = bf16_to_f32(s_br[i]);
-            ss1 += vf * vf;
-        }
-        ss1 = r4d_wave_sum(ss1);
-        if (lane == 0u) s_lds[wave] = ss1;
-        lds_barrier();
-        float tot1 = 0.0f;
-#pragma unroll
-        for (uint32_t w = 0; w < kArWaves; ++w) tot1 += s_lds[w];
-        const float inv1 = rsqrtf(tot1 / (float)n + post_eps);
+        if constexpr (VEC8) {
+            uint4* const s_br4 = reinterpret_cast<uint4*>(s_br);
+            uint4* const h4 = (WITH_PRE && !ROT) ? reinterpret_cast<uint4*>(hr) : nullptr;
 
-        float ss2 = 0.0f;
-        for (uint32_t i = tid; i < n; i += kArThr) {
-            const float gp        = muse_ar_gain_at(w_post, i, wp_f32) + wadd;
-            const uint16_t post_h = f32_to_bf16((bf16_to_f32(s_br[i]) * inv1) * gp);
-            const uint16_t xn_h   = f32_to_bf16(bf16_to_f32(xr[i]) + bf16_to_f32(post_h));
-            xr[i] = xn_h;
+            float ss1 = 0.0f;
+#pragma unroll
+            for (uint32_t k = 0; k < kArMaxVec; ++k) {
+                const uint32_t q = tid + k * kArThr;
+                if (q < wpr) ss1 += muse_ar_sumsq_u4(s_br4[q]);
+            }
+            ss1 = r4d_wave_sum(ss1);
+            if (lane == 0u) s_lds[wave] = ss1;
+            lds_barrier();
+            float tot1 = 0.0f;
+#pragma unroll
+            for (uint32_t w = 0; w < kArWaves; ++w) tot1 += s_lds[w];
+            const float inv1 = rsqrtf(tot1 / (float)n + post_eps);
+
+            float ss2 = 0.0f;
+#pragma unroll
+            for (uint32_t k = 0; k < kArMaxVec; ++k) {
+                const uint32_t q = tid + k * kArThr;
+                if (q < wpr) {
+                    float gp[8];
+                    muse_ar_load_gain8(w_post, q, wp_f32, gp);
+                    const uint4 vb = s_br4[q];
+                    const uint4 vx = v_x[k];
+                    const uint32_t db[4] = { vb.x, vb.y, vb.z, vb.w };
+                    const uint32_t dx[4] = { vx.x, vx.y, vx.z, vx.w };
+                    uint32_t dn[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float p0 = bf16_to_f32(f32_to_bf16((bf16w_lo(db[j]) * inv1) * (gp[2 * j] + wadd)));
+                        const float p1 = bf16_to_f32(f32_to_bf16((bf16w_hi(db[j]) * inv1) * (gp[2 * j + 1] + wadd)));
+                        dn[j] = bf16x2_rne_nan(bf16w_lo(dx[j]) + p0, bf16w_hi(dx[j]) + p1);
+                    }
+                    const uint4 vxn = make_uint4(dn[0], dn[1], dn[2], dn[3]);
+                    x4[q] = vxn;
+                    if constexpr (WITH_PRE) {
+                        if constexpr (ROT) s_br4[q] = vxn;
+                        else               v_x[k] = vxn;
+                        ss2 += muse_ar_sumsq_u4(vxn);
+                    }
+                }
+            }
+
             if constexpr (WITH_PRE) {
-                const float vf = bf16_to_f32(xn_h);
-                ss2 += vf * vf;
-            }
-        }
-
-        if constexpr (WITH_PRE) {
-            ss2 = r4d_wave_sum(ss2);
-            lds_barrier();
-            if (lane == 0u) s_lds[wave] = ss2;
-            lds_barrier();
-            float tot2 = 0.0f;
+                ss2 = r4d_wave_sum(ss2);
+                lds_barrier();
+                if (lane == 0u) s_lds[wave] = ss2;
+                lds_barrier();
+                float tot2 = 0.0f;
 #pragma unroll
-            for (uint32_t w = 0; w < kArWaves; ++w) tot2 += s_lds[w];
-            const float inv2 = rsqrtf(tot2 / (float)n + pre_eps);
+                for (uint32_t w = 0; w < kArWaves; ++w) tot2 += s_lds[w];
+                const float inv2 = rsqrtf(tot2 / (float)n + pre_eps);
 
+                if constexpr (ROT) {
+                    muse_ar_rot_epilogue(s_br, w_pre, hr, rot, row, n, inv2, wadd, wg_f32, lane, wave);
+                } else {
+#pragma unroll
+                    for (uint32_t k = 0; k < kArMaxVec; ++k) {
+                        const uint32_t q = tid + k * kArThr;
+                        if (q < wpr) {
+                            float gg[8];
+                            muse_ar_load_gain8(w_pre, q, wg_f32, gg);
+                            const uint4 vx = v_x[k];
+                            const uint32_t dx[4] = { vx.x, vx.y, vx.z, vx.w };
+                            uint32_t dh[4];
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                dh[j] = bf16x2_rne_nan((bf16w_lo(dx[j]) * inv2) * (gg[2 * j] + wadd),
+                                                       (bf16w_hi(dx[j]) * inv2) * (gg[2 * j + 1] + wadd));
+                            }
+                            h4[q] = make_uint4(dh[0], dh[1], dh[2], dh[3]);
+                        }
+                    }
+                }
+            }
+        } else {
+            float ss1 = 0.0f;
             for (uint32_t i = tid; i < n; i += kArThr) {
-                const float gg = muse_ar_gain_at(w_pre, i, wg_f32) + wadd;
-                hr[i] = f32_to_bf16((bf16_to_f32(xr[i]) * inv2) * gg);
+                const float vf = bf16_to_f32(s_br[i]);
+                ss1 += vf * vf;
+            }
+            ss1 = r4d_wave_sum(ss1);
+            if (lane == 0u) s_lds[wave] = ss1;
+            lds_barrier();
+            float tot1 = 0.0f;
+#pragma unroll
+            for (uint32_t w = 0; w < kArWaves; ++w) tot1 += s_lds[w];
+            const float inv1 = rsqrtf(tot1 / (float)n + post_eps);
+
+            float ss2 = 0.0f;
+            for (uint32_t i = tid; i < n; i += kArThr) {
+                const float gp        = muse_ar_gain_at(w_post, i, wp_f32) + wadd;
+                const uint16_t post_h = f32_to_bf16((bf16_to_f32(s_br[i]) * inv1) * gp);
+                const uint16_t xn_h   = f32_to_bf16(bf16_to_f32(xr[i]) + bf16_to_f32(post_h));
+                xr[i] = xn_h;
+                if constexpr (WITH_PRE) {
+                    s_br[i] = xn_h;
+                    const float vf = bf16_to_f32(xn_h);
+                    ss2 += vf * vf;
+                }
+            }
+
+            if constexpr (WITH_PRE) {
+                ss2 = r4d_wave_sum(ss2);
+                lds_barrier();
+                if (lane == 0u) s_lds[wave] = ss2;
+                lds_barrier();
+                float tot2 = 0.0f;
+#pragma unroll
+                for (uint32_t w = 0; w < kArWaves; ++w) tot2 += s_lds[w];
+                const float inv2 = rsqrtf(tot2 / (float)n + pre_eps);
+
+                if constexpr (ROT) {
+                    muse_ar_rot_epilogue(s_br, w_pre, hr, rot, row, n, inv2, wadd, wg_f32, lane, wave);
+                } else {
+                    for (uint32_t i = tid; i < n; i += kArThr) {
+                        const float gg = muse_ar_gain_at(w_pre, i, wg_f32) + wadd;
+                        hr[i] = f32_to_bf16((bf16_to_f32(s_br[i]) * inv2) * gg);
+                    }
+                }
             }
         }
         if (it + 1u < my_rows) lds_barrier();
     }
 }
 
-template <bool WITH_PRE, class CH>
+template <bool WITH_PRE, bool VEC8, bool ROT, class CH>
 __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_wht6_kernel(
     uint16_t* __restrict__ x, const uint16_t* __restrict__ br,
     const void* __restrict__ w_post, const void* __restrict__ w_pre,
-    uint16_t* __restrict__ h_out,
+    uint16_t* __restrict__ h_out, MuseArRotArgs rot,
     uint32_t M, uint32_t n, uint32_t x_ld, uint32_t br_ld, uint32_t h_ld,
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     int4* peer_base, const int4* my_base,
@@ -1030,8 +1205,8 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_wht6_kernel(
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
     long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
-    muse_ar_sandwich_wht6_body<WITH_PRE>(
-        x, br, w_post, w_pre, h_out, M, n, x_ld, br_ld, h_ld,
+    muse_ar_sandwich_wht6_body<WITH_PRE, VEC8, ROT>(
+        x, br, w_post, w_pre, h_out, rot, M, n, x_ld, br_ld, h_ld,
         post_eps, pre_eps, wadd, wp_f32, wg_f32,
         peer_base, my_base, peer_flags, my_flags, seq_ctrs, slot_stride16, nbw, stage,
         gate, gate_ctr);
@@ -1040,11 +1215,11 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_wht6_kernel(
 
 /* ---- TP4 Exact BF16 wire: one-shot (M <= 4) / per-row two-shot 1.5x wire (M >= 5) ---- */
 
-template <bool WITH_PRE, bool VEC8, bool TWO_SHOT>
+template <bool WITH_PRE, bool VEC8, bool TWO_SHOT, bool ROT = false>
 __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
     uint16_t* __restrict__ x, const uint16_t* __restrict__ br,
     const void* __restrict__ w_post, const void* __restrict__ w_pre,
-    uint16_t* __restrict__ h_out,
+    uint16_t* __restrict__ h_out, MuseArRotArgs rot,
     uint32_t M, uint32_t n, uint32_t x_ld, uint32_t br_ld, uint32_t h_ld,
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     MuseArPeers4 peers, int4* my_base, unsigned int* my_flags,
@@ -1052,10 +1227,12 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
     long long* gate, unsigned int* gate_ctr) {
     if (!is_host) muse_ar4_link_wake(peers, nbw);
 
+    extern __shared__ unsigned char s_dyn[];
     __shared__ unsigned int s_seq, s_slot;
     __shared__ long long    s_gate_word;
     __shared__ float        s_lds[kArWaves];
 
+    uint16_t* const s_xn = (ROT && n <= 16384u) ? reinterpret_cast<uint16_t*>(s_dyn) : nullptr;
     const uint32_t b       = blockIdx.x;
     const uint32_t nb      = gridDim.x;
     const uint32_t tid     = threadIdx.x;
@@ -1075,7 +1252,7 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
         const uint32_t row = b + it * nb;
         const uint16_t* const brr = br + (size_t)row * br_ld;
         uint16_t* const xr        = x + (size_t)row * x_ld;
-        uint16_t* const hr        = WITH_PRE ? (h_out + (size_t)row * h_ld) : nullptr;
+        uint16_t* const hr        = (WITH_PRE && h_out) ? (h_out + (size_t)row * h_ld) : nullptr;
         const int4* const br4     = reinterpret_cast<const int4*>(brr);
 
         const size_t peer_row_off = slot_base + (size_t)my_rank * (size_t)slot_stride16 +
@@ -1084,7 +1261,7 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
 
         if constexpr (VEC8) {
             uint4* const x4 = reinterpret_cast<uint4*>(xr);
-            uint4* const h4 = WITH_PRE ? reinterpret_cast<uint4*>(hr) : nullptr;
+            uint4* const h4 = (WITH_PRE && !ROT) ? reinterpret_cast<uint4*>(hr) : nullptr;
             uint4 v_br[kArMaxVec];
             uint4 v_x[kArMaxVec];
 
@@ -1184,9 +1361,9 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                 }
             }
 
-            muse_ar_vec8_sandwich_tail<WITH_PRE>(
-                v_br, v_x, x4, h4, w_post, w_pre, n, wpr, post_eps, pre_eps, wadd,
-                wp_f32, wg_f32, tid, lane, wave, s_lds);
+            muse_ar_vec8_sandwich_tail<WITH_PRE, ROT>(
+                v_br, v_x, x4, h4, hr, s_xn, rot, row, w_post, w_pre, n, wpr, post_eps, pre_eps,
+                wadd, wp_f32, wg_f32, tid, lane, wave, s_lds);
         } else {
             /* Scalar fallback for n > 8192 or unaligned x / h_out / gain pointers. */
             if constexpr (!TWO_SHOT) {
@@ -1234,12 +1411,18 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                     const uint16_t xn_h   = f32_to_bf16(bf16_to_f32(xr[i]) + bf16_to_f32(post_h));
                     xr[i] = xn_h;
                     if constexpr (WITH_PRE) {
+                        if constexpr (ROT) {
+                            if (s_xn) s_xn[i] = xn_h;
+                        }
                         const float vf = bf16_to_f32(xn_h);
                         ss2 += vf * vf;
                     }
                 }
                 if constexpr (WITH_PRE) {
                     ss2 = r4d_wave_sum(ss2);
+                    if constexpr (ROT) {
+                        if (!s_xn) __threadfence_block();
+                    }
                     lds_barrier();
                     if (lane == 0u) s_lds[wave] = ss2;
                     lds_barrier();
@@ -1247,9 +1430,14 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
 #pragma unroll
                     for (uint32_t w = 0; w < kArWaves; ++w) tot2 += s_lds[w];
                     const float inv2 = rsqrtf(tot2 / (float)n + pre_eps);
-                    for (uint32_t i = tid; i < n; i += kArThr) {
-                        const float gg = muse_ar_gain_at(w_pre, i, wg_f32) + wadd;
-                        hr[i] = f32_to_bf16((bf16_to_f32(xr[i]) * inv2) * gg);
+                    if constexpr (ROT) {
+                        muse_ar_rot_epilogue(s_xn ? s_xn : xr, w_pre, hr, rot, row, n, inv2, wadd,
+                                             wg_f32, lane, wave);
+                    } else {
+                        for (uint32_t i = tid; i < n; i += kArThr) {
+                            const float gg = muse_ar_gain_at(w_pre, i, wg_f32) + wadd;
+                            hr[i] = f32_to_bf16((bf16_to_f32(xr[i]) * inv2) * gg);
+                        }
                     }
                 }
             } else {
@@ -1310,12 +1498,18 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                     const uint16_t xn_h   = f32_to_bf16(bf16_to_f32(xr[i]) + bf16_to_f32(post_h));
                     xr[i] = xn_h;
                     if constexpr (WITH_PRE) {
+                        if constexpr (ROT) {
+                            if (s_xn) s_xn[i] = xn_h;
+                        }
                         const float vf = bf16_to_f32(xn_h);
                         ss2 += vf * vf;
                     }
                 }
                 if constexpr (WITH_PRE) {
                     ss2 = r4d_wave_sum(ss2);
+                    if constexpr (ROT) {
+                        if (!s_xn) __threadfence_block();
+                    }
                     lds_barrier();
                     if (lane == 0u) s_lds[wave] = ss2;
                     lds_barrier();
@@ -1323,9 +1517,14 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
 #pragma unroll
                     for (uint32_t w = 0; w < kArWaves; ++w) tot2 += s_lds[w];
                     const float inv2 = rsqrtf(tot2 / (float)n + pre_eps);
-                    for (uint32_t i = tid; i < n; i += kArThr) {
-                        const float gg = muse_ar_gain_at(w_pre, i, wg_f32) + wadd;
-                        hr[i] = f32_to_bf16((bf16_to_f32(xr[i]) * inv2) * gg);
+                    if constexpr (ROT) {
+                        muse_ar_rot_epilogue(s_xn ? s_xn : xr, w_pre, hr, rot, row, n, inv2, wadd,
+                                             wg_f32, lane, wave);
+                    } else {
+                        for (uint32_t i = tid; i < n; i += kArThr) {
+                            const float gg = muse_ar_gain_at(w_pre, i, wg_f32) + wadd;
+                            hr[i] = f32_to_bf16((bf16_to_f32(xr[i]) * inv2) * gg);
+                        }
                     }
                 }
             }
@@ -1334,56 +1533,91 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
     }
 }
 
-template <bool WITH_PRE, bool VEC8, bool TWO_SHOT, class CH>
+template <bool WITH_PRE, bool VEC8, bool TWO_SHOT, bool ROT, class CH>
 __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_4rank_kernel(
     uint16_t* __restrict__ x, const uint16_t* __restrict__ br,
     const void* __restrict__ w_post, const void* __restrict__ w_pre,
-    uint16_t* __restrict__ h_out,
+    uint16_t* __restrict__ h_out, MuseArRotArgs rot,
     uint32_t M, uint32_t n, uint32_t x_ld, uint32_t br_ld, uint32_t h_ld,
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     MuseArPeers4 peers, int4* my_base, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int my_rank, int is_host,
     long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
-    muse_ar_sandwich_4rank_body<WITH_PRE, VEC8, TWO_SHOT>(
-        x, br, w_post, w_pre, h_out, M, n, x_ld, br_ld, h_ld,
+    muse_ar_sandwich_4rank_body<WITH_PRE, VEC8, TWO_SHOT, ROT>(
+        x, br, w_post, w_pre, h_out, rot, M, n, x_ld, br_ld, h_ld,
         post_eps, pre_eps, wadd, wp_f32, wg_f32,
         peers, my_base, my_flags, seq_ctrs, slot_stride16, nbw, my_rank, is_host,
         gate, gate_ctr);
     if constexpr (CH::on) r4d_chain_done();
 }
 
-int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre) {
+int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre, bool with_rot) {
     MuseArInst* in = static_cast<MuseArInst*>(a->instance);
     if (!in || !in->my_scratch || !in->peer_scratch[0]) return R4D_NO(RAD_E_STATE);
-    if (a->n_t < (with_pre ? 5 : 3)) return R4D_NO(RAD_E_INVAL);
+    const int min_t = with_rot ? 9 : (with_pre ? 5 : 3);
+    if (a->n_t < min_t) return R4D_NO(RAD_E_INVAL);
 
     const RadTensor* tx  = r4d_opt(a, 0);
     const RadTensor* tbr = r4d_opt(a, 1);
     const RadTensor* twp = r4d_opt(a, 2);
     const RadTensor* twg = with_pre ? r4d_opt(a, 3) : nullptr;
-    const RadTensor* th  = with_pre ? r4d_opt(a, 4) : nullptr;
+    const RadTensor* taq = with_rot ? r4d_opt(a, 8) : nullptr;
+    const RadTensor* th  = with_rot ? ((a->n_t > 9) ? r4d_opt(a, 9) : nullptr)
+                                    : (with_pre ? r4d_opt(a, 4) : nullptr);
     if (!tx || !tbr || !twp || !tx->data || !tbr->data || !twp->data) return R4D_NO(RAD_E_INVAL);
-    if (with_pre && (!twg || !th || !twg->data || !th->data)) return R4D_NO(RAD_E_INVAL);
+    if (with_pre && (!twg || !twg->data)) return R4D_NO(RAD_E_INVAL);
+    if (with_pre && !with_rot && (!th || !th->data)) return R4D_NO(RAD_E_INVAL);
+    if (with_rot && (!taq || !taq->data)) return R4D_NO(RAD_E_INVAL);
     if (tx->dtype != RAD_BF16 || tbr->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
     if (twp->dtype != RAD_F32 && twp->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
-    if (with_pre && ((twg->dtype != RAD_F32 && twg->dtype != RAD_BF16) || th->dtype != RAD_BF16))
-        return R4D_NO(RAD_E_DTYPE);
+    if (with_pre && (twg->dtype != RAD_F32 && twg->dtype != RAD_BF16)) return R4D_NO(RAD_E_DTYPE);
+    if (th && th->data && th->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (with_rot && taq->dtype != RAD_F16) return R4D_NO(RAD_E_DTYPE);
 
     const long long n = r4d_geti_or(a, "n", 0);
-    if (n < 64 || (n & 63) != 0 || r4d_numel(twp) != n || (with_pre && r4d_numel(twg) != n))
+    if (n < (with_rot ? 128 : 64) || (n & (with_rot ? 127 : 63)) != 0 ||
+        r4d_numel(twp) != n || (with_pre && r4d_numel(twg) != n))
         return R4D_NO(RAD_E_SHAPE);
 
     long long Mx = 0, Mb = 0, Mh = 0;
     const long long x_ld  = r4d_rows_pitch(tx, n, &Mx);
     const long long br_ld = r4d_rows_pitch(tbr, n, &Mb);
-    const long long h_ld  = with_pre ? r4d_rows_pitch(th, n, &Mh) : 0;
-    if (x_ld < 0 || br_ld < 0 || (with_pre && h_ld < 0)) return R4D_NO(RAD_E_STRIDE);
-    if (Mx < 1 || Mx > kArMaxM || Mb != Mx || (with_pre && Mh != Mx) ||
+    const bool has_h = (th && th->data != nullptr);
+    const long long h_ld  = has_h ? r4d_rows_pitch(th, n, &Mh) : 0;
+    if (x_ld < 0 || br_ld < 0 || (has_h && h_ld < 0)) return R4D_NO(RAD_E_STRIDE);
+    if (Mx < 1 || Mx > kArMaxM || Mb != Mx || (has_h && Mh != Mx) ||
         Mx * n > in->max_numel)
         return R4D_NO(RAD_E_SHAPE);
     if ((((uintptr_t)tbr->data & 15u) != 0u) || ((br_ld & 7) != 0))
         return R4D_NO(RAD_E_UNSUPPORTED);
+
+    MuseArRotArgs rot{};
+    if (with_rot) {
+        const long long planes = r4d_geti_or(a, "planes", 1);
+        if (planes < 1 || planes > 4) return R4D_NO(RAD_E_SHAPE);
+        rot.planes = (int)planes;
+        for (int p = 0; p < rot.planes; ++p) {
+            const RadTensor* ts = r4d_opt(a, 4 + p);
+            if (!ts || !ts->data) return R4D_NO(RAD_E_INVAL);
+            if (ts->dtype != RAD_F16 || !r4d_contig(ts)) return R4D_NO(RAD_E_DTYPE);
+            if (r4d_numel(ts) != n) return R4D_NO(RAD_E_SHAPE);
+            if (!rad_ptr_aligned(ts->data, 8)) return R4D_NO(RAD_E_ALIGN);
+            rot.suh[p] = (const uint16_t*)ts->data;
+        }
+        for (int p = rot.planes; p < 4; ++p) rot.suh[p] = rot.suh[0];
+        if (taq->rank != 2 || taq->stride[1] != 1 || taq->shape[0] < Mx ||
+            taq->shape[1] < planes * n || taq->stride[0] < planes * n)
+            return R4D_NO(RAD_E_SHAPE);
+        if (!rad_ptr_aligned(taq->data, 16) || (taq->stride[0] & 7) != 0)
+            return R4D_NO(RAD_E_ALIGN);
+        if (!rad_ptr_aligned(tx->data, 8) || (x_ld & 3) != 0 || !rad_ptr_aligned(twg->data, 8))
+            return R4D_NO(RAD_E_ALIGN);
+        if (has_h && (!rad_ptr_aligned(th->data, 8) || (h_ld & 3) != 0))
+            return R4D_NO(RAD_E_ALIGN);
+        rot.aq_out = (uint16_t*)taq->data;
+        rot.aq_ld  = (uint32_t)taq->stride[0];
+    }
 
     const float post_eps = (float)r4d_getf(a, "post_eps", 1e-8);
     const float pre_eps  = (float)r4d_getf(a, "pre_eps", 1e-5);
@@ -1405,11 +1639,14 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre) {
     unsigned int* const gctr_p = early ? reinterpret_cast<unsigned int*>(in->gate_ctr) : nullptr;
 
     const bool vec8 = (n <= (long long)(kArThr * kArMaxVec * 8u)) &&
-                      ((x_ld & 7) == 0) && (!with_pre || (h_ld & 7) == 0) &&
+                      ((x_ld & 7) == 0) &&
                       (((uintptr_t)tx->data & 15u) == 0u) &&
                       (((uintptr_t)twp->data & 15u) == 0u) &&
-                      (!with_pre || ((((uintptr_t)twg->data & 15u) == 0u) &&
-                                     (((uintptr_t)th->data & 15u) == 0u)));
+                      (!with_pre || (((uintptr_t)twg->data & 15u) == 0u &&
+                                     (with_rot || (((h_ld & 7) == 0) &&
+                                                   (((uintptr_t)th->data & 15u) == 0u)))));
+    const uint32_t rot_lds = (with_rot && n <= 16384LL) ? (uint32_t)(n * 2LL) : 0u;
+    uint16_t* const h_ptr = has_h ? (uint16_t*)th->data : nullptr;
 
     if (in->world == 4) {
         if (!in->peer_scratch[1] || !in->peer_scratch[2]) return R4D_NO(RAD_E_STATE);
@@ -1423,26 +1660,29 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre) {
         const bool two_shot = (Mx >= kAr4TwoShotMinM);
         int rc = RAD_OK;
 
-#define EMIT_4R(P_, V_, TS_, CH_)                                                              \
-    R4D_EMIT(stream, (muse_ar_sandwich_4rank_kernel<P_, V_, TS_, CH_>), dim3(grid_blks),       \
-             dim3(kArThr), 0,                                                                  \
+#define EMIT_4R(P_, V_, TS_, R_, CH_)                                                          \
+    R4D_EMIT(stream, (muse_ar_sandwich_4rank_kernel<P_, V_, TS_, R_, CH_>), dim3(grid_blks),   \
+             dim3(kArThr), (R_) ? rot_lds : 0u,                                                \
              (uint16_t*)tx->data, (const uint16_t*)tbr->data, twp->data,                       \
-             with_pre ? twg->data : nullptr, with_pre ? (uint16_t*)th->data : nullptr,         \
+             with_pre ? twg->data : nullptr, h_ptr, rot,                                       \
              (uint32_t)Mx, (uint32_t)n, (uint32_t)x_ld, (uint32_t)br_ld, (uint32_t)h_ld,       \
              post_eps, pre_eps, wadd, wp_f32, wg_f32,                                          \
              peers, mb, mfl, sq, (int)in->slot16, cap_nbw, in->rank, in->host, gate_p, gctr_p)
-#define DISPATCH_4R(P_, V_)                                                                    \
+#define DISPATCH_4R(P_, V_, R_)                                                                \
     do {                                                                                       \
-        if (two_shot) rc = chain ? EMIT_4R(P_, V_, true, r4dchain)  : EMIT_4R(P_, V_, true, R4dUnchained);  \
-        else          rc = chain ? EMIT_4R(P_, V_, false, r4dchain) : EMIT_4R(P_, V_, false, R4dUnchained); \
+        if (two_shot) rc = chain ? EMIT_4R(P_, V_, true, R_, r4dchain)  : EMIT_4R(P_, V_, true, R_, R4dUnchained);  \
+        else          rc = chain ? EMIT_4R(P_, V_, false, R_, r4dchain) : EMIT_4R(P_, V_, false, R_, R4dUnchained); \
     } while (0)
 
-        if (with_pre) {
-            if (vec8) DISPATCH_4R(true, true);
-            else      DISPATCH_4R(true, false);
+        if (with_rot) {
+            if (vec8) DISPATCH_4R(true, true, true);
+            else      DISPATCH_4R(true, false, true);
+        } else if (with_pre) {
+            if (vec8) DISPATCH_4R(true, true, false);
+            else      DISPATCH_4R(true, false, false);
         } else {
-            if (vec8) DISPATCH_4R(false, true);
-            else      DISPATCH_4R(false, false);
+            if (vec8) DISPATCH_4R(false, true, false);
+            else      DISPATCH_4R(false, false, false);
         }
 #undef DISPATCH_4R
 #undef EMIT_4R
@@ -1451,7 +1691,7 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre) {
 
     /* TP2 path (world == 2). */
     const long long ex   = r4d_geti_or(a, "exact", 1);
-    const long long minb = r4d_geti_or(a, "min_bytes", 0);
+    const long long minb = r4d_geti_or(a, "min_bytes", 128LL * 1024LL);
     const long long msgb = Mx * n * 2LL;
     const bool use_wht6  = (ex == 0) && ((n % kW6Ce) == 0) && (n <= 16384) && (msgb >= minb);
 
@@ -1464,34 +1704,45 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre) {
         const uint32_t cpr = (uint32_t)(n / kW6Ce);
         const uint32_t lds = (uint32_t)(n * 2LL + (long long)cpr * kW6Wave * kW6Nword * 4LL +
                                         (long long)cpr * kW6Cg * 4LL);
-#define EMIT_W6(P_, CH_)                                                                       \
-    R4D_EMIT(stream, (muse_ar_sandwich_wht6_kernel<P_, CH_>), dim3(grid_blks),                 \
+#define EMIT_W6(P_, V_, R_, CH_)                                                               \
+    R4D_EMIT(stream, (muse_ar_sandwich_wht6_kernel<P_, V_, R_, CH_>), dim3(grid_blks),         \
              dim3(kArThr), lds,                                                                \
              (uint16_t*)tx->data, (const uint16_t*)tbr->data, twp->data,                       \
-             with_pre ? twg->data : nullptr, with_pre ? (uint16_t*)th->data : nullptr,         \
+             with_pre ? twg->data : nullptr, h_ptr, rot,                                       \
              (uint32_t)Mx, (uint32_t)n, (uint32_t)x_ld, (uint32_t)br_ld, (uint32_t)h_ld,       \
              post_eps, pre_eps, wadd, wp_f32, wg_f32,                                          \
              pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, gate_p, gctr_p)
-        if (with_pre) rc = chain ? EMIT_W6(true, r4dchain)  : EMIT_W6(true, R4dUnchained);
-        else          rc = chain ? EMIT_W6(false, r4dchain) : EMIT_W6(false, R4dUnchained);
+        if (with_rot) {
+            if (vec8) rc = chain ? EMIT_W6(true, true, true, r4dchain)  : EMIT_W6(true, true, true, R4dUnchained);
+            else      rc = chain ? EMIT_W6(true, false, true, r4dchain) : EMIT_W6(true, false, true, R4dUnchained);
+        } else if (with_pre) {
+            if (vec8) rc = chain ? EMIT_W6(true, true, false, r4dchain)  : EMIT_W6(true, true, false, R4dUnchained);
+            else      rc = chain ? EMIT_W6(true, false, false, r4dchain) : EMIT_W6(true, false, false, R4dUnchained);
+        } else {
+            if (vec8) rc = chain ? EMIT_W6(false, true, false, r4dchain)  : EMIT_W6(false, true, false, R4dUnchained);
+            else      rc = chain ? EMIT_W6(false, false, false, r4dchain) : EMIT_W6(false, false, false, R4dUnchained);
+        }
 #undef EMIT_W6
         return (rc == RAD_OK) ? (early ? RAD_LINK_ENDED : RAD_OK) : rc;
     }
 
-#define EMIT_EX(P_, V_, CH_)                                                                   \
-    R4D_EMIT(stream, (muse_ar_sandwich_exact_kernel<P_, V_, CH_>), dim3(grid_blks),            \
-             dim3(kArThr), 0,                                                                  \
+#define EMIT_EX(P_, V_, R_, CH_)                                                               \
+    R4D_EMIT(stream, (muse_ar_sandwich_exact_kernel<P_, V_, R_, CH_>), dim3(grid_blks),        \
+             dim3(kArThr), (R_) ? rot_lds : 0u,                                                \
              (uint16_t*)tx->data, (const uint16_t*)tbr->data, twp->data,                       \
-             with_pre ? twg->data : nullptr, with_pre ? (uint16_t*)th->data : nullptr,         \
+             with_pre ? twg->data : nullptr, h_ptr, rot,                                       \
              (uint32_t)Mx, (uint32_t)n, (uint32_t)x_ld, (uint32_t)br_ld, (uint32_t)h_ld,       \
              post_eps, pre_eps, wadd, wp_f32, wg_f32,                                          \
              pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, gate_p, gctr_p)
-    if (with_pre) {
-        if (vec8) rc = chain ? EMIT_EX(true, true, r4dchain)  : EMIT_EX(true, true, R4dUnchained);
-        else      rc = chain ? EMIT_EX(true, false, r4dchain) : EMIT_EX(true, false, R4dUnchained);
+    if (with_rot) {
+        if (vec8) rc = chain ? EMIT_EX(true, true, true, r4dchain)  : EMIT_EX(true, true, true, R4dUnchained);
+        else      rc = chain ? EMIT_EX(true, false, true, r4dchain) : EMIT_EX(true, false, true, R4dUnchained);
+    } else if (with_pre) {
+        if (vec8) rc = chain ? EMIT_EX(true, true, false, r4dchain)  : EMIT_EX(true, true, false, R4dUnchained);
+        else      rc = chain ? EMIT_EX(true, false, false, r4dchain) : EMIT_EX(true, false, false, R4dUnchained);
     } else {
-        if (vec8) rc = chain ? EMIT_EX(false, true, r4dchain)  : EMIT_EX(false, true, R4dUnchained);
-        else      rc = chain ? EMIT_EX(false, false, r4dchain) : EMIT_EX(false, false, R4dUnchained);
+        if (vec8) rc = chain ? EMIT_EX(false, true, false, r4dchain)  : EMIT_EX(false, true, false, R4dUnchained);
+        else      rc = chain ? EMIT_EX(false, false, false, r4dchain) : EMIT_EX(false, false, false, R4dUnchained);
     }
 #undef EMIT_EX
     return (rc == RAD_OK) ? (early ? RAD_LINK_ENDED : RAD_OK) : rc;
@@ -1534,9 +1785,13 @@ extern "C" void r4d_rad_muse_ar_fini(void* inst) {
 }
 
 extern "C" int r4d_rad_muse_ar_post_norm_add(const RadArgs* a, RadStream stream) {
-    return launch_ar_sandwich(a, stream, false);
+    return launch_ar_sandwich(a, stream, false, false);
 }
 
 extern "C" int r4d_rad_muse_ar_sandwich_norm(const RadArgs* a, RadStream stream) {
-    return launch_ar_sandwich(a, stream, true);
+    return launch_ar_sandwich(a, stream, true, false);
+}
+
+extern "C" int r4d_rad_muse_ar_sandwich_norm_rot(const RadArgs* a, RadStream stream) {
+    return launch_ar_sandwich(a, stream, true, true);
 }
