@@ -73,10 +73,14 @@ static_assert(sizeof(KtqiMoe) <= 512, "KtqiMoe + implicit kernargs must fit in 7
 #ifndef KTQI_MOE_PF      // load stages of the K loop
 #define KTQI_MOE_PF 2
 #endif
+#ifndef KTQI_MOE_DOT_PF  // the same for moe_dot_pass at one matrix (up, down)
+#define KTQI_MOE_DOT_PF 4
+#endif
 #ifndef KTQI_MOE_DOT_ROWS
 #define KTQI_MOE_DOT_ROWS 2
 #endif
 #define KTQI_MOE_KCTR_N 4096
+#define KTQI_MOE_DOT_LDS 8448   // moe_dot_pass's staged activations, B: 16 blocks of 128 K, every byte replicated to a dword
 #define KTQI_MOE_SSUH_SLOTS 256
 
 extern "C" unsigned* ktqi_kctr_for_shared(void* stream, const void* key);
@@ -1634,15 +1638,77 @@ ktqi_moe_gemm_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_done();
 }
 
+// epilogue_block's EPIC form for a run of at most two rows (moe_dot_pass, one matrix). epilogue_block spreads a row
+// over two lanes of every wave, so at these heights nearly all of its lanes compute nothing; here one wave runs the
+// 16-point transforms and then one wave a row does the rest in registers, 4 columns a lane (rotate128's layout), with
+// no LDS restage for h_rot. Same sums in the same order: bit-identical. `tr`: the K loop's sums, [8 tiles][TT][16],
+// published; the 8 KiB region past them is free. Leaves no barrier behind.
+template <int TT, bool RELU2, class G>
+static __device__ __forceinline__ void moe_dot_epilogue(const G& p, const Planes& w, int cb, int rc, int nrows, int wave,
+                                                        int lane, float* tr) {
+  static_assert(TT == 2, "one wave holds the 16-point transforms of 8 tiles x 2 rows");
+  constexpr float RS = 0.08838834764831845f;  // 1 / sqrt(128)
+  float* const xs = tr + 8 * TT * 16;
+  if (wave == 0) {
+    const int o = ((lane & 7) * TT + ((lane >> 3) & 1)) * 16 + 8 * (lane >> 4);
+    const v4f a = *(const v4f*)(tr + o), b = *(const v4f*)(tr + o + 4);
+    float v[8] = {a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]};
+    had16_lane(v, lane >> 4 ? -1.f : 1.f);
+    lds_put(xs + o, v);
+  }
+  lds_barrier();
+  if (wave >= nrows) return;
+  typedef const __attribute__((address_space(1))) v2u* gv2;
+  const int row = rc + wave, n0 = cb * 128 + 4 * lane, t = lane >> 2;
+  const bool live = __builtin_amdgcn_readfirstlane(((gi32)ktqi_uniform_ptr(p.sorted))[row]) >= 0;
+  const v4h sv = __builtin_bit_cast(v4h, *(gv2)((const unsigned char*)ktqi_uniform_ptr(w.svh) + (size_t)n0 * 2));
+  float even[4] = {0.f, 0.f, 0.f, 0.f}, odd[4] = {0.f, 0.f, 0.f, 0.f};   // the signed sums over the even and odd tiles
+#pragma unroll
+  for (int t2 = 0; t2 < 8; t2++) {
+    const float sg = (__builtin_popcount(t & ~1 & t2) & 1) ? -1.f : 1.f;
+    const v4f a = *(const v4f*)(xs + (t2 * TT + wave) * 16 + 4 * (lane & 3));
+    float* const sum = (t2 & 1) ? odd : even;
+#pragma unroll
+    for (int e = 0; e < 4; e++) sum[e] = fmaf(sg, a[e], sum[e]);
+  }
+  float y[4];
+#pragma unroll
+  for (int e = 0; e < 4; e++) y[e] = (((t & 1) ? even[e] - odd[e] : even[e] + odd[e]) * RS) * (float)sv[e];
+  if constexpr (RELU2) {
+    v4h hv = {(_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f};
+    if (live) {
+#pragma unroll
+      for (int e = 0; e < 4; e++) hv[e] = relu2_clamped_f16(y[e], p.limit);
+    }
+    const v2u hu = __builtin_bit_cast(v2u, hv);
+    if (p.h_rot) {
+      const v2u sr = *(gv2)((const unsigned char*)ktqi_uniform_ptr(w.dn_suh) + (size_t)n0 * 2);
+      store_hrot_row(p, w.rows, row, cb, lane, live, live ? rotate128_math(hu, sr, true, lane) : (v2u)(0u));
+    } else {
+      st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, hu);
+    }
+  } else {
+    const unsigned live_m = live ? 0xFFFFFFFFu : 0u;
+    v2u out;
+#pragma unroll
+    for (int q = 0; q < 2; q++)
+      out[q] = ((unsigned)f32_to_bf16(y[2 * q]) | ((unsigned)f32_to_bf16(y[2 * q + 1]) << 16)) & live_m;
+    st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + n0, out);
+  }
+}
+
 // ----------------------------------------------------------------------------- mad byte-sum sudot4 GEMV (dot_run)
+template <int N>
+struct DotRows { static constexpr int value = N; };
+
 template <class R, int NPW, int MATS, int TT, bool RELU2 = false, bool KS = false, bool FUSE_ROT = false>
 static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1,
                                                     uint32_t xr_stride, float* lds, int m, int unit_id = 0,
                                                     int ksn = 1, float* kpart = nullptr, unsigned* kctr = nullptr,
                                                     bool h_a8 = false, int z_slice = -1, uint32_t inv_k = 0u) {
   static_assert(R::CBV == KTQI_DEV_CB_MAD, "dot_run is mad's");
-  constexpr int NW = R::NW, PF = KTQI_MOE_PF;
-  static_assert(8 % PF == 0, "KTQI_MOE_PF must divide 8");
+  constexpr int NW = R::NW, PF = MATS == 1 ? KTQI_MOE_DOT_PF : KTQI_MOE_PF;
+  static_assert(8 % PF == 0, "the load stages must divide a block's 8 k-steps");
   const int WORDS = R::words(m);
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
@@ -1723,190 +1789,176 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 #pragma unroll
     for (int t = 0; t < TT; t++) accf[j][t] = 0.f;
 
-  // Double-buffer packed 32-dword activation rows + (sa, bs) in LDS across 128-K blocks so block g+1's
-  // global loads hide behind block g's sudot4 steps and each step reads one conflict-free ds_load_b64 (-8 VGPRs).
-  // When FUSE_ROT && nrows == 1 (MATS == 1, up decode), parallelize staging across all 4 waves (2 rounds,
-  // 1 barrier for K=768 / nkb_s=6 instead of 6 serial wave-0 rounds).
-  static_assert(TT <= 4, "moe_dot_pass double-buffered staging assumes <= 1 row per matrix wave");
-  constexpr int kDotSlotU32 = 80;
-  static_assert(TT * 32 + 3 * TT <= kDotSlotU32, "kDotSlotU32 must fit q_lds + sa_lds + bs_lds");
   [[maybe_unused]] const bool compact_h = (MATS == 1 && !RELU2) && h_a8;
   [[maybe_unused]] const size_t meta_off = compact_h ? (size_t)K : (size_t)4 * K;
   [[maybe_unused]] const gf32 sa0 = (gf32)ktqi_uniform_ptr(reg + meta_off);
   [[maybe_unused]] const gi32 bs0 = (gi32)ktqi_uniform_ptr(reg + meta_off + (size_t)4 * nkb);
   [[maybe_unused]] const size_t xsd4 = (size_t)xr_stride / 4;
   const int dst_col = (lane & ~3) | ((lane & 1) << 1) | ((lane >> 1) & 1);
-  typedef const __attribute__((address_space(1))) v2u* gv2;
-  [[maybe_unused]] const gu8 xb_raw = FUSE_ROT ? (gu8)ktqi_uniform_ptr(p.x) : nullptr;
-  [[maybe_unused]] const gu8 suh_raw = FUSE_ROT ? (gu8)(const unsigned char*)ktqi_uniform_ptr(w.suh) : nullptr;
-  bool fuse1_done = false;
-  if constexpr (FUSE_ROT && MATS == 1) {
-    if (__builtin_amdgcn_readfirstlane(nrows) == 1) {
-      constexpr int kFuse1SlotU32 = 36;
-      constexpr int kFuse1Chunk = 16;
-      static_assert(kFuse1Chunk * kFuse1SlotU32 * 4 <= 8192, "FUSE_ROT single-row staging fits in 8 KiB LDS");
-      const gi32 sorted_r = (gi32)ktqi_uniform_ptr(p.sorted);
-      const int f_bt = __builtin_amdgcn_readfirstlane(sorted_r[rc]);
-      const int f_xrow = f_bt >= 0 ? (int)min(moe_slot_token((uint32_t)f_bt, inv_k), (uint32_t)(p.n_tok - 1)) : 0;
-      for (int g_base = 0; g_base < nkb_s; g_base += kFuse1Chunk) {
-        const int g_end = g_base + kFuse1Chunk < nkb_s ? g_base + kFuse1Chunk : nkb_s;
-        auto commit_one = [&](int g_idx, v2u xv, v2u sv) {
-          if (g_idx >= g_end) return;
-          uint32_t* const q_st = (uint32_t*)lds + (size_t)(g_idx - g_base) * kFuse1SlotU32;
-          float* const sa_st = (float*)(q_st + 32);
-          int* const bs_st = (int*)(q_st + 33);
-          if (f_bt >= 0) {
-            const v2u v = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
-            const float mx = wave_max(amax4(v));
-            const float inv = ktqi_a8_inv(mx), sc = ktqi_a8_scale(mx);
-            const unsigned q4 = quant4(v, inv);
-            q_st[dst_col] = q4;
-            const int s4 = ktqi_mad_half_sum_i32(
-                __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
-            if (lane == 0) sa_st[0] = sc;
-            if (lane < 2) bs_st[lane] = 126 * s4;
-          } else {
-            q_st[dst_col] = 0u;
-            if (lane == 0) sa_st[0] = 0.0f;
-            if (lane < 2) bs_st[lane] = 0;
-          }
-        };
+  static_assert(!FUSE_ROT || MATS == 1, "the fused rotation is up's");
+
+  // One staged 128-K block of the run's NR rows against this wave's tiles: `q` the rows' packed activations (`slot`
+  // dwords apart), sums into ai. The weight words are PF - 1 k-steps ahead.
+  auto dot_block = [&](auto nr, int g, const uint32_t* q, int slot, int (&ai)[NPW][decltype(nr)::value]) {
+    constexpr int NR = decltype(nr)::value;
+#pragma nounroll
+    for (int u0 = 0; u0 < 8; u0 += PF) {
 #pragma unroll
-        for (int pair = 0; pair < 2; ++pair) {
-          const int g0 = g_base + pair * 8 + w_mat;
-          const int g1 = g_base + pair * 8 + w_mat + 4;
-          v2u xv0 = (v2u)(0u), sv0 = (v2u)(0u), xv1 = (v2u)(0u), sv1 = (v2u)(0u);
-          if (f_bt >= 0) {
-            if (g0 < g_end) {
-              const int kg0 = kb0 + g0;
-              sv0 = *(gv2)(suh_raw + (size_t)(kg0 * 128 + 4 * lane) * 2);
-              xv0 = *(gv2)(xb_raw + ((size_t)f_xrow * p.x_pitch + kg0 * 128 + 4 * lane) * 2);
+      for (int du = 0; du < PF; du++) {
+        const int ks_loc = u0 + du, ks = g * 8 + ks_loc;
+        loadw(ks + PF - 1 < kps ? ks + PF - 1 : kps - 1, wb[(du + PF - 1) % PF]);
+        v4u qa[NR], qb[NR];
+#pragma unroll
+        for (int t = 0; t < NR; t++) {
+          qa[t] = *(const v4u*)(q + t * slot + 16 * ks_loc + 8 * h);
+          qb[t] = *(const v4u*)(q + t * slot + 16 * ks_loc + 8 * h + 4);
+        }
+#pragma unroll
+        for (int j = 0; j < NPW; j++) {
+          unsigned hh[8];
+          plan.madh(wb[du % PF][j], hh);
+#pragma unroll
+          for (int t = 0; t < NR; t++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+              ai[j][t] = __builtin_amdgcn_sudot4(false, (int)hh[e], true, (int)qa[t][e], ai[j][t], false);
+              ai[j][t] = __builtin_amdgcn_sudot4(false, (int)hh[4 + e], true, (int)qb[t][e], ai[j][t], false);
             }
-            if (g1 < g_end) {
-              const int kg1 = kb0 + g1;
-              sv1 = *(gv2)(suh_raw + (size_t)(kg1 * 128 + 4 * lane) * 2);
-              xv1 = *(gv2)(xb_raw + ((size_t)f_xrow * p.x_pitch + kg1 * 128 + 4 * lane) * 2);
+        }
+      }
+    }
+  };
+
+  if constexpr (MATS == 1) {
+    // Every activation block of the run is staged before the K loop (16 blocks of 2 rows fit the 8 KiB; past 2048 K, in
+    // chunks), so the loop has no barrier and its row count is a constant. A slot: 32 packed dwords, the scale, two sums.
+    auto run = [&](auto nr) {
+      constexpr int NR = decltype(nr)::value, kSlot = 132, kChunk = 16 / NR, kMine = NR * kChunk / 4;
+      static_assert(NR * kChunk * kSlot * 4 <= KTQI_MOE_DOT_LDS, "the staged blocks fit the launch's LDS");
+      typedef const __attribute__((address_space(1))) v2u* gv2;
+      [[maybe_unused]] int bt[NR], xrow[NR];
+      if constexpr (FUSE_ROT) {
+        const gi32 sorted_r = (gi32)ktqi_uniform_ptr(p.sorted);
+#pragma unroll
+        for (int t = 0; t < NR; t++) {
+          bt[t] = __builtin_amdgcn_readfirstlane(sorted_r[rc + t]);
+          xrow[t] = bt[t] >= 0 ? (int)min(moe_slot_token((uint32_t)bt[t], inv_k), (uint32_t)(p.n_tok - 1)) : 0;
+        }
+      }
+      for (int g_base = 0; g_base < nkb_s; g_base += kChunk) {
+        const int g_end = min(g_base + kChunk, nkb_s);
+        v4u xv[kMine];
+        v2u sv[FUSE_ROT ? kChunk / 4 : 1];
+        float xsa[kMine];
+        int xbs[kMine];
+        // this wave's blocks: every load first, one round trip
+#pragma unroll
+        for (int i = 0; i < kMine; i++) {
+          const int t = i / (kChunk / 4), b = i % (kChunk / 4), g = g_base + b * 4 + w_mat, kg = kb0 + g;
+          xv[i] = (v4u)(0u);
+          if constexpr (FUSE_ROT) {
+            if (t == 0) sv[b] = (v2u)(0u);
+            if (g < g_end) {
+              if (t == 0) sv[b] = *(gv2)((gu8)(const unsigned char*)ktqi_uniform_ptr(w.suh) + (size_t)(kg * 128 + 4 * lane) * 2);
+              if (bt[t] >= 0)
+                xv[i].xy = *(gv2)((gu8)ktqi_uniform_ptr(p.x) + ((size_t)xrow[t] * p.x_pitch + kg * 128 + 4 * lane) * 2);
+            }
+          } else {
+            xsa[i] = 0.f;
+            xbs[i] = 0;
+            if (g < g_end) {
+              const unsigned ro = (unsigned)((size_t)(rc + t) * xr_stride);
+              if (compact_h) xv[i][0] = __builtin_amdgcn_raw_buffer_load_b32(xrs, ro + (unsigned)(kg * 128 + lane * 4), 0u, 0);
+              else xv[i] = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, ro + (unsigned)(kg * 512 + lane * 16), 0u, 0));
+              if (lane == 0) xsa[i] = sa0[(size_t)(rc + t) * xsd4 + kg];
+              if (lane < 2) xbs[i] = bs0[(size_t)(rc + t) * xsd4 + 2 * kg + lane];
             }
           }
-          commit_one(g0, xv0, sv0);
-          commit_one(g1, xv1, sv1);
+        }
+#pragma unroll
+        for (int i = 0; i < kMine; i++) {
+          const int t = i / (kChunk / 4), b = i % (kChunk / 4), g = g_base + b * 4 + w_mat;
+          if (g >= g_end) continue;
+          unsigned q4;
+          if constexpr (FUSE_ROT) {
+            q4 = 0u;
+            xsa[i] = 0.f;
+            xbs[i] = 0;
+            if (bt[t] >= 0) {
+              const v2u v = rotate128_math(xv[i].xy, sv[b], p.x_bf16 == 0, lane);
+              const float mx = wave_max(amax4(v));
+              q4 = quant4(v, ktqi_a8_inv(mx));
+              xsa[i] = ktqi_a8_scale(mx);
+              xbs[i] = 126 * ktqi_mad_half_sum_i32(__builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
+            }
+          } else if (compact_h) {
+            q4 = xv[i][0];
+          } else {   // four replicated bytes a value
+            q4 = __builtin_amdgcn_perm(__builtin_amdgcn_perm(xv[i][3], xv[i][2], 0x04040400u),
+                                       __builtin_amdgcn_perm(xv[i][1], xv[i][0], 0x04040400u), 0x05040100u);
+          }
+          uint32_t* const st = (uint32_t*)lds + (size_t)((g - g_base) * NR + t) * kSlot;
+          *(v4u*)(st + 4 * dst_col) = (v4u){__builtin_amdgcn_perm(0u, q4, 0u), __builtin_amdgcn_perm(0u, q4, 0x01010101u),
+                                           __builtin_amdgcn_perm(0u, q4, 0x02020202u), __builtin_amdgcn_perm(0u, q4, 0x03030303u)};
+          if (lane == 0) ((float*)st)[128] = xsa[i];
+          if (lane < 2) ((int*)st)[129 + lane] = xbs[i];
         }
         lds_barrier();
         for (int g = g_base; g < g_end; g++) {
-          const uint32_t* const q_cur = (const uint32_t*)lds + (size_t)(g - g_base) * kFuse1SlotU32;
-          const float sa_f = *(const float*)(q_cur + 32);
-          const int bs_i = ((const int*)(q_cur + 33))[h];
-          int ai[NPW];
+          const uint32_t* const q = (const uint32_t*)lds + (size_t)(g - g_base) * NR * kSlot;
+          float sa[NR];
+          int bs[NR], ai[NPW][NR];
 #pragma unroll
-          for (int j = 0; j < NPW; j++) ai[j] = 0;
-#pragma nounroll
-          for (int u0 = 0; u0 < 8; u0 += PF) {
+          for (int t = 0; t < NR; t++) {
+            sa[t] = ((const float*)q)[t * kSlot + 128];
+            bs[t] = ((const int*)q)[t * kSlot + 129 + h];
 #pragma unroll
-            for (int du = 0; du < PF; du++) {
-              const int ks_loc = u0 + du;
-              const int ks = g * 8 + ks_loc;
-              const int ls = ks + PF - 1 < kps ? ks + PF - 1 : kps - 1;
-              loadw(ls, wb[(du + PF - 1) % PF]);
-              const v2u qp0 = *(const v2u*)(q_cur + 4 * ks_loc + 2 * h);
-#pragma unroll
-              for (int j = 0; j < NPW; j++) {
-                unsigned hh[8];
-                plan.madh(wb[du % PF][j], hh);
-#pragma unroll
-                for (int e = 0; e < 4; e++) {
-                  const unsigned sel = (unsigned)e * 0x01010101u;
-                  const unsigned xa_e = __builtin_amdgcn_perm(0u, qp0[0], sel);
-                  const unsigned xb_e = __builtin_amdgcn_perm(0u, qp0[1], sel);
-                  ai[j] = __builtin_amdgcn_sudot4(false, (int)hh[e], true, (int)xa_e, ai[j], false);
-                  ai[j] = __builtin_amdgcn_sudot4(false, (int)hh[4 + e], true, (int)xb_e, ai[j], false);
-                }
-              }
-            }
+            for (int j = 0; j < NPW; j++) ai[j][t] = 0;
           }
+          dot_block(nr, g, q, kSlot, ai);
 #pragma unroll
           for (int j = 0; j < NPW; j++)
-            accf[j][0] = fmaf((float)(ai[j] - bs_i), sa_f, accf[j][0]);
+#pragma unroll
+            for (int t = 0; t < NR; t++) accf[j][t] = fmaf((float)(ai[j][t] - bs[t]), sa[t], accf[j][t]);
         }
         lds_barrier();
       }
-      fuse1_done = true;
-    }
-  }
-  if (!fuse1_done) {
-    const bool active_w = w_mat < nrows;
-    [[maybe_unused]] const size_t ro_w = active_w ? (size_t)(rc + w_mat) * xsd4 : 0u;
-    [[maybe_unused]] int f_bt = -1, f_xrow = 0;
-    if constexpr (FUSE_ROT) {
-      if (active_w) {
-        const gi32 sorted_r = (gi32)ktqi_uniform_ptr(p.sorted);
-        f_bt = __builtin_amdgcn_readfirstlane(sorted_r[rc + w_mat]);
-        if (f_bt >= 0)
-          f_xrow = (int)min(moe_slot_token((uint32_t)f_bt, inv_k), (uint32_t)(p.n_tok - 1));
-      }
-    }
-    auto prefetch_act = [&](int kg, [[maybe_unused]] v2u& nxv, [[maybe_unused]] v2u& nsv,
-                            [[maybe_unused]] v4u& nxv4, [[maybe_unused]] unsigned& nq4,
-                            [[maybe_unused]] float& nsa, [[maybe_unused]] int& nbs) {
-      if (!active_w) return;
-      if constexpr (FUSE_ROT) {
-        nsv = *(gv2)(suh_raw + (size_t)(kg * 128 + 4 * lane) * 2);
-        if (f_bt >= 0)
-          nxv = *(gv2)(xb_raw + ((size_t)f_xrow * p.x_pitch + kg * 128 + 4 * lane) * 2);
-      } else if (compact_h) {
-        const unsigned xoff = (unsigned)((size_t)(rc + w_mat) * xr_stride + (size_t)kg * 128u + (size_t)lane * 4u);
-        nq4 = __builtin_amdgcn_raw_buffer_load_b32(xrs, xoff, 0u, 0);
-        if (lane == 0) nsa = sa0[ro_w + kg];
-        if (lane < 2) nbs = bs0[ro_w + 2 * kg + lane];
-      } else {
-        const unsigned xoff = (unsigned)((size_t)(rc + w_mat) * xr_stride + (size_t)kg * 512u + (size_t)lane * 16u);
-        nxv4 = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, xoff, 0u, 0));
-        if (lane == 0) nsa = sa0[ro_w + kg];
-        if (lane < 2) nbs = bs0[ro_w + 2 * kg + lane];
-      }
     };
-    auto commit_act = [&](int st, [[maybe_unused]] v2u nxv, [[maybe_unused]] v2u nsv,
-                          [[maybe_unused]] v4u nxv4, [[maybe_unused]] unsigned nq4,
-                          [[maybe_unused]] float nsa, [[maybe_unused]] int nbs) {
+    static_assert(TT == 2, "runs of one or two rows");
+    if (__builtin_amdgcn_readfirstlane(nrows) == 1) run(DotRows<1>{});
+    else run(DotRows<2>{});
+  } else {
+    // gate_up: packed 32-dword activation rows + (sa, bs) double-buffered in LDS across 128-K blocks, so block g + 1's
+    // global loads hide behind block g's sudot4 steps and each step reads one conflict-free ds_load_b64.
+    static_assert(TT <= 4, "the staging assumes <= 1 row per matrix wave");
+    constexpr int kDotSlotU32 = 80;
+    static_assert(TT * 32 + 3 * TT <= kDotSlotU32, "kDotSlotU32 must fit q_lds + sa_lds + bs_lds");
+    const bool active_w = w_mat < nrows;
+    const size_t ro_w = active_w ? (size_t)(rc + w_mat) * xsd4 : 0u;
+    auto prefetch_act = [&](int kg, v4u& nxv4, float& nsa, int& nbs) {
+      if (!active_w) return;
+      const unsigned xoff = (unsigned)((size_t)(rc + w_mat) * xr_stride + (size_t)kg * 512u + (size_t)lane * 16u);
+      nxv4 = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, xoff, 0u, 0));
+      if (lane == 0) nsa = sa0[ro_w + kg];
+      if (lane < 2) nbs = bs0[ro_w + 2 * kg + lane];
+    };
+    auto commit_act = [&](int st, v4u nxv4, float nsa, int nbs) {
       if (!active_w) return;
       uint32_t* const q_st = (uint32_t*)lds + (size_t)(st * MATS + mat) * kDotSlotU32;
       float* const sa_st = (float*)(q_st + TT * 32);
       int* const bs_st = (int*)(sa_st + TT);
-      if constexpr (FUSE_ROT) {
-        if (f_bt >= 0) {
-          const v2u v = rotate128_math(nxv, nsv, p.x_bf16 == 0, lane);
-          const float mx = wave_max(amax4(v));
-          const float inv = ktqi_a8_inv(mx), sc = ktqi_a8_scale(mx);
-          const unsigned q4 = quant4(v, inv);
-          q_st[w_mat * 32 + dst_col] = q4;
-          const int s4 = ktqi_mad_half_sum_i32(
-              __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
-          if (lane == 0) sa_st[w_mat] = sc;
-          if (lane < 2) bs_st[2 * w_mat + lane] = 126 * s4;
-        } else {
-          q_st[w_mat * 32 + dst_col] = 0u;
-          if (lane == 0) sa_st[w_mat] = 0.0f;
-          if (lane < 2) bs_st[2 * w_mat + lane] = 0;
-        }
-      } else if (compact_h) {
-        q_st[w_mat * 32 + dst_col] = nq4;
-        if (lane == 0) sa_st[w_mat] = nsa;
-        if (lane < 2) bs_st[2 * w_mat + lane] = nbs;
-      } else {
-        const unsigned q01 = __builtin_amdgcn_perm(nxv4[1], nxv4[0], 0x04040400u);
-        const unsigned q23 = __builtin_amdgcn_perm(nxv4[3], nxv4[2], 0x04040400u);
-        q_st[w_mat * 32 + dst_col] = __builtin_amdgcn_perm(q23, q01, 0x05040100u);
-        if (lane == 0) sa_st[w_mat] = nsa;
-        if (lane < 2) bs_st[2 * w_mat + lane] = nbs;
-      }
+      const unsigned q01 = __builtin_amdgcn_perm(nxv4[1], nxv4[0], 0x04040400u);
+      const unsigned q23 = __builtin_amdgcn_perm(nxv4[3], nxv4[2], 0x04040400u);
+      q_st[w_mat * 32 + dst_col] = __builtin_amdgcn_perm(q23, q01, 0x05040100u);
+      if (lane == 0) sa_st[w_mat] = nsa;
+      if (lane < 2) bs_st[2 * w_mat + lane] = nbs;
     };
     if (nkb_s > 0) {
-      v2u ixv = (v2u)(0u), isv = (v2u)(0u);
       v4u ixv4 = (v4u)(0u);
-      unsigned iq4 = 0u;
       float isa = 0.0f;
       int ibs = 0;
-      prefetch_act(kb0, ixv, isv, ixv4, iq4, isa, ibs);
-      commit_act(0, ixv, isv, ixv4, iq4, isa, ibs);
+      prefetch_act(kb0, ixv4, isa, ibs);
+      commit_act(0, ixv4, isa, ibs);
     }
     lds_barrier();
     for (int g = 0; g < nkb_s; g++) {
@@ -1923,12 +1975,10 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
           bs[t] = bs_cur[2 * t + h];
         }
       }
-      v2u nxv = (v2u)(0u), nsv = (v2u)(0u);
       v4u nxv4 = (v4u)(0u);
-      unsigned nq4 = 0u;
       float nsa = 0.0f;
       int nbs = 0;
-      if (g + 1 < nkb_s) prefetch_act(kb0 + g + 1, nxv, nsv, nxv4, nq4, nsa, nbs);
+      if (g + 1 < nkb_s) prefetch_act(kb0 + g + 1, nxv4, nsa, nbs);
       int ai[NPW][TT];
 #pragma unroll
       for (int j = 0; j < NPW; j++)
@@ -1973,7 +2023,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
         for (int t = 0; t < TT; t++)
           if (t < nrows) accf[j][t] = fmaf((float)(ai[j][t] - bs[t]), sa[t], accf[j][t]);
       if (g + 1 < nkb_s) {
-        commit_act(cur ^ 1, nxv, nsv, nxv4, nq4, nsa, nbs);
+        commit_act(cur ^ 1, nxv4, nsa, nbs);
         lds_barrier();
       }
     }
@@ -2032,6 +2082,10 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
         }
   }
   lds_barrier();
+  if constexpr (MATS == 1) {
+    moe_dot_epilogue<TT, RELU2>(p, w, cb, rc, nrows, wave, lane, lds);
+    return;
+  }
   v8f acc[NPW];
 #pragma unroll
   for (int j = 0; j < NPW; j++)
@@ -2889,7 +2943,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   if (!ks) q.q.ksn = 1;
   void* args[] = {&q};
   const hipStream_t st = (hipStream_t)stream;
-  const size_t min_down_smem = (!decode && use_i8) ? (size_t)9216 : (size_t)8 * 256 * 4;
+  const size_t min_down_smem = (!decode && use_i8) ? (size_t)9216 : (size_t)KTQI_MOE_DOT_LDS;
   size_t smem = gate_up ? (size_t)kHrotStage : min_down_smem;
   if (use_i8 && !decode) {   // moe_i8_pass's staged rows and scales (the epilogue reuses the region)
     const size_t need = KTQI_MOE_I8_LDS(mats, (wide || bm128 || up_mt6 || up_bm128) ? q.rw : pre_rw);
