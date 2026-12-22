@@ -531,18 +531,21 @@ ktqi_gemm_nt_kernel(KtqiGemm q) {
   KTQR4D_KARG_PREFETCH();
   /* Materialize architected ttmp workgroup IDs into plain SGPRs after r4d_chain_wait() so LLVM
    * cannot schedule a ttmp read between v_cmp and v_cndmask in nt_pass (radisa ALU_WAIT_TTMP). */
-  int cb = (int)blockIdx.x;
-  int by = (int)blockIdx.y;
+  uint32_t cb = (uint32_t)blockIdx.x;
+  uint32_t by = (uint32_t)blockIdx.y;
 #ifdef __HIP_DEVICE_COMPILE__
   asm volatile("" : "+s"(cb), "+s"(by));
 #endif
   extern __shared__ float lds[];
   const Ktqr4dDenseGemm& p = q.g;
-  const Planes w = planes_of(p, 0);   // the one weight
-  const int rc = by * KTQ_BLOCK * MT * RG;
-  if (rc < p.T)
-    nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL>(p, w, cb, rc, min(rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
+  const uint32_t ncb = (uint32_t)p.y_cols >> 7;
+  const uint32_t rc = by * (uint32_t)(KTQ_BLOCK * MT * RG);
+  if (cb < ncb && rc < (uint32_t)p.T) {
+    const Planes w = planes_of(p, 0);   // the one weight
+    nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL>(p, w, (int)cb, (int)rc,
+                                      min((int)rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
                                       q.part, q.kctr, q.r16, q.cnt);
+  }
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -811,12 +814,19 @@ __global__ void __launch_bounds__(KTQR4D_NT_LB)
 __attribute__((amdgpu_waves_per_eu(MT == 4 && R::NW == 3 ? 5 : 6, MT == 4 && R::NW == 3 ? 5 : 6)))
 ktqi_gemm_nt_i8_kernel(KtqiGemm q) {
   if constexpr (CH::on) r4d_chain_wait();
+  uint32_t cb = (uint32_t)blockIdx.x;
+  uint32_t by = (uint32_t)blockIdx.y;
+#ifdef __HIP_DEVICE_COMPILE__
+  asm volatile("" : "+s"(cb), "+s"(by));
+#endif
   extern __shared__ float lds[];
   const Ktqr4dDenseGemm& p = q.g;
-  const Planes w = planes_of(p, 0);
-  const int rc = (int)blockIdx.y * KTQ_BLOCK * MT;
-  if (rc < p.T)
-    nt_pass_i8<R, NPW, MT, KS, XL>(q, w, (int)blockIdx.x, rc, min(rc + KTQ_BLOCK * MT, (int)p.T), lds);
+  const uint32_t ncb = (uint32_t)p.y_cols >> 7;
+  const uint32_t rc = by * (uint32_t)(KTQ_BLOCK * MT);
+  if (cb < ncb && rc < (uint32_t)p.T) {
+    const Planes w = planes_of(p, 0);
+    nt_pass_i8<R, NPW, MT, KS, XL>(q, w, (int)cb, (int)rc, min((int)rc + KTQ_BLOCK * MT, (int)p.T), lds);
+  }
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -1006,18 +1016,25 @@ __global__ void __launch_bounds__(256) ktqi_wdec_kernel(KtqiGemm q) {
   const R plan(lane, q.m);
   const gu8 tb = (gu8)(const unsigned char*)w.codes + (ks * ntiles + n0 / 16 + nt) * WORDS * 4;
   unsigned wd[2][NW];
+  if constexpr (R::K4) {
+    const unsigned m_ = *(gu32)(tb + 4u * (unsigned)plan.woff[0][0]);
+    const unsigned z_ = *(gu32)(tb + 4u * (unsigned)plan.woff[0][1]);
+    const unsigned q_ = *(gu32)(tb + 4u * (unsigned)plan.woff[1][NW - 1]);
+    wd[0][0] = m_; wd[0][1] = z_; wd[1][0] = z_; wd[1][1] = q_;
+  } else {
 #pragma unroll
-  for (int r = 0; r < 2; r++)
+    for (int r = 0; r < 2; r++)
 #pragma unroll
-    for (int x = 0; x < NW; x++) {
-      if constexpr (R::JOIN) {
-        if (r == 0 && x == 1) { wd[0][1] = 0u; continue; }
+      for (int x = 0; x < NW; x++) {
+        if constexpr (R::JOIN) {
+          if (r == 0 && x == 1) { wd[0][1] = 0u; continue; }
+        }
+        if constexpr (R::JOIN3) {
+          if (r == 0 && x == 2) { wd[0][2] = 0u; continue; }
+        }
+        wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
       }
-      if constexpr (R::JOIN3) {
-        if (r == 0 && x == 2) { wd[0][2] = 0u; continue; }
-      }
-      wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
-    }
+  }
   ((v8h*)p.raw)[tile * WAVE32 + lane] = plan.decode(wd);
 }
 
@@ -1348,7 +1365,8 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
       p.n_expert = c0;
       p.top_k = ncols;
       const size_t tiles = (size_t)(ncols / 16) * (K / 16);
-      if (hipLaunchKernel(df, dim3((unsigned)((tiles + 7) / 8)), dim3(256), qargs, 0, (hipStream_t)stream) != hipSuccess)
+      const unsigned wnb = ktqi_cliff_rows((unsigned)((tiles + 7) / 8), 1u, 8u);
+      if (hipLaunchKernel(df, dim3(wnb), dim3(256), qargs, 0, (hipStream_t)stream) != hipSuccess)
         return RAD_E_DEVICE;
       const unsigned grid = (unsigned)(((a->T + T2_BM - 1) / T2_BM) * (ncols / T2_BN));
       if (ktqi_t2_gemm_go(&q, grid, stream) != RAD_OK)
@@ -1374,7 +1392,12 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
     if ((i8 ? ktqi_nt_prep8_go(&p, nb, use_chain ? 1 : 0, stream) : ktqi_nt_prep_go(&p, nb, use_chain ? 1 : 0, stream)) != RAD_OK)
       return RAD_E_DEVICE;
   }
-  dim3 grid((unsigned)(a->y_cols / 128), (unsigned)((a->T + rows_wg - 1) / rows_wg), ks ? (unsigned)qa->ksn : 1u);
+  const unsigned ncb = (unsigned)(a->y_cols / 128);
+  const unsigned gy = (unsigned)((a->T + rows_wg - 1) / rows_wg);
+  const unsigned gz = ks ? (unsigned)qa->ksn : 1u;
+  const unsigned wg_waves = (unsigned)(wv * sk * rg);
+  const unsigned gx = ktqi_cliff_rows(ncb, gy * gz, wg_waves);
+  dim3 grid(gx, gy, gz);
   dim3 block((unsigned)(wv * sk * WAVE32 * rg));
   if (hipLaunchKernel(fn, grid, block, qargs, (size_t)smem, (hipStream_t)stream) != hipSuccess)
     return RAD_E_DEVICE;

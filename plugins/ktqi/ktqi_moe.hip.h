@@ -1151,9 +1151,9 @@ ktqi_moe_acc_finalize_w32_kernel(KtqiMoeFinalize f) {
   const int tid = (int)threadIdx.x;
   const int wave = ROWS_PER_BLK > 1 ? (tid / WAVE32) : 0;
   const int lane = ROWS_PER_BLK > 1 ? (tid % WAVE32) : tid;
-  const int tok = (int)blockIdx.x * ROWS_PER_BLK + wave;
-  if (tok >= f.M) return;
-  ktqi_moe_acc_finalize_row<false, WAVE32>(f, tok, lane, nullptr);
+  const uint32_t tok = (uint32_t)blockIdx.x * (uint32_t)ROWS_PER_BLK + (uint32_t)wave;
+  if (tok >= (uint32_t)f.M) return;
+  ktqi_moe_acc_finalize_row<false, WAVE32>(f, (int)tok, lane, nullptr);
 }
 
 extern "C" int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* stream) {
@@ -1163,7 +1163,7 @@ extern "C" int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* stream) 
   void* args[] = {&q};
   if (f->N >= 256 && f->N < 2048) {
     if (f->M >= 512) {
-      const unsigned gx = (unsigned)((f->M + 7) / 8);
+      const unsigned gx = ktqi_cliff_rows((unsigned)((f->M + 7) / 8), 1u, 8u);
       if (hipLaunchKernel((const void*)ktqi_moe_acc_finalize_w32_kernel<8>, dim3(gx), dim3(8 * WAVE32),
                           args, 0, (hipStream_t)stream) != hipSuccess)
         return RAD_E_DEVICE;
@@ -2818,15 +2818,16 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     return RAD_OK;
   }
   if (is_i8) {
-    auto rk_grid = [&](uint32_t gx_cur) -> dim3 {
+    auto rk_grid = [&](uint32_t gx_cur, uint32_t wv) -> dim3 {
       const uint64_t total_tiles = (uint64_t)(uint32_t)q.max_units * (uint64_t)gx_cur;
       uint32_t n_wg = (total_tiles > 0ull && total_tiles <= 0x7FFFFFFFull) ? (uint32_t)total_tiles : 1u;
+      n_wg = ktqi_cliff_rows(n_wg, 1u, wv);
       return dim3(n_wg, 1u, 1u);
     };
     const uint32_t bm128_waves = 8u;
     const dim3 bm128_block(bm128_waves * WAVE32);
-    const dim3 bm128_grid = rk_compact ? rk_grid(gx1) : dim3(gx1, pad_gy_w(gx1, bm128_waves), 1u);
-    const dim3 grid1_i8 = rk_compact ? rk_grid(gx1) : grid1;
+    const dim3 bm128_grid = rk_compact ? rk_grid(gx1, bm128_waves) : dim3(gx1, pad_gy_w(gx1, bm128_waves), 1u);
+    const dim3 grid1_i8 = rk_compact ? rk_grid(gx1, waves) : grid1;
     if (ktqi_moe_acc_gather(a)) {
       if (bm128) {
         if (hipLaunchKernel(moe_i8_acc_fn<R>(false, wide, false, true), bm128_grid, bm128_block, args, smem, st) != hipSuccess)
@@ -2835,7 +2836,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
       }
       if (use_cbg2) {
         const uint32_t gx2 = (uint32_t)(ncb / 2);
-        const dim3 grid2 = rk_compact ? rk_grid(gx2) : dim3(gx2, pad_gy_w(gx2, 8u), 1u);
+        const dim3 grid2 = rk_compact ? rk_grid(gx2, 8u) : dim3(gx2, pad_gy_w(gx2, 8u), 1u);
         const size_t smem2 = smem < 16384u ? 16384u : smem;
         if (hipLaunchKernel(moe_i8_acc_fn<R>(false, wide, true), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
           return RAD_E_DEVICE;
@@ -2868,7 +2869,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     }
     if (use_cbg2) {
       const uint32_t gx2 = (uint32_t)(ncb / 2);
-      const dim3 grid2 = rk_compact ? rk_grid(gx2) : dim3(gx2, pad_gy_w(gx2, 8u), 1u);
+      const dim3 grid2 = rk_compact ? rk_grid(gx2, 8u) : dim3(gx2, pad_gy_w(gx2, 8u), 1u);
       const size_t smem2 = smem < 16384u ? 16384u : smem;
       if (up) {
         if (ktqi_moe_ssuh_flag(&q)) {

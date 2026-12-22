@@ -98,9 +98,9 @@ enum { KTQI_AQ_X = 0, KTQI_AQ_S0 = 1, KTQI_AQ_OUT = 7, KTQI_AQ_X2 = 8, KTQI_AQ_G
 /* ktqi_actq's producer stage (`pre`; version 6 adds gelu_mul and sigmoid_mul, r0.6.3 adds swiglu_clamped) */
 enum { KTQI_AQ_PRE_NONE = 0, KTQI_AQ_PRE_RMSNORM = 1, KTQI_AQ_PRE_SILU_MUL = 2, KTQI_AQ_PRE_MUL = 3,
        KTQI_AQ_PRE_GELU_MUL = 4, KTQI_AQ_PRE_SIGMOID_MUL = 5, KTQI_AQ_PRE_SWIGLU_CLAMPED = 6 };
-/* the fewest real rows a dense launch reads aq at: the A8 path's threshold (ktqi_a8.h KTQI_A8_MIN_ROWS, 129 since the A8
- * path took the 129..511-row launches; a ktqi whose threshold is higher refuses aq below it) */
-#define KTQI_AQ_MIN_ROWS 129
+/* the fewest real rows a dense launch reads aq at: the A8 path's threshold (ktqi_a8.h KTQI_A8_MIN_ROWS, 128 to align
+ * with the full 128x128 A8 prefill tile; a ktqi whose threshold is higher refuses aq below it) */
+#define KTQI_AQ_MIN_ROWS 128
 
 /* AQ's row: [planes][K] int8, then [planes][K / 128] f32 */
 static inline int64_t ktqi_aq_row_bytes(int64_t K, int planes) { return (int64_t)planes * (K + 4 * (K / 128)); }

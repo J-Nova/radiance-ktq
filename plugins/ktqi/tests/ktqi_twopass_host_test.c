@@ -518,10 +518,10 @@ static void test_dispatch(void) {
     rc = run(rf, 2048, 511, 5120, 17408, "4", 64, "mad", "f16", 0, RAD_BF16, -1, &o);
     check(rc == RAD_OK && n_nt[3] == 1 && last_nt.g.raw == 0, "G: f16 at 511 rows: nt_pass");
     free_ops(&o);
-    /* a8g128, every trunk shape, declared 4096: real rows 1 / 128 the f16 kernel, 129 / 130 / 255 / 512 / 2048 / 4096 the A8 path */
+    /* a8g128, every trunk shape, declared 4096: real rows 1 / 127 the f16 kernel, 128 / 129 / 130 / 255 / 512 / 2048 / 4096 the A8 path */
     for (s = 0; s < N_TRUNK; ++s) {
         const Shape* sh = &TRUNK[s];
-        const int64_t Ts[] = { 1, 128, 129, 130, 255, 512, 2048, 4096 };
+        const int64_t Ts[] = { 1, 127, 128, 129, 130, 255, 512, 2048, 4096 };
         const int n_ts = (int)(sizeof Ts / sizeof Ts[0]);
         int i;
         for (i = 0; i < n_ts; ++i, ++n) {
@@ -637,7 +637,8 @@ static void test_dispatch(void) {
             a.t = or16.t; a.n_t = 6; a.scratch = or16.scratch; a.world_size = 1;
             reset_calls();
             rc = ra->launch(&a, 0);
-            check(rc == RAD_OK && n_actq == 0 && n_nt[3] == 2 && last_nt.r16 == 1,
+            const int expect_slices = (int)((T + (KTQI_A8_MIN_ROWS - 1) - 1) / (KTQI_A8_MIN_ROWS - 1));
+            check(rc == RAD_OK && n_actq == 0 && n_nt[3] == expect_slices && last_nt.r16 == 1,
                   "G: R16 + a8g128 with 1 MB chunk pin at T = 256 row-slices cleanly");
             free_ops(&or16);
         }
@@ -3096,6 +3097,10 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(1, 34816, 5120) == 2, "V: Qwen3.8 gate_up unchanged ks=2");
         check(ktqi_ks_slices_for_test(1, 6656, 2048) == 2, "V: Muse TP2 o_proj (6656x2048) default ks=2");
         check(ktqi_ks_slices_for_test(1, 128, 128) == 1, "V: tiny K=128 (nkb=1) -> ks=1");
+        /* Cliff-safe ks_slices: Gemma 4 12B down_proj (cbs=30, K=15360): s=17 -> 2040 waves (cliff), steps to s=16 (1920 waves). */
+        check(ktqi_ks_slices_for_test(1, 3840, 15360) == 16, "V: Gemma4-12B down_proj (3840x15360) escapes 2040-wave cliff -> ks=16");
+        check(ktqi_ks_slices_for_test(1, 5376, 21504) == 12, "V: Gemma4-31B down_proj (5376x21504, cbs=42) -> ks=12 (2016 waves)");
+        check(ktqi_ks_slices_for_test(1, 4096, 16384) == 15, "V: N=4096 K=16384 (cbs=32) escapes 2048-wave cliff -> ks=15");
 
         /* Env overrides: KTQI_NARROW_MIN_BLOCKS, KTQI_DEC_MIN_BLOCKS, KTQI_KS_OVERRIDE, KTQI_PIN_KSPLIT. */
         setenv("KTQI_NARROW_MIN_BLOCKS", "4", 1);

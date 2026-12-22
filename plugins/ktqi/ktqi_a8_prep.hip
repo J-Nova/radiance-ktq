@@ -556,18 +556,25 @@ static __device__ __forceinline__ void wdec8_super(const KtqiA8Args& a, const R&
   for (int t = 0; t < 4; t++) {
     const gu8 tb = codes + (((size_t)(4 * ks + t)) * ntiles + tn) * WORDS * 4;
     unsigned wd[2][NW];
+    if constexpr (R::K4) {
+      const unsigned m_ = *(gu32)(tb + 4u * (unsigned)plan.woff[0][0]);
+      const unsigned z_ = *(gu32)(tb + 4u * (unsigned)plan.woff[0][1]);
+      const unsigned q_ = *(gu32)(tb + 4u * (unsigned)plan.woff[1][NW - 1]);
+      wd[0][0] = m_; wd[0][1] = z_; wd[1][0] = z_; wd[1][1] = q_;
+    } else {
 #pragma unroll
-    for (int r = 0; r < 2; r++)
+      for (int r = 0; r < 2; r++)
 #pragma unroll
-      for (int x = 0; x < NW; x++) {
-        if constexpr (R::JOIN) {
-          if (r == 0 && x == 1) { wd[0][1] = 0u; continue; }
+        for (int x = 0; x < NW; x++) {
+          if constexpr (R::JOIN) {
+            if (r == 0 && x == 1) { wd[0][1] = 0u; continue; }
+          }
+          if constexpr (R::JOIN3) {
+            if (r == 0 && x == 2) { wd[0][2] = 0u; continue; }
+          }
+          wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
         }
-        if constexpr (R::JOIN3) {
-          if (r == 0 && x == 2) { wd[0][2] = 0u; continue; }
-        }
-        wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
-      }
+    }
     unsigned d[2];
     plan.decode8(wd, d);
     const int send = (int)ktqi_wdec8_send(lane, d[0], d[1]);
@@ -599,7 +606,8 @@ static int wdec8_go(const KtqiA8Args* a, void* stream) {
   KtqiA8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&q};
-  return hipLaunchKernel((const void*)ktqi_a8_wdec8_kernel<R>, dim3((unsigned)((st + 7) / 8)), dim3(256), args, 0,
+  const unsigned nb = ktqi_cliff_rows((unsigned)((st + 7) / 8), 1u, 8u);
+  return hipLaunchKernel((const void*)ktqi_a8_wdec8_kernel<R>, dim3(nb), dim3(256), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -649,9 +657,10 @@ extern "C" int ktqi_a8_wdec8(const KtqiA8Args* a, void* stream) {
 // branches leave the compiler no thread-0 path to split off.
 template <class R, uint32_t PWA>
 static __device__ __forceinline__ void ktqi_a8_gemmd_body(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
+  if (blockIdx.y >= p.gn) return;
   constexpr int kWaves = (int)(PWA * ktqi_8a8::kPWW);
   uint32_t bm, bn;
-  ktqi_8a8::raster(bm, bn);
+  ktqi_8a8::raster(bm, bn, p.gn);
   unsigned* const c = ctl + 3u * bn;
   __shared__ unsigned s_v;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
@@ -748,15 +757,21 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);
   if (gn > 65535u) return RAD_E_SHAPE;
+  p.gn = gn;
   KtqiA8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&p, &q, &ctl};
   if (gm128 * gn < 64u) {
-    const dim3 grid64((unsigned)((a->M + 63) / 64), gn);
+    const unsigned gm64 = (unsigned)((a->M + 63) / 64);
+    unsigned gn_pad = ktqi_cliff_rows(gn, gm64, kPWW);
+    if (gn_pad > 65535u) gn_pad = gn;
+    const dim3 grid64(gm64, gn_pad);
     return hipLaunchKernel((const void*)ktqi_a8_gemmd_64_kernel<R>, grid64, dim3(kPWW * kWave), args, 0,
                            (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
   }
-  const dim3 grid(gm128, gn);
+  unsigned gn_pad = ktqi_cliff_rows(gn, gm128, kPWaves);
+  if (gn_pad > 65535u) gn_pad = gn;
+  const dim3 grid(gm128, gn_pad);
   return hipLaunchKernel((const void*)ktqi_a8_gemmd_kernel<R>, grid, dim3(kPWaves * kWave), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

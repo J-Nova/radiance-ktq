@@ -192,6 +192,13 @@ static int ks_slices(int64_t T, int64_t N, int64_t K) {
     }
     if (s > nkb / min_blocks) s = nkb / min_blocks;
     if (s > 32) s = 32;
+    /* Guard every final slice count against the RDNA 4 2048-wave cliff ([2017..2048] mod 2048),
+     * e.g. Gemma 4 12B down_proj (cbs=30, s=17 -> 2040 waves -> step down to s=16, 1920 waves). */
+    while (s > 1 && cbs > 0) {
+        const uint64_t w = ((uint64_t)cbs * (uint64_t)s * 4ull) % 2048ull;
+        if (w != 0ull && w <= 2016ull) break;
+        --s;
+    }
     return s < 2 ? 1 : (int)s;
 }
 
