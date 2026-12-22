@@ -8,7 +8,7 @@
 #   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist (97.56% cal cov) + exact logit_rerank_i8
 #
 # Runtime requirement:
-#   Official stilldeadcode/radiance:2.11.0 + radiance-ktq ktq-2.11.0-r0.7.0+:
+#   Official stilldeadcode/radiance:2.12.0 + radiance-ktq ktq-2.12.0-r0.7.3+:
 #
 #   docker run --rm --init --network host --group-add 44 --group-add 992 \
 #     --device /dev/kfd --device /dev/dri --ipc host --shm-size=8g \
@@ -19,8 +19,12 @@
 #     -e RADIANCE_HOME=/home_oot:/opt/radiance/share/radiance \
 #     -e KTQI_MOE_H_A8=1 \
 #     -e ROCR_VISIBLE_DEVICES=0,1 \
-#     stilldeadcode/radiance:2.11.0 \
+#     stilldeadcode/radiance:2.12.0 \
 #     --config /config/radiance.yaml
+#
+#   Stock v2.12.0 note (upstream #1596): coupled drafting over --draft-vocab shortlists stalls
+#   at ~1.03 tok/update with "shortlist with no valid Q". This config sets draft-coupling: off
+#   by default; uncomment the coupled traversal block below once upstream #1596 lands in v2.12.1+.
 #
 # Memory breakdown on 2x R9700 (31.86 GiB/card) + 32 GiB+ system RAM:
 #   - VRAM weights: 23.25 GiB/card (all experts resident in VRAM)
@@ -56,13 +60,16 @@ models:
     vision-tower-placement: ram
     draft-expert-placement: auto
     num-speculative-tokens: 3
-    draft-coupling: on
-    draft-verify: traversal
-    draft-depth: adaptive
-    draft-depth-max: 3
-    draft-depth-min: 1
-    draft-depth-stop: 0.45
-    draft-depth-load: on
+    # Stock Radiance v2.12.0 safeguard (upstream #1596): keep draft-coupling off on --draft-vocab
+    # shortlist models until v2.12.1+ lands. Re-enable the block below on v2.12.1+ (or v2.11.0):
+    draft-coupling: off
+    # draft-coupling: on
+    # draft-verify: traversal
+    # draft-depth: adaptive
+    # draft-depth-max: 3
+    # draft-depth-min: 1
+    # draft-depth-stop: 0.45
+    # draft-depth-load: on
     draft-suffix: on
     draft-suffix-max: 5
     draft-hybrid: off

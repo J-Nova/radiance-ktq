@@ -6,7 +6,10 @@
 #   - 12 least-sensitive routed MoE layers quantized to KTQ-v1 (mad, 3.848 bpw avg)
 #   - IQ8R int8 trunk (g128) + int8 LM head + IQ8R MTP layer 72 + BF16 Pixtral Vision in RAM
 #   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist (97.56% cal cov) + exact logit_rerank_i8
-#   - Requires official stilldeadcode/radiance:2.11.0 + radiance-ktq ktq-2.11.0-r0.7.0+
+#   - Requires official stilldeadcode/radiance:2.12.0 + radiance-ktq ktq-2.12.0-r0.7.3+
+#   - Stock v2.12.0 note (upstream #1596): coupled drafting over --draft-vocab shortlists stalls
+#     at ~1.03 tok/update with "shortlist with no valid Q". This config sets draft-coupling: off
+#     by default; uncomment the coupled traversal block below once upstream #1596 lands in v2.12.1+.
 #   - Optional: pass -e KTQI_MOE_H_A8=1 (or YAML plugin-options moe-h-a8: on) to skip the remaining 12
 #     KTQ down prep launches (~0.06 ms/step faster, bit-identical KLD).
 #   - Non-P2P rigs (no direct PCIe peer access): set p2p: off (host-mailbox AR twins select automatically).
@@ -42,13 +45,16 @@ models:
     vision-tower-placement: ram
     draft-expert-placement: auto
     num-speculative-tokens: 3
-    draft-coupling: on
-    draft-verify: traversal
-    draft-depth: adaptive
-    draft-depth-max: 3
-    draft-depth-min: 1
-    draft-depth-stop: 0.45
-    draft-depth-load: on
+    # Stock Radiance v2.12.0 safeguard (upstream #1596): keep draft-coupling off on --draft-vocab
+    # shortlist models until v2.12.1+ lands. Re-enable the block below on v2.12.1+ (or v2.11.0):
+    draft-coupling: off
+    # draft-coupling: on
+    # draft-verify: traversal
+    # draft-depth: adaptive
+    # draft-depth-max: 3
+    # draft-depth-min: 1
+    # draft-depth-stop: 0.45
+    # draft-depth-load: on
     draft-suffix: on
     draft-suffix-max: 5
     draft-hybrid: off

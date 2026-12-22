@@ -5,7 +5,10 @@
 #   - Same hybrid KTQ-v1 + native MXFP4 weights, g128 trunk, and 98K 2-bit MTP shortlist as tp2-1m.yaml.
 #   - Switches TP2 all-reduce wire from lossless exact to 6-bit WHT (tp-wire: wht6) for +7-8% faster
 #     prompt processing while keeping full 1,048,576 context in all-VRAM at max-num-batched-tokens: 4096.
-#   - Requires official stilldeadcode/radiance:2.11.0 + radiance-ktq ktq-2.11.0-r0.7.2+
+#   - Requires official stilldeadcode/radiance:2.12.0 + radiance-ktq ktq-2.12.0-r0.7.3+
+#   - Stock v2.12.0 note (upstream #1596): coupled drafting over --draft-vocab shortlists stalls
+#     at ~1.03 tok/update with "shortlist with no valid Q". This config sets draft-coupling: off
+#     by default; uncomment the coupled traversal block below once upstream #1596 lands in v2.12.1+.
 #   - Pass -e KTQI_MOE_H_A8=1 (or YAML plugin-options moe-h-a8: on).
 #   - Optional max-prefill toggle: pass -e RADIANCE_NEMO_PREFILL_OVERLAP=1 (+457 tok/s prefill via
 #     lane-1 AR/FFN overlap; trades ~0.15-0.25 ms/step on decode when enabled).
@@ -41,13 +44,16 @@ models:
     vision-tower-placement: ram
     draft-expert-placement: auto
     num-speculative-tokens: 3
-    draft-coupling: on
-    draft-verify: traversal
-    draft-depth: adaptive
-    draft-depth-max: 4
-    draft-depth-min: 1
-    draft-depth-stop: 0.30
-    draft-depth-load: on
+    # Stock Radiance v2.12.0 safeguard (upstream #1596): keep draft-coupling off on --draft-vocab
+    # shortlist models until v2.12.1+ lands. Re-enable the block below on v2.12.1+ (or v2.11.0):
+    draft-coupling: off
+    # draft-coupling: on
+    # draft-verify: traversal
+    # draft-depth: adaptive
+    # draft-depth-max: 4
+    # draft-depth-min: 1
+    # draft-depth-stop: 0.30
+    # draft-depth-load: on
     draft-suffix: on
     draft-suffix-max: 5
     draft-hybrid: off
