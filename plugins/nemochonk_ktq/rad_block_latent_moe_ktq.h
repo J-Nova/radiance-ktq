@@ -131,7 +131,7 @@ struct NemoChonkRelu2Mlp {
         op_up_relu2_i8g = 0;
         up_relu2_rows = 0;
         op_ar = 0;
-        if (!in.x || !hup || !ff.x || !out || n_ff <= 0 || !(clamp > 0)) return RAD_E_INVAL;
+        if (!in.x || !hup || !out || n_ff <= 0 || !(clamp > 0)) return RAD_E_INVAL;
         const RadWeightGroup grp = grp_layer(layer);
         RAD_ARCH_TRY(up.declare(b, nm, g, up_base, n_ff, g.n_embd,
                                 do_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp,
@@ -143,6 +143,7 @@ struct NemoChonkRelu2Mlp {
                                   (fg8 == 128 || fg8 == 256) &&
                                   (n_ff % fg8) == 0 && ff.q8 && ff.s8 &&
                                   rad_op_declared(b, "relu2_clamped_had_quant_i8g"));
+        if (!fuse_act_i8 && !ff.x) return RAD_E_INVAL;
         if (fuse_act_i8) {
             op_act_i8 = rw(b, RAD_OP(b, "relu2_clamped_had_quant_i8g",
                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n_ff),
@@ -184,7 +185,7 @@ struct NemoChonkRelu2Mlp {
                 const rad_weight ws[2] = { up.w, up.ws };
                 return rad_decl_op_optional(b, "gemm_nt_q_relu2_had_i8g", ps, 7, ws, 2);
             };
-            const int64_t hi = (ig8 == RAD_SCALE_GROUP && fg8 == RAD_SCALE_GROUP) ? 64 : 8;
+            const int64_t hi = (ig8 == RAD_SCALE_GROUP && fg8 == RAD_SCALE_GROUP) ? 64 : 16;
             if (hi >= 1) {
                 rad_op h = try_up_relu2(hi);
                 int64_t resolved_hi = hi;
@@ -250,13 +251,15 @@ struct NemoChonkDense {
 
     /* The scratch, once for every dense layer; `in` and `out` are the caller's. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const NemoChonkFfnShape& s,
-                            Wire* w, int64_t ff_g8 = 0) {
+                            Wire* w, int64_t ff_g8 = 0, bool need_ff_x = true) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
         const int64_t dff = NemoChonkRelu2Mlp::local_width(g, s.dense_ff, true, ff_g8);
         w->up = decl_b(b, nm.f("mistrallarge5_dense.up"), RAD_BF16, { g.max_tok, dff });
-        w->ff.x = decl_b(b, nm.f("mistrallarge5_dense.ff"), RAD_BF16, { g.max_tok, dff });
-        if (!w->up || !w->ff.x) return RAD_E_INVAL;
+        w->ff.x = need_ff_x
+            ? decl_b(b, nm.f("mistrallarge5_dense.ff"), RAD_BF16, { g.max_tok, dff })
+            : 0;
+        if (!w->up || (need_ff_x && !w->ff.x)) return RAD_E_INVAL;
         /* An int8 trunk (Geom::i8_group) reads the down projection's codes; a bf16 trunk keeps the
          * FP8 pair the activation has always carried. */
         const bool i8 = g.i8_group != 0 || ff_g8 > 0;
@@ -272,7 +275,8 @@ struct NemoChonkDense {
         w = wire;
         if (!b || !pre) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
-        if (g.n_embd != s.embd || !w.in.x || !w.out || !w.up || !w.ff.x) {
+        if (g.n_embd != s.embd || !w.in.x || !w.out || !w.up ||
+            (!w.ff.x && !(w.ff.q8 && w.ff.s8))) {
             fprintf(stderr, "radiance: layer %d: the dense FFN reads Wire::in and writes Wire::out "
                             "at width %lld; its scratch is NemoChonkDense::declare_wire's\n",
                     l, (long long)s.embd);
@@ -558,7 +562,7 @@ struct NemoChonkMoe {
      * which every layer shares); `shortcut`, `in` and `out` are the caller's. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const NemoChonkFfnShape& s,
                             const Config& c, Wire* w, bool need_eff_x = true, int64_t fc2_g8 = 0,
-                            int64_t sff_g8 = 0) {
+                            int64_t sff_g8 = 0, bool need_mx_act = true, bool need_sff_x = true) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
         RAD_ARCH_TRY(check_config(s, c));
@@ -569,11 +573,14 @@ struct NemoChonkMoe {
         const int64_t sff = NemoChonkRelu2Mlp::local_width(
             g, s.shared_ff, NemoChonkRelu2Mlp::want_shard_shared(), sff_g8);
         w->sup = decl_b(b, nm.f("mistrallarge5_moe.shared_up"), RAD_BF16, { T, sff });
-        w->sff.x = decl_b(b, nm.f("mistrallarge5_moe.shared_ff"), RAD_BF16, { T, sff });
+        w->sff.x = need_sff_x
+            ? decl_b(b, nm.f("mistrallarge5_moe.shared_ff"), RAD_BF16, { T, sff })
+            : 0;
         w->sout = decl_b(b, nm.f("mistrallarge5_moe.shared_out"), RAD_BF16, { T, s.embd });
         w->lat.x = decl_b(b, nm.f("mistrallarge5_moe.latent"), RAD_BF16, { T, s.latent });
         w->ln.x = decl_b(b, nm.f("mistrallarge5_moe.latent_norm"), RAD_BF16, { T, s.latent });
-        if (!w->sup || !w->sff.x || !w->sout || !w->lat.x || !w->ln.x) return RAD_E_INVAL;
+        if (!w->sup || (need_sff_x && !w->sff.x) || !w->sout || !w->lat.x || !w->ln.x)
+            return RAD_E_INVAL;
         RAD_ARCH_TRY(w->sff.declare_qs(b, nm, g, "mistrallarge5_moe.shared_ff", sff, 0,
                                        i8, !i8, g8));
         if (want_prefill_overlap() && g.world > 1) {
@@ -581,7 +588,7 @@ struct NemoChonkMoe {
              * Skip concurrent buffer registration when RADIANCE_NEMO_PREFILL_OVERLAP=0 so opt-out
              * runs open zero lane-1 scratch regions or second AQL queues. */
             RAD_ARCH_TRY(rad_buf_concurrent(b, w->sup));
-            RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.x));
+            if (w->sff.x)  RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.x));
             if (w->sff.q8) RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.q8));
             if (w->sff.s8) RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.s8));
             if (w->sff.q)  RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.q));
@@ -597,14 +604,15 @@ struct NemoChonkMoe {
                                                  s.latent));
             }
         }
-        /* MXFP8 activations for the MXFP4 experts: per-32 E4M3 under E8M0 scales (sec.6.2's
-         * activation rule is quant_act_fp8's ue8m0 form), with codes on any trunk. */
+        /* MXFP8 activations for the MXFP4 experts: per-32 E4M3 under E8M0 scales. Omitted on pure
+         * KTQ-v1 / BF16 containers where no layer uses MXFP4 experts (saves arena VRAM). */
         auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
             a.group = RAD_MX_GROUP;
             a.ue8m0 = true;
             return a.declare_qs(b, nm, mistrallarge5_expert_geom(g, width), name, width, rows);
         };
-        RAD_ARCH_TRY(decl_exp_act(w->lat, "mistrallarge5_moe.latent", s.latent, 0));
+        if (need_mx_act)
+            RAD_ARCH_TRY(decl_exp_act(w->lat, "mistrallarge5_moe.latent", s.latent, 0));
 
         MoeQKTQ::Wire& m = w->moe;
         m = MoeQKTQ::Wire{};
@@ -624,7 +632,8 @@ struct NemoChonkMoe {
         if (!m.logits || !m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.egu ||
             (need_eff_x && !m.eff.x) || !m.edn)
             return RAD_E_INVAL;
-        RAD_ARCH_TRY(decl_exp_act(m.eff, "mistrallarge5_moe.eff", ff, slots));
+        if (need_mx_act)
+            RAD_ARCH_TRY(decl_exp_act(m.eff, "mistrallarge5_moe.eff", ff, slots));
         return RAD_OK;
     }
 
@@ -648,12 +657,9 @@ struct NemoChonkMoe {
         if (!b || !pre) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
         RAD_ARCH_TRY(check_config(s, cfg));
-        const bool lat_ok = w.lat.q && w.lat.s && w.lat.group == RAD_MX_GROUP && w.lat.ue8m0 &&
-                            !w.lat.q8_fed && w.moe.eff.q && w.moe.eff.s &&
-                            w.moe.eff.group == RAD_MX_GROUP && w.moe.eff.ue8m0;
         if (g.n_embd != s.embd || !w.shortcut.x || !w.in.x || !w.out || !w.sout || !w.sup ||
-            !w.sff.x || !w.lat.x || !lat_ok || !w.ln.x || !w.moe.logits || !w.moe.ids ||
-            !w.moe.ew) {
+            (!w.sff.x && !(w.sff.q8 && w.sff.s8)) || !w.lat.x || !w.ln.x || !w.moe.logits ||
+            !w.moe.ids || !w.moe.ew) {
             fprintf(stderr, "radiance: layer %d: the latent MoE reads Wire::shortcut and Wire::in "
                             "and writes Wire::out at width %lld; its scratch is "
                             "NemoChonkMoe::declare_wire's\n", l, (long long)s.embd);
@@ -684,6 +690,14 @@ struct NemoChonkMoe {
         const Geom gl = mistrallarge5_expert_geom(g, s.latent);
         has_lat_q = (ms.cfg.expert_mx != 0);
         if (has_lat_q) {
+            const bool lat_ok = w.lat.q && w.lat.s && w.lat.group == RAD_MX_GROUP && w.lat.ue8m0 &&
+                                !w.lat.q8_fed && w.moe.eff.q && w.moe.eff.s &&
+                                w.moe.eff.group == RAD_MX_GROUP && w.moe.eff.ue8m0;
+            if (!lat_ok) {
+                fprintf(stderr, "radiance: layer %d: MXFP4 routed experts require Wire::lat.{q,s} "
+                                "and Wire::moe.eff.{q,s}\n", l);
+                return RAD_E_INVAL;
+            }
             RAD_ARCH_TRY(lat_q.declare(b, gl, w.lat, s.latent));
             if (want_fuse_fc1_qfp8() && !g.w_bf16 &&
                 fc1.i8 && fc1.i8_rot && !fc1.iqr && !fc1.op_q &&
@@ -802,12 +816,12 @@ struct NemoChonkMoe {
                     op_ln_arn6_ov = h6o;
                 }
             }
-            /* Optional TP4 exact-wire (wire=0) AR + RMSNorm + FWHT128 + i8g (group in {128, 256}),
+            /* Optional TP4/TP8 exact-wire (wire=0) AR + RMSNorm + FWHT128 + i8g (group in {128, 256}),
              * probed for both wire=exact and wire=wht6 (exact-threshold rows) plus overlap=1 when
              * prefill overlap is enabled. */
             op_ln_arn4 = 0;
             op_ln_arn4_ov = 0;
-            if (gn.world == 4 && !g.w_bf16 &&
+            if ((gn.world == 4 || gn.world == 8) && !g.w_bf16 &&
                 w.ln.q8_fed && w.ln.q8_rot && w.ln.q8 && w.ln.s8 && w.ln.x &&
                 (w.ln.g8 == 128 || w.ln.g8 == 256) && (s.latent % w.ln.g8) == 0 &&
                 rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {

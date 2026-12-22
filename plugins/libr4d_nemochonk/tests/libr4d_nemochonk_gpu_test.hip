@@ -7157,12 +7157,11 @@ void test_flash422b_nrank_host_twins(int n_k, const RadKernelInfo* (*ka)(int)) {
             }
         }
 
-        /* F8g: WHT6 prefill nrank collectives (M=65, overlap=0 & overlap=1 CU-capped). */
+        /* F8g: WHT6 prefill nrank collectives (M=7, 16, 65; overlap=0 & overlap=1 CU-capped). */
         if (k_w6_1 && k_w6_2 && k_w6_ro) {
-            const int M = 65;
-            const int first_np = (((M + W - 1) / W) + 1) / 2;
             const int ranks_per_gpu = (W + ndev - 1) / ndev;
-            auto run_w6 = [&](const RadKernelInfo* kp, int mode, int red_u2, int ov, const char* label) {
+            auto run_w6 = [&](const RadKernelInfo* kp, int M, int mode, int red_u2, int ov, const char* label) {
+                const int first_np = (((M + W - 1) / W) + 1) / 2;
                 const int nb_cap = ov ? 8 : 64;
                 const int nb = std::min(nb_cap, std::max(1, first_np));
                 if (ndev < 4 && (ranks_per_gpu * nb * 22 > 512 || ranks_per_gpu * nb > 24)) {
@@ -7344,16 +7343,19 @@ void test_flash422b_nrank_host_twins(int n_k, const RadKernelInfo* (*ka)(int)) {
                 }
                 run_fini(kp, inst);
                 check(rank_eq && s_err < 0.05f && out_err < 0.05f && md_q <= 1, "flash wht6 nrank parity");
-                std::printf("  ok %-26s (W=%d,ov=%d,nb=%d) s=%.2e o=%.2e qd=%d rank_eq=%d\n",
-                            label, W, ov, nb, s_err, out_err, md_q, (int)rank_eq);
+                std::printf("  ok %-26s (W=%d,M=%2d,ov=%d,nb=%d) s=%.2e o=%.2e qd=%d rank_eq=%d\n",
+                            label, W, M, ov, nb, s_err, out_err, md_q, (int)rank_eq);
             };
-            run_w6(k_w6_1,  0, 0, 0, "flash_ar_wht6_r1");
-            run_w6(k_w6_2,  1, 1, 0, "flash_ar_wht6_r2");
-            run_w6(k_w6_ro, 2, 1, 0, "flash_ar_wht6_readout");
+            for (int w6_m : { 7, 16, 65 }) {
+                run_w6(k_w6_1,  w6_m, 0, 0, 0, "flash_ar_wht6_r1");
+                run_w6(k_w6_2,  w6_m, 1, 1, 0, "flash_ar_wht6_r2");
+                run_w6(k_w6_ro, w6_m, 2, 1, 0, "flash_ar_wht6_readout");
+            }
             if (k_w6_1_ov && k_w6_2_ov && k_w6_ro_ov) {
-                run_w6(k_w6_1_ov,  0, 0, 1, "flash_ar_wht6_r1_ov");
-                run_w6(k_w6_2_ov,  1, 1, 1, "flash_ar_wht6_r2_ov");
-                run_w6(k_w6_ro_ov, 2, 1, 1, "flash_ar_wht6_ro_ov");
+                run_w6(k_w6_1_ov,  16, 0, 0, 1, "flash_ar_wht6_r1_ov");
+                run_w6(k_w6_1_ov,  65, 0, 0, 1, "flash_ar_wht6_r1_ov");
+                run_w6(k_w6_2_ov,  65, 1, 1, 1, "flash_ar_wht6_r2_ov");
+                run_w6(k_w6_ro_ov, 65, 2, 1, 1, "flash_ar_wht6_ro_ov");
             }
         }
 
@@ -8095,6 +8097,207 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
             }
         }
         if (k_upd->fini && inst) k_upd->fini(inst);
+    }
+
+    /* Part A2: Flash TP8 odd-H (H=5, zd=320, K_in=5632, dlb=-20) BF16-out fused GDP
+     * (22-op with RAD_NONE oq/os and 20-op form, auto VS=8 at N=1 and VS=4 at N=2, chain 0/1). */
+    {
+        const int H5 = 5, K_in5 = 5632, cslen = 8, width = 6;
+        const int qd5 = H5 * K, kd5 = H5 * HN * K, vd5 = H5 * HN * V, conv_dim5 = qd5 + kd5 + vd5;
+        const int zd5 = H5 * V, in_w5 = conv_dim5 + zd5;
+        const int R5 = 1 + HN * (K + V + 1);
+        void* inst5 = nullptr;
+        if (k_upd->init) check(k_upd->init(nullptr, 0, 0, 1, &inst5) == RAD_OK && inst5 != nullptr,
+                               "flash gdp h5 init");
+        for (int N : {1, 2}) {
+            const int M_seq = 4, T = N * M_seq;
+            const int slots = 2 * N + 2, cslots = N + 2;
+            auto hin_raw = flash_rbf((size_t)T * in_w5, -0.7f, 0.7f);
+            auto hin_x   = flash_rbf((size_t)T * K_in5, -0.1f, 0.1f);
+            auto hab_w   = flash_rbf((size_t)(H5 + H5 * HN) * K_in5, -0.1f, 0.1f);
+            auto hcw     = flash_rbf((size_t)conv_dim5 * 4, -0.4f, 0.4f);
+            auto hcs     = flash_rbf((size_t)cslots * conv_dim5 * cslen, -0.4f, 0.4f);
+            auto halog   = flash_rf32(H5, 0.4f, 1.6f);
+            auto hdtb    = flash_rf32(H5, 0.0f, 1.5f);
+            auto hgain   = flash_rf32(zd5, 0.5f, 1.5f);
+            auto hstate  = flash_rf32((size_t)slots * H5 * V * K, -0.15f, 0.15f);
+            for (int t = 0; t < T; ++t)
+                for (int d = 0; d < 16; ++d) hin_x[(size_t)t * K_in5 + d] = f2bf(1.0f);
+            for (int h = 0; h < H5; ++h)
+                for (int d = 0; d < 16; ++d)
+                    hab_w[(size_t)h * K_in5 + d] = f2bf((h & 1) ? 2.0f : -0.35f);
+
+            std::vector<int32_t> hcu(N + 1, 0), hidx((size_t)N * width, 0);
+            std::vector<int32_t> hacc(N, 1), hinit(N, 1), hcidx(N, 0);
+            for (int s = 0; s < N; ++s) {
+                hcu[s + 1] = (s + 1) * M_seq;
+                hidx[(size_t)s * width + 0] = 2 * s;
+                hidx[(size_t)s * width + 3] = 2 * s + 1;
+                hacc[s]  = 1 + (s % 4);
+                hinit[s] = (N > 1 && s == 1) ? 0 : 1;
+                hcidx[s] = cslots - 1 - s;
+                std::fill(hstate.begin() + (size_t)(2 * s + 1) * H5 * V * K,
+                          hstate.begin() + (size_t)(2 * s + 2) * H5 * V * K, 0.0f);
+            }
+
+            std::vector<float> ref_st = hstate;
+            std::vector<uint16_t> ref_cs = hcs;
+            std::vector<uint16_t> ref_o((size_t)T * zd5, 0);
+            for (int s = 0; s < N; ++s) {
+                const int b0 = hcu[s], e0 = hcu[s + 1], slen = e0 - b0;
+                const int anc = hidx[(size_t)s * width + 0];
+                const int fac = hidx[(size_t)s * width + 3];
+                const int csl = hcidx[s];
+                const bool warm = (hinit[s] != 0);
+                const int coff = hacc[s] - 1;
+                std::vector<float> conv_out((size_t)slen * conv_dim5, 0.0f);
+                for (int ch = 0; ch < conv_dim5; ++ch) {
+                    const size_t cbase = ((size_t)csl * conv_dim5 + ch) * cslen;
+                    const uint16_t h1_u = warm ? ref_cs[cbase + coff + 1] : 0u;
+                    const uint16_t h2_u = warm ? ref_cs[cbase + coff + 2] : 0u;
+                    float h0 = warm ? bf2f(ref_cs[cbase + coff + 0]) : 0.0f;
+                    float h1 = bf2f(h1_u), h2 = bf2f(h2_u);
+                    const float w0 = bf2f(hcw[(size_t)ch * 4 + 0]), w1 = bf2f(hcw[(size_t)ch * 4 + 1]);
+                    const float w2 = bf2f(hcw[(size_t)ch * 4 + 2]), w3 = bf2f(hcw[(size_t)ch * 4 + 3]);
+                    for (int ti = 0; ti < slen; ++ti) {
+                        const float x3 = bf2f(hin_raw[(size_t)(b0 + ti) * in_w5 + ch]);
+                        conv_out[(size_t)ti * conv_dim5 + ch] = bf2f(f2bf(siluf_(h0 * w0 + h1 * w1 + h2 * w2 + x3 * w3)));
+                        h0 = h1; h1 = h2; h2 = x3;
+                    }
+                    ref_cs[cbase + 0] = h1_u;
+                    ref_cs[cbase + 1] = h2_u;
+                    for (int ti = 0; ti < slen && 2 + ti < cslen; ++ti)
+                        ref_cs[cbase + 2 + ti] = hin_raw[(size_t)(b0 + ti) * in_w5 + ch];
+                }
+                auto dot_ab = [&](int t, int row) -> float {
+                    float acc_d = 0.0f;
+                    for (int d = 0; d < K_in5; ++d)
+                        acc_d += bf2f(hin_x[(size_t)t * K_in5 + d]) * bf2f(hab_w[(size_t)row * K_in5 + d]);
+                    return bf2f(f2bf(acc_d));
+                };
+                for (int h = 0; h < H5; ++h) {
+                    std::vector<float> S((size_t)V * K, 0.0f);
+                    float* anc_p = ref_st.data() + ((size_t)anc * H5 + h) * V * K;
+                    float* fac_p = ref_st.data() + ((size_t)fac * H5 + h) * V * K;
+                    if (warm) {
+                        std::memcpy(S.data(), anc_p, (size_t)V * K * sizeof(float));
+                        for (int i = 0; i < hacc[s]; ++i) {
+                            const float* rb = fac_p + (size_t)i * R5;
+                            const float alpha = std::exp(rb[0]);
+                            for (float& v : S) v *= alpha;
+                            for (int j = 0; j < HN; ++j) {
+                                const float* kb = rb + 1 + j * (K + V + 1);
+                                const float bt = kb[K + V];
+                                for (int e = 0; e < V; ++e) {
+                                    float pred = 0.0f;
+                                    for (int d = 0; d < K; ++d) pred += S[(size_t)e * K + d] * kb[d];
+                                    const float u = bt * (kb[K + e] - pred);
+                                    for (int d = 0; d < K; ++d) S[(size_t)e * K + d] += u * kb[d];
+                                }
+                            }
+                        }
+                    }
+                    std::memcpy(anc_p, S.data(), (size_t)V * K * sizeof(float));
+                    for (int ti = 0; ti < slen; ++ti) {
+                        const int t = b0 + ti;
+                        float* rb = fac_p + (size_t)ti * R5;
+                        const float raw_g = -std::exp(halog[h]) * softplus20_(dot_ab(t, h) + hdtb[h]);
+                        const float gdec = std::fmax(raw_g, dlb);
+                        rb[0] = gdec;
+                        const float alpha = std::exp(gdec);
+                        for (float& v : S) v *= alpha;
+                        for (int j = 0; j < HN; ++j) {
+                            float kn[128], nrm = 0.0f;
+                            const float* kc = conv_out.data() + (size_t)ti * conv_dim5 + qd5 + (h * HN + j) * K;
+                            const float* vc = conv_out.data() + (size_t)ti * conv_dim5 + qd5 + kd5 + (h * HN + j) * V;
+                            for (int d = 0; d < K; ++d) { kn[d] = kc[d]; nrm += kn[d] * kn[d]; }
+                            const float inv = 1.0f / std::sqrt(nrm + l2_eps);
+                            for (int d = 0; d < K; ++d) kn[d] *= inv;
+                            const float bt = sigmoidf_(dot_ab(t, H5 + h * HN + j));
+                            float* kb = rb + 1 + j * (K + V + 1);
+                            for (int d = 0; d < K; ++d) kb[d] = kn[d];
+                            for (int e = 0; e < V; ++e) kb[K + e] = vc[e];
+                            kb[K + V] = bt;
+                            for (int e = 0; e < V; ++e) {
+                                float pred = 0.0f;
+                                for (int d = 0; d < K; ++d) pred += S[(size_t)e * K + d] * kn[d];
+                                const float u = bt * (vc[e] - pred);
+                                for (int d = 0; d < K; ++d) S[(size_t)e * K + d] += u * kn[d];
+                            }
+                        }
+                        float qn[128], qnrm = 0.0f;
+                        const float* qc = conv_out.data() + (size_t)ti * conv_dim5 + h * K;
+                        for (int d = 0; d < K; ++d) { qn[d] = qc[d]; qnrm += qn[d] * qn[d]; }
+                        const float qinv = scale / std::sqrt(qnrm + l2_eps);
+                        for (int d = 0; d < K; ++d) qn[d] *= qinv;
+                        float u_gate[64], ss2 = 0.0f;
+                        for (int e = 0; e < V; ++e) {
+                            float acc_o = 0.0f;
+                            for (int d = 0; d < K; ++d) acc_o += S[(size_t)e * K + d] * qn[d];
+                            const float ov = bf2f(f2bf(acc_o));
+                            const float zv = bf2f(hin_raw[(size_t)t * in_w5 + conv_dim5 + h * V + e]);
+                            u_gate[e] = (zv * sigmoidf_(zv)) * ov;
+                            ss2 += u_gate[e] * u_gate[e];
+                        }
+                        const float rs = 1.0f / std::sqrt(ss2 / (float)V + norm_eps);
+                        for (int e = 0; e < V; ++e)
+                            ref_o[(size_t)t * zd5 + h * V + e] = f2bf(u_gate[e] * rs * hgain[h * V + e]);
+                    }
+                }
+            }
+
+            DevBuf<uint16_t> din(hin_raw), dinx(hin_x), dabw(hab_w), dcw(hcw);
+            DevBuf<float> dalog(halog), ddtb(hdtb), dgw(hgain);
+            DevBuf<int32_t> didx(hidx), dcu(hcu), dacc(hacc), dinit(hinit), dcidx(hcidx);
+            for (int nt : {22, 20}) {
+                DevBuf<uint16_t> dcs0(hcs), dcs1(hcs), do0((size_t)T * zd5), do1((size_t)T * zd5);
+                DevBuf<float> dst0(hstate), dst1(hstate);
+                for (int ch : {0, 1}) {
+                    RadTensor ts[22] = {
+                        mk_ts(din.ptr,               RAD_BF16, {T, H5, K},     {in_w5, K, 1}),
+                        mk_ts(din.ptr + qd5,         RAD_BF16, {T, H5, HN, K}, {in_w5, HN * K, K, 1}),
+                        mk_ts(din.ptr + qd5 + kd5,   RAD_BF16, {T, H5, HN, V}, {in_w5, HN * V, V, 1}),
+                        mk_none(), mk_none(),
+                        mk_t(dalog.ptr, RAD_F32, {H5}), mk_t(ddtb.ptr, RAD_F32, {H5}),
+                        mk_t(ch ? dst1.ptr : dst0.ptr, RAD_F32, {slots, H5, V, K}),
+                        mk_t(didx.ptr, RAD_I32, {N, width}), mk_t(dcu.ptr, RAD_I32, {N + 1}),
+                        mk_t(dacc.ptr, RAD_I32, {N}), mk_t(dinit.ptr, RAD_I32, {N}),
+                        mk_t(ch ? do1.ptr : do0.ptr, RAD_BF16, {T, zd5}),
+                        mk_t(dcw.ptr, RAD_BF16, {conv_dim5, 4}),
+                        mk_t(ch ? dcs1.ptr : dcs0.ptr, RAD_BF16, {cslots, conv_dim5, cslen}),
+                        mk_t(dcidx.ptr, RAD_I32, {N}),
+                        mk_t(dinx.ptr, RAD_BF16, {T, K_in5}),
+                        mk_t(dabw.ptr, RAD_BF16, {H5 + H5 * HN, K_in5}),
+                        mk_ts(din.ptr + conv_dim5, RAD_BF16, {T, zd5}, {in_w5, 1}),
+                        mk_t(dgw.ptr, RAD_F32, {zd5}),
+                        mk_none(), mk_none(),
+                    };
+                    RadParam ps[] = {
+                        RAD_INT("M", T), RAD_INT("heads", H5), RAD_INT("head_k", K),
+                        RAD_INT("head_v", V), RAD_INT("householder", HN),
+                        RAD_F64("scale", scale), RAD_F64("l2_eps", l2_eps),
+                        RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
+                        RAD_STR("state_form", "anchor"),
+                        RAD_F64("decay_lower_bound", dlb), RAD_F64("norm_eps", norm_eps),
+                        RAD_INT("chain", ch),
+                    };
+                    RadArgs a{ ts, nt, ps, 13, nullptr, 0, inst5 };
+                    check(k_upd->launch(&a, nullptr) == RAD_OK, "flash gdp h5 bf16-out launch");
+                }
+                HIPCHECK(hipDeviceSynchronize());
+                auto go0 = do0.to_host(), go1 = do1.to_host();
+                auto gst0 = dst0.to_host(), gst1 = dst1.to_host();
+                auto gcs0 = dcs0.to_host(), gcs1 = dcs1.to_host();
+                const bool ch_eq = (go0 == go1 && gst0 == gst1 && gcs0 == gcs1);
+                const bool cs_eq = (gcs0 == ref_cs);
+                const double eo = rel_l2_bf(go0, ref_o);
+                const double es = rel_l2_f(gst0, ref_st);
+                check(ch_eq && cs_eq && eo < 6e-3 && es < 2e-3, "flash gdp h5 bf16-out parity & chain");
+                std::printf("  ok flash_gdp_h5_bf16 (N=%d,nt=%d) eo=%.2e es=%.2e cs=%d ch=%d\n",
+                            N, nt, eo, es, (int)cs_eq, (int)ch_eq);
+            }
+        }
+        if (k_upd->fini && inst5) k_upd->fini(inst5);
     }
 
     /* Part B: OOT nemo_gdp_chunk_k128_c64_bf16 parity (H=10, V=64, K=128, HN=3, M=256, dlb=-20)

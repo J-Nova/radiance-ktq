@@ -3871,10 +3871,13 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
     for (int i = 13; i < a->n_t && i < 22; ++i) {
         if (r4d_opt(a, i)) { has_extra_opds = true; break; }
     }
+    const RadTensor* oq_t = (a->n_t > 20) ? r4d_opt(a, 20) : nullptr;
+    const RadTensor* os_t = (a->n_t > 21) ? r4d_opt(a, 21) : nullptr;
+    const bool want_oq = (oq_t && oq_t->data && os_t && os_t->data);
+    const bool half_oq = ((oq_t && oq_t->data) != (os_t && os_t->data));
     const bool has_f22_opds =
-        a->n_t >= 22 && r4d_opt(a, 13) && r4d_opt(a, 14) && r4d_opt(a, 16) &&
-        r4d_opt(a, 17) && r4d_opt(a, 18) && r4d_opt(a, 19) && r4d_opt(a, 20) &&
-        r4d_opt(a, 21);
+        a->n_t >= 20 && !half_oq && r4d_opt(a, 13) && r4d_opt(a, 14) && r4d_opt(a, 16) &&
+        r4d_opt(a, 17) && r4d_opt(a, 18) && r4d_opt(a, 19);
     if (has_extra_opds && !has_f22_opds) return R4D_NO(RAD_E_UNSUPPORTED);
 
     if (has_f22_opds) {
@@ -3892,9 +3895,9 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         const RadTensor* ab_w = r4d_opt(a, 17);
         const RadTensor* zg   = r4d_opt(a, 18);
         const RadTensor* gw   = r4d_opt(a, 19);
-        const RadTensor* oq   = r4d_opt(a, 20);
-        const RadTensor* os   = r4d_opt(a, 21);
-        if (!o || !cw || !cs || !in_x || !ab_w || !zg || !gw || !oq || !os)
+        const RadTensor* oq   = want_oq ? oq_t : nullptr;
+        const RadTensor* os   = want_oq ? os_t : nullptr;
+        if (!o || !cw || !cs || !in_x || !ab_w || !zg || !gw)
             return R4D_NO(RAD_E_INVAL);
 
         NemoGdpFusedArgs fg;
@@ -3903,7 +3906,9 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         const long long K = r4d_geti_or(a, "head_k", 0);
         const long long V = r4d_geti_or(a, "head_v", 0);
         const long long n = r4d_geti_or(a, "householder", 0);
-        if (K != kGkd || V != 64 || (H & 1) != 0 || H < 2 || H > 65535 || n < 1 || n > kMaxN)
+        if (K != kGkd || V != 64 || H < 1 || H > 65535 || n < 1 || n > kMaxN)
+            return R4D_NO(RAD_E_SHAPE);
+        if (want_oq && ((H & 1) != 0 || H < 2))
             return R4D_NO(RAD_E_SHAPE);
 
         const char* mode = r4d_gets(a, "mode");
@@ -3943,7 +3948,7 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
             cw->dtype != RAD_BF16 || cs->dtype != RAD_BF16 ||
             (cidx && cidx->dtype != RAD_I32) || in_x->dtype != RAD_BF16 ||
             ab_w->dtype != RAD_BF16 || zg->dtype != RAD_BF16 || gw->dtype != RAD_F32 ||
-            oq->dtype != RAD_I8 || os->dtype != RAD_F32)
+            (want_oq && (oq->dtype != RAD_I8 || os->dtype != RAD_F32)))
             return R4D_NO(RAD_E_DTYPE);
 
         int N = 0;
@@ -3951,26 +3956,31 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         const long long T = q->rank >= 1 ? q->shape[0] : 0;
         if (T < 1 || T * n >= (1LL << 31)) return R4D_NO(RAD_E_SHAPE);
 
-        long long os_inner = 1;
-        for (uint32_t i = 1; i < os->rank; ++i) os_inner *= os->shape[i];
-        long long og8 = r4d_geti_or(a, "group", 0);
-        if (og8 == 0) {
-            if (os->rank >= 2 && (H & 3) == 0 && os_inner == (H >> 2)) og8 = 256;
-            else og8 = 128;
+        long long og8 = 128;
+        long long os_cols = 0;
+        long long oqp = 0, osp = 0;
+        if (want_oq) {
+            long long os_inner = 1;
+            for (uint32_t i = 1; i < os->rank; ++i) os_inner *= os->shape[i];
+            og8 = r4d_geti_or(a, "group", 0);
+            if (og8 == 0) {
+                if (os->rank >= 2 && (H & 3) == 0 && os_inner == (H >> 2)) og8 = 256;
+                else og8 = 128;
+            }
+            if ((og8 != 128 && og8 != 256) || (og8 == 256 && (H & 3) != 0))
+                return R4D_NO(RAD_E_SHAPE);
+            os_cols = (og8 == 256) ? (H >> 2) : (H >> 1);
+            oqp = gdp_rows(oq, T, H * V);
+            osp = gdp_rows(os, T, os_cols);
+            if (!fits_i32(oqp) || !fits_i32(osp)) return R4D_NO(RAD_E_STRIDE);
         }
-        if ((og8 != 128 && og8 != 256) || (og8 == 256 && (H & 3) != 0))
-            return R4D_NO(RAD_E_SHAPE);
-        const long long os_cols = (og8 == 256) ? (H >> 2) : (H >> 1);
 
         const long long qp  = gdp_rows(q, T, H * K);
         const long long kp  = gdp_rows(k, T, H * n * K);
         const long long vp  = gdp_rows(v, T, H * n * V);
         const long long op  = gdp_rows(o, T, H * V);
         const long long zp  = gdp_rows(zg, T, H * V);
-        const long long oqp = gdp_rows(oq, T, H * V);
-        const long long osp = gdp_rows(os, T, os_cols);
-        if (!fits_i32(qp) || !fits_i32(kp) || !fits_i32(vp) || !fits_i32(op) ||
-            !fits_i32(zp) || !fits_i32(oqp) || !fits_i32(osp))
+        if (!fits_i32(qp) || !fits_i32(kp) || !fits_i32(vp) || !fits_i32(op) || !fits_i32(zp))
             return R4D_NO(RAD_E_STRIDE);
         if (!al16(q->data) || !al16(k->data) || (qp & 7) || (kp & 7))
             return R4D_NO(RAD_E_STRIDE);
@@ -4034,8 +4044,8 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         fg.ab_w   = (const uint16_t*)ab_w->data;
         fg.z_gate   = (const uint16_t*)zg->data;
         fg.o_norm_w = (const float*)gw->data;
-        fg.oq = (int8_t*)oq->data;
-        fg.os = (float*)os->data;
+        fg.oq = want_oq ? (int8_t*)oq->data : nullptr;
+        fg.os = want_oq ? (float*)os->data : nullptr;
         fg.qp = (int)qp; fg.kp = (int)kp; fg.vp = (int)vp;
         fg.ap = 0; fg.bp = 0; fg.op = (int)op;
         fg.ss0 = (int)st->stride[0]; fg.ss1 = (int)st->stride[1]; fg.slots = (int)st->shape[0];
@@ -4053,18 +4063,22 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         fg.oqp = (int)oqp;
         fg.osp = (int)osp;
         fg.o_aligned = (al_n(o->data, 8u) && (op % 4) == 0 &&
-                        al_n(oq->data, 4u) && (oqp % 4) == 0) ? 1 : 0;
-        fg.oq_g256   = (og8 == 256) ? 1 : 0;
+                        (!want_oq || (al_n(oq->data, 4u) && (oqp % 4) == 0))) ? 1 : 0;
+        fg.oq_g256   = (want_oq && og8 == 256) ? 1 : 0;
 
         if (fg.anchor && (fg.iw < 4 || 6 * (1 + n * (kGkd + V + 1)) > V * kGkd))
             return R4D_NO(RAD_E_SHAPE);
 
         const hipStream_t stream = (hipStream_t)s;
         auto* inst = static_cast<GdpSyncInst*>(a->instance);
-        const long long npairs = (long long)N * os_cols;
-        if (npairs >= (1LL << 31)) return R4D_NO(RAD_E_SHAPE);
-        fg.pair_ctr = nemo_gdp_pair_ctr(inst, (int)npairs, stream);
-        if (!fg.pair_ctr) return R4D_NO(RAD_E_DEVICE);
+        if (want_oq) {
+            const long long npairs = (long long)N * os_cols;
+            if (npairs >= (1LL << 31)) return R4D_NO(RAD_E_SHAPE);
+            fg.pair_ctr = nemo_gdp_pair_ctr(inst, (int)npairs, stream);
+            if (!fg.pair_ctr) return R4D_NO(RAD_E_DEVICE);
+        } else {
+            fg.pair_ctr = nullptr;
+        }
 
         const long long nh_tot = (long long)N * H;
         const long long M_eff  = std::min<long long>(T, r4d_geti_or(a, "M", T));
@@ -4079,11 +4093,15 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
             const int vsp = gdp_fused22_vsplit_pref();
             if (vsp == 4 || vsp == 8) {
                 if (T <= 48) vs = vsp;
-            } else if (vsp == 1 && T <= 48 && nh_tot <= 16 && (nh_tot * 4 <= 64) &&
-                       (fg.has_decay_lb || K_in >= 4096)) {
-                /* Flash-422B TP4 (H=10, N=1 -> 40 WGs x 4w = 160 <= 384) and TP8 (H=5 -> 20 WGs).
-                 * Preserves VS=1 default on Nano (H in {6,12}, K_in=3072, no decay_lb). */
-                vs = 4;
+            } else if (vsp == 1 && T <= 48) {
+                if (nh_tot <= 8 && (nh_tot * 8 <= 64)) {
+                    /* Nano TP4 (H=6, N=1 -> 48 WGs) and Flash TP8 (H=5, N=1 -> 40 WGs). */
+                    vs = 8;
+                } else if (nh_tot <= 16 && (nh_tot * 4 <= 64)) {
+                    /* Nano TP2 (H=12, N=1 -> 48 WGs), Flash TP4 (H=10, N=1 -> 40 WGs),
+                     * Nano TP4 (H=6, N=2 -> 48 WGs), and Flash TP8 (H=5, N=2 -> 40 WGs). */
+                    vs = 4;
+                }
             }
         }
         (void)M_eff;

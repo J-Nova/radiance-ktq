@@ -70,15 +70,16 @@ struct WideResid {
                             RAD_NOWEIGHTS),
                   { x }, { x });
     }
-    /* 8-rank one-shot P2P AR crosses over to stock two-shot AR + local single-pass wres_write_read
-     * around 24K elements on 8x RDNA 4 PCIe hosts; override via RADIANCE_NEMO_TP8_ONESHOT_MAX_ELEMS. */
+    /* 8-rank one-shot P2P AR crosses over to two-shot WHT6 / stock AR around 36K elements on
+     * 8x RDNA 4 PCIe hosts (covers M=5 of 7168 = 35840 and M=6 of 5632 = 33792); override via
+     * RADIANCE_NEMO_TP8_ONESHOT_MAX_ELEMS. */
     static int64_t tp8_oneshot_max_elems() {
         const char* e = std::getenv("RADIANCE_NEMO_TP8_ONESHOT_MAX_ELEMS");
         if (e && *e) {
             const long long v = std::strtoll(e, nullptr, 10);
             if (v > 0) return (int64_t)v;
         }
-        return 24576;
+        return 36864;
     }
     static int64_t ar_oneshot_row_cap(int world, int64_t width, int64_t hard_cap) {
         int64_t cap = hard_cap;
@@ -303,10 +304,13 @@ struct WideWrite {
     bool all_rows_fused_read() const {
         const bool wht6_all = (op_ar_write_read_wht6_pf != 0 &&
                                (op_write_read != 0 ||
+                                (ar_write_max_rows == 0 && wht6_pf_min_rows <= 1) ||
                                 (op_ar_write_read != 0 &&
                                  ar_write_max_rows + 1 >= wht6_pf_min_rows)));
         const bool lo_ok = (ar_write_max_rows == 0)
-            ? (op_ar_write_read_pf != 0 || (op_write_read != 0 && !op_ar_write))
+            ? (op_ar_write_read_pf != 0 ||
+               (op_ar_write_read_wht6_pf != 0 && wht6_pf_min_rows <= 1) ||
+               (op_write_read != 0 && !op_ar_write))
             : (op_ar_write_read != 0);
         return lo_ok && (op_ar_write_read_pf != 0 || wht6_all || op_write_read != 0);
     }
@@ -314,10 +318,13 @@ struct WideWrite {
     int64_t fused_read_rows() const {
         const bool wht6_all = (op_ar_write_read_wht6_pf != 0 &&
                                (op_write_read != 0 ||
+                                (ar_write_max_rows == 0 && wht6_pf_min_rows <= 1) ||
                                 (op_ar_write_read != 0 &&
                                  ar_write_max_rows + 1 >= wht6_pf_min_rows)));
         const bool lo_ok = (ar_write_max_rows == 0)
-            ? (op_ar_write_read_pf != 0 || (op_write_read != 0 && !op_ar_write))
+            ? (op_ar_write_read_pf != 0 ||
+               (op_ar_write_read_wht6_pf != 0 && wht6_pf_min_rows <= 1) ||
+               (op_write_read != 0 && !op_ar_write))
             : (op_ar_write_read != 0);
         if (!lo_ok) return 0;
         if (max_tok <= ar_write_max_rows) return max_tok;
@@ -508,7 +515,9 @@ struct WideWrite {
         if (fuse_ar && WideResid::world_ok(g.world) && !g.wire_exact &&
             WideResid::n_ok(g.n_embd) && want_fuse_ar_read() && want_wht6_wres_fuse() &&
             (p1_shape_ok || p2_shape_ok || p3_shape_ok)) {
-            const int64_t pf_lo = std::max<int64_t>(65, ar_write_max_rows + 1);
+            const int64_t pf_lo = (g.world >= 4)
+                                      ? (ar_write_max_rows > 0 ? (ar_write_max_rows + 1) : 1)
+                                      : std::max<int64_t>(65, ar_write_max_rows + 1);
             const int64_t pf_hi = std::max<int64_t>(g.max_tok, pf_lo);
             const char* wht_op = p3_shape_ok
                 ? "ar_wres_write_readout_wht6_rmsnorm"

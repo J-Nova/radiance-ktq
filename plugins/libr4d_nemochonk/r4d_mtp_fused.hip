@@ -15,7 +15,7 @@
  *      r1 = x0 + branch, and RMSNorm/FWHT128/i8g in one M-block chained launch.
  *
  *   4. rmsnorm_had_quant_i8g (n = 3072, 5632, M <= 64):
- *      Runs single-pass 12-wave (n=3072) or 22-wave (n=5632) register-cached RMSNorm,
+ *      Runs single-pass 12-wave (n=3072) or 11-wave 2-sub (n=5632) register-cached RMSNorm,
  *      FWHT128, and symmetric int8 quantization.
  */
 
@@ -39,7 +39,7 @@ constexpr uint32_t kMtpN            = 3072u;
 constexpr uint32_t kMtpThreads      = 384u; /* 12 wave32s x 8 elems/thread = 3072 */
 constexpr int      kMtpWaves        = 12;
 constexpr uint32_t kMtpFlashN       = 5632u;
-constexpr int      kMtpFlashWaves   = 22; /* 22 wave32s x 8 elems/thread = 5632 */
+constexpr int      kMtpFlashWaves   = 11; /* 11 wave32s x 2 sub-chunks x 8 elems/thread = 5632 */
 
 bool mtp_chain_unbounded() {
     static const bool on = [] {
@@ -101,10 +101,9 @@ template <int SUB>
 __device__ __forceinline__ void mtp_emit_port(
     const float (&x)[8], float rs, const float* __restrict__ gain,
     int8_t* __restrict__ q8, float* __restrict__ s8, uint16_t* __restrict__ xo,
-    uint32_t row, uint32_t tid, int wave, int lane,
+    uint32_t row, uint32_t c0, int sub_wave, int lane,
     uint32_t col_off, uint32_t grp_off, long q_ld, long sc_ld, long x_ld)
 {
-    const uint32_t c0 = tid * 8u;
     const float4 g0 = *(const float4*)(gain + c0);
     const float4 g1 = *(const float4*)(gain + c0 + 4u);
     const float gw[8] = { g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w };
@@ -133,9 +132,9 @@ __device__ __forceinline__ void mtp_emit_port(
     const float sc  = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 1.0f;
     const float inv = 1.0f / sc;
     if constexpr (SUB == 2) {
-        if (lane == 0) s8[(long)row * sc_ld + grp_off + wave] = sc;
+        if (lane == 0) s8[(long)row * sc_ld + grp_off + sub_wave] = sc;
     } else {
-        if ((lane & 15) == 0) s8[(long)row * sc_ld + grp_off + wave * 2 + (lane >> 4)] = sc;
+        if ((lane & 15) == 0) s8[(long)row * sc_ld + grp_off + sub_wave * 2 + (lane >> 4)] = sc;
     }
     const uint32_t pk0 = q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
     const uint32_t pk1 = q8_pack4<true>(v[4], v[5], v[6], v[7], inv);
@@ -156,6 +155,9 @@ void mtp_enorm_hnorm_had_quant_i8g_kernel(
     uint32_t M,
     long emb_ld, long hid_ld, long q_ld, long sc_ld, float eps)
 {
+    constexpr int      kSub      = (int)(kN / ((uint32_t)kWaves * 256u));
+    constexpr uint32_t kSubWaves = (uint32_t)(kWaves * kSub);
+    static_assert((uint32_t)(kWaves * kSub) * 256u == kN, "kWaves * kSub * 256 must equal kN");
     if constexpr (CH::on) r4d_chain_wait_vec();
 
     __shared__ float s_ss[kWaves];
@@ -166,22 +168,26 @@ void mtp_enorm_hnorm_had_quant_i8g_kernel(
     const int      lane = (int)(tid & 31u);
     const float*    const gain    = half ? hn : en;
     const uint32_t col_off = half ? kN : 0u;
-    const uint32_t grp_off = half ? (SUB == 2 ? (uint32_t)kWaves : (uint32_t)(2 * kWaves)) : 0u;
+    const uint32_t grp_off = half ? (SUB == 2 ? kSubWaves : (2u * kSubWaves)) : 0u;
 
     for (uint32_t row = blockIdx.y; row < M; row += gridDim.y) {
         const uint16_t* const src = half ? (hid + (long)row * hid_ld) : (emb + (long)row * emb_ld);
-        const uint4 in = *(const uint4*)(src + tid * 8u);
-        const uint32_t w[4] = { in.x, in.y, in.z, in.w };
-        float x[8];
+        float x[kSub][8];
         float ss = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float a = mtp_bf_f32((uint16_t)w[i]);
-            const float b = mtp_bf_f32((uint16_t)(w[i] >> 16));
-            x[2 * i]     = a;
-            x[2 * i + 1] = b;
-            ss = fmaf(a, a, ss);
-            ss = fmaf(b, b, ss);
+        for (int sub = 0; sub < kSub; ++sub) {
+            const uint32_t c0 = ((uint32_t)(wave * kSub + sub) * 32u + (uint32_t)lane) * 8u;
+            const uint4 in = *(const uint4*)(src + c0);
+            const uint32_t w[4] = { in.x, in.y, in.z, in.w };
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float a = mtp_bf_f32((uint16_t)w[i]);
+                const float b = mtp_bf_f32((uint16_t)(w[i] >> 16));
+                x[sub][2 * i]     = a;
+                x[sub][2 * i + 1] = b;
+                ss = fmaf(a, a, ss);
+                ss = fmaf(b, b, ss);
+            }
         }
         ss = mtp_wave_sum_f(ss);
         if (lane == 0) s_ss[wave] = ss;
@@ -191,8 +197,13 @@ void mtp_enorm_hnorm_had_quant_i8g_kernel(
         for (int i = 0; i < kWaves; ++i) tot += s_ss[i];
         const float rs = rsqrtf(tot * (1.0f / (float)kN) + eps);
 
-        mtp_emit_port<SUB>(x, rs, gain, q8, s8, nullptr, row, tid, wave, lane,
-                           col_off, grp_off, q_ld, sc_ld, 0);
+#pragma unroll
+        for (int sub = 0; sub < kSub; ++sub) {
+            const int sub_wave = wave * kSub + sub;
+            const uint32_t c0 = ((uint32_t)sub_wave * 32u + (uint32_t)lane) * 8u;
+            mtp_emit_port<SUB>(x[sub], rs, gain, q8, s8, nullptr, row, c0, sub_wave, lane,
+                               col_off, grp_off, q_ld, sc_ld, 0);
+        }
         if (row + gridDim.y < M) lds_barrier();
     }
 
@@ -282,8 +293,8 @@ void mtp_join_dual_norm_had_quant_i8g_kernel(
         const float inv_r = rsqrtf(tr * (1.0f / (float)kMtpN) + eps);
         const float inv_x = rsqrtf(tx * (1.0f / (float)kMtpN) + eps);
 
-        mtp_emit_port<SUB>(rf, inv_r, fn, fq8, fs8, fx, row, tid, wave, lane, 0u, 0u, fq_ld, fs_ld, fx_ld);
-        mtp_emit_port<SUB>(xf, inv_x, sn, rq8, rs8, rx, row, tid, wave, lane, 0u, 0u, rq_ld, rs_ld, rx_ld);
+        mtp_emit_port<SUB>(rf, inv_r, fn, fq8, fs8, fx, row, tid * 8u, wave, lane, 0u, 0u, fq_ld, fs_ld, fx_ld);
+        mtp_emit_port<SUB>(xf, inv_x, sn, rq8, rs8, rx, row, tid * 8u, wave, lane, 0u, 0u, rq_ld, rs_ld, rx_ld);
         if (row + gridDim.x < M) lds_barrier();
     }
 
@@ -294,7 +305,8 @@ void mtp_join_dual_norm_had_quant_i8g_kernel(
 
 /* Single-port sequential MTP join (shortcut_moe=0, n = 3072 | 5632, group = 128 | 256).
  * Computes r1[row] = rnd_bf16(x0[src] + br[src]), then RMSNorm(r1; fn, eps) -> optional fx,
- * FWHT128 -> (fq8, fs8). Uses r4d_chain_wait() because ids[row] is a uniform device load. */
+ * FWHT128 -> (fq8, fs8). ids[row] uses an atomic global_load (vector path), so r4d_chain_wait_vec()
+ * is safe. */
 template <uint32_t kN, int kWaves, int SUB, class CH>
 __global__ __launch_bounds__(kWaves * 32)
 void mtp_join_norm_had_quant_i8g_kernel(
@@ -310,7 +322,9 @@ void mtp_join_norm_had_quant_i8g_kernel(
     long x0_ld, long br_ld, long r1_ld,
     long fq_ld, long fs_ld, long fx_ld, float eps)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    constexpr int kSub = (int)(kN / ((uint32_t)kWaves * 256u));
+    static_assert((uint32_t)(kWaves * kSub) * 256u == kN, "kWaves * kSub * 256 must equal kN");
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     __shared__ float s_ss_r[kWaves];
 
@@ -323,31 +337,34 @@ void mtp_join_norm_had_quant_i8g_kernel(
                                                                __HIP_MEMORY_SCOPE_AGENT)
                                  : row;
 
-        const uint4 xv = *(const uint4*)(x0 + (long)src * x0_ld + tid * 8u);
-        const uint4 bv = *(const uint4*)(br + (long)src * br_ld + tid * 8u);
-        const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
-        const uint32_t bw[4] = { bv.x, bv.y, bv.z, bv.w };
-
-        float rf[8];
-        uint32_t ro[4];
+        float rf[kSub][8];
         float ssr = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float x_lo = mtp_bf_f32((uint16_t)xw[i]);
-            const float x_hi = mtp_bf_f32((uint16_t)(xw[i] >> 16));
-            const float b_lo = mtp_bf_f32((uint16_t)bw[i]);
-            const float b_hi = mtp_bf_f32((uint16_t)(bw[i] >> 16));
-            const uint16_t r_lo = mtp_rne_bf16(x_lo + b_lo);
-            const uint16_t r_hi = mtp_rne_bf16(x_hi + b_hi);
-            ro[i] = (uint32_t)r_lo | ((uint32_t)r_hi << 16);
-            const float rv0 = mtp_bf_f32(r_lo);
-            const float rv1 = mtp_bf_f32(r_hi);
-            rf[2 * i]     = rv0;
-            rf[2 * i + 1] = rv1;
-            ssr = fmaf(rv0, rv0, ssr);
-            ssr = fmaf(rv1, rv1, ssr);
+        for (int sub = 0; sub < kSub; ++sub) {
+            const uint32_t c0 = ((uint32_t)(wave * kSub + sub) * 32u + (uint32_t)lane) * 8u;
+            const uint4 xv = *(const uint4*)(x0 + (long)src * x0_ld + c0);
+            const uint4 bv = *(const uint4*)(br + (long)src * br_ld + c0);
+            const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
+            const uint32_t bw[4] = { bv.x, bv.y, bv.z, bv.w };
+            uint32_t ro[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float x_lo = mtp_bf_f32((uint16_t)xw[i]);
+                const float x_hi = mtp_bf_f32((uint16_t)(xw[i] >> 16));
+                const float b_lo = mtp_bf_f32((uint16_t)bw[i]);
+                const float b_hi = mtp_bf_f32((uint16_t)(bw[i] >> 16));
+                const uint16_t r_lo = mtp_rne_bf16(x_lo + b_lo);
+                const uint16_t r_hi = mtp_rne_bf16(x_hi + b_hi);
+                ro[i] = (uint32_t)r_lo | ((uint32_t)r_hi << 16);
+                const float rv0 = mtp_bf_f32(r_lo);
+                const float rv1 = mtp_bf_f32(r_hi);
+                rf[sub][2 * i]     = rv0;
+                rf[sub][2 * i + 1] = rv1;
+                ssr = fmaf(rv0, rv0, ssr);
+                ssr = fmaf(rv1, rv1, ssr);
+            }
+            *(uint4*)(r1 + (long)row * r1_ld + c0) = make_uint4(ro[0], ro[1], ro[2], ro[3]);
         }
-        *(uint4*)(r1 + (long)row * r1_ld + tid * 8u) = make_uint4(ro[0], ro[1], ro[2], ro[3]);
 
         ssr = mtp_wave_sum_f(ssr);
         if (lane == 0) s_ss_r[wave] = ssr;
@@ -358,8 +375,13 @@ void mtp_join_norm_had_quant_i8g_kernel(
         for (int i = 0; i < kWaves; ++i) tr += s_ss_r[i];
         const float inv_r = rsqrtf(tr * (1.0f / (float)kN) + eps);
 
-        mtp_emit_port<SUB>(rf, inv_r, fn, fq8, fs8, fx, row, tid, wave, lane,
-                           0u, 0u, fq_ld, fs_ld, fx_ld);
+#pragma unroll
+        for (int sub = 0; sub < kSub; ++sub) {
+            const int sub_wave = wave * kSub + sub;
+            const uint32_t c0 = ((uint32_t)sub_wave * 32u + (uint32_t)lane) * 8u;
+            mtp_emit_port<SUB>(rf[sub], inv_r, fn, fq8, fs8, fx, row, c0, sub_wave, lane,
+                               0u, 0u, fq_ld, fs_ld, fx_ld);
+        }
         if (row + gridDim.x < M) lds_barrier();
     }
 
@@ -383,6 +405,8 @@ void nemo_rmsnorm_had_quant_i8g_kernel(
     float eps, float wadd,
     long x_ld, long r_ld, long q_ld, long sc_ld, long xo_ld)
 {
+    constexpr int kSub = (int)(kN / ((uint32_t)kWaves * 256u));
+    static_assert((uint32_t)(kWaves * kSub) * 256u == kN, "kWaves * kSub * 256 must equal kN");
     if constexpr (CH::on) r4d_chain_wait_vec();
 
     __shared__ float s_ss[kWaves];
@@ -390,52 +414,39 @@ void nemo_rmsnorm_had_quant_i8g_kernel(
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
-    const uint32_t c0   = tid * 8u;
-
-    float gw[8];
-    if constexpr (WF32) {
-        const float4 g0 = *(const float4*)((const float*)gain + c0);
-        const float4 g1 = *(const float4*)((const float*)gain + c0 + 4u);
-        gw[0] = g0.x + wadd; gw[1] = g0.y + wadd; gw[2] = g0.z + wadd; gw[3] = g0.w + wadd;
-        gw[4] = g1.x + wadd; gw[5] = g1.y + wadd; gw[6] = g1.z + wadd; gw[7] = g1.w + wadd;
-    } else {
-        const uint4 gu = *(const uint4*)((const uint16_t*)gain + c0);
-        const uint32_t gww[4] = { gu.x, gu.y, gu.z, gu.w };
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            gw[2 * i]     = mtp_bf_f32((uint16_t)gww[i]) + wadd;
-            gw[2 * i + 1] = mtp_bf_f32((uint16_t)(gww[i] >> 16)) + wadd;
-        }
-    }
 
     for (uint32_t row = blockIdx.x; row < M; row += gridDim.x) {
-        const uint4 xv = *(const uint4*)(x + (long)row * x_ld + c0);
-        const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
-        float xf[8];
+        float xf[kSub][8];
         float ss = 0.0f;
-        if (resid) {
-            const uint4 rv = *(const uint4*)(resid + (long)row * r_ld + c0);
-            const uint32_t rw[4] = { rv.x, rv.y, rv.z, rv.w };
-            uint32_t ro[4];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const uint16_t h0 = mtp_rne_bf16(mtp_bf_f32((uint16_t)xw[i]) + mtp_bf_f32((uint16_t)rw[i]));
-                const uint16_t h1 = mtp_rne_bf16(mtp_bf_f32((uint16_t)(xw[i] >> 16)) + mtp_bf_f32((uint16_t)(rw[i] >> 16)));
-                ro[i] = (uint32_t)h0 | ((uint32_t)h1 << 16);
-                const float a = mtp_bf_f32(h0), b = mtp_bf_f32(h1);
-                xf[2 * i] = a; xf[2 * i + 1] = b;
-                ss = fmaf(a, a, ss);
-                ss = fmaf(b, b, ss);
-            }
-            *(uint4*)(resid + (long)row * r_ld + c0) = make_uint4(ro[0], ro[1], ro[2], ro[3]);
-        } else {
+        for (int sub = 0; sub < kSub; ++sub) {
+            const uint32_t c0 = ((uint32_t)(wave * kSub + sub) * 32u + (uint32_t)lane) * 8u;
+            const uint4 xv = *(const uint4*)(x + (long)row * x_ld + c0);
+            const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
+            if (resid) {
+                const uint4 rv = *(const uint4*)(resid + (long)row * r_ld + c0);
+                const uint32_t rw[4] = { rv.x, rv.y, rv.z, rv.w };
+                uint32_t ro[4];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float a = mtp_bf_f32((uint16_t)xw[i]);
-                const float b = mtp_bf_f32((uint16_t)(xw[i] >> 16));
-                xf[2 * i] = a; xf[2 * i + 1] = b;
-                ss = fmaf(a, a, ss);
-                ss = fmaf(b, b, ss);
+                for (int i = 0; i < 4; ++i) {
+                    const uint16_t h0 = mtp_rne_bf16(mtp_bf_f32((uint16_t)xw[i]) + mtp_bf_f32((uint16_t)rw[i]));
+                    const uint16_t h1 = mtp_rne_bf16(mtp_bf_f32((uint16_t)(xw[i] >> 16)) + mtp_bf_f32((uint16_t)(rw[i] >> 16)));
+                    ro[i] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                    const float a = mtp_bf_f32(h0), b = mtp_bf_f32(h1);
+                    xf[sub][2 * i] = a; xf[sub][2 * i + 1] = b;
+                    ss = fmaf(a, a, ss);
+                    ss = fmaf(b, b, ss);
+                }
+                *(uint4*)(resid + (long)row * r_ld + c0) = make_uint4(ro[0], ro[1], ro[2], ro[3]);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float a = mtp_bf_f32((uint16_t)xw[i]);
+                    const float b = mtp_bf_f32((uint16_t)(xw[i] >> 16));
+                    xf[sub][2 * i] = a; xf[sub][2 * i + 1] = b;
+                    ss = fmaf(a, a, ss);
+                    ss = fmaf(b, b, ss);
+                }
             }
         }
 
@@ -447,37 +458,58 @@ void nemo_rmsnorm_had_quant_i8g_kernel(
         for (int i = 0; i < kWaves; ++i) tot += s_ss[i];
         const float rs = rsqrtf(tot * (1.0f / (float)kN) + eps);
 
-        float v[8];
-        uint16_t ob[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint16_t hb = mtp_rne_bf16((xf[j] * rs) * gw[j]);
-            ob[j] = hb;
-            v[j]  = mtp_bf_f32(hb);
-        }
-        if (xo) {
-            *(uint4*)(xo + (long)row * xo_ld + c0) = make_uint4(
-                (uint32_t)ob[0] | ((uint32_t)ob[1] << 16),
-                (uint32_t)ob[2] | ((uint32_t)ob[3] << 16),
-                (uint32_t)ob[4] | ((uint32_t)ob[5] << 16),
-                (uint32_t)ob[6] | ((uint32_t)ob[7] << 16));
-        }
+        for (int sub = 0; sub < kSub; ++sub) {
+            const int sub_wave = wave * kSub + sub;
+            const uint32_t c0 = ((uint32_t)sub_wave * 32u + (uint32_t)lane) * 8u;
+            float gw[8];
+            if constexpr (WF32) {
+                const float4 g0 = *(const float4*)((const float*)gain + c0);
+                const float4 g1 = *(const float4*)((const float*)gain + c0 + 4u);
+                gw[0] = g0.x + wadd; gw[1] = g0.y + wadd; gw[2] = g0.z + wadd; gw[3] = g0.w + wadd;
+                gw[4] = g1.x + wadd; gw[5] = g1.y + wadd; gw[6] = g1.z + wadd; gw[7] = g1.w + wadd;
+            } else {
+                const uint4 gu = *(const uint4*)((const uint16_t*)gain + c0);
+                const uint32_t gww[4] = { gu.x, gu.y, gu.z, gu.w };
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    gw[2 * i]     = mtp_bf_f32((uint16_t)gww[i]) + wadd;
+                    gw[2 * i + 1] = mtp_bf_f32((uint16_t)(gww[i] >> 16)) + wadd;
+                }
+            }
 
-        mtp_fwht128_8(v, lane);
-        float mx = 0.0f;
+            float v[8];
+            uint16_t ob[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(v[j]));
-        mx = (SUB == 2) ? mtp_wave_max_f(mx) : mtp_halfwave_max_f(mx);
-        const float sc  = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 1.0f;
-        const float inv = 1.0f / sc;
-        if constexpr (SUB == 2) {
-            if (lane == 0) s8[(long)row * sc_ld + wave] = sc;
-        } else {
-            if ((lane & 15) == 0) s8[(long)row * sc_ld + wave * 2 + (lane >> 4)] = sc;
+            for (int j = 0; j < 8; ++j) {
+                const uint16_t hb = mtp_rne_bf16((xf[sub][j] * rs) * gw[j]);
+                ob[j] = hb;
+                v[j]  = mtp_bf_f32(hb);
+            }
+            if (xo) {
+                *(uint4*)(xo + (long)row * xo_ld + c0) = make_uint4(
+                    (uint32_t)ob[0] | ((uint32_t)ob[1] << 16),
+                    (uint32_t)ob[2] | ((uint32_t)ob[3] << 16),
+                    (uint32_t)ob[4] | ((uint32_t)ob[5] << 16),
+                    (uint32_t)ob[6] | ((uint32_t)ob[7] << 16));
+            }
+
+            mtp_fwht128_8(v, lane);
+            float mx = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(v[j]));
+            mx = (SUB == 2) ? mtp_wave_max_f(mx) : mtp_halfwave_max_f(mx);
+            const float sc  = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 1.0f;
+            const float inv = 1.0f / sc;
+            if constexpr (SUB == 2) {
+                if (lane == 0) s8[(long)row * sc_ld + sub_wave] = sc;
+            } else {
+                if ((lane & 15) == 0) s8[(long)row * sc_ld + sub_wave * 2 + (lane >> 4)] = sc;
+            }
+            const uint32_t pk0 = q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
+            const uint32_t pk1 = q8_pack4<true>(v[4], v[5], v[6], v[7], inv);
+            *(uint2*)(q8 + (long)row * q_ld + c0) = make_uint2(pk0, pk1);
         }
-        const uint32_t pk0 = q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
-        const uint32_t pk1 = q8_pack4<true>(v[4], v[5], v[6], v[7], inv);
-        *(uint2*)(q8 + (long)row * q_ld + c0) = make_uint2(pk0, pk1);
         if (row + gridDim.x < M) lds_barrier();
     }
 

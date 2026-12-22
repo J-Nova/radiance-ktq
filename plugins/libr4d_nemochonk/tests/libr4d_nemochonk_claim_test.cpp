@@ -487,8 +487,8 @@ void test_claims(const std::string& so) {
                          1, "nemo_gemm_i8a8_relu2_had_i8g_n12288", 0, 1, 2);
         }
 
-        /* 4. nemo_gdp_update_rsplit claims Nano TP2 (heads=12) and TP4 (heads=6) without decay_lower_bound. */
-        for (int heads : {12, 6}) {
+        /* 4. nemo_gdp_update_rsplit claims Nano TP2 (heads=12), Nano TP4 (heads=6), and Flash TP8 (heads=5, BF16-out). */
+        for (int heads : {12, 6, 5}) {
             std::vector<RadParam> gdp_p = {
                 RAD_INT("M", 4), RAD_INT("heads", heads), RAD_INT("head_k", 128),
                 RAD_INT("head_v", 64), RAD_INT("householder", 3),
@@ -500,22 +500,71 @@ void test_claims(const std::string& so) {
             if (idx >= 0 && ka_fn(idx)->opd_shape) {
                 std::vector<RadParam> gdp_f = gdp_p;
                 gdp_f.push_back(RAD_F64("norm_eps", 1e-5));
-                RadOpdDesc d21{};
-                check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 21, &d21) == RAD_OK &&
-                      d21.shape[0] == 4 && d21.shape[1] == (heads * 64) / 128,
-                      "gdp_update_rsplit opd_shape(21) default g=128");
-                if (heads == 12) {
-                    std::vector<RadParam> gdp_256 = gdp_f;
-                    gdp_256.push_back(RAD_INT("group", 256));
-                    RadOpdDesc d21_256{};
-                    check(ka_fn(idx)->opd_shape(gdp_256.data(), (int)gdp_256.size(), 21, &d21_256) == RAD_OK &&
-                          d21_256.shape[0] == 4 && d21_256.shape[1] == (heads * 64) / 256,
-                          "gdp_update_rsplit opd_shape(21) g=256");
+                RadOpdDesc d12{}, d20{}, d21{};
+                check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 12, &d12) == RAD_OK &&
+                      d12.shape[0] == 4 && d12.shape[1] == heads * 64,
+                      "gdp_update_rsplit opd_shape(12) bf16 out");
+                if (heads == 5) {
+                    /* Odd H=5 (zd=320, not divisible by 128): BF16-out only, oq/os unsupported. */
+                    check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 20, &d20) == RAD_E_UNSUPPORTED,
+                          "gdp_update_rsplit H=5 opd_shape(20) unsupported");
+                    check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 21, &d21) == RAD_E_UNSUPPORTED,
+                          "gdp_update_rsplit H=5 opd_shape(21) unsupported");
+                } else {
+                    check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 21, &d21) == RAD_OK &&
+                          d21.shape[0] == 4 && d21.shape[1] == (heads * 64) / 128,
+                          "gdp_update_rsplit opd_shape(21) default g=128");
+                    if (heads == 12) {
+                        std::vector<RadParam> gdp_256 = gdp_f;
+                        gdp_256.push_back(RAD_INT("group", 256));
+                        RadOpdDesc d21_256{};
+                        check(ka_fn(idx)->opd_shape(gdp_256.data(), (int)gdp_256.size(), 21, &d21_256) == RAD_OK &&
+                              d21_256.shape[0] == 4 && d21_256.shape[1] == (heads * 64) / 256,
+                              "gdp_update_rsplit opd_shape(21) g=256");
+                    }
                 }
             }
         }
 
-        /* 5. Flash-422B H=32 sparse MQA prefill claims (BQ=1 default / BQ=2 fallback). */
+        /* 5. Wave 4 Flash n=5632 WHT6 N-rank small-M (M=7, 16) + TP8 wire=0 latent AR claims. */
+        for (int p2p : {1, 0}) {
+            const std::string sfx = p2p ? "" : "_host";
+            for (int ws : {4, 8}) {
+                for (int m : {7, 16}) {
+                    assert_claim("ar_wres_write_read_wht6_had_quant_i8g",
+                                 { RAD_INT("world_size", ws), RAD_INT("M", m), RAD_INT("n", 5632),
+                                   RAD_INT("streams", 3), RAD_INT("group", 256), RAD_INT("overlap", 0),
+                                   RAD_STR("dtype", "bf16") },
+                                 p2p, ("nemo_ar_wres_write_read_wht6_nrank_i8g256" + sfx).c_str(), 2, 0, 0);
+                    assert_claim("ar_wres_write_read_wht6_had_quant_i8g",
+                                 { RAD_INT("world_size", ws), RAD_INT("M", m), RAD_INT("n", 5632),
+                                   RAD_INT("streams", 3), RAD_INT("group", 128), RAD_INT("overlap", 1),
+                                   RAD_STR("dtype", "bf16") },
+                                 p2p, ("nemo_ar_wres_write_read_wht6_nrank_i8g128_ov" + sfx).c_str(), 2, 1, 0);
+                    assert_claim("ar_wres_write_read2_wht6_had_quant_i8g",
+                                 { RAD_INT("world_size", ws), RAD_INT("M", m), RAD_INT("n", 5632),
+                                   RAD_INT("streams", 3), RAD_INT("group", 256), RAD_INT("overlap", 0),
+                                   RAD_STR("dtype", "bf16") },
+                                 p2p, ("nemo_ar_wres_write_read2_wht6_nrank_i8g256" + sfx).c_str(), 2, 0, 0);
+                    assert_claim("ar_wres_write_readout_wht6_rmsnorm",
+                                 { RAD_INT("world_size", ws), RAD_INT("M", m), RAD_INT("n", 5632),
+                                   RAD_INT("streams", 3), RAD_INT("overlap", 1), RAD_STR("dtype", "bf16") },
+                                 p2p, ("nemo_ar_wres_write_readout_wht6_nrank_rmsnorm_ov" + sfx).c_str(), 2, 1, 0);
+                }
+            }
+            assert_claim("ar_rmsnorm_had_quant_i8g",
+                         { RAD_INT("world_size", 8), RAD_INT("M", 16), RAD_INT("n", 1536),
+                           RAD_INT("group", 128), RAD_INT("wire", 0), RAD_INT("overlap", 0),
+                           RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_rmsnorm_had_quant_i8g128_4rank_n1536" + sfx).c_str(), 2, 0, 2);
+            assert_claim("ar_rmsnorm_had_quant_i8g",
+                         { RAD_INT("world_size", 8), RAD_INT("M", 16), RAD_INT("n", 1536),
+                           RAD_INT("group", 128), RAD_INT("wire", 0), RAD_INT("overlap", 1),
+                           RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_rmsnorm_had_quant_i8g128_4rank_n1536_ov" + sfx).c_str(), 2, 1, 2);
+        }
+
+        /* 6. Flash-422B H=32 sparse MQA prefill claims (BQ=1 default / BQ=2 fallback). */
         const std::vector<RadParam> mqa32_p = {
             RAD_INT("M", 1024), RAD_INT("heads", 32), RAD_INT("head_dim", 256),
             RAD_INT("block_size", 16), RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "fp8_ds"),
