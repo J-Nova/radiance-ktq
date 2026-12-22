@@ -1201,7 +1201,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                      RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
                                      RAD_STR("dtype", "bf16")),
                           RAD_WEIGHTS(m.head)),
-                   { m.logit_input, m.final_hidden }, { m.logits });
+                   { m.logit_input }, { m.logits });
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, ctx));
     char mtp_tag[64] = "";
@@ -1355,19 +1355,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     if (T > m.readout_fused_rows) m.readout.step(c, T);
     if (batch->n_out > 0) {
-        bool id_out = (batch->n_out == T && T <= m.g.max_logit_rows && batch->out_ids != nullptr);
-        for (int64_t oi = 0; id_out && oi < T; ++oi)
-            if (batch->out_ids[oi] != (int32_t)oi) id_out = false;
-        if (id_out) {
-            RAD_ISSUE_N(c, m.head_op, T, brows(m.final_hidden, T), RAD_W(m.head),
-                        brows(m.logits, T));
-        } else {
-            RAD_ISSUE_N(c, m.gather, batch->n_out, brows(m.final_hidden, T),
-                        praw(batch->out_ids, RAD_I32, batch->n_out),
-                        brows(m.logit_input, batch->n_out));
-            RAD_ISSUE_N(c, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
-                        brows(m.logits, batch->n_out));
-        }
+        RAD_ISSUE_N(c, m.gather, batch->n_out, brows(m.final_hidden, T),
+                    praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.logit_input, batch->n_out));
+        RAD_ISSUE_N(c, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
+                    brows(m.logits, batch->n_out));
     }
 }
 

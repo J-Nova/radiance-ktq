@@ -5026,57 +5026,8 @@ void test_wave4_v212_arch_features() {
         /* #1589 guard: zero double-scoped "mtp.mtp." weight names. */
         for (const auto& rw : b.weights)
             assert(rw.name.find("mtp.mtp.") == std::string::npos);
-
-        /* Trunk identity out_ids skips m.gather and feeds m.final_hidden directly into m.head_op. */
-        std::vector<int32_t> tok_ids(4, 1), pos(4, 0), slots(4, 0), bt(4 * 64, 0);
-        int32_t cu[2] = { 0, 4 }, seq0[1] = { 0 }, seqused[1] = { 64 }, ctx_len[1] = { 64 };
-        int32_t n_acc[1] = { 0 }, st_idx[8] = {};
-        std::vector<RadKVGroupBatch> kvb;
-        const rad_kvgroup kgs[4] = { m.gdp_state, m.gdp_conv, m.sdsa_caches.core, m.sdsa_caches.index };
-        for (rad_kvgroup kg : kgs) {
-            if (!kg) continue;
-            RadKVGroupBatch kb{};
-            kb.group = kg;
-            kb.slot_mapping = slots.data();
-            kb.block_table = bt.data();
-            kb.block_table_pitch = 64;
-            kb.seqused = seqused;
-            kb.state_index = st_idx;
-            kb.state_index_pitch = 4;
-            kvb.push_back(kb);
-        }
-        auto run_head_case = [&](int64_t n_out, const int32_t* oids, bool expect_skip) {
-            RadBatch batch{};
-            batch.n_tok = 4; batch.n_seq = 1; batch.phase = RAD_PHASE_DECODE; batch.max_q_len = 4;
-            batch.n_out = n_out; batch.out_ids = oids;
-            batch.seq_ids = seq0; batch.token_ids = tok_ids.data(); batch.positions = pos.data();
-            batch.cu_seqlens = cu; batch.ctx_lens = ctx_len; batch.num_accepted = n_acc;
-            batch.kv = kvb.data(); batch.n_kv_groups = (int)kvb.size();
-            RadCtx sc{ &b, &batch };
-            nemochonk_ktq::step(&sc, &batch);
-            assert(sc.step_fail.empty());
-            int n_gather = 0, n_head = 0;
-            rad_buf head_in = 0;
-            for (const auto& is : sc.issues) {
-                if (is.op == m.gather) ++n_gather;
-                if (is.op == m.head_op) {
-                    ++n_head;
-                    head_in = is.opd[0].handle;
-                }
-            }
-            assert(n_head == 1);
-            assert(n_gather == (expect_skip ? 0 : 1));
-            assert(head_in == (expect_skip ? m.final_hidden : m.logit_input));
-            assert(report_lint(lint_step(b, { &sc })) == 0);
-        };
-        const int32_t id4[4] = { 0, 1, 2, 3 };
-        const int32_t perm4[4] = { 0, 1, 3, 2 };
-        const int32_t last1[1] = { 3 };
-        run_head_case(4, id4, true);
-        run_head_case(4, perm4, false);
-        run_head_case(1, last1, false);
     }
-    std::printf("  -> Wave 4 v2.12.0 arch features (tmax clamp, mtp_kv_bf16, KTQ VRAM/xp_next, #1589, identity head) OK\n");
+    std::printf("  -> Wave 4 v2.12.0 arch features (tmax clamp, mtp_kv_bf16, KTQ VRAM/xp_next, #1589) OK\n");
 }
 
 }  // namespace
