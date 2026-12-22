@@ -451,14 +451,15 @@ static void test_t2_planes() {
             }
             ++n; bad += !ok;
         }
-    // B2: T2 BM=128/BN=128 overhaul: N=128 (TP2 attn_k/v), N=256 stacked (same/distinct suh1),
-    // N=6656 wide o_proj, exact 2048-wave cliff (M=2048, N=2048), and KTQI_T2_CHUNK_MB parity.
+    // B2: T2 BM=64/BN=256 register-streamed wfetch + MALL-aware t2_group: N=256 (TP1 attn_k/v),
+    // N=512 stacked (same/distinct suh1), N=6656 wide o_proj, exact 2048-wave cliff (M=2048, N=2048),
+    // and KTQI_T2_CHUNK_MB + KTQI_T2_GROUP parity.
     {
         struct T2Case { const char* name; int M, N, K, m; bool stacked, same_suh; };
         const T2Case t2c[] = {
-            { "N128_K6656",      512,  128, 6656, 48, false, false },
-            { "N256_stk_diff",   512,  256, 6656, 64, true,  false },
-            { "N256_stk_same",   512,  256, 6656, 64, true,  true  },
+            { "N256_K6656",      512,  256, 6656, 48, false, false },
+            { "N512_stk_diff",   512,  512, 6656, 64, true,  false },
+            { "N512_stk_same",   512,  512, 6656, 64, true,  true  },
             { "N6656_K2048",    1024, 6656, 2048, 40, false, false },
             { "cliff_2048w",    2048, 2048,  512, 48, false, false },
         };
@@ -507,11 +508,25 @@ static void test_t2_planes() {
                 ENV_RELOAD();
                 ok &= expect(o16.rc == RAD_OK && o48.rc == RAD_OK && o16.y == o_t2.y && o48.y == o_t2.y,
                              tag + ": KTQI_T2_CHUNK_MB 16/48/192 byte-identical");
+                const char* prev_g = std::getenv("KTQI_T2_GROUP");
+                std::string saved_g = prev_g ? prev_g : "";
+                const bool had_g = prev_g != nullptr;
+                setenv("KTQI_T2_GROUP", "8", 1);
+                ENV_RELOAD();
+                Out og8 = launch(RF, pa, w, d, r, x, false);
+                setenv("KTQI_T2_GROUP", "16", 1);
+                ENV_RELOAD();
+                Out og16 = launch(RF, pa, w, d, r, x, false);
+                if (had_g) setenv("KTQI_T2_GROUP", saved_g.c_str(), 1);
+                else unsetenv("KTQI_T2_GROUP");
+                ENV_RELOAD();
+                ok &= expect(og8.rc == RAD_OK && og16.rc == RAD_OK && og8.y == o_t2.y && og16.y == o_t2.y,
+                             tag + ": KTQI_T2_GROUP 8/16/auto byte-identical");
             }
             ++n; bad += !ok;
         }
     }
-    std::printf("B T2 planes & BM128/BN128: %d cases: %d failed\n", n, bad);
+    std::printf("B T2 planes & BM64/BN256: %d cases: %d failed\n", n, bad);
 }
 
 // ============================================================================= C: the selftest matrix

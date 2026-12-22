@@ -824,7 +824,7 @@ static __device__ __forceinline__ void ktqi_a8_gemmd_body(ktqi_8a8::Tile p, Ktqi
   if (blockIdx.y >= p.gn) return;
   constexpr int kWaves = (int)(PWA * ktqi_8a8::kPWW);
   uint32_t bm, bn;
-  ktqi_8a8::raster(bm, bn, p.gn, p.K);
+  ktqi_8a8::raster(bm, bn, p.gn);
   unsigned* const c = ctl + 3u * bn;
   __shared__ unsigned s_v;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
