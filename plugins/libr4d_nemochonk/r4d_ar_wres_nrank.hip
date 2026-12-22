@@ -85,19 +85,25 @@ inline bool arn_chain_unbounded() {
 }
 
 inline long long arn_slot_cap_bytes() {
-    if (const char* e = std::getenv("RADIANCE_NEMO_AR_SLOT_MIB")) {
-        const long long mb = std::atoll(e);
-        if (mb >= 1 && mb <= 64) return mb << 20;
-    }
-    return kSlotCapBytes;
+    static const long long cap = []() {
+        if (const char* e = std::getenv("RADIANCE_NEMO_AR_SLOT_MIB")) {
+            const long long mb = std::atoll(e);
+            if (mb >= 1 && mb <= 64) return mb << 20;
+        }
+        return kSlotCapBytes;
+    }();
+    return cap;
 }
 
 inline int arn_max_blocks_cfg() {
-    if (const char* e = std::getenv("R4D_AR_MAX_BLOCKS")) {
-        const int cap = std::atoi(e);
-        if (cap > 0 && cap < kArMaxBlocks) return cap;
-    }
-    return kArMaxBlocks;
+    static const int cap = []() {
+        if (const char* e = std::getenv("R4D_AR_MAX_BLOCKS")) {
+            const int v = std::atoi(e);
+            if (v > 0 && v < kArMaxBlocks) return v;
+        }
+        return kArMaxBlocks;
+    }();
+    return cap;
 }
 
 inline void nrank_row_slice(long M, int world, int r, long* r0, long* rn) {
@@ -142,11 +148,14 @@ long arn_host_alloc(long size) {
 void arn_host_free(long p) { if (p) (void)hipHostFree((void*)(uintptr_t)p); }
 
 bool arn_p2p_disabled_env() {
-    const char* e = std::getenv("RAD_P2P_OFF");
-    if (e && *e && *e != '0') return true;
-    const char* p = std::getenv("RADIANCE_P2P");
-    if (p && (!std::strcmp(p, "off") || !std::strcmp(p, "0"))) return true;
-    return false;
+    static const bool off = []() {
+        const char* e = std::getenv("RAD_P2P_OFF");
+        if (e && *e && *e != '0') return true;
+        const char* p = std::getenv("RADIANCE_P2P");
+        if (p && (!std::strcmp(p, "off") || !std::strcmp(p, "0"))) return true;
+        return false;
+    }();
+    return off;
 }
 
 int arn_enable_peer(int peer) {

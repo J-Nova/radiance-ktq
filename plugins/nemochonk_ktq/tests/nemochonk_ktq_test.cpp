@@ -1511,7 +1511,6 @@ void test_flash422b_declare_tp4_tp8() {
         for (const auto& lay : m.layers) {
             if (lay.bl.mixer == 'M') {
                 ++n_gdp;
-                assert(lay.gdp.op_clamp_a == 0);
                 assert(lay.gdp.op_chunk != 0 && b.op_of(lay.gdp.op_chunk)->op == "nemo_gdp_chunk");
                 if (world == 4 && tp4_gdp_i8) {
                     assert(lay.gdp.out.probed_i8 && lay.gdp.out.probed_g8 == 128);
@@ -2063,7 +2062,7 @@ void test_flash422b_mxfp4_up_mod4_and_stock_fallbacks() {
     }
     {
         /* Fallback when nemo_gdp_chunk and gdp_post_had_quant_i8g are absent and fused22 is off:
-         * falls back to stock gdp_gate_norm_had_quant_i8g + nemo_gdp_clamp_a + stock gdp_chunk. */
+         * falls back to stock gdp_gate_norm_had_quant_i8g + stock gdp_chunk with lower_bound. */
         RadBuilder b{};
         b.undeclared.insert("gdp_post_had_quant_i8g");
         b.undeclared.insert("nemo_gdp_chunk");
@@ -2106,18 +2105,18 @@ void test_flash422b_mxfp4_up_mod4_and_stock_fallbacks() {
                            GdpQ::Src::from(nm, "layers.0.attention")) == RAD_OK);
         unsetenv("RADIANCE_NEMO_GDP_FUSED22");
         assert(gdp.op_post_i8 != 0 && b.op_of(gdp.op_post_i8)->op == "gdp_gate_norm_had_quant_i8g");
-        assert(gdp.op_clamp_a != 0 && b.op_of(gdp.op_clamp_a)->op == "nemo_gdp_clamp_a");
         assert(gdp.op_chunk != 0 && b.op_of(gdp.op_chunk)->op == "gdp_chunk");
+        assert(op_param_f(*b.op_of(gdp.op_chunk), "lower_bound") == -20.0);
         assert(gdp.op_update_fused22 == 0);
     }
     {
-        /* Stock-only fallback (no libr4d_nemochonk ops): bounded_decay refuses safely; unbounded
-         * decay falls back to stock gdp_update, gdp_chunk, and gdp_gate_norm_had_quant_i8g. */
+        /* Stock-only fallback (no libr4d_nemochonk ops): bounded decay passes lower_bound
+         * directly to stock v2.12.0 gdp_update and gdp_chunk (including fused22 at g=128);
+         * unbounded decay omits lower_bound. */
         RadBuilder b{};
         b.undeclared.insert("gdp_post_had_quant_i8g");
         b.undeclared.insert("nemo_gdp_update_rsplit");
         b.undeclared.insert("nemo_gdp_chunk");
-        b.undeclared.insert("nemo_gdp_clamp_a");
         b.encs = {
             { "blk.0.gdp_in.weight", mk_iq8r(256) },
             { "layers.0.attention.wq.weight", mk_iq8r(256) },
@@ -2152,10 +2151,16 @@ void test_flash422b_mxfp4_up_mod4_and_stock_fallbacks() {
         assert(GdpQ::buffers(&b, nm, g, cfg, &w, true, 128) == RAD_OK);
         rad_kvgroup kvs = rad_decl_kv_group(&b, "gdp_s", &sdecl);
         rad_kvgroup kvc = rad_decl_kv_group(&b, "gdp_c", &cdecl);
-        GdpQ gdp_fail{};
-        assert(gdp_fail.declare(&b, nm, g, cfg, 0, kvs, kvc, w,
-                                GdpQ::Src::from(nm, "layers.0.attention")) == RAD_E_UNSUPPORTED);
-        assert(gdp_fail.op_update_fused22 == 0);
+        GdpQ gdp_bnd{};
+        assert(gdp_bnd.declare(&b, nm, g, cfg, 0, kvs, kvc, w,
+                               GdpQ::Src::from(nm, "layers.0.attention")) == RAD_OK);
+        assert(gdp_bnd.op_post_i8 != 0 && b.op_of(gdp_bnd.op_post_i8)->op == "gdp_gate_norm_had_quant_i8g");
+        assert(gdp_bnd.op_chunk != 0 && b.op_of(gdp_bnd.op_chunk)->op == "gdp_chunk");
+        assert(op_param_f(*b.op_of(gdp_bnd.op_chunk), "lower_bound") == -20.0);
+        assert(gdp_bnd.op_update != 0 && b.op_of(gdp_bnd.op_update)->op == "gdp_update");
+        assert(op_param_f(*b.op_of(gdp_bnd.op_update), "lower_bound") == -20.0);
+        assert(gdp_bnd.op_update_fused22 != 0 && b.op_of(gdp_bnd.op_update_fused22)->op == "gdp_update");
+        assert(op_param_f(*b.op_of(gdp_bnd.op_update_fused22), "lower_bound") == -20.0);
 
         RadBuilder b2{};
         b2.undeclared = b.undeclared;
@@ -2174,10 +2179,12 @@ void test_flash422b_mxfp4_up_mod4_and_stock_fallbacks() {
                                rad_decl_kv_group(&b2, "gdp_c", &cdecl), w2,
                                GdpQ::Src::from(nm2, "layers.0.attention")) == RAD_OK);
         assert(gdp_unb.op_post_i8 != 0 && b2.op_of(gdp_unb.op_post_i8)->op == "gdp_gate_norm_had_quant_i8g");
-        assert(gdp_unb.op_clamp_a == 0);
         assert(gdp_unb.op_chunk != 0 && b2.op_of(gdp_unb.op_chunk)->op == "gdp_chunk");
+        assert(op_param_f(*b2.op_of(gdp_unb.op_chunk), "lower_bound", 999.0) == 999.0);
         assert(gdp_unb.op_update != 0 && b2.op_of(gdp_unb.op_update)->op == "gdp_update");
+        assert(op_param_f(*b2.op_of(gdp_unb.op_update), "lower_bound", 999.0) == 999.0);
         assert(gdp_unb.op_update_fused22 != 0 && b2.op_of(gdp_unb.op_update_fused22)->op == "gdp_update");
+        assert(op_param_f(*b2.op_of(gdp_unb.op_update_fused22), "lower_bound", 999.0) == 999.0);
     }
     std::printf("  -> Flash-422B MXFP4 K=1536/down-decouple + moe_ktq_up_mod4 + stock fallbacks OK\n");
 }

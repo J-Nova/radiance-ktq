@@ -1614,7 +1614,10 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const GlmRouter::Src rs{ src.router, src.router_bias, src.router_bias_vl };
         Geom rg = g;
         if (c.router_k) rg.n_embd = c.router_k;
-        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, nm.f("blk.%d.glm_router", l), rc, wire, rs));
+        /* GlmRouter::declare scopes `name` via `nm` itself; pass an unscoped stem (upstream #1589). */
+        char grn[64];
+        std::snprintf(grn, sizeof grn, "blk.%d.glm_router", l);
+        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, grn, rc, wire, rs));
         if (c.no_router_row_split) glm_router.split.min_rows = 0;
         w_router = glm_router.projection;
         op_router = glm_router.op_project;

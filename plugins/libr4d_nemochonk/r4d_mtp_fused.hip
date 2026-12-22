@@ -42,8 +42,11 @@ constexpr uint32_t kMtpFlashN       = 5632u;
 constexpr int      kMtpFlashWaves   = 22; /* 22 wave32s x 8 elems/thread = 5632 */
 
 bool mtp_chain_unbounded() {
-    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return !(e && e[0] == '0' && !e[1]);
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
 }
 
 __device__ __forceinline__ uint16_t mtp_rne_bf16(float f) {

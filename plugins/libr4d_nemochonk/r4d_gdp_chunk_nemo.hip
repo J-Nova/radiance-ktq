@@ -94,7 +94,10 @@ struct NemoGdpChunkArgs {
     int o_aligned;
     float decay_lb;
     int has_decay_lb;
+    int _pad;
 };
+static_assert((sizeof(NemoGdpChunkArgs) % 8u) == 0u,
+              "NemoGdpChunkArgs must have zero tail padding for replay memcmp");
 
 struct GdpScr {
     uint16_t* tw;
@@ -103,6 +106,8 @@ struct GdpScr {
     float* eq;
     int S, T;
 };
+static_assert((sizeof(GdpScr) % 8u) == 0u,
+              "GdpScr must have zero tail padding for replay memcmp");
 
 struct GdpScrLayout {
     long long tw, pt, fac, eq, total;
@@ -1806,7 +1811,8 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
         n < 2 || n > kGmaxN || H < 1 || H > 65535 || chunk != kGcl)
         return R4D_NO(RAD_E_SHAPE);
 
-    NemoGdpChunkArgs g{};
+    NemoGdpChunkArgs g;
+    std::memset(&g, 0, sizeof(g));
     g.scale = (float)r4d_getf(a, "scale", 1.0);
     g.eps   = (float)r4d_getf(a, "l2_eps", 1e-6);
     if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0.0f)
@@ -1888,7 +1894,8 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
     g.o_aligned = (chunk_al(o->data, 16u) && (op % 8) == 0) ? 1 : 0;
 
     char* base = (char*)a->scratch;
-    GdpScr sc{};
+    GdpScr sc;
+    std::memset(&sc, 0, sizeof(sc));
     sc.tw  = (uint16_t*)(base + L.tw);
     sc.pt  = (uint16_t*)(base + L.pt);
     sc.fac = (float2*)(base + L.fac);
@@ -1913,15 +1920,18 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
     /* Default stays GVS=16 because gfx1201 silicon A/B proved GVS=16 beats GVS=8 by 1.53x..1.59x
      * on Flash TP4 H=10 (693.6 us vs 1102.9 us at M=4096) and 1.26x on TP8 H=5. Support explicit
      * "8", "16", and "auto" (GVS=8 for H <= 12, N == 1, V == 64, n == 3) for A/B benching. */
+    static const int gvs_pref = [] {
+        const char* env_gvs = std::getenv("RADIANCE_NEMO_GDP_CHUNK_GVS");
+        if (!env_gvs || !*env_gvs) return 16;
+        if (!std::strcmp(env_gvs, "8")) return 8;
+        if (!std::strcmp(env_gvs, "auto")) return 0;
+        return 16;
+    }();
     bool use_gvs8 = false;
-    if (const char* env_gvs = std::getenv("RADIANCE_NEMO_GDP_CHUNK_GVS")) {
-        if (!std::strcmp(env_gvs, "8") && V == 64 && n == 3) {
-            use_gvs8 = true;
-        } else if (!std::strcmp(env_gvs, "auto") && H <= 12 && N == 1 && V == 64 && n == 3) {
-            use_gvs8 = true;
-        } else if (!std::strcmp(env_gvs, "16")) {
-            use_gvs8 = false;
-        }
+    if (gvs_pref == 8 && V == 64 && n == 3) {
+        use_gvs8 = true;
+    } else if (gvs_pref == 0 && H <= 12 && N == 1 && V == 64 && n == 3) {
+        use_gvs8 = true;
     }
 
     if (use_gvs8) {

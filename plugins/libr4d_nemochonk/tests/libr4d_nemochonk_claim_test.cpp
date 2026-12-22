@@ -153,7 +153,7 @@ void test_claims_iq8r(const std::string& so) {
         const auto kc2 = reinterpret_cast<int (*)()>(dlsym(h2, "rad_kernel_count"));
         const auto ka2 = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h2, "rad_kernel_at"));
         const auto ch2 = reinterpret_cast<int (*)(int)>(dlsym(h2, "rad_kernel_chain"));
-        if (!kc2 || !ka2 || !ch2 || kc2() != 289) _exit(11);
+        if (!kc2 || !ka2 || !ch2 || kc2() != 285) _exit(11);
         const int nk2 = kc2();
         const int i768 = select_kernel_idx(
             nk2, ka2, "gemm_nt_q",
@@ -189,7 +189,7 @@ void test_claims_iq8r(const std::string& so) {
         int st = 0;
         waitpid(pid, &st, 0);
         check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
-              "IQ8R=1 child check (289 kernels + kpar2_iq8r_n768/n512/p2/n1536 claims)");
+              "IQ8R=1 child check (285 kernels + kpar2_iq8r_n768/n512/p2/n1536 claims)");
     }
 }
 
@@ -221,8 +221,8 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_nemochonk") == 0,
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn && sc_fn() == 49, "rad_kernel_schema_count == 49");
-    check(kc_fn && kc_fn() == 280, "rad_kernel_count == 280 (187 base + 93 host twins)");
+    check(sc_fn && sc_fn() == 47, "rad_kernel_schema_count == 47");
+    check(kc_fn && kc_fn() == 276, "rad_kernel_count == 276 (183 base + 93 host twins)");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -272,7 +272,7 @@ void test_claims(const std::string& so) {
                 check(p2p == nullptr, "non-AR kernel omits RAD_FACT_P2P");
             }
         }
-        check(n_chained == 208, "208 chained kernels");
+        check(n_chained == 204, "204 chained kernels");
         check(n_unchained == 72, "72 unchained prefill kernels");
         check(n_coll == 186, "186 collective kernels (93 P2P + 93 host twins)");
         check(n_coll_early == 132, "132 early-releasing collective kernels (rad_kernel_collective == 2)");
@@ -560,7 +560,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (49 schemas, 280 kernels [187+93 host], 289 IQ8R, ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (47 schemas, 276 kernels [183+93 host], 285 IQ8R, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

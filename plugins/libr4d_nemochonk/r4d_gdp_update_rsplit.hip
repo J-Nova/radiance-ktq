@@ -55,7 +55,12 @@ struct NemoGdpArgs {
     int N;
     unsigned int* sync_ctr;
     int sync_cap;
+    int _pad;
 };
+static_assert(sizeof(NemoGdpArgs) < RAD_CHAIN_KARG_OFF,
+              "NemoGdpArgs overlaps chain record");
+static_assert((sizeof(NemoGdpArgs) % 8u) == 0u,
+              "NemoGdpArgs must have zero tail padding for tape memcmp");
 
 struct GdpSyncInst {
     unsigned int* ctr = nullptr;
@@ -124,42 +129,57 @@ static_assert((sizeof(NemoGdpFusedArgs) % 8u) == 0u,
               "NemoGdpFusedArgs must have zero tail padding for tape memcmp");
 
 static bool want_gdp_fuse_replay() {
-    const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSE_REPLAY");
-    return !(e && e[0] == '0' && !e[1]);
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSE_REPLAY");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
 }
 
 static bool gdp_chain_unbounded() {
-    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return !(e && e[0] == '0' && !e[1]);
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
 }
 
 static int gdp_vs_pref() {
-    const char* e = std::getenv("RADIANCE_NEMO_GDP_VS");
-    if (e && *e) {
-        const int v = std::atoi(e);
-        if (v == 1 || v == 4 || v == 8) return v;
-    }
-    return 0; /* auto */
+    static const int pref = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_GDP_VS");
+        if (e && *e) {
+            const int v = std::atoi(e);
+            if (v == 1 || v == 4 || v == 8) return v;
+        }
+        return 0; /* auto */
+    }();
+    return pref;
 }
 
 static int gdp_fused22_vsplit_pref() {
-    const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSED22_VSPLIT");
-    if (e && *e) {
-        if (e[0] == '0' && !e[1]) return 0;
-        const int v = std::atoi(e);
-        if (v == 4 || v == 8) return v;
-        if (v == 1) return 1;
-    }
-    return 1; /* default ON for Flash-422B (H*4*N <= 64 with decay_lb or K_in >= 4096) */
+    static const int pref = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSED22_VSPLIT");
+        if (e && *e) {
+            if (e[0] == '0' && !e[1]) return 0;
+            const int v = std::atoi(e);
+            if (v == 4 || v == 8) return v;
+            if (v == 1) return 1;
+        }
+        return 1; /* default ON */
+    }();
+    return pref;
 }
 
 static int gdp_dec_wgs_pref() {
-    const char* e = std::getenv("RADIANCE_NEMO_GDP_DEC_WGS");
-    if (e && *e) {
-        const int v = std::atoi(e);
-        if (v == 64 || v == 96 || v == 128) return v;
-    }
-    return 64;
+    static const int pref = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_GDP_DEC_WGS");
+        if (e && *e) {
+            const int v = std::atoi(e);
+            if (v == 64 || v == 96 || v == 128) return v;
+        }
+        return 64;
+    }();
+    return pref;
 }
 
 __device__ __forceinline__ float bfv(uint16_t h) {
@@ -170,13 +190,6 @@ __device__ __forceinline__ uint16_t bf_rne(float f) {
     if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);
     u += 0x7fffu + ((u >> 16) & 1u);
     return (uint16_t)(u >> 16);
-}
-__device__ __forceinline__ uint16_t bf_floor(float f) {
-    uint32_t u = __builtin_bit_cast(uint32_t, f);
-    if ((u & 0x7fffffffu) >= 0x7f800000u) return (uint16_t)(u >> 16);
-    uint16_t h = (uint16_t)(u >> 16);
-    if ((u & 0xffffu) != 0u && (u & 0x80000000u)) h = (uint16_t)(h + 1u);
-    return h;
 }
 __device__ __forceinline__ float softplus20(float x) {
     if (x > 20.0f) return x;
@@ -651,30 +664,6 @@ __global__ __launch_bounds__(kUThr)
 void nemo_gdp_anchor_fused_rsplit_kernel(NemoGdpArgs g) {
     if constexpr (CH::on) r4d_chain_wait();
     gdp_anchor_fused_rsplit_body(g);
-    if constexpr (CH::on) r4d_chain_done();
-}
-
-/* Pre-chunk in-place upper clamp of GDP decay logits `a` so that
- * -exp(A_log[h]) * softplus20(a + dt_bias[h]) >= decay_lower_bound in stock gdp_chunk.
- * Leaves unclamped elements untouched and rounds clamped elements toward -inf in BF16. */
-template <class CH>
-__global__ __launch_bounds__(128)
-void nemo_gdp_clamp_a_kernel(uint16_t* __restrict__ a, const float* __restrict__ alog,
-                             const float* __restrict__ dtb, long M, int H, long ap,
-                             float decay_lb) {
-    if constexpr (CH::on) r4d_chain_wait();
-    const long total = M * (long)H;
-    const long stride = (long)gridDim.x * (long)blockDim.x;
-    for (long idx = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
-         idx < total; idx += stride) {
-        const long t = idx / (long)H;
-        const int  h = (int)(idx - t * (long)H);
-        const float smax = fmaxf((-decay_lb) * expf(-alog[h]), 1e-7f);
-        const float xmax = (smax > 20.0f) ? smax : (smax + logf(-expm1f(-smax)));
-        const float amax = xmax - dtb[h];
-        uint16_t* const p = a + t * ap + h;
-        if (bfv(*p) > amax) *p = bf_floor(amax);
-    }
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -3908,7 +3897,8 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         if (!o || !cw || !cs || !in_x || !ab_w || !zg || !gw || !oq || !os)
             return R4D_NO(RAD_E_INVAL);
 
-        NemoGdpFusedArgs fg{};
+        NemoGdpFusedArgs fg;
+        std::memset(&fg, 0, sizeof(fg));
         const long long H = r4d_geti_or(a, "heads", 0);
         const long long K = r4d_geti_or(a, "head_k", 0);
         const long long V = r4d_geti_or(a, "head_v", 0);
@@ -4162,7 +4152,8 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
     const RadTensor* acc  = r4d_opt(a, 10);
     const RadTensor* init = r4d_opt(a, 11);
 
-    NemoGdpArgs g{};
+    NemoGdpArgs g;
+    std::memset(&g, 0, sizeof(g));
     const long long H = r4d_geti_or(a, "heads", 0);
     const long long K = r4d_geti_or(a, "head_k", 0);
     const long long V = r4d_geti_or(a, "head_v", 0);
@@ -4358,41 +4349,4 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
     return ch
         ? R4D_EMIT(stream, (nemo_gdp_update_rsplit_kernel<r4dchain>), grid, dim3(kUThr), 0, g)
         : R4D_EMIT(stream, (nemo_gdp_update_rsplit_kernel<R4dUnchained>), grid, dim3(kUThr), 0, g);
-}
-
-extern "C" int r4d_rad_nemo_gdp_clamp_a(const RadArgs* a, RadStream s) {
-    if (!a || a->n_t < 3) return R4D_NO(RAD_E_INVAL);
-    const RadTensor* ta = r4d_opt(a, 0);
-    const RadTensor* al = r4d_opt(a, 1);
-    const RadTensor* dt = r4d_opt(a, 2);
-    if (!ta || !al || !dt || !ta->data || !al->data || !dt->data) return R4D_NO(RAD_E_INVAL);
-    if (ta->dtype != RAD_BF16 || al->dtype != RAD_F32 || dt->dtype != RAD_F32)
-        return R4D_NO(RAD_E_DTYPE);
-
-    const long long H = r4d_geti_or(a, "heads", 0);
-    const double dlb  = r4d_getf(a, "decay_lower_bound", 0.0);
-    if (H < 1 || H > 65535 || !std::isfinite(dlb) || dlb >= 0.0) return R4D_NO(RAD_E_SHAPE);
-    if (ta->rank != 2 || ta->stride[1] != 1 || ta->shape[1] < H) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(al) != H || r4d_numel(dt) != H || !r4d_contig(al) || !r4d_contig(dt))
-        return R4D_NO(RAD_E_SHAPE);
-
-    const long long M_t = ta->shape[0];
-    const long long M   = std::min<long long>(M_t, r4d_geti_or(a, "M", M_t));
-    if (M < 1) return R4D_NO(RAD_E_SHAPE);
-
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
-    const long long total = M * H;
-    long long wgs = (total + 127) / 128;
-    if (wgs > 16384) wgs = 16384;
-    if (ch && !gdp_chain_unbounded() && wgs > 96) wgs = 96; /* 96 * 4 = 384 stock cap */
-    const dim3 grid((unsigned)wgs);
-    const hipStream_t stream = (hipStream_t)s;
-
-    return ch
-        ? R4D_EMIT(stream, (nemo_gdp_clamp_a_kernel<r4dchain>), grid, dim3(128), 0,
-                   (uint16_t*)ta->data, (const float*)al->data, (const float*)dt->data,
-                   (long)M, (int)H, (long)ta->stride[0], (float)dlb)
-        : R4D_EMIT(stream, (nemo_gdp_clamp_a_kernel<R4dUnchained>), grid, dim3(128), 0,
-                   (uint16_t*)ta->data, (const float*)al->data, (const float*)dt->data,
-                   (long)M, (int)H, (long)ta->stride[0], (float)dlb);
 }

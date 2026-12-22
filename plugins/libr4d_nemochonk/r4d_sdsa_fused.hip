@@ -41,8 +41,11 @@ namespace {
 constexpr float kE4m3Max = 448.0f;
 
 bool sdsa_chain_unbounded() {
-    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return !(e && e[0] == '0' && !e[1]);
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
 }
 
 typedef __bf16 sdsa_v2bf __attribute__((ext_vector_type(2)));
@@ -439,10 +442,13 @@ struct SdsaPrepArgs {
     unsigned int*   ctr;
     int   M, idx_k, bs, topk, nseq, nb;
     float eps;
+    int   _pad;
     long  kvin_ld, csm_s, ckv_p, ckv_t, ckv_slots;
     long  x_ld, wkw_ld, kw_ld, ism_s, ikv_p, ikv_t, ikv_pages;
     long  bt_rs, bt_cs, pos_s, cu_s, o_ld, len_s;
 };
+static_assert((sizeof(SdsaPrepArgs) % 8u) == 0u && sizeof(SdsaPrepArgs) < RAD_CHAIN_KARG_OFF,
+              "SdsaPrepArgs must be 8-byte aligned without padding holes and below chain offset");
 
 template <bool WF32, class CH>
 __global__ __launch_bounds__(kPrepThr, 4)
@@ -1062,7 +1068,8 @@ extern "C" int r4d_rad_nemo_sdsa_dense_prep(const RadArgs* a, RadStream s) {
         ((uintptr_t)tikv->data & 3u)  || (ikv_p & 3L) || (ikv_t & 3L))
         return R4D_NO(RAD_E_ALIGN);
 
-    SdsaPrepArgs p{};
+    SdsaPrepArgs p;
+    std::memset(&p, 0, sizeof(p));
     p.kv_in     = (const uint16_t*)tkvin->data;
     p.core_sm   = (const int32_t*)tcsm->data;
     p.core_kv   = (uint8_t*)tckv->data;
@@ -1106,8 +1113,9 @@ extern "C" int r4d_rad_nemo_sdsa_dense_prep(const RadArgs* a, RadStream s) {
     p.len_s     = (tlen->stride[0] > 0) ? (long)tlen->stride[0] : 1L;
 
     const bool wf32 = (tknw->dtype == RAD_F32);
-    const bool ch   = r4d_geti_or(a, "chain", 0) != 0;
     const dim3 grid(kPrepWkwWgs + 2u * (uint32_t)M);
+    const bool ch   = (r4d_geti_or(a, "chain", 0) != 0) &&
+                      (sdsa_chain_unbounded() || (long long)grid.x * kPrepWaves <= 384);
     const hipStream_t st = (hipStream_t)s;
 
     if (wf32) {

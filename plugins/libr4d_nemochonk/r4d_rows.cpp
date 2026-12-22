@@ -135,23 +135,6 @@ static const RadOperandSpec oRelu2I8g[] = {
     { "out_bf16", RAD_OPD_OUT, 1 },
 };
 
-static const RadParamSpec pRelu2Fp8[] = {
-    P_INT("M"),
-    P_INT("n"),
-    P_F64("limit"),
-    P_INTO("round"),
-    P_INT("group"),
-    P_INTO("ue8m0"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oRelu2Fp8[] = {
-    { "x",           RAD_OPD_IN,  0 },
-    { "q",           RAD_OPD_OUT, 0 },
-    { "scale",       RAD_OPD_OUT, 0 },
-    { "out_bf16",    RAD_OPD_OUT, 1 },
-    { "active_rows", RAD_OPD_IN,  1 },
-};
-
 static const RadParamSpec pWresReadI8g[] = {
     P_INT("M"),
     P_INT("n"),
@@ -707,17 +690,6 @@ static const RadOperandSpec oGemmNtQRelu2HadI8g[] = {
     { "scale",    RAD_OPD_OUT,    0 },
     { "out_bf16", RAD_OPD_OUT,    1 },
 };
-static const RadParamSpec pGdpClampA[] = {
-    P_INT("M"),
-    P_INT("heads"),
-    P_F64("decay_lower_bound"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oGdpClampA[] = {
-    { "a",       RAD_OPD_INOUT,  0 },
-    { "A_log",   RAD_OPD_WEIGHT, 0 },
-    { "dt_bias", RAD_OPD_WEIGHT, 0 },
-};
 static const RadParamSpec pRouterSigmTopk[] = {
     P_INT("M"),
     P_INT("n_expert"),
@@ -775,8 +747,6 @@ static const RadOpSchema kSchemas[] = {
            "Fused silu(z)*core + per-head RMSNorm(head_v=64) + gain + FWHT128 + int8 quant"),
     SCHEMA("relu2_clamped_had_quant_i8g", pRelu2I8g, oRelu2I8g,
            "Fused tanh-clamped ReLU^2 + FWHT128 + symmetric int8 quant"),
-    SCHEMA("relu2_clamped_quant_fp8", pRelu2Fp8, oRelu2Fp8,
-           "Fused tanh-clamped ReLU^2 + per-32 UE8M0 E4M3 FP8 quant with optional active_rows cap"),
     SCHEMA("wres_read_norm_had_quant_i8g", pWresReadI8g, oWresReadI8g,
            "Fused wide-residual read + RMSNorm + FWHT128 + symmetric int8 quant"),
     SCHEMA("wres_read2_norm_had_quant_i8g", pWresRead2I8g, oWresRead2I8g,
@@ -848,8 +818,6 @@ static const RadOpSchema kSchemas[] = {
            "Sparse MQA over per-row token slots with optional fused Hadamard-128 int8 output"),
     SCHEMA("dsa_token_score", pDsaTokenScore, oDsaTokenScore,
            "Score causal remote indexer tokens via multi-head FP8 WMMA with ReLU and per-head gates."),
-    SCHEMA("nemo_gdp_clamp_a", pGdpClampA, oGdpClampA,
-           "In-place upper clamp of GDP decay logits a so log_decay >= decay_lower_bound in gdp_chunk"),
     SCHEMA("nemo_router_sigmoid_topk", pRouterSigmTopk, oRouterSigmTopk,
            "OOT sigmoid router top-k supporting score-space (bias_logit=0) and logit-space (bias_logit=1)"),
     SCHEMA("nemo_router_sigmoid_topk_scatter", pRouterSigmTopkScatter, oRouterSigmTopkScatter,
@@ -939,12 +907,6 @@ static const RadConstraint cRelu2I8g256[] = {
 static const RadConstraint cRelu2I8g128[] = {
     C_GE("M", 1),
     C_EQ("group", 128), C_GE("n", 128), C_DIV("n", 128),
-    C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cRelu2Fp8[] = {
-    C_GE("M", 1),
-    C_EQ("group", 32), C_GE("n", 128), C_DIV("n", 128),
     C_IN("dtype", "bf16"),
 };
 
@@ -1160,17 +1122,6 @@ static const RadConstraint cVerifyHadI8g256[] = {
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("group", 256), C_GE("n", 256), C_DIV("n", 256),
     C_IN("dtype", "bf16"),
-};
-static const RadConstraint cDsp8Merge[] = {
-    C_EQ("M", 1),
-    C_EQ("R", 8),
-    C_GE("world_size", 1), C_LE("world_size", 8),
-    C_IN("dtype", "f32"),
-};
-static const RadConstraint cProposalWave[] = {
-    C_EQ("M", 1),
-    C_GE("round", 1), C_LE("round", 15),
-    C_GE("max_rounds", 1), C_LE("max_rounds", 15),
 };
 static const RadConstraint cSdsaDensePrep[] = {
     C_GE("M", 1), C_LE("M", 64),
@@ -1391,11 +1342,6 @@ static const RadConstraint cDsaTokenScoreH8Fast[] = {
     C_GE("block_size", 1),
     C_GE("seqs", 1),
     C_IN("dtype", "fp8_e4m3"),
-};
-static const RadConstraint cGdpClampA[] = {
-    C_GE("M", 1),
-    C_GE("heads", 1), C_LE("heads", 65535),
-    C_IN("dtype", "bf16"),
 };
 static const RadConstraint cRouterSigmTopk[] = {
     C_GE("M", 1),
@@ -1930,15 +1876,6 @@ static const RadKernelInfo kKernels[] = {
       ROW(cRelu2I8g128), NOTUNE,
       nullptr, nullptr, r4d_rad_nemo_relu2_clamped_had_quant_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_relu2_clamped_had_quant_i8g, nullptr, nullptr, 0 },
-    /* 8 */
-    { "nemo_relu2_clamped_quant_fp8_g32", "relu2_clamped_quant_fp8", "act",
-      "Fused clamped ReLU^2 + per-32 UE8M0 E4M3 FP8 quant",
-      "group=32, n % 128 == 0, bf16 input, f8e4m3/f32 outputs",
-      "Zero-LDS zero-barrier 4x8-lane sub-group fusion for MXFP4 routed experts",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cRelu2Fp8), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_relu2_clamped_quant_fp8, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_relu2_clamped_quant_fp8, nullptr, nullptr, 0 },
     /* 9 */
     { "nemo_wres_read_norm_had_quant_i8g256", "wres_read_norm_had_quant_i8g", "norm",
       "Register-cached fused wide-residual read + RMSNorm + FWHT128 + int8 g=256 (n=3072)",
@@ -2281,24 +2218,6 @@ static const RadKernelInfo kKernels[] = {
       ROW(cVerifyHadI8g256), NOTUNE,
       nullptr, nullptr, r4d_rad_nemo_verify_had_quant_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_verify_had_quant_i8g, nullptr, nullptr, 0 },
-    /* 45 */
-    { "nemo_dsp8_rowtopk_merge", "row_topk_merge", "select",
-      "1-wave M=1 R=8 register top-k merge for TP shortlist gather (PR #1456)",
-      "M=1, R=8, world_size 1..8, f32 pairs -> i32/f32",
-      "Exact 2-slot/lane wave butterfly merge with r4d_chain_wait_vec",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cDsp8Merge), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_dsp8_merge, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_dsp8_merge, nullptr, nullptr, 0 },
-    /* 46 */
-    { "nemo_mtp_couple_proposal_wave", "mtp_couple_propose", "draft",
-      "Parallelized M=1 coupled MTP proposal wave (PR #1456)",
-      "M=1, round 1..15, max_rounds 1..15",
-      "Parallelizes 8 FP64 exp/div ops while keeping fixed-order sums and exact state",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cProposalWave), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_proposal_wave, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_proposal_wave, nullptr, nullptr, 0 },
     /* 47 */
     { "nemo_sdsa_dense_prep", "sdsa_dense_prep", "attn",
       "Chained 4-in-1 SDSA dense-bypass prep (kv_store_fp8ds + idx_wkw + k_store + slots)",
@@ -2694,14 +2613,6 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_nemo_dsa_token_score_h4, nullptr,
       nullptr, nullptr, r4d_shape_nemo_dsa_token_score, nullptr, nullptr, 0 },
     /* Flash-422B compute, local n=5632, and TP4/TP8 collective rows. */
-    { "nemo_gdp_clamp_a_bf16", "nemo_gdp_clamp_a", "attn",
-      "Chained in-place GDP decay logit upper clamp for bounded softplus decay in gdp_chunk",
-      "M >= 1, heads 1..65535, bf16 a, f32 A_log/dt_bias, decay_lower_bound < 0",
-      "Exact inverse softplus clamp rounded toward -inf in BF16; leaves unclamped tokens untouched",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cGdpClampA), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_gdp_clamp_a, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_gdp_clamp_a, nullptr, nullptr, 0 },
     { "nemo_gdp_chunk_k128_c64_bf16", "nemo_gdp_chunk", "attn",
       "OOT chunk-64 WY gated DeltaProduct prefill with inline decay_lower_bound clamp",
       "M >= 1, head_k == 128, head_v in {32,64,96,128}, householder 2..4, bf16",

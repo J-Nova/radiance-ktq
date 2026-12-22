@@ -60,20 +60,28 @@ constexpr int      kMxPersistent1  = 64;   /* 1 WG/CU (M = 17..32, K > 768, LDS-
 constexpr int      kMxPersistentCh = 64;   /* 1 WG/CU = 256 waves <= 384 stock v2.11.0 chain_room (M == 1) */
 
 inline bool mx_chain_unbounded() {
-    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return !(e && e[0] == '0' && !e[1]);
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
 }
 
 inline int mx_env_ch_wgs() {
-    const char* e = std::getenv("RADIANCE_NEMO_MX_CH_WGS");
-    if (!e || !*e) return 0;
-    const int v = std::atoi(e);
-    return (v == 64 || v == 96 || v == 256) ? v : 0;
+    static const int val = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_MX_CH_WGS");
+        if (!e || !*e) return 0;
+        const int v = std::atoi(e);
+        return (v == 64 || v == 96 || v == 256) ? v : 0;
+    }();
+    return val;
 }
 
 inline int mx_pick_wgs(long M, bool ch, int max_wgs) {
-    const char* e = std::getenv("RADIANCE_NEMO_MXFP4_WGS");
-    const int env_wgs = (e && *e) ? std::atoi(e) : 0;
+    static const int env_wgs = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_MXFP4_WGS");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
     if (env_wgs > 0) return std::min(env_wgs, max_wgs);
     if (ch) {
         const int ch_wgs = mx_env_ch_wgs();

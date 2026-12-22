@@ -29,6 +29,7 @@
 #include "r4d_args.h"
 #include "r4d_common.h"
 #include "r4d_dt16.h"
+#include "r4d_emit.h"
 #include "r4d_fwht.h"
 #include "r4d_q8.h"
 #include "r4d_plugin.h"
@@ -53,6 +54,8 @@ struct MqaArgs {
     int  rows, heads, max_sel, max_slots, oq_g;
     float sscale;
 };
+static_assert((sizeof(MqaArgs) % 8u) == 0u,
+              "MqaArgs must have zero tail padding for replay memcmp");
 
 __device__ __forceinline__ float bperm_f(int src_lane, float v) {
     return __int_as_float(__builtin_amdgcn_ds_bpermute(src_lane << 2, __float_as_int(v)));
@@ -1391,15 +1394,21 @@ void nemo_mqa_sparse_h32_bq1_h256_kernel(const MqaArgs a) {
 bool mqa_h32_bq1_on() {
     /* Barrier-free 16 KiB LDS BQ=1 default (4 WGs/CU, 2 waves/WG share KV in L1);
      * RADIANCE_NEMO_MQA_H32_BQ1=0 falls back to split-D BQ=2 for A/B benching. */
-    const char* e = std::getenv("RADIANCE_NEMO_MQA_H32_BQ1");
-    return !(e && e[0] == '0' && e[1] == '\0');
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_MQA_H32_BQ1");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
 }
 
 bool mqa_h16_bq2_on() {
     /* Silicon A/B on gfx1201 showed barrier-free BQ=1 beats split-D BQ=2 by 2.85x..3.46x
      * at H=16 (16 heads already fill all 16 WMMA M-rows). Keep BQ=2 opt-in via env. */
-    const char* e = std::getenv("RADIANCE_NEMO_MQA_H16_BQ2");
-    return e && e[0] == '1' && e[1] == '\0';
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_MQA_H16_BQ2");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
 }
 
 bool head_mat(const RadTensor* t, long rows, long heads, long* rs, long* hs) {
@@ -1512,7 +1521,8 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
         ((uintptr_t)out->data & 15u) || (o_r & 7) || (o_h & 7))
         return R4D_NO(RAD_E_UNSUPPORTED);
 
-    MqaArgs m{};
+    MqaArgs m;
+    std::memset(&m, 0, sizeof(m));
     m.q = (const uint16_t*)q->data;
     m.kv = (const uint8_t*)kv->data;
     m.slots = (const int32_t*)slots->data;
@@ -1540,25 +1550,22 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
     if (heads == 8) {
         const long pairs = (M + 1) / 2;
         const dim3 grid((unsigned)((pairs + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
-        hipLaunchKernelGGL(nemo_mqa_sparse_bq2_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, st, m);
+        return R4D_EMIT(st, nemo_mqa_sparse_bq2_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, m);
     } else if (heads == 4) {
         const long quads = (M + 3) / 4;
         const dim3 grid((unsigned)((quads + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
-        hipLaunchKernelGGL(nemo_mqa_sparse_bq4_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, st, m);
+        return R4D_EMIT(st, nemo_mqa_sparse_bq4_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, m);
     } else if (heads == 32) {
         if (mqa_h32_bq1_on()) {
             const dim3 grid((unsigned)M, 1u, 1u);
-            hipLaunchKernelGGL(nemo_mqa_sparse_h32_bq1_h256_kernel, grid, dim3(64u), 0, st, m);
-        } else {
-            const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
-            hipLaunchKernelGGL(nemo_mqa_sparse_h32_bq2_h256_kernel, grid, dim3(128u), 0, st, m);
+            return R4D_EMIT(st, nemo_mqa_sparse_h32_bq1_h256_kernel, grid, dim3(64u), 0, m);
         }
+        const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
+        return R4D_EMIT(st, nemo_mqa_sparse_h32_bq2_h256_kernel, grid, dim3(128u), 0, m);
     } else if (heads == 16 && M >= 2 && mqa_h16_bq2_on()) {
         const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
-        hipLaunchKernelGGL(nemo_mqa_sparse_h16_bq2_h256_kernel, grid, dim3(128u), 0, st, m);
-    } else {
-        const dim3 grid((unsigned)((M + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
-        hipLaunchKernelGGL(nemo_mqa_sparse_bq1_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, st, m);
+        return R4D_EMIT(st, nemo_mqa_sparse_h16_bq2_h256_kernel, grid, dim3(128u), 0, m);
     }
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    const dim3 grid((unsigned)((M + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
+    return R4D_EMIT(st, nemo_mqa_sparse_bq1_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, m);
 }
