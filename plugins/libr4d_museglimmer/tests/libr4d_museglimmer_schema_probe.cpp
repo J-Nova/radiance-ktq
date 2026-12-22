@@ -10,6 +10,7 @@ int r4d_rad_muse_qk_norm_rope_kv(const RadArgs*, RadStream) { return RAD_E_UNSUP
 int r4d_rad_muse_sigmoid_mul(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_post_norm_add(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_sandwich_norm(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_sandwich_norm_rot(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 
 int64_t r4d_rad_muse_attn_paged_gate_scratch(const RadArgs*) {
     const int64_t wpart = r4d_chain_unbounded() ? 128 : 48;
