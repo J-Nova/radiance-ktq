@@ -274,7 +274,7 @@ int main(int argc, char** argv) {
                         if (!same) ++FAILS;
                         continue;
                     }
-                    const int i8_min = T >= KTQI_A8_MIN_ROWS ? T + 1 : 0;   // pin A8 past T=128 to exercise BM=128 at full 128 rows
+                    const int i8_min = T >= KTQI_AQ_MIN_ROWS ? T + 1 : 0;   // pin A8 past T=128 to exercise BM=128 at full 128 rows
                     const auto ref = run8(T, 2, 1, 1)[0];                   // the A8 path at T rows
                     const auto on1 = run8(T, 1, i8_min, 1, 1)[0];           // INT8 VERIFY unsplit (BM=128 for T=65..128)
                     const auto on = run8(T, 1, i8_min, 20);                 // INT8 VERIFY, the shipped K split
