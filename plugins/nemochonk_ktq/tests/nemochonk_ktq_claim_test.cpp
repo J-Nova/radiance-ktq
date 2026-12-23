@@ -102,14 +102,14 @@ void verify_so(const std::string& so) {
     check(opt_cnt != nullptr && opt_at != nullptr, "rad_plugin_option_{count,at} present");
     if (opt_cnt && opt_at) {
         const int nopt = opt_cnt();
-        check(nopt == 11, "11 plugin options exported (10 Engram + expert-split)");
+        check(nopt == 12, "12 plugin options exported (10 Engram + expert-split + mtp-kv-fp8)");
         const char* want[] = {
             "engram-graft", "engram-tables", "engram-alpha", "engram-cache-rows",
             "engram-recipient-tok", "engram-preload", "engram-suffix-bytes",
             "engram-io-threads", "engram-sim-qbits", "engram-async",
-            "expert-split",
+            "expert-split", "mtp-kv-fp8",
         };
-        for (int i = 0; i < 11 && i < nopt; ++i) {
+        for (int i = 0; i < 12 && i < nopt; ++i) {
             const RadOptionSpec* os = opt_at(i);
             check(os != nullptr && os->key && std::strcmp(os->key, want[i]) == 0 &&
                   os->deflt != nullptr && os->help != nullptr,
@@ -119,6 +119,10 @@ void verify_so(const std::string& so) {
         check(es != nullptr && es->type == RAD_OPT_ENUM &&
               std::strcmp(es->deflt, "auto") == 0 && es->n_values == 3,
               "expert-split enum spec valid (auto|experts|width)");
+        const RadOptionSpec* mk = opt_at(11);
+        check(mk != nullptr && mk->type == RAD_OPT_BOOL &&
+              std::strcmp(mk->deflt, "false") == 0 && mk->n_values == 0,
+              "mtp-kv-fp8 bool spec valid (default false)");
         check(opt_at(-1) == nullptr && opt_at(nopt) == nullptr, "option out-of-range nullptr");
     }
     check_probe(h);

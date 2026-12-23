@@ -928,7 +928,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.sdsa_cfg.idx_heads = s.idx_heads;
     m.mtp_sdsa_cfg = m.sdsa_cfg;
     m.mtp_sdsa_cfg.idx_heads = rad_meta_geti(meta, "mtp.dsa.n_heads", s.idx_heads);
-    if (s.mtp_kv_bf16) m.mtp_sdsa_cfg.fp8_kv = false;
+    const bool force_mtp_kv_fp8 =
+        rad_param_geti(meta->options, meta->n_options, "mtp-kv-fp8", 0) != 0;
+    if (s.mtp_kv_bf16 && !force_mtp_kv_fp8) m.mtp_sdsa_cfg.fp8_kv = false;
     if (g.kv_resident > 0) {
         if (m.want_mtp && m.sdsa_cfg.fp8_kv && !m.mtp_sdsa_cfg.fp8_kv)
             g.kv_stream_layers = 1;
@@ -1637,13 +1639,19 @@ static const RadOptionSpec kNemoExpertSplitOpt = {
     "TP expert sharding: auto uses RADIANCE_NEMO_WIDTH_SPLIT (default experts), "
     "experts keeps whole experts per rank, width slices every expert across ranks"
 };
+static const RadOptionSpec kNemoMtpKvFp8Opt = {
+    "mtp-kv-fp8", RAD_OPT_BOOL, "false", nullptr, 0,
+    "share the trunk FP8 SDSA core KV cache with the MTP head even when mtp.dsa.fp8_kv_cache=0 "
+    "(trades potential MTP acceptance for extra FP8 KV capacity, zero output quality impact)"
+};
 extern "C" int rad_plugin_option_count(void) {
-    return engram_l1::engram_plugin_option_count() + 1;
+    return engram_l1::engram_plugin_option_count() + 2;
 }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
     const int n_eng = engram_l1::engram_plugin_option_count();
     if (i >= 0 && i < n_eng) return engram_l1::engram_plugin_option_at(i);
     if (i == n_eng) return &kNemoExpertSplitOpt;
+    if (i == n_eng + 1) return &kNemoMtpKvFp8Opt;
     return nullptr;
 }
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,

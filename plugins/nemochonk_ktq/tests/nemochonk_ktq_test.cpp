@@ -5032,8 +5032,24 @@ void test_wave4_v212_arch_features() {
         /* #1589 guard: zero double-scoped "mtp.mtp." weight names. */
         for (const auto& rw : b.weights)
             assert(rw.name.find("mtp.mtp.") == std::string::npos);
+
+        /* 2b. Issue #455: -o mtp-kv-fp8=true keeps MTP SDSA on the shared FP8 core KV cache. */
+        {
+            RadParam opts[] = { RAD_INT("mtp-kv-fp8", 1) };
+            fx.meta.options = opts;
+            fx.meta.n_options = 1;
+            RadBuilder b_fp8{};
+            b_fp8.encs = b.encs;
+            assert(nemochonk_ktq::declare(&b_fp8, &fx.meta, &ctx) == RAD_OK);
+            const auto& m_fp8 = *nemochonk_ktq::models[0];
+            assert(m_fp8.sdsa_cfg.fp8_kv && m_fp8.mtp_sdsa_cfg.fp8_kv);
+            assert(m_fp8.mtp_caches.core == 0);
+            assert(m_fp8.g.kv_stream_layers == m_fp8.s.n_sdsa + 1);
+            fx.meta.options = nullptr;
+            fx.meta.n_options = 0;
+        }
     }
-    std::printf("  -> Wave 4 v2.12.0 arch features (tmax clamp, mtp_kv_bf16, KTQ VRAM/xp_next, #1589) OK\n");
+    std::printf("  -> Wave 4 v2.12.0 arch features (tmax clamp, mtp_kv_bf16 + mtp-kv-fp8, KTQ VRAM/xp_next, #1589) OK\n");
 }
 
 void test_v2130_parity() {

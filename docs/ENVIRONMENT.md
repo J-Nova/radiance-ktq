@@ -35,7 +35,7 @@ Radiance `v2.12.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 
 ## Plugin ABI 53 Per-Model Options (`plugin-options:` in `nemochonk_ktq.so` and `museglimmer_ktq.so`)
 
-Both `nemochonk_ktq.so` and `museglimmer_ktq.so` export the 10 unified Layer-1 Sparse Engram Graft options (`plugins/common/rad_engram_l1_arch.h`). `nemochonk_ktq.so` additionally exports `expert-split` (`11` options total). Leaving `engram-graft` empty or setting `engram-alpha: 0.0` is a strict bit-exact off-switch (0 ops, 0 buffers, 0 files opened).
+Both `nemochonk_ktq.so` and `museglimmer_ktq.so` export the 10 unified Layer-1 Sparse Engram Graft options (`plugins/common/rad_engram_l1_arch.h`). `nemochonk_ktq.so` additionally exports `expert-split` and `mtp-kv-fp8` (`12` options total). Leaving `engram-graft` empty or setting `engram-alpha: 0.0` is a strict bit-exact off-switch (0 ops, 0 buffers, 0 files opened).
 
 | Option | Plugin(s) | Type | Default | Values | Env Fallback | Stability | Description |
 |---|---|---|---|---|---|---|---|
@@ -50,6 +50,7 @@ Both `nemochonk_ktq.so` and `museglimmer_ktq.so` export the 10 unified Layer-1 S
 | `engram-sim-qbits` | `nemochonk_ktq`, `museglimmer_ktq` | int | `0` | `0`, `2`, `3`, `4` | `RADIANCE_{NEMO,MUSE}_ENGRAM_SIM_QBITS` | Debug / Test | On-the-fly symmetric `g64` table quantization simulator for FP8 donor tables (`0` exact FP8; must be `0` on native `Q4 g64` tables). |
 | `engram-async` | `nemochonk_ktq`, `museglimmer_ktq` | enum | `on` | `off`, `on` | `RADIANCE_{NEMO,MUSE}_ENGRAM_ASYNC` | Supported | Overlap host BPE and table lookup on a background thread while the GPU executes Block 0. |
 | `expert-split` | `nemochonk_ktq` | enum | `auto` | `auto`, `experts`, `width` | `RADIANCE_NEMO_WIDTH_SPLIT` | Supported | TP expert sharding mode (`auto` respects `RADIANCE_NEMO_WIDTH_SPLIT`, defaulting to whole `experts` per rank; `width` slices every expert across ranks). |
+| `mtp-kv-fp8` | `nemochonk_ktq` | bool | `false` | `false`, `true` | none | Supported | Force the MTP SDSA layer to share the trunk FP8 core KV cache with `--kv-cache-dtype fp8` even when `mtp.dsa.fp8_kv_cache = 0` (trades potential MTP draft acceptance for ~7.4% extra FP8 KV capacity, zero output quality impact). |
 
 ## KTQ Kernel Plugin (`ktqi.so`)
 
