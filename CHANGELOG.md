@@ -2,6 +2,50 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.13.0-r0.7.8 (2026-12-23)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 23 plugins. Replace your plugin folder or tarball and restart. Both current KTQ-v1 models and existing legacy EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required unless you opt in to Layer-1 Engram memory grafting.
+
+### Highlights
+
+- **Opt-in Layer-1 Engram memory grafting for NemoChonk and Muse-Glimmer:** Adds an opt-in Layer-1 n-gram memory runtime for NemoChonk (Nano 95B and Flash 422B) and Muse-Glimmer 30B with zero overhead and bit-identical output when disabled. Reads external memory tables across 8 parallel worker threads with optional RAM preload and overlaps host lookup behind Layer 0 compute on the GPU.
+- **Half-size native 4-bit Engram tables:** Adds native 4-bit row-interleaved table support that shrinks the 94.6 GiB FP8 donor table down to 48.6 GiB (-48.6%) while halving disk reads per lookup (24 reads per token instead of 48) with verified bit-exact RAM preload parity.
+- **Zero-scratch RDNA 4 kernels and updated NemoChonk serving configs:** Eliminates all private scratch usage across every Engram and NemoChonk GPU kernel (0 spills, 0 private scratch, 0 waterfalls across 4,632 kernels), adds a ready-to-use NemoChonk Nano Engram serving example, and refreshes the NemoChonk Nano 2.13.0 serving configs with automatic expert-split selection.
+
+### Added
+
+- **Unified Layer-1 Engram runtime and ABI 53 plugins for `nemochonk_ktq` and `museglimmer_ktq` (PR #472):**
+  - Added shared host/runtime headers (`plugins/common/rad_engram_l1_common.h`, `rad_engram_l1_ucd.h`, `rad_engram_l1_arch.h`) with RFC 3629 causal UTF-8 bridging, DeepSeek ByteLevel BPE 24-head hashing, 8-thread parallel `pread` / RAM `mmap` gather, async Layer-0 overlap, single-stream and wide-residual BF16 + Q8_0 g128 adapter validation, and RecipientVocab support (HF `tokenizer.json`, Tekken v15, SentencePiece, and `.rad` v2 `RadVocabHeader`).
+  - Added chained RDNA 4 HIP Engram kernels in `plugins/libr4d_nemochonk/r4d_nemo_engram.hip` and `plugins/libr4d_museglimmer/r4d_muse_engram.hip` plus GPU suite `libr4d_nemochonk_engram_gpu_test.hip` (`22/22` checks).
+  - Exposed 10 opt-in `engram-*` `RadPluginOpt` controls on both `nemochonk_ktq` and `museglimmer_ktq` (`engram-graft`, `engram-tables`, `engram-donor-tok`, `engram-recipient-tok`, `engram-alpha`, `engram-cache-mb`, `engram-async`, `engram-mmap`, `engram-sim-qbits`, `engram-context-bytes`), keeping default disabled mode 100% bit-exact with zero allocations.
+  - Added native `Q4 g64` row-interleaved table reader in `rad_engram_l1_common.h` accepting both canonical `layers.1.engram.embed.q4g64` (`nibble_order: lo_even_hi_odd_bias8`) and `layers.1.engram.embed.q4_g64_rows` (`nibble_encoding: offset8`), auto-selecting `engram-L1-q4-g64.safetensors` ahead of `engram-L1.safetensors`, supporting `136 B/row` F16/BF16 (`48.64 GiB`) and `144 B/row` F32 (`51.58 GiB`, bit-exact vs simulator), cutting syscalls from `48` to `24` `pread`s per token (`0` under `mmap`), and failing closed if `sim_qbits != 0` is combined with a native `Q4 g64` table.
+- **NemoChonk Engram serving config, `plugin-options` validation, and docs (PR #472):**
+  - Added `examples/nemochonk-nano-tp2-engram.yaml`, refreshed `examples/nemochonk-nano-tp2-{1m,640k,fast}.yaml` for Radiance `2.13.0`, added top-level and per-model `plugin-options` validation to `tools/validate_ci_configs.py`, and documented all Engram options in `docs/ENVIRONMENT.md`.
+
+### Fixed
+
+- **Eliminated `private=32B` scratch across Engram WMMA kernels (PR #472):**
+  - Replaced private `uint4` ternary stack allocas with explicit `if`/`else` loads in `r4d_muse_engram.hip` (2 kernels) and `r4d_nemo_engram.hip` (4 kernels), bringing private scratch to `0` bytes across all shipped OOT kernel libraries.
+- **Preserved `RADIANCE_NEMO_WIDTH_SPLIT=1` fallback with `-o expert-split=auto` (PR #472):**
+  - Changed the `nemochonk_ktq` `expert-split` `RadPluginOpt` enum default from `experts` to `auto` (`auto|experts|width`) so Radiance `2.13.0` option forwarding does not override `RADIANCE_NEMO_WIDTH_SPLIT=1` unless explicitly set.
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.13.0` SDK (Plugin ABI 53, `gfx1201`):**
+  - `407/407` targets built cleanly (`23/23` shipped OOT plugins verified via `readelf -p .comment`), `54/54` host unit and ABI 53 claim tests PASS (including `engram_l1_common_test` with canonical `layers.1.engram.embed.q4g64` + `nibble_order` parity and 24-vs-48 `pread` checks, plus `99/99` Python tool tests), stock `stilldeadcode/radiance:2.13.0` overlay and standalone `rad-info --plugins` (`23` OOT plugins loaded, stock retained) and `rad-schemas` (`436` shared ops, `0` disagree), `chain_scalar_audit_oot.py --check` `2,283` chained kernels (`1,945` keep `s_dcache_inv`, `338` skip, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py` `4,632` kernels across all `10` kernel libraries (`ktqi.so` `2,190`, `libr4d_nemochonk.so` `944`, `libr4d_qwen4moe.so` `410`, `libr4d_museglimmer.so` `274`, `libr4d_gemma4.so` `270`, `libr4d_deepseek41.so` `258`, `libr4d_hy4flash.so` `212`, `libr4d_bailing.so` `48`, `libr4d_ricursive.so` `18`, `libr4d_qwen4_prefill.so` `8`; `0` VGPR spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py` (`22` examples, `3` workflows, `27` recipes), `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **Native `Q4 g64` table end-to-end load check:** Verified `rad_engram_l1_common.h` directly against the real `48.64 GiB` (`52,224,839,368`-byte) `engram-L1-q4-g64.safetensors` table (`row_bytes=136`, `24` `pread` calls, `5,247/6,144` non-zero finite BF16 outputs, bit-exact `pread` vs `mmap` parity).
+- **Live RDNA 4 (`gfx1201`) GPU suites and serving gate (`stilldeadcode/radiance:2.13.0`):**
+  - Targeted GPU CTests on 2x RDNA 4 PASS (`libr4d_nemochonk_engram_gpu_test` `22/22`, `libr4d_nemochonk_gpu_test`, `libr4d_museglimmer_gpu_test`).
+  - Live 2x RDNA 4 TP2 NemoChonk-Nano-95B serving on `stilldeadcode/radiance:2.13.0`: `engram-alpha=0.0` character-identical to `ktq-2.13.0-r0.7.7` (`253.2` vs `253.6 tok/s`, `23.12 GiB/card`), `engram-alpha=1.0` + `expert-split=experts` active (`202.8 tok/s` cold NVMe, `0` `RAD_E_`).
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py --strict`) across all `10` packaged `gfx1201` kernel libraries:** `73` unique ELF objects, `4,824` kernels + `146` functions (`16,824,248/16,824,248` instructions decoded, `100.0%`), **`0` errors, `0` warnings, `0` incomplete**.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.13.0`):** verified on `radiance-ktq-ktq-2.13.0-r0.7.8-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `23` OOT plugins active, stock retained, `436` shared ops `0` disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@keptn42](https://codeberg.org/keptn42): Implemented the unified Layer-1 Engram runtime, native `Q4 g64` row-interleaved table reader (`layers.1.engram.embed.q4g64` / `q4_g64_rows`), zero-scratch RDNA 4 Engram HIP kernels for `libr4d_nemochonk` and `libr4d_museglimmer`, `engram-*` and `expert-split=auto` plugin options, NemoChonk Nano `2.13.0` / Engram example configs, `validate_ci_configs.py` `plugin-options` support (PR #472), and verified and packaged `ktq-2.13.0-r0.7.8`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.13.0-r0.7.7...ktq-2.13.0-r0.7.8
+
 ## ktq-2.13.0-r0.7.7 (2026-12-23)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 23 plugins. Replace your plugin folder or tarball and restart. Both current KTQ-v1 models and existing legacy EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.
