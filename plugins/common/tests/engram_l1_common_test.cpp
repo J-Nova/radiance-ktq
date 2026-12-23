@@ -941,6 +941,41 @@ void test_native_q4_g64_row_interleaved_reader(TempDir& td) {
         assert(std::fabs(bf16_to_f32(out_bf16[i]) - ref) <= tol_bf16);
     }
 
+    /* 2b. Canonical exporter alias: key layers.1.engram.embed.q4g64 + nibble_order=lo_even_hi_odd_bias8. */
+    {
+        const std::string tdir_q4g = td.make_subdir("q4_cmp_q4g64");
+        td.write_text("q4_cmp_q4g64/engram-L1.json", cj);
+        td.write_text("q4_cmp_q4g64/tokenizer.json", dj);
+        std::vector<uint8_t> payload((size_t)tot * 136u, 0u);
+        for (int64_t r = 0; r < tot; ++r) {
+            float vals[256];
+            for (int g = 0; g < 8; ++g) {
+                const float sc = e8[fp8_s[(size_t)r * 8u + (size_t)g]];
+                for (int j = 0; j < 32; ++j)
+                    vals[g * 32 + j] = e4[fp8_w[(size_t)r * 256u + (size_t)(g * 32 + j)]] * sc;
+            }
+            const size_t n = Layer1EngramReader::pack_head_row_q4_g64(
+                vals, payload.data() + (size_t)r * 136u,
+                Layer1EngramReader::Q4ScaleDtype::F16,
+                Layer1EngramReader::Q4RowLayout::ScalesThenCodes, false);
+            assert(n == 136u);
+        }
+        const std::string hdr =
+            "{\"__metadata__\":{\"format\":\"engram_l1_q4_g64_interleaved_v1\","
+            "\"scale_dtype\":\"F16\",\"nibble_order\":\"lo_even_hi_odd_bias8\"},"
+            "\"layers.1.engram.embed.q4g64\":{\"dtype\":\"U8\",\"shape\":[" +
+            std::to_string(tot) + ",136],\"data_offsets\":[0," +
+            std::to_string(payload.size()) + "]}}";
+        td.write_bin("q4_cmp_q4g64/engram-L1-q4-g64.safetensors", make_safetensors(hdr, payload));
+        Layer1EngramReader r_q4g;
+        assert(r_q4g.open(tdir_q4g, 16, "", true, &err, false, 0));
+        assert(r_q4g.is_q4_g64() && r_q4g.q4_row_bytes() == 136u);
+        std::vector<uint16_t> out_q4g(6144);
+        assert(r_q4g.gather_6144_bf16(hids, out_q4g.data()));
+        assert(out_q4g == out_f16);
+        assert(r_q4g.pread_calls() == 24u);
+    }
+
     /* 3. Fail-closed checks: sim_qbits != 0 on native Q4 table, and mismatched scale_dtype/row_bytes. */
     Layer1EngramReader r_bad;
     assert(!r_bad.open(tdir_f16, 16, "", true, &err, false, 4));

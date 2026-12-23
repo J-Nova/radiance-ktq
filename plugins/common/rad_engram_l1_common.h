@@ -2072,14 +2072,14 @@ public:
             : explicit_donor_tok;
         if (!donor_tok_.load_from_file(tok_path, err)) return false;
 
-        std::string st_path = path_join(path_join(tables_dir, "engram-tables"), "engram-L1.safetensors");
+        std::string st_path = path_join(path_join(tables_dir, "engram-tables"), "engram-L1-q4-g64.safetensors");
         if (!file_exists(st_path)) {
-            if (file_exists(path_join(path_join(tables_dir, "engram-tables"), "engram-L1-q4-g64.safetensors")))
-                st_path = path_join(path_join(tables_dir, "engram-tables"), "engram-L1-q4-g64.safetensors");
+            if (file_exists(path_join(tables_dir, "engram-L1-q4-g64.safetensors")))
+                st_path = path_join(tables_dir, "engram-L1-q4-g64.safetensors");
+            else if (file_exists(path_join(path_join(tables_dir, "engram-tables"), "engram-L1.safetensors")))
+                st_path = path_join(path_join(tables_dir, "engram-tables"), "engram-L1.safetensors");
             else if (!tip_path.empty() && file_exists(tip_path))
                 st_path = tip_path;
-            else if (file_exists(path_join(tables_dir, "engram-L1-q4-g64.safetensors")))
-                st_path = path_join(tables_dir, "engram-L1-q4-g64.safetensors");
             else if (file_exists(path_join(tables_dir, "model-00047-of-00048.safetensors")))
                 st_path = path_join(tables_dir, "model-00047-of-00048.safetensors");
             else if (file_exists(path_join(tables_dir, "engram-L1.safetensors")))
@@ -2141,13 +2141,15 @@ public:
                     if (!jc.parse_string(mv)) return jc.skip_value();
                     if (mk == "scale_dtype") meta_scale_dtype = mv;
                     else if (mk == "row_layout" || mk == "group_layout") meta_row_layout = mv;
-                    else if (mk == "nibble_encoding") meta_nibble_enc = mv;
+                    else if (mk == "nibble_encoding" || mk == "nibble_order") meta_nibble_enc = mv;
                     return true;
                 });
             }
             if (key == "layers.1.engram.embed.weight") return parse_st_tensor_entry(jc, tw);
             if (key == "layers.1.engram.embed.scale")  return parse_st_tensor_entry(jc, ts);
-            if (key == "layers.1.engram.embed.q4_g64_rows") return parse_st_tensor_entry(jc, tq4);
+            if (key == "layers.1.engram.embed.q4g64" ||
+                key == "layers.1.engram.embed.q4_g64_rows")
+                return parse_st_tensor_entry(jc, tq4);
             return jc.skip_value();
         });
         if (!parsed) {
@@ -2205,7 +2207,8 @@ public:
             }
             bool signed_twos = false;
             if (!meta_nibble_enc.empty()) {
-                if (meta_nibble_enc == "offset8") signed_twos = false;
+                if (meta_nibble_enc == "offset8" || meta_nibble_enc == "lo_even_hi_odd_bias8")
+                    signed_twos = false;
                 else if (meta_nibble_enc == "signed_twos") signed_twos = true;
                 else {
                     ::close(fd);
