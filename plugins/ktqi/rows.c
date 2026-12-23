@@ -697,7 +697,6 @@ const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_coun
 void rad_plugin_freed(const void* base, int64_t bytes) {
     ktqi_nt_freed(base, bytes);
     ktqi_a8_freed(base, bytes);
-    ktqi_moe_ssuh_bump_gen();
     ktqi_moe_ssuh_freed(base, bytes);
 }
 
