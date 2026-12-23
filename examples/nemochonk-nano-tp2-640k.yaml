@@ -1,14 +1,14 @@
-# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-g128-mtp2b-s98k) on 2x RDNA 4 32 GiB
-# All-VRAM TP2 Quality Profile (640K context, ~1.7x 640K KV concurrency headroom, Vision in RAM).
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h406) on 2x RDNA 4 32 GiB
+# All-VRAM TP2 Quality Profile (512K context, higher MXFP4 retention, Vision in RAM).
 #
-# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad (50.86 GiB)
-#   - 16 most-sensitive routed MoE layers kept byte-exact native MXFP4
-#   - 12 least-sensitive routed MoE layers quantized to KTQ-v1 (mad, 3.848 bpw avg)
-#   - IQ8R int8 trunk (g128) + int8 LM head + IQ8R MTP layer 72 + BF16 Pixtral Vision in RAM
-#   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist (97.56% cal cov) + exact logit_rerank_i8
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h406.rad (53.07 GiB)
+#   - 24 most-sensitive routed MoE layers kept byte-exact native MXFP4
+#   - 5 least-sensitive routed MoE layers quantized to KTQ-v1 (mad)
+#   - IQ8R int8 trunk + int8 LM head + IQ8R MTP layer 72 + BF16 Pixtral Vision in RAM
+#   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist + exact logit_rerank_i8
 #
 # Runtime requirement:
-#   Official stilldeadcode/radiance:2.12.0 + radiance-ktq ktq-2.12.0-r0.7.3+:
+#   Official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.7+:
 #
 #   docker run --rm --init --network host --group-add 44 --group-add 992 \
 #     --device /dev/kfd --device /dev/dri --ipc host --shm-size=8g \
@@ -17,37 +17,24 @@
 #     -v /path/to/rad-dir:/rad:ro \
 #     -v /path/to/nemochonk-nano-tp2-640k.yaml:/config/radiance.yaml:ro \
 #     -e RADIANCE_HOME=/home_oot:/opt/radiance/share/radiance \
-#     -e KTQI_MOE_H_A8=1 \
 #     -e ROCR_VISIBLE_DEVICES=0,1 \
-#     stilldeadcode/radiance:2.12.0 \
+#     stilldeadcode/radiance:2.13.0 \
 #     --config /config/radiance.yaml
 #
-#   Stock v2.12.0 note (upstream #1596): coupled drafting over --draft-vocab shortlists stalls
-#   at ~1.03 tok/update with "shortlist with no valid Q". This config sets draft-coupling: off
-#   by default; uncomment the coupled traversal block below once upstream #1596 lands in v2.12.1+.
-#
-# Memory breakdown on 2x R9700 (31.86 GiB/card) + 32 GiB+ system RAM:
-#   - VRAM weights: 23.25 GiB/card (all experts resident in VRAM)
-#   - VRAM activation arena: 1.37 GiB/card (max-num-batched-tokens: 4096, moe_pass_cap: 4096)
-#   - VRAM KV cache (fp8): 6.46 GiB/card (~1.7x 640K sessions in VRAM)
+# Verified on 2x R9700 (230 W, Radiance v2.12.1 + r0.7.6, BetterBench 26.12.2.2, coupled MTP 1..4):
+#   - Combined b=1 decode: 266.0 tok/s, Concurrency c=8: 706.8 tok/s (108.1 per-req)
+#   - Prefill: 12,452 (8K) / 12,919 (16K) / 12,815 (64K) / 12,171 (128K) tok/s
 #   - Need full 1M (1,048,576) context? Use examples/nemochonk-nano-tp2-1m.yaml (exact) or
-#     examples/nemochonk-nano-tp2-fast.yaml (wht6).
+#     examples/nemochonk-nano-tp2-fast.yaml (wht6) with h382.
 #   - Non-P2P rigs: set p2p: off (host-mailbox AR twins select automatically).
-#
-# Verified on 2x R9700 (230 W, Radiance v2.11.0 + ktq-2.11.0-r0.7.0, BetterBench 26.12.2.2,
-# cold cache, temp=1.0, 20 passes/cat, tp-wire=exact, KTQI_MOE_H_A8=1):
-#   - Combined b=1 decode: 246.2 tok/s (File Edit 282.1, Math 271.3, JSON 269.6, Summ 263.6, Code 257.5)
-#   - Update p50 / p99: 10.2 ms / 11.8 ms, TTFT p50: 46 ms
-#   - Concurrency c=1..8 (48/48 OK): c=1 233.9 (257.3 per-req) | c=2 363.8 | c=4 506.2 | c=8 684.3 tok/s
-#   - Cold-cache prefill: 9,227 (2K) / 10,254 (8K) / 10,294 (16K) / 10,250 (32K) / 10,091 (64K) tok/s
 
 server:
   host: "127.0.0.1"
   port: 8080
 
 models:
-  nemochonk-nano-95b-h385:
-    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad
+  nemochonk-nano-95b-h406:
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h406.rad
     tp: 2
     p2p: on
     tp-wire: exact
@@ -59,16 +46,13 @@ models:
     vision-tower-placement: ram
     draft-expert-placement: auto
     num-speculative-tokens: 3
-    # Stock Radiance v2.12.0 safeguard (upstream #1596): keep draft-coupling off on --draft-vocab
-    # shortlist models until v2.12.1+ lands. Re-enable the block below on v2.12.1+ (or v2.11.0):
-    draft-coupling: off
-    # draft-coupling: on
-    # draft-verify: traversal
-    # draft-depth: adaptive
-    # draft-depth-max: 3
-    # draft-depth-min: 1
-    # draft-depth-stop: 0.45
-    # draft-depth-load: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-max: 4
+    draft-depth-min: 1
+    draft-depth-stop: 0.30
+    draft-depth-load: on
     draft-suffix: on
     draft-suffix-max: 5
     draft-hybrid: off
@@ -78,10 +62,13 @@ models:
     prefill-tail-snapshot: off
     checkpoint-slots: 32
     checkpoint-dtype: bf16
-    max-model-len: 655360
+    max-model-len: 524288
     max-num-seqs: 8
     max-num-batched-tokens: 4096
     temp: 1.0
     top-p: 1.0
     min-p: 0.005
     reasoning-effort: high
+    plugin-options:
+      ktqi:
+        moe-h-a8: on

@@ -1,0 +1,75 @@
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h382) + Layer-1 Sparse Engram Graft on 2x RDNA 4 32 GiB
+# All-VRAM TP2 True 1M Context Profile (1,048,576 context, batch=4096, tp-wire=exact, Q8_0 g128 Engram adapter).
+#
+# Requirements:
+#   - Official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.8+
+#   - Container: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h382.rad (50.70 GiB)
+#   - Engram adapter (Q8_0 g128, 36.61 MiB, +67.53 MiB/card VRAM):
+#       /engram/nemochonk_nano_engram_l1_graft_q8.safetensors
+#   - Donor tables directory containing engram-L1.json, tokenizer.json, and either:
+#       - Native compressed Q4 g64 table (~48.7 GiB, engram-L1-q4-g64.safetensors, 1 pread/head), OR
+#       - Original DeepSeek-V4.1 FP8 E4M3 table (94.56 GiB, model-00047-of-00048.safetensors)
+#
+# Notes:
+#   - Q8_0 g128 + tp-wire: exact + gpu-headroom-mib: 64 boots True 1M (1,050,688 FP8 KV tokens, 100% all_vram).
+#   - Prefer tp-wire: wht6 (+7-8% prefill, 253.7 tok/s decode @ 230 W)? Set tp-wire: wht6 and max-model-len: 1032192.
+#   - Low host RAM (< 64 GiB for Q4 g64 or < 110 GiB for FP8)? Set engram-preload: off (uses 8-thread async pread + LRU).
+#   - Set engram-alpha: 0.0 for a bit-exact zero-overhead off-switch (0 ops, 0 buffers, 0 files opened).
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+
+memory:
+  gpu-headroom-mib: 64
+
+models:
+  nemochonk-nano-95b-h382-engram:
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h382.rad
+    tp: 2
+    p2p: on
+    tp-wire: exact
+    placement: all_vram
+    host-pool-mib: 0
+    kv-cache-dtype: fp8
+    state-cache-dtype: f32
+    embedding-placement: ram
+    vision-tower-placement: ram
+    draft-expert-placement: auto
+    num-speculative-tokens: 3
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-max: 4
+    draft-depth-min: 1
+    draft-depth-stop: 0.30
+    draft-depth-load: on
+    draft-suffix: on
+    draft-suffix-max: 5
+    draft-hybrid: off
+    prefill-span: 8
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-slots: 32
+    checkpoint-dtype: bf16
+    max-model-len: 1048576
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005
+    reasoning-effort: high
+    plugin-options:
+      ktqi:
+        moe-h-a8: on
+      nemochonk_ktq:
+        engram-graft: /engram/nemochonk_nano_engram_l1_graft_q8.safetensors
+        engram-tables: /engram/ds41-engram-l1
+        engram-recipient-tok: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h382.rad
+        engram-alpha: 1.0
+        engram-preload: on
+        engram-async: on
+        engram-suffix-bytes: 64
+        engram-io-threads: 8
+        engram-cache-rows: 262144

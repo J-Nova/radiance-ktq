@@ -187,7 +187,7 @@ def _load_yaml(text: str):
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-ALLOWED_TOP_KEYS = {"cards", "groups", "memory", "models", "server"}
+ALLOWED_TOP_KEYS = {"cards", "groups", "memory", "models", "plugin-options", "server"}
 
 ALLOWED_SERVER_KEYS = {
     "allow-host", "api-key", "api-key-env", "debug-accept-reference-kernels",
@@ -242,7 +242,7 @@ ALLOWED_MODEL_KEYS = {
     "model", "model-revision", "ngram-placement", "no-prefix-cache",
     "num-speculative-tokens", "override-chat-template", "p2p", "park",
     "per-card-budget", "pin",
-    "placement", "pool", "preempt-wait-ms", "prefill-interleave",
+    "placement", "plugin-options", "pool", "preempt-wait-ms", "prefill-interleave",
     "prefill-model", "prefill-room-gate", "prefill-span", "prefill-span-first",
     "prefill-span-min", "prefill-span-pass", "prefill-tail-snapshot",
     "prefix-cache-mib", "prefix-cache-save", "prefix-cache-ttl", "prefix-resume",
@@ -359,6 +359,23 @@ def validate_example_yaml(path: Path) -> list[str]:
                 if key not in ALLOWED_MEMORY_KEYS:
                     errors.append(f"{path}: unknown memory key {key!r}")
 
+    def _check_plugin_options(obj, scope: str) -> None:
+        if not isinstance(obj, dict):
+            errors.append(f"{path}: {scope} must be a mapping")
+            return
+        for pname, popts in obj.items():
+            if not isinstance(popts, dict):
+                errors.append(f"{path}: {scope}.{pname} must be a mapping")
+                continue
+            for okey, oval in popts.items():
+                if isinstance(oval, str) and oval.strip().startswith(DISALLOWED_MODEL_PATH_PREFIXES):
+                    errors.append(
+                        f"{path}: {scope}.{pname}.{okey} must use a placeholder path, got {oval!r}"
+                    )
+
+    if "plugin-options" in data:
+        _check_plugin_options(data["plugin-options"], "plugin-options")
+
     if "models" not in data or not isinstance(data["models"], dict) or not data["models"]:
         errors.append(f"{path}: 'models' must be a non-empty mapping")
     else:
@@ -378,6 +395,8 @@ def validate_example_yaml(path: Path) -> list[str]:
             for key in mcfg:
                 if key not in ALLOWED_MODEL_KEYS:
                     errors.append(f"{path}: models.{model_name}: unknown key {key!r}")
+            if "plugin-options" in mcfg:
+                _check_plugin_options(mcfg["plugin-options"], f"models.{model_name}.plugin-options")
 
     return errors
 

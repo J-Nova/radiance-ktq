@@ -1,38 +1,26 @@
-# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-g128-mtp2b-s98k) on 2x RDNA 4 32 GiB
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h382) on 2x RDNA 4 32 GiB
 # All-VRAM TP2 Lossless Full 1M Context Profile (1,048,576 context, batch=4096, tp-wire=exact, Vision in RAM).
 #
-# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad (50.86 GiB)
-#   - 16 most-sensitive routed MoE layers kept byte-exact native MXFP4
-#   - 12 least-sensitive routed MoE layers quantized to KTQ-v1 (mad, 3.848 bpw avg)
-#   - IQ8R int8 trunk (g128) + int8 LM head + IQ8R MTP layer 72 + BF16 Pixtral Vision in RAM
-#   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist (97.56% cal cov) + exact logit_rerank_i8
-#   - Requires official stilldeadcode/radiance:2.12.0 + radiance-ktq ktq-2.12.0-r0.7.3+
-#   - Stock v2.12.0 note (upstream #1596): coupled drafting over --draft-vocab shortlists stalls
-#     at ~1.03 tok/update with "shortlist with no valid Q". This config sets draft-coupling: off
-#     by default; uncomment the coupled traversal block below once upstream #1596 lands in v2.12.1+.
-#   - Optional: pass -e KTQI_MOE_H_A8=1 (or YAML plugin-options moe-h-a8: on) to skip the remaining 12
-#     KTQ down prep launches (~0.06 ms/step faster, bit-identical KLD).
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h382.rad (50.70 GiB)
+#   - 18 most-sensitive routed MoE layers kept byte-exact native MXFP4
+#   - 11 least-sensitive routed MoE layers quantized to KTQ-v1 (mad)
+#   - IQ8R int8 trunk + int8 LM head + IQ8R MTP layer 72 + BF16 Pixtral Vision in RAM
+#   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist + exact logit_rerank_i8
+#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.7+
 #   - Non-P2P rigs (no direct PCIe peer access): set p2p: off (host-mailbox AR twins select automatically).
-#
-# Verified live on 2x R9700 (31.86 GiB/card, 230 W, stock voltage 0 mV, Radiance v2.11.0 + ktq-2.11.0-r0.7.0,
-# BetterBench 26.12.2.2, cold prefix cache, temp=1.0, 20 passes/cat, tp-wire=exact, KTQI_MOE_H_A8=1):
-#   - VRAM weights: 23.25 GiB/card (all experts resident in VRAM)
-#   - VRAM activation arena: 1.37 GiB/card (max-num-batched-tokens: 4096, moe_pass_cap: 4096)
-#   - VRAM KV cache (fp8): 6.46 GiB/card (1.1x full 1,048,576 sessions, 0 warnings)
-#   - Combined b=1 decode: 246.2 tok/s (File Edit 282.1, Math 271.3, JSON 269.6, Summ 263.6, Code 257.5)
-#   - Update p50 / p99: 10.2 ms / 11.8 ms, TTFT p50: 46 ms
-#   - Concurrency c=1..8 (48/48 OK): c=1 233.9 (257.3 per-req) | c=2 363.8 | c=4 506.2 | c=8 684.3 tok/s (102.2 per-req)
-#   - BetterBench cold-cache prefill: 9,227 (2K) / 10,254 (8K) / 10,294 (16K) / 10,250 (32K) / 10,091 (64K) tok/s
-#   - Standardized ladder (230 W, exact): 9,728 (2K) / 10,643 (4K) / 10,760 (8K) / 10,567 (16K) / 10,431 (32K) / 10,145 (64K) / 9,625 (128K) tok/s
 #   - Need even faster prefill on 1M all-VRAM? Use examples/nemochonk-nano-tp2-fast.yaml (tp-wire: wht6).
+#   - Want Layer-1 Sparse Engram Graft on True 1M all-VRAM? Use examples/nemochonk-nano-tp2-engram.yaml.
 
 server:
   host: "127.0.0.1"
   port: 8080
 
+memory:
+  gpu-headroom-mib: 64
+
 models:
-  nemochonk-nano-95b-h385-1m:
-    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad
+  nemochonk-nano-95b-h382-1m:
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h382.rad
     tp: 2
     p2p: on
     tp-wire: exact
@@ -44,16 +32,13 @@ models:
     vision-tower-placement: ram
     draft-expert-placement: auto
     num-speculative-tokens: 3
-    # Stock Radiance v2.12.0 safeguard (upstream #1596): keep draft-coupling off on --draft-vocab
-    # shortlist models until v2.12.1+ lands. Re-enable the block below on v2.12.1+ (or v2.11.0):
-    draft-coupling: off
-    # draft-coupling: on
-    # draft-verify: traversal
-    # draft-depth: adaptive
-    # draft-depth-max: 3
-    # draft-depth-min: 1
-    # draft-depth-stop: 0.45
-    # draft-depth-load: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-max: 4
+    draft-depth-min: 1
+    draft-depth-stop: 0.30
+    draft-depth-load: on
     draft-suffix: on
     draft-suffix-max: 5
     draft-hybrid: off
@@ -70,3 +55,6 @@ models:
     top-p: 1.0
     min-p: 0.005
     reasoning-effort: high
+    plugin-options:
+      ktqi:
+        moe-h-a8: on

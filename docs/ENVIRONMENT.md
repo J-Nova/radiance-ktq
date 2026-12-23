@@ -1,6 +1,6 @@
 # Runtime Plugin Options and Environment Variables
 
-This document lists all Plugin ABI 52 YAML `plugin-options:` and runtime, tuning, and diagnostic environment variables read by `radiance-ktq` plugins.
+This document lists all Plugin ABI 52/53 YAML `plugin-options:` and runtime, tuning, and diagnostic environment variables read by `radiance-ktq` plugins.
 Normal serving does not require setting any tuning variable; every option defaults to the validated production path.
 
 For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR_VISIBLE_DEVICES`), see [docs/BUILD.md](BUILD.md) and upstream [Radiance](https://codeberg.org/StillDeadcode/radiance).
@@ -32,6 +32,24 @@ Radiance `v2.12.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | `f32-router` | enum | `auto` | `auto`, `on`, `off` | `RADIANCE_Q4_F32_ROUTER` | Supported | Keep MoE router logits in `f32` through top-k (requires `libr4d_qwen4moe.so`; uses stock `gemm_nt_f32` plus `router_*_f32` kernels; off by default). |
 | `f32-residual` | enum | `auto` | `auto`, `on`, `off` | `RADIANCE_Q4_F32_RESID` | Supported | Keep the wide HyperConn residual stream `h` and write gains `inj` in `f32` (requires `libr4d_qwen4moe.so` and BF16 HyperConn mix weights; deterministic `M`-independent prefill; compatible with PLE, DFlash2, and native MTP; off by default). |
 | `mtp-draft-head-q2` | enum | `on` | `auto`, `on`, `off` | none | Supported | Control 2-bit MTP draft head usage (`on` uses it when present, `auto` skips it when unreranked at `world > 1`, `off` always uses `lm_head`). |
+
+## Plugin ABI 53 Per-Model Options (`plugin-options:` in `nemochonk_ktq.so` and `museglimmer_ktq.so`)
+
+Both `nemochonk_ktq.so` and `museglimmer_ktq.so` export the 10 unified Layer-1 Sparse Engram Graft options (`plugins/common/rad_engram_l1_arch.h`). `nemochonk_ktq.so` additionally exports `expert-split` (`11` options total). Leaving `engram-graft` empty or setting `engram-alpha: 0.0` is a strict bit-exact off-switch (0 ops, 0 buffers, 0 files opened).
+
+| Option | Plugin(s) | Type | Default | Values | Env Fallback | Stability | Description |
+|---|---|---|---|---|---|---|---|
+| `engram-graft` | `nemochonk_ktq`, `museglimmer_ktq` | string | `""` | file path | `RADIANCE_{NEMO,MUSE}_ENGRAM_GRAFT` | Supported | Path to Layer-1 Sparse Engram Graft adapter safetensors (`BF16` or `Q8_0 g128`; empty disables). |
+| `engram-tables` | `nemochonk_ktq`, `museglimmer_ktq` | string | `""` | directory path | `RADIANCE_{NEMO,MUSE}_ENGRAM_TABLES` | Supported | Directory containing `engram-L1.json`, donor `tokenizer.json`, and either native `Q4 g64` (`engram-L1-q4-g64.safetensors`, 1 `pread`/head) or FP8 E4M3 (`model-00047-of-00048.safetensors` / `engram-L1.safetensors`). |
+| `engram-alpha` | `nemochonk_ktq`, `museglimmer_ktq` | float | `1.0` | float (`>= 0.0`) | `RADIANCE_{NEMO,MUSE}_ENGRAM_ALPHA` | Supported | Residual scale factor for Engram graft update (`0.0` disables bit-exact). |
+| `engram-cache-rows` | `nemochonk_ktq`, `museglimmer_ktq` | int | `65536` | positive int | `RADIANCE_{NEMO,MUSE}_ENGRAM_CACHE_ROWS` | Supported | 16-shard LRU row cache capacity in 256-dim BF16 rows for `pread` mode (ignored when `engram-preload: on`). |
+| `engram-recipient-tok` | `nemochonk_ktq`, `museglimmer_ktq` | string | `""` | file path | `RADIANCE_{NEMO,MUSE}_ENGRAM_RECIPIENT_TOK` | Supported | Path to the recipient tokenizer (`tokenizer.json`, `tekken.json`, or the served `.rad` container) for token-to-UTF-8 bridging; required when `engram-graft` is active. |
+| `engram-preload` | `nemochonk_ktq`, `museglimmer_ktq` | enum | `off` | `off`, `on` | `RADIANCE_{NEMO,MUSE}_ENGRAM_PRELOAD` | Supported | `mmap` the Layer-1 Engram table and pre-fault pages with `MADV_WILLNEED` into host RAM for zero `pread` syscalls. |
+| `engram-suffix-bytes` | `nemochonk_ktq`, `museglimmer_ktq` | int | `64` | `64..256` | `RADIANCE_{NEMO,MUSE}_ENGRAM_SUFFIX_BYTES` | Tuning | Causal UTF-8 suffix window in bytes for donor BPE hashing (`64` default, `256` for v1 parity). |
+| `engram-io-threads` | `nemochonk_ktq`, `museglimmer_ktq` | int | `8` | `1..32` | `RADIANCE_{NEMO,MUSE}_ENGRAM_IO_THREADS` | Tuning | Parallel host worker threads for BPE hashing and `pread`/`mmap` row gather. |
+| `engram-sim-qbits` | `nemochonk_ktq`, `museglimmer_ktq` | int | `0` | `0`, `2`, `3`, `4` | `RADIANCE_{NEMO,MUSE}_ENGRAM_SIM_QBITS` | Debug / Test | On-the-fly symmetric `g64` table quantization simulator for FP8 donor tables (`0` exact FP8; must be `0` on native `Q4 g64` tables). |
+| `engram-async` | `nemochonk_ktq`, `museglimmer_ktq` | enum | `on` | `off`, `on` | `RADIANCE_{NEMO,MUSE}_ENGRAM_ASYNC` | Supported | Overlap host BPE and table lookup on a background thread while the GPU executes Block 0. |
+| `expert-split` | `nemochonk_ktq` | enum | `auto` | `auto`, `experts`, `width` | `RADIANCE_NEMO_WIDTH_SPLIT` | Supported | TP expert sharding mode (`auto` respects `RADIANCE_NEMO_WIDTH_SPLIT`, defaulting to whole `experts` per rank; `width` slices every expert across ranks). |
 
 ## KTQ Kernel Plugin (`ktqi.so`)
 
