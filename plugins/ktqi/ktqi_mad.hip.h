@@ -381,7 +381,7 @@ static int ktqi_mad_launch_t(const KtqiGemm* qa, int npw, void* stream) {
                  : TT == 4 ? mad_fn<R, 4>(npw, ks, use_chain) : mad_fn<R, 8>(npw, ks, use_chain);
   if (!fn) return RAD_E_SHAPE;
   if (!q.xq) {   // no producer wrote the rows: the pre-pass quantises them once into the scratch
-    const int mats = a->cls[0].suh1 ? 2 : 1, nkb = a->cls[0].cols / 128;
+    const int mats = a->cls[0].suh1 && a->cls[0].suh1 != a->cls[0].suh ? 2 : 1, nkb = a->cls[0].cols / 128;
     const long long tasks = (long long)T * nkb;
     if (ktqi_mad_rows_go(&q, ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u), stream) != RAD_OK)
       return RAD_E_DEVICE;

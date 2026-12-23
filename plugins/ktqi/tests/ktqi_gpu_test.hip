@@ -717,6 +717,54 @@ static void test_chain_parity() {
     std::printf("H chain parity (f16 + a8g128, M=1..128 + N=65536 cliff): %d cases, %d failed\n", n, bad);
 }
 
+// ============================================================================= I: shared suh/suh1 pointer with a8g128
+// Regression for issue #466: a stacked weight binding suh1 == suh must match separate buffers with identical scales
+// across both the byte-sum GEMV (M=2..8, ktqi_mad.hip.h) and int8 verify (M=20..32, ktqi_nt.hip.h) launch paths.
+static void test_shared_suh_a8() {
+    int n = 0, bad = 0;
+    const int N = 256, K = 512;
+    const int rates[] = { 32, 40 };   // K 2.0 and K 2.5
+    const int heights[] = { 2, 4, 8, 20, 32 };
+    PIN(KTQI_PIN_MAD_GEMV_T, 8);
+    PIN(KTQI_PIN_INT8_VERIFY, 1);
+    Plugin P_a8 = PI;
+    P_a8.row = PI.row_a8;
+    for (int m : rates) {
+        Weight w = make_weight(m, KTQI_CB_MAD, N, K, true, false);
+        w.suh1 = w.suh;   // identical values in separate device buffers vs shared pointer
+        Params base(1, N, K, rate_s(m).c_str(), "mad", "a8g128");
+        Dev d;
+        if (store_weight(w, base, &d) != RAD_OK) {
+            fail("I shared suh store_weight failed");
+            ++bad;
+            continue;
+        }
+        for (int M : heights) {
+            Run r{ M, RAD_BF16, RAD_BF16, 0, false };
+            void* dx = nullptr;
+            make_x(r, K, &dx);
+            Params p(M, N, K, rate_s(m).c_str(), "mad", "a8g128");
+            std::vector<char> y_sep, y_shared;
+            const int rc_sep = launch(P_a8, p, w, d.rec, d.suh, d.suh1, d.svh, r, dx, &y_sep,
+                                      KTQI_DT_TILES, N / 16, ktqi_row_words(K, m));
+            const int rc_sh  = launch(P_a8, p, w, d.rec, d.suh, d.suh,  d.svh, r, dx, &y_shared,
+                                      KTQI_DT_TILES, N / 16, ktqi_row_words(K, m));
+            dfree(dx);
+            ++n;
+            if (rc_sep != RAD_OK || rc_sh != RAD_OK || y_sep != y_shared) {
+                char buf[160];
+                std::snprintf(buf, sizeof buf, "I shared suh/suh1 a8g128 m=%d M=%d rc=%d/%d",
+                              m, M, rc_sep, rc_sh);
+                fail(buf);
+                ++bad;
+            }
+        }
+    }
+    PIN(KTQI_PIN_MAD_GEMV_T, 0);
+    PIN(KTQI_PIN_INT8_VERIFY, 0);
+    std::printf("I shared suh/suh1 a8g128 (GEMV M=2..8 + int8 verify M=20..32): %d cases, %d failed\n", n, bad);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ktqi_gpu_test KTQI.so\n"); return 2; }
     PI = open_plugin(argv[1], KTQI_OP_NT);
@@ -736,6 +784,7 @@ int main(int argc, char** argv) {
     test_tp_slices();
     test_refusals();
     test_chain_parity();
+    test_shared_suh_a8();
     std::printf("KTQI GPU TEST %s", FAILS ? "FAIL" : "PASS");
     if (FAILS) std::printf(" (%d)", FAILS);
     std::printf("\n");

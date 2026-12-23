@@ -1633,7 +1633,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   if (own8) {   // its rows quantised once into the region (ktqi_dev.h i8x)
     const int64_t rb = KTQI_A8_ROW_BYTES(K);
     q.i8x = (const unsigned char*)a->xr;
-    q.i8_ld = (a->cls[0].suh1 ? 2 : 1) * rb;
+    q.i8_ld = (a->cls[0].suh1 && a->cls[0].suh1 != a->cls[0].suh ? 2 : 1) * rb;
     q.i8_mx = rb;
     q.i8_so = K;
     q.i8_ms = rb;
