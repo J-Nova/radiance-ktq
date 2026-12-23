@@ -1122,6 +1122,11 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
     v.svh = static_cast<const uint16_t*>(planes[KTQI_PLANE_SVH]);
     v.suh1 = stacked ? static_cast<const uint16_t*>(planes[KTQI_PLANE_SUH1]) : nullptr;
     if (!r16) return decode_status(ktqi_decode_rows(&v, row0, rows, out));
+    if (rows == 1) {
+        const int64_t e8 = r / 8;
+        const int64_t s = ((row0 % e8) / 16) * 128 + (row0 / e8) * 16 + (row0 % 16);
+        return decode_status(ktqi_decode_rows(&v, s, 1, out));
+    }
     /* Logical (vocabulary) row lv is stored row
      * s = (lv % e8) / 16 * 128 + (lv / e8) * 16 + (lv % 16) with e8 = r / 8.
      * Iterate stored 128-row blocks b = 0..r/128-1 so every needed block is decoded once
