@@ -738,6 +738,22 @@ static const RadOperandSpec oMtpJoinSingleHq[] = {
     { "fs8",  RAD_OPD_OUT,    0 },
     { "fx",   RAD_OPD_OUT,    1 },
 };
+static const RadParamSpec pRmsNormHadQuantI8g[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("eps"),
+    P_INT("group"),
+    P_STR("dtype"),
+    P_F64O("wadd"),
+};
+static const RadOperandSpec oRmsNormHadQuantI8g[] = {
+    { "x",        RAD_OPD_IN,     0 },
+    { "residual", RAD_OPD_INOUT,  1 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+};
 static const RadOpSchema kSchemas[] = {
     SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNtF32,
            "y = a @ b^T in f32 output over bf16 inputs"),
@@ -832,6 +848,8 @@ static const RadOpSchema kSchemas[] = {
            "TP4/TP8 AR(br[src]) + optional gather + r1=x0+br + single-port RMSNorm/FWHT128/i8g"),
     SCHEMA("ar_rmsnorm_had_quant_i8g", pArRmsNormHadQuantI8g, oArRmsNormHadQuantI8g,
            "the two-rank all-reduce of x and rmsnorm_had_quant_i8g after it, in one kernel; either wire, as ar_rmsnorm_quant_fp8."),
+    SCHEMA("rmsnorm_had_quant_i8g", pRmsNormHadQuantI8g, oRmsNormHadQuantI8g,
+           "RMS norm with optional residual add, width-group Hadamard rotation, and per-group symmetric int8 quant."),
     SCHEMA("nemo_gdp_chunk", pGdpChunk, oGdpChunk,
            "OOT chunked WY gated DeltaProduct prefill with optional inline decay_lower_bound clamp"),
 };
