@@ -1640,24 +1640,39 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         op_router = glm_router.op_project;
         op_topk = glm_router.op_select;
         if (c.router_bias_logit) {
-            if (!rad_op_declared(b, "nemo_router_sigmoid_topk")) {
+            if (rad_op_declared(b, "nemo_router_sigmoid_topk")) {
+                const rad_op hs = rw(b, RAD_OP(b, "nemo_router_sigmoid_topk",
+                                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows),
+                                                          RAD_INT("n_expert", c.n_expert_all),
+                                                          RAD_INT("top_k", c.top_k),
+                                                          RAD_INT("norm", c.norm_topk),
+                                                          RAD_INT("bias_logit", 1),
+                                                          RAD_F64("route_scale", c.route_scale),
+                                                          RAD_STR("dtype", "f32")),
+                                               RAD_WEIGHTS(glm_router.correction)),
+                                     { w.logits }, { w.ids, w.ew });
+                if (!hs) return RAD_E_INVAL;
+                glm_router.op_select = hs;
+                op_topk = hs;
+            } else if (rad_op_declared(b, "router_sigmoid_topk")) {
+                const rad_op hs = rw(b, RAD_OP(b, "router_sigmoid_topk",
+                                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows),
+                                                          RAD_INT("n_expert", c.n_expert_all),
+                                                          RAD_INT("top_k", c.top_k),
+                                                          RAD_INT("norm", c.norm_topk),
+                                                          RAD_F64("route_scale", c.route_scale),
+                                                          RAD_STR("dtype", "f32"),
+                                                          RAD_INT("logit_bias", 1)),
+                                               RAD_WEIGHTS(glm_router.correction)),
+                                     { w.logits }, { w.ids, w.ew });
+                if (!hs) return RAD_E_INVAL;
+                glm_router.op_select = hs;
+                op_topk = hs;
+            } else {
                 fprintf(stderr, "radiance: layer %d: router_bias_space=logit requires "
-                                "nemo_router_sigmoid_topk (load libr4d_nemochonk)\n", l);
+                                "nemo_router_sigmoid_topk or stock router_sigmoid_topk(logit_bias)\n", l);
                 return RAD_E_UNSUPPORTED;
             }
-            const rad_op hs = rw(b, RAD_OP(b, "nemo_router_sigmoid_topk",
-                                           RAD_PARAMS(RAD_RANGE("M", 1, c.rows),
-                                                      RAD_INT("n_expert", c.n_expert_all),
-                                                      RAD_INT("top_k", c.top_k),
-                                                      RAD_INT("norm", c.norm_topk),
-                                                      RAD_INT("bias_logit", 1),
-                                                      RAD_F64("route_scale", c.route_scale),
-                                                      RAD_STR("dtype", "f32")),
-                                           RAD_WEIGHTS(glm_router.correction)),
-                                 { w.logits }, { w.ids, w.ew });
-            if (!hs) return RAD_E_INVAL;
-            glm_router.op_select = hs;
-            op_topk = hs;
         }
     } else if (!c.ext_router && c.f32_router) {
         if (w_router_bias) {
@@ -2883,6 +2898,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const bool grouped = c.n_group > 1 && !c.router_score;
         const bool logit_fused = c.router_bias_logit && !grouped && !c.router_score &&
                                  rad_op_declared(b, "nemo_router_sigmoid_topk_scatter");
+        const bool stock_logit_fused = c.router_bias_logit && !grouped && !c.router_score &&
+                                       !logit_fused;
         const char* const fop = logit_fused    ? "nemo_router_sigmoid_topk_scatter"
                               : grouped        ? "router_sigmoid_group_topk_scatter"
                               : c.router_score ? "router_scored_topk_scatter"
@@ -2897,7 +2914,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             sigmoid_scatter_rows = 1;
         const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine &&
                           !c.shared_one_external;
-        if (!c.router_bias_logit || logit_fused) {
+        if (!c.router_bias_logit || logit_fused || stock_logit_fused) {
             if (!rad_op_declared(b, fop)) {
                 if (l == 0) rad_note(b, "no loaded library declares %s; the selection and the sort "
                                         "stay separate launches", fop);
@@ -2924,6 +2941,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (!grouped && c.router_score) sp[n_sp++] = RAD_STR("score", c.router_score);
                 if (prot_list) sp[n_sp++] = RAD_STR("protect", prot_list);
                 if (logit_fused) sp[n_sp++] = RAD_INT("bias_logit", 1);
+                else if (stock_logit_fused) sp[n_sp++] = RAD_INT("logit_bias", 1);
                 const rad_op hs = rad_decl_op_optional(b, fop, sp, n_sp,
                                                        &glm_router.correction, 1);
                 if (hs && rad_op_resolved(b, hs)) {
@@ -2944,7 +2962,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const bool has_nemo_sg = rad_op_declared(b, "nemo_router_sigmoid_gemm_topk_scatter") != 0;
         const char* sg_op = has_nemo_sg
                                 ? "nemo_router_sigmoid_gemm_topk_scatter"
-                                : (!c.router_bias_logit && glm_router.w_bf16 &&
+                                : (glm_router.w_bf16 &&
                                    rad_op_declared(b, "router_sigmoid_gemm_topk_scatter")
                                        ? "router_sigmoid_gemm_topk_scatter"
                                        : nullptr);
@@ -2964,6 +2982,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 int n_sgp = 9;
                 if (has_nemo_sg && c.router_bias_logit)
                     sgp[n_sgp++] = RAD_INT("bias_logit", 1);
+                else if (!has_nemo_sg && c.router_bias_logit)
+                    sgp[n_sgp++] = RAD_INT("logit_bias", 1);
                 const rad_weight sgw[2] = { glm_router.projection, glm_router.correction };
                 const rad_op hsg = rad_decl_op_optional(b, sg_op, sgp, n_sgp, sgw, 2);
                 if (hsg && rad_op_resolved(b, hsg)) {

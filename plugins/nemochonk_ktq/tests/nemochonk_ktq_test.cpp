@@ -1553,7 +1553,13 @@ void test_flash422b_declare_tp4_tp8() {
         if (world == 8) assert(m.gdp_wire.o.q8 == 0 && m.gdp_wire.o.s8 == 0 && m.gdp_wire.o.q == 0);
         assert(m.mtp_moe.shared.sharded && m.mtp_moe.shared.n_ff == 7168 / world);
         assert(m.mtp_moe.fc2_sharded == (world == 4));
-        assert(m.mtp.eh_sharded && m.mtp.eh_part != 0 && m.mtp.op_eh_ag != 0);
+        /* Quantized eh_proj requires local N = (E / world) % 128 == 0 (#1598):
+         * Flash-422B (E=5632) shards on TP4 (1408 % 128 == 0) and stays replicated on TP8 (704). */
+        if (world == 4) {
+            assert(m.mtp.eh_sharded && m.mtp.eh_part != 0 && m.mtp.op_eh_ag != 0);
+        } else {
+            assert(!m.mtp.eh_sharded && m.mtp.eh_part == 0 && m.mtp.op_eh_ag == 0);
+        }
 
         /* TP8 36K-element one-shot AR crossover: TP8 caps n=5632 fused AR at 6 rows, packed
          * 5632+1536=7168 AR at 5 rows, and latent n=1536 gather AR at 24 rows, falling through
@@ -5030,6 +5036,256 @@ void test_wave4_v212_arch_features() {
     std::printf("  -> Wave 4 v2.12.0 arch features (tmax clamp, mtp_kv_bf16, KTQ VRAM/xp_next, #1589) OK\n");
 }
 
+void test_v2130_parity() {
+    /* 1. probe() sets ar_slots_bounded=1 (#1564/#1591/#1592). */
+    {
+        NanoMetaFixture fx(0);
+        RadArchProbe pr{};
+        assert(nemochonk_ktq::probe(&fx.meta, &pr) == RAD_OK);
+        assert(pr.ar_slots_bounded == 1);
+    }
+
+    /* 2. Uneven --expert-split (#1580) disables width-split and validates parity/sum/rank count. */
+    {
+        NanoMetaFixture fx(2);
+        RadBuilder b0{}, b1{};
+        NanoMetaFixture::fill_encs(b0, 128, true);
+        NanoMetaFixture::fill_encs(b1, 128, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = 2;
+        ctx.rank = 0;
+        ctx.max_tok = 256;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 4;
+        ctx.max_spec = 0;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.expert_split = "144,112";
+        assert(nemochonk_ktq::declare(&b0, &fx.meta, &ctx) == RAD_OK);
+        assert(nemochonk_ktq::models[0]->moe_cfg.n_expert == 144);
+        assert(nemochonk_ktq::models[0]->moe_cfg.expert_base == 0);
+        assert(nemochonk_ktq::models[0]->moe_cfg.n_ff_exp == 4096);
+
+        ctx.rank = 1;
+        assert(nemochonk_ktq::declare(&b1, &fx.meta, &ctx) == RAD_OK);
+        assert(nemochonk_ktq::models[1]->moe_cfg.n_expert == 112);
+        assert(nemochonk_ktq::models[1]->moe_cfg.expert_base == 144);
+
+        /* Invalid uneven lists (odd count, wrong sum) must be refused cleanly. */
+        RadBuilder bbad{};
+        NanoMetaFixture::fill_encs(bbad, 128, true);
+        ctx.rank = 0;
+        ctx.expert_split = "143,113";
+        assert(nemochonk_ktq::declare(&bbad, &fx.meta, &ctx) == RAD_E_UNSUPPORTED);
+        ctx.expert_split = "128,100";
+        assert(nemochonk_ktq::declare(&bbad, &fx.meta, &ctx) == RAD_E_UNSUPPORTED);
+    }
+
+    /* 3. Pruned per-layer expert widths (`moe.expert_hidden_dim_per_layer.<L>`, #1598):
+     *    heterogeneous local widths create exact-stride .w<ew> wires and omit BF16 eff.x. */
+    {
+        /* 3a: all widths divisible by world*128 (4*128=512): TP4 width-split succeeds with
+         * 3 exact-stride local wires {384, 512, 1024}. */
+        NanoMetaFixture fx(2);
+        fx.kvs.push_back({ "moe.expert_hidden_dim_per_layer.2", "2048" });
+        fx.kvs.push_back({ "moe.expert_hidden_dim_per_layer.4", "1536" });
+        fx.kvs.push_back({ "moe.expert_hidden_dim_per_layer.11", "2048" });
+        fx.kk.clear(); fx.vv.clear();
+        for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
+        fx.meta.n_kv = (int)fx.kk.size();
+        fx.meta.kv_key = fx.kk.data();
+        fx.meta.kv_val = fx.vv.data();
+
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = 4;
+        ctx.rank = 0;
+        ctx.max_tok = 256;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 4;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+        unsetenv("RADIANCE_NEMO_WIDTH_SPLIT");
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.s.expert_ff_by_layer.size() == 3);
+        assert(m.moe_exp_wires.size() == 3); /* 384, 512, 1024 */
+        assert(m.moe_exp_wires.count(384) == 1 && m.moe_exp_wires.count(512) == 1 &&
+               m.moe_exp_wires.count(1024) == 1);
+        for (const auto& [ew, wire] : m.moe_exp_wires) {
+            assert(wire.egu != 0);
+            assert(wire.eff.x == 0); /* MXFP4 fused relu2_clamped_quant_fp8 omits BF16 eff.x */
+            assert(wire.egu >= 1 && (size_t)wire.egu <= b.bufs.size());
+            assert(b.bufs[(size_t)wire.egu - 1].d.shape[1] == ew);
+        }
+        assert(m.mtp_moe_shape.expert_ff == 2048 && m.mtp_local_eff_w == 512);
+
+        /* 3b: L4=1408 (div by 128, NOT div by 4*128=512): implicit width-split degrades cleanly
+         * to EP with 3 exact-stride wires {1408, 2048, 4096}, while explicit -o expert-split=width
+         * refuses cleanly with RAD_E_UNSUPPORTED. */
+        for (auto& kv : fx.kvs)
+            if (kv.first == "moe.expert_hidden_dim_per_layer.4") kv.second = "1408";
+        fx.kk.clear(); fx.vv.clear();
+        for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
+        fx.meta.n_kv = (int)fx.kk.size();
+        fx.meta.kv_key = fx.kk.data();
+        fx.meta.kv_val = fx.vv.data();
+        RadBuilder bep{};
+        NanoMetaFixture::fill_encs(bep, 128, true);
+        assert(nemochonk_ktq::declare(&bep, &fx.meta, &ctx) == RAD_OK);
+        const auto& mep = *nemochonk_ktq::models[0];
+        assert(mep.moe_exp_wires.size() == 3);
+        assert(mep.moe_exp_wires.count(1408) == 1 && mep.moe_exp_wires.count(2048) == 1 &&
+               mep.moe_exp_wires.count(4096) == 1);
+        assert(mep.mtp_local_eff_w == 2048);
+
+        RadParam wopt[] = { RAD_STR("expert-split", "width") };
+        fx.meta.options = wopt;
+        fx.meta.n_options = 1;
+        RadBuilder bwbad{};
+        NanoMetaFixture::fill_encs(bwbad, 128, true);
+        assert(nemochonk_ktq::declare(&bwbad, &fx.meta, &ctx) == RAD_E_UNSUPPORTED);
+        fx.meta.options = nullptr;
+        fx.meta.n_options = 0;
+
+        /* 3c: invalid override targeting a non-MoE sublayer (sublayer 1 is '-') must fail closed. */
+        fx.kvs.push_back({ "moe.expert_hidden_dim_per_layer.1", "2048" });
+        fx.kk.clear(); fx.vv.clear();
+        for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
+        fx.meta.n_kv = (int)fx.kk.size();
+        fx.meta.kv_key = fx.kk.data();
+        fx.meta.kv_val = fx.vv.data();
+        RadBuilder bbad{};
+        NanoMetaFixture::fill_encs(bbad, 128, true);
+        assert(nemochonk_ktq::declare(&bbad, &fx.meta, &ctx) == RAD_E_UNSUPPORTED);
+    }
+
+    /* 4. Stock v2.13.0 fallbacks without libr4d_nemochonk:
+     *    - router_bias_space=logit falls back to stock router_sigmoid_topk* with logit_bias=1 (#1515/#1516)
+     *    - wres_read_had_quant_i8g[_dual] accepts group=256 (#1515/#1595)
+     *    - TP4 exact-wire ar_wres_write declares prefill op_ar_write_pf for T > 64 (#1564/#1591). */
+    {
+        NanoMetaFixture fx(0);
+        for (auto& kv : fx.kvs)
+            if (kv.first == "moe.router_bias_space") kv.second = "logit";
+        fx.kk.clear(); fx.vv.clear();
+        for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
+        fx.meta.n_kv = (int)fx.kk.size();
+        fx.meta.kv_key = fx.kk.data();
+        fx.meta.kv_val = fx.vv.data();
+
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 256, true);
+        b.encs.push_back({ "glm_router.weight", mk_bf16() });
+        b.undeclared.insert("nemo_router_sigmoid_topk");
+        b.undeclared.insert("nemo_router_sigmoid_topk_scatter");
+        b.undeclared.insert("nemo_router_sigmoid_gemm_topk_scatter");
+        b.undeclared.insert("wres_read_norm_had_quant_i8g");
+        b.undeclared.insert("wres_read2_norm_had_quant_i8g");
+        b.undeclared.insert("ar_wres_write_read_norm_had_quant_i8g");
+        b.undeclared.insert("ar_wres_write_read2_norm_had_quant_i8g");
+        b.undeclared.insert("ar_wres_write_readout_rmsnorm");
+        b.undeclared.insert("ar_wres_write_read_wht6_had_quant_i8g");
+        b.undeclared.insert("ar_wres_write_read2_wht6_had_quant_i8g");
+        b.undeclared.insert("ar_wres_write_readout_wht6_rmsnorm");
+        b.undeclared.insert("wres_write_read_norm_had_quant_i8g");
+        b.undeclared.insert("wres_write_read2_norm_had_quant_i8g");
+        b.undeclared.insert("wres_write_readout_rmsnorm");
+        /* Simulate stock libr4d 2.13.0 refusing relu2_clamped_had_quant_i8g at group=256. */
+        b.refuse.insert("relu2_clamped_had_quant_i8g");
+
+        RadBuildCtx ctx{};
+        ctx.world_size = 4;
+        ctx.rank = 0;
+        ctx.max_tok = 256;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 4;
+        ctx.max_spec = 0;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.tp_wire_lossy = 0;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m_stock = *nemochonk_ktq::models[0];
+        assert(m_stock.need_dense_ff_x && m_stock.dense_wire.ff.x != 0);
+        assert(m_stock.need_shared_ff_x && m_stock.moe_wire.sff.x != 0);
+
+        int n_stock_topk = 0, n_stock_scatter = 0, n_stock_gemm = 0;
+        int n_wres_256 = 0, n_wres_dual_256 = 0, n_ar_wres_pf = 0;
+        int n_relu2_clamped = 0, n_had_quant_256 = 0, n_fused_relu2_resolved = 0;
+        for (const auto& o : b.ops) {
+            if (o.op == "router_sigmoid_topk" && op_param_i(o, "logit_bias") == 1) ++n_stock_topk;
+            if (o.op == "router_sigmoid_topk_scatter" && op_param_i(o, "logit_bias") == 1)
+                ++n_stock_scatter;
+            if (o.op == "router_sigmoid_gemm_topk_scatter" && op_param_i(o, "logit_bias") == 1)
+                ++n_stock_gemm;
+            if (o.op == "wres_read_had_quant_i8g" && op_param_i(o, "group") == 256) ++n_wres_256;
+            if (o.op == "wres_read_had_quant_i8g_dual" && op_param_i(o, "group") == 256)
+                ++n_wres_dual_256;
+            if (o.op == "ar_wres_write" && op_param_i(o, "world_size") == 4) {
+                for (const auto& p : o.p)
+                    if (p.key == "M" && p.ival > 64 && p.ihi == 256) ++n_ar_wres_pf;
+            }
+            if (o.op == "relu2_clamped") ++n_relu2_clamped;
+            if (o.op == "had_quant_act_i8g" && op_param_i(o, "group") == 256) ++n_had_quant_256;
+            if (o.op == "relu2_clamped_had_quant_i8g" && o.resolved) ++n_fused_relu2_resolved;
+        }
+        assert(n_stock_topk == 3);
+        assert(n_stock_scatter == 3);
+        assert(n_stock_gemm == 3);
+        assert(n_wres_256 > 0 && n_wres_dual_256 == 3);
+        assert(n_ar_wres_pf > 0);
+        assert(n_relu2_clamped > 0 && n_had_quant_256 > 0 && n_fused_relu2_resolved == 0);
+    }
+
+    /* 5. Ml5Mtp eh_sharded refuses quantized eh_proj when (E / world) % 128 != 0 (#1598). */
+    {
+        RadBuilder b{};
+        b.encs = {
+            { "eh_proj.weight", mk_iq8r(128) },
+            { "mtp_linear.weight", mk_iq8r(128) },
+            { "output.weight", mk_bf16() },
+        };
+        Geom g{};
+        g.n_embd = 5632; /* 5632 / 8 = 704: 704 % 16 == 0, 704 % 128 == 64 != 0 -> must NOT shard! */
+        g.n_vocab_all = 131072;
+        g.n_vocab = 131072 / 8;
+        g.vocab_off = 0;
+        g.max_tok = 64;
+        g.max_seqs = 4;
+        g.max_logit_rows = 16;
+        g.max_spec = 3;
+        g.world = 8;
+        g.rank = 0;
+        g.dtype = "bf16";
+        g.act_dtype = RAD_BF16;
+        g.eps = 1e-5;
+        g.i8_group = 128;
+        Ml5Mtp mtp{};
+        mtp.scope("mtp");
+        Ml5Mtp::Wire mw{};
+        mw.final_hidden = decl_b(&b, "fh", RAD_BF16, { 64, 5632 });
+        mw.logits = decl_b(&b, "lg", RAD_F32, { 16, g.n_vocab });
+        mw.branch = decl_b(&b, "br", RAD_BF16, { 64, 5632 });
+        mw.sout = decl_b(&b, "so", RAD_BF16, { 64, 5632 });
+        mw.token = decl_w(&b, "tok", RAD_BF16, { g.n_vocab, 5632 }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        mw.head = decl_w(&b, "hd", RAD_BF16, { g.n_vocab, 5632 }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        mw.lm_ckpt = "output.weight";
+        mw.head_dtype = RAD_BF16;
+        mw.act.x = decl_b(&b, "ax", RAD_BF16, { 64, 5632 });
+        mw.act.q8 = decl_b(&b, "aq", RAD_I8, { 64, 5632 });
+        mw.act.s8 = decl_b(&b, "as", RAD_F32, { 64, 5632 / 128 });
+        mw.act.g8 = 128;
+        mw.act.q8_fed = true;
+        mw.act.q8_rot = true;
+        mw.route = mw.act;
+        setenv("RADIANCE_NEMO_MTP_SHARD_EH", "1", 1);
+        assert(mtp.declare_inputs(&b, g, mw, 92) == RAD_OK);
+        unsetenv("RADIANCE_NEMO_MTP_SHARD_EH");
+        assert(!mtp.eh_sharded);
+    }
+
+    std::printf("  -> v2.13.0 parity (ar_slots_bounded, uneven expert_split, pruned expert_ff, stock logit_bias/wres256/ar4, MTP eh_proj 128-guard) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -5061,6 +5317,7 @@ int main() {
     test_gdp_fused22_declaration_gating();
     test_sdsa_sharded_step5_and_env_guard();
     test_wave4_v212_arch_features();
+    test_v2130_parity();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

@@ -244,9 +244,14 @@ struct Ml5Mtp {
         }
         eh_sharded = want_mtp_shard_eh() && g.world > 1 && (E % g.world) == 0 &&
                      ((E / g.world) % 16) == 0 && rad_op_declared(b, "all_gather") != 0;
-        if (eh_sharded && eh_enc.n_planes > 0 && rad_enc_is(&eh_enc, "trellis")) {
-            const RadEncPlane* tp = rad_enc_plane(&eh_enc, "trellis");
-            if (tp && tp->block[0] > 0 && (E / g.world) % tp->block[0] != 0) eh_sharded = false;
+        if (eh_sharded && eh_enc.n_planes > 0) {
+            if (rad_enc_is(&eh_enc, "trellis")) {
+                const RadEncPlane* tp = rad_enc_plane(&eh_enc, "trellis");
+                if (tp && tp->block[0] > 0 && (E / g.world) % tp->block[0] != 0) eh_sharded = false;
+            } else if (!rad_enc_is(&eh_enc, "plain") && (E / g.world) % 128 != 0) {
+                /* Quantized i8/w4 prefill GEMMs require N to be a multiple of 128. */
+                eh_sharded = false;
+            }
         }
         eh_part = 0;
         op_eh_ag = 0;
