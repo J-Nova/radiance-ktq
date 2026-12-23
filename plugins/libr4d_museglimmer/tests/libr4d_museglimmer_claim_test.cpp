@@ -214,14 +214,17 @@ int main(int argc, char** argv) {
         assert(by_name.count("muse_attn_paged_h128_gqa4w_i8") == 0);
     }
     {
-        /* Split gqa=16 and gqa=8 stock attn_paged rows: window == 0 (prio 65 < stock 70) vs
-         * window >= 1 (prio 75 > stock unchained 70). */
+        /* Split gqa=16 and gqa=8 stock attn_paged rows: window == 0 constrains q_len >= 17 (gqa=16)
+         * and q_len >= 9 (gqa=8) so plugin_order under RADIANCE_HOME=/oot:/stock auto-load never
+         * shadows stock libr4d chained decode (q_len <= 16 / <= 8). */
         static_assert(R4D_PRIO_MUSE_ATTN_GQA16_FULL == 65, "gqa16 full must yield to stock chained 70");
         static_assert(R4D_PRIO_MUSE_ATTN_GQA8 == 65, "gqa8 full must yield to stock chained 70");
         for (const char* nm : { "muse_attn_paged_h128_gqa16_bf16", "muse_attn_paged_h128_gqa16_i8" }) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN_GQA16_FULL && k->priority < 70);
+            const RadConstraint* cq = find_constraint(k, "q_len");
+            assert(cq != nullptr && cq->op == RAD_C_GE && cq->ival == 17);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == 0);
         }
@@ -236,6 +239,8 @@ int main(int argc, char** argv) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN_GQA8 && k->priority < 70);
+            const RadConstraint* cq = find_constraint(k, "q_len");
+            assert(cq != nullptr && cq->op == RAD_C_GE && cq->ival == 9);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == 0);
         }
@@ -248,7 +253,7 @@ int main(int argc, char** argv) {
         }
         const RadKernelInfo* k_full = by_name["muse_attn_paged_h128_gqa16_i8"];
         RadParam p_full[] = {
-            RAD_INT("q_len", 16), RAD_INT("head_dim", 128), RAD_INT("gqa", 16),
+            RAD_INT("q_len", 17), RAD_INT("head_dim", 128), RAD_INT("gqa", 16),
             RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 0),
             RAD_INT("n_head", 32), RAD_INT("max_seqs", 1), RAD_INT("max_ctx", 4096),
             RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "i8"),

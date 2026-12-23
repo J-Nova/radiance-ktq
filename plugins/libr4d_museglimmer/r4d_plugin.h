@@ -15,14 +15,13 @@ extern "C" {
 #define R4D_PRIO_MUSEGLIMMER 600
 /* Priority just above stock libr4d R4D_PRIO_ATTN_DECODE (70) for chained stock-op overrides. */
 #define R4D_PRIO_MUSE_ATTN            75
-/* Full-context (window=0) stock attn_paged gqa=16 priority: below stock v2.12.0 chained
- * R4D_PRIO_ATTN_DECODE (70) so stock attn_decode_h128_gqa16 wins for q_len <= 16 while our
- * chained WMMA row covers q_len 17..32 without shadowing stock decode. */
+/* Full-context (window=0, causal=1) stock attn_paged gqa=16/gqa=8 priorities: below stock v2.12.0
+ * chained R4D_PRIO_ATTN_DECODE (70). Because Radiance's kernel selector applies plugin_order before
+ * priority (stopping at the first matching plugin), yielding q_len <= 16 (gqa=16) and q_len <= 8
+ * (gqa=8) to stock libr4d under RADIANCE_HOME=/oot:/stock auto-load is enforced via explicit
+ * C_GE("q_len", 17) / C_GE("q_len", 9) constraints in r4d_rows.cpp. Windowed gqa=16/gqa=8 use
+ * R4D_PRIO_MUSE_ATTN (75) so stock unchained windowed kernels never break chaining. */
 #define R4D_PRIO_MUSE_ATTN_GQA16_FULL 65
-/* Below stock R4D_PRIO_ATTN_DECODE (70), above R4D_PRIO_ATTN_PREFILL (60) and WINDOW (50):
- * serves TP4 full-context verify q_len 9..32 without overriding tuned stock gqa=8 q_len <= 8
- * decode; windowed gqa=8 uses R4D_PRIO_MUSE_ATTN (75) so stock unchained gqa8w (70) never breaks
- * TP4 chaining. */
 #define R4D_PRIO_MUSE_ATTN_GQA8       65
 
 /* KFD topology check helper (also tested directly by libr4d_museglimmer_claim_test). */

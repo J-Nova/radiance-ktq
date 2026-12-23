@@ -1100,9 +1100,9 @@ void test_attn_kernels(void* dl) {
         { "muse_attn_paged_gate_h128_gqa16_i8",        16, 2, 1, 16, 128,   0, 1, 1, 1, 0, 0 },
         { "muse_attn_paged_gate_h128_gqa16_i8",        16, 2, 1, 16, 512,   0, 1, 1, 1, 0, 2 },
         { "muse_attn_paged_gate_h128_gqa16_i8",        16, 1, 4, 16, 192,  64, 1, 1, 1, 0, 2 },
-        /* Non-gated stock attn_paged overrides (gqa=16 full/window + gqa=8 TP4 scalar/WMMA). */
-        { "muse_attn_paged_h128_gqa16_bf16",           16, 1, 1, 16, 128,   0, 1, 0, 0, 0, 2 },
-        { "muse_attn_paged_h128_gqa16_i8",             16, 2, 1, 16, 128,   0, 1, 1, 0, 0, 2 },
+        /* Non-gated stock attn_paged overrides (gqa=16 full q_len>=17 / window + gqa=8 TP4 scalar/WMMA). */
+        { "muse_attn_paged_h128_gqa16_bf16",           16, 1, 1, 17, 128,   0, 1, 0, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa16_i8",             16, 2, 1, 17, 128,   0, 1, 1, 0, 0, 2 },
         { "muse_attn_paged_h128_gqa16w_bf16",          16, 1, 1, 16, 128,  64, 1, 0, 0, 0, 2 },
         { "muse_attn_paged_h128_gqa16w_i8",            16, 2, 1, 16, 128,  64, 1, 1, 0, 0, 2 },
         { "muse_attn_paged_h128_gqa8_bf16",             8, 1, 1, 16,  96,   0, 1, 0, 0, 0, 0 },

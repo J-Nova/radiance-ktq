@@ -474,12 +474,12 @@ static const RadConstraint cMuseAttnTreeGqa8I8[] = {
 };
 
 static const RadConstraint cMuseAttnPagedGqa16FullBf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 17), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_EQ("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnPagedGqa16FullI8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 17), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_EQ("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -494,12 +494,12 @@ static const RadConstraint cMuseAttnPagedGqa16WinI8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cMuseAttnPagedGqa8FullBf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 9), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_EQ("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnPagedGqa8FullI8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 9), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_EQ("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -850,8 +850,8 @@ static const RadKernelInfo kKernels[] = {
      * window=0 vs window>=1 for independent bump-time A/B; gqa=8 TP4 verify below prio 70). */
     { "muse_attn_paged_h128_gqa16_bf16", "attn_paged", "attn",
       "Chained split-KV + WMMA full-context causal attention (head_dim=128, gqa=16, bf16 KV)",
-      "head_dim=128, gqa=16, block_size=16, causal=1, window=0, q_len 1..32, bf16 KV",
-      "Eliminates stock unchained/unsplit fallback when aq_o disables fused attention gate",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window=0, q_len 17..32, bf16 KV",
+      "Covers verify q_len 17..32 without shadowing stock libr4d chained gqa=16 decode (q_len <= 16)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA16_FULL,
       ROW(cMuseAttnPagedGqa16FullBf16), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gqa16_bf16,
@@ -859,8 +859,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     { "muse_attn_paged_h128_gqa16_i8", "attn_paged", "attn",
       "Chained split-KV + WMMA full-context causal attention (head_dim=128, gqa=16, i8 KV)",
-      "head_dim=128, gqa=16, block_size=16, causal=1, window=0, q_len 1..32, i8 KV",
-      "Eliminates stock unchained/unsplit fallback when aq_o disables fused attention gate",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window=0, q_len 17..32, i8 KV",
+      "Covers verify q_len 17..32 without shadowing stock libr4d chained gqa=16 decode (q_len <= 16)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA16_FULL,
       ROW(cMuseAttnPagedGqa16FullI8), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gqa16_i8,
@@ -886,8 +886,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     { "muse_attn_paged_h128_gqa8_bf16", "attn_paged", "attn",
       "Chained split-KV full-context causal attention (head_dim=128, gqa=8 TP4, bf16 KV)",
-      "head_dim=128, gqa=8, block_size=16, causal=1, window=0, q_len 1..32, bf16 KV",
-      "Covers TP4 full-context verify without hijacking stock chained gqa=8 decode",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window=0, q_len 9..32, bf16 KV",
+      "Covers TP4 full-context verify q_len 9..32 without shadowing stock chained gqa=8 decode (q_len <= 8)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA8,
       ROW(cMuseAttnPagedGqa8FullBf16), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gqa8_bf16,
@@ -895,8 +895,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     { "muse_attn_paged_h128_gqa8_i8", "attn_paged", "attn",
       "Chained split-KV full-context causal attention (head_dim=128, gqa=8 TP4, i8 KV)",
-      "head_dim=128, gqa=8, block_size=16, causal=1, window=0, q_len 1..32, i8 KV",
-      "Covers TP4 full-context verify without hijacking stock chained gqa=8 decode",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window=0, q_len 9..32, i8 KV",
+      "Covers TP4 full-context verify q_len 9..32 without shadowing stock chained gqa=8 decode (q_len <= 8)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA8,
       ROW(cMuseAttnPagedGqa8FullI8), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gqa8_i8,
