@@ -10,7 +10,6 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d_hy4flash,libr4d,libgeneric,libavx,ktqi,spechub"
 
 models:
   hy4-flash-ktq:

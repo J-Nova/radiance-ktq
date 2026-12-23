@@ -44,7 +44,6 @@
 server:
   host: "127.0.0.1"
   port: 8080
-  kernels: "libr4d_nemochonk,libr4d,libgeneric,libavx,ktqi,spechub"
 
 models:
   nemochonk-nano-95b-h385:
