@@ -158,6 +158,7 @@ if(R4D_BUILD_HIP)
     add_test(NAME libr4d_qwen4moe_gpu_test
       COMMAND libr4d_qwen4moe_gpu_test $<TARGET_FILE:libr4d_qwen4moe>)
     set_tests_properties(libr4d_qwen4moe_gpu_test PROPERTIES
-      LABELS "gpu" RESOURCE_LOCK card TIMEOUT 180)
+      LABELS "gpu" RESOURCE_LOCK card TIMEOUT 180
+      ENVIRONMENT "GPU_MAX_HW_QUEUES=16")
   endif()
 endif()

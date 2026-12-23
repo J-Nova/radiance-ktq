@@ -839,6 +839,16 @@ void run_gather_hc_cases(const RadKernelInfo* k_gw, const RadKernelInfo* k_gwr,
 }
 
 
+/* Guard multi-rank spin-wait AR loops against oversubscribing fewer GPUs than ranks (Issue #474). */
+static bool gpu_test_allow_ranks(int need_ranks, int ndev, const char* what) {
+    if (ndev >= need_ranks) return true;
+    const char* ov = std::getenv("KTQ_GPU_TEST_ALLOW_OVERSUBSCRIBE");
+    if (ov && std::strcmp(ov, "1") == 0) return true;
+    std::printf("  [SKIP] %s (needs %d GPUs, visible=%d; set KTQ_GPU_TEST_ALLOW_OVERSUBSCRIBE=1 to force)\n",
+                what, need_ranks, ndev);
+    return false;
+}
+
 void run_ar_hc_write_read_case(const RadKernelInfo* ki, const char* tag,
                                long long tp_group, int M, int n, int hc, int lowrank, int inject) {
     const int hn = hc * n;
@@ -2850,7 +2860,9 @@ int main(int argc, char** argv) {
         run_gather_hc_cases(k_gw, k_gwr, "M64_n2048_k8_sh1", 64, 2048, 4,  8, 320, true,  1);
     }
 
-    if (k_arwr && k_arwrh) {
+    const bool run_ar2 = gpu_test_allow_ranks(2, ndev, "qwen4moe_2rank_ar_collectives");
+
+    if (run_ar2 && k_arwr && k_arwrh) {
         std::printf("[GPU] ar_hc_write_read_bf16 (P2P + host) parity & chain suite...\n");
         run_ar_hc_write_read_case(k_arwr,  "arwr_p2p_M1_n2048_lr320",  9001,  1, 2048, 4, 320, 1);
         run_ar_hc_write_read_case(k_arwr,  "arwr_p2p_M16_n2048_lr320", 9002, 16, 2048, 4, 320, 1);
@@ -2860,25 +2872,27 @@ int main(int argc, char** argv) {
     }
 
     if (k_argwr && k_argwrh) {
-        std::printf("[GPU] ar_gather_hc_write_read_bf16 (P2P + host) parity & chain suite...\n");
-        run_ar_gather_hc_write_read_bf16_case(
-            k_argwr,  "argwr_p2p_M1_n2048_k8_sh1",       9011,  1, 2048, 4, 8, 320, true,  1,   0, 0, false);
-        run_ar_gather_hc_write_read_bf16_case(
-            k_argwr,  "argwr_p2p_M4_n2048_k8_sh1_rot",   9012,  4, 2048, 4, 8, 320, true,  1, 128, 1, false);
-        run_ar_gather_hc_write_read_bf16_case(
-            k_argwr,  "argwr_p2p_M6_n2048_k8_sh0_f32w",  9013,  6, 2048, 4, 8, 256, false, 0,   0, 0, true);
-        run_ar_gather_hc_write_read_bf16_case(
-            k_argwr,  "argwr_p2p_M16_n2048_k8_sh1_rot",  9014, 16, 2048, 4, 8, 320, true,  1, 128, 1, false);
-        run_ar_gather_hc_write_read_bf16_case(
-            k_argwr,  "argwr_p2p_M32_n2048_k8_sh1",      9015, 32, 2048, 4, 8, 320, true,  1,   0, 0, false);
-        run_ar_gather_hc_write_read_bf16_case(
-            k_argwr,  "argwr_p2p_M4_n2560_k8_sh1_loop",  9016,  4, 2560, 4, 8, 320, true,  1,   0, 0, false);
-        run_ar_gather_hc_write_read_bf16_case(
-            k_argwrh, "argwr_host_M1_n2048_k8_sh1",      9017,  1, 2048, 4, 8, 320, true,  1,   0, 0, false);
-        run_ar_gather_hc_write_read_bf16_case(
-            k_argwrh, "argwr_host_M4_n2048_k8_sh0_rot",  9018,  4, 2048, 4, 8, 256, false, 1, 128, 1, false);
-        run_ar_gather_hc_write_read_bf16_case(
-            k_argwrh, "argwr_host_M16_n2048_k8_sh1_f32w",9019, 16, 2048, 4, 8, 320, true,  1, 128, 1, true);
+        if (run_ar2) {
+            std::printf("[GPU] ar_gather_hc_write_read_bf16 (P2P + host) parity & chain suite...\n");
+            run_ar_gather_hc_write_read_bf16_case(
+                k_argwr,  "argwr_p2p_M1_n2048_k8_sh1",       9011,  1, 2048, 4, 8, 320, true,  1,   0, 0, false);
+            run_ar_gather_hc_write_read_bf16_case(
+                k_argwr,  "argwr_p2p_M4_n2048_k8_sh1_rot",   9012,  4, 2048, 4, 8, 320, true,  1, 128, 1, false);
+            run_ar_gather_hc_write_read_bf16_case(
+                k_argwr,  "argwr_p2p_M6_n2048_k8_sh0_f32w",  9013,  6, 2048, 4, 8, 256, false, 0,   0, 0, true);
+            run_ar_gather_hc_write_read_bf16_case(
+                k_argwr,  "argwr_p2p_M16_n2048_k8_sh1_rot",  9014, 16, 2048, 4, 8, 320, true,  1, 128, 1, false);
+            run_ar_gather_hc_write_read_bf16_case(
+                k_argwr,  "argwr_p2p_M32_n2048_k8_sh1",      9015, 32, 2048, 4, 8, 320, true,  1,   0, 0, false);
+            run_ar_gather_hc_write_read_bf16_case(
+                k_argwr,  "argwr_p2p_M4_n2560_k8_sh1_loop",  9016,  4, 2560, 4, 8, 320, true,  1,   0, 0, false);
+            run_ar_gather_hc_write_read_bf16_case(
+                k_argwrh, "argwr_host_M1_n2048_k8_sh1",      9017,  1, 2048, 4, 8, 320, true,  1,   0, 0, false);
+            run_ar_gather_hc_write_read_bf16_case(
+                k_argwrh, "argwr_host_M4_n2048_k8_sh0_rot",  9018,  4, 2048, 4, 8, 256, false, 1, 128, 1, false);
+            run_ar_gather_hc_write_read_bf16_case(
+                k_argwrh, "argwr_host_M16_n2048_k8_sh1_f32w",9019, 16, 2048, 4, 8, 320, true,  1, 128, 1, true);
+        }
         test_ar_gather_hc_bf16_refusals(k_argwr, k_argwrh);
     }
 
@@ -2939,7 +2953,7 @@ int main(int argc, char** argv) {
         run_gather_hc_f32_cases(k_gwf, k_gwrf, "M16_n2048_k10_sh0",16, 2048, 4, 10, 256, false, 0);
     }
 
-    if (k_arwrf && k_arwrfh) {
+    if (run_ar2 && k_arwrf && k_arwrfh) {
         std::printf("[GPU] f32-residual ar_hc_write_read_f32 (P2P + host) suite...\n");
         run_ar_hc_write_read_f32_case(k_arwrf,  "arwrf_p2p_M1_n2048_lr320",  9101,  1, 2048, 4, 320, 1);
         run_ar_hc_write_read_f32_case(k_arwrf,  "arwrf_p2p_M6_n2048_lr320",  9106,  6, 2048, 4, 320, 1);
@@ -2947,7 +2961,7 @@ int main(int argc, char** argv) {
         run_ar_hc_write_read_f32_case(k_arwrfh, "arwrf_host_M16_n2048_lr320",9103, 16, 2048, 4, 320, 1);
     }
 
-    if (k_argwrf && k_argwrfh) {
+    if (run_ar2 && k_argwrf && k_argwrfh) {
         std::printf("[GPU] f32-residual ar_gather_hc_write_read_f32 (P2P + host) suite...\n");
         run_ar_gather_hc_write_read_f32_case(k_argwrf,  "argwrf_p2p_M1_k8_sh1",  9104,  1, 2048, 4, 8, 320, true, 1);
         run_ar_gather_hc_write_read_f32_case(k_argwrf,  "argwrf_p2p_M6_k8_sh1",  9107,  6, 2048, 4, 8, 320, true, 1);

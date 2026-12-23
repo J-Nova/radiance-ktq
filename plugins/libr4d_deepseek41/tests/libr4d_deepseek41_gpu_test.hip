@@ -1512,7 +1512,20 @@ void run_mhc_pcn_cpu(int M, int n, int hc, float eps,
     }
 }
 
+/* Guard multi-rank spin-wait AR loops against oversubscribing fewer GPUs than ranks (Issue #474). */
+bool gpu_test_allow_ranks(int need_ranks, int ngpu, const char* what) {
+    if (ngpu >= need_ranks) return true;
+    const char* ov = std::getenv("KTQ_GPU_TEST_ALLOW_OVERSUBSCRIBE");
+    if (ov && std::strcmp(ov, "1") == 0) return true;
+    std::printf("  [SKIP] %s (needs %d GPUs, visible=%d; set KTQ_GPU_TEST_ALLOW_OVERSUBSCRIBE=1 to force)\n",
+                what, need_ranks, ngpu);
+    return false;
+}
+
 void test_8rank_collectives(const Plugin& pl, int ngpu) {
+    constexpr int WS = 8;
+    if (!gpu_test_allow_ranks(WS, ngpu, "ds41_8rank_collectives")) return;
+
     const RadKernelInfo* k_ar_b16 = pl.find("ds41_ar8_exact_b16_host");
     const RadKernelInfo* k_ar_f32 = pl.find("ds41_ar8_exact_f32_host");
     const RadKernelInfo* k_ag_b16 = pl.find("ds41_ag8_b16_host");
@@ -1520,7 +1533,6 @@ void test_8rank_collectives(const Plugin& pl, int ngpu) {
     const RadKernelInfo* k_pcn    = pl.find("ds41_ar8_mhc_pcn_host");
     const RadKernelInfo* k_gpcn   = pl.find("ds41_ar8_gather_mhc_pcn_host");
 
-    constexpr int WS = 8;
     std::atomic<int> err{ 0 };
 
     /* When simulating 8 ranks on fewer than 8 physical GPUs, cap per-rank collective blocks so
