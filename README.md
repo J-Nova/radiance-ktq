@@ -1,7 +1,7 @@
 # radiance-ktq
 
 Out-of-tree **KTQ** (**Knapsack Trellis Quant**, `mad` codebook in 1/8-bit steps) plugins for unmodified stock [Radiance](https://codeberg.org/StillDeadcode/radiance) on AMD RDNA 4 (`gfx12`) GPUs.
-`main` targets stock Radiance **`v2.12.1`** (**Plugin ABI 52**) with zero core patches, BF16 multimodal towers, speculative decoding, and unbounded GPU kernel chaining (legacy EXL3-V3 `.rad` containers load unchanged).
+`main` targets stock Radiance **`v2.13.0`** (**Plugin ABI 53**) with zero core patches, BF16 multimodal towers, speculative decoding, and unbounded GPU kernel chaining (legacy EXL3-V3 `.rad` containers load unchanged).
 See [Releases](https://codeberg.org/keptn42/radiance-ktq/releases) for prebuilt `gfx1201` tarballs matching each Radiance version.
 
 ## Quick Start
@@ -18,7 +18,7 @@ tar -xzf radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz --strip-components=1 -C 
 docker run --rm --entrypoint rad-info \
   -v "$(pwd)/oot-plugins:/plugins:ro" \
   -e RADIANCE_HOME=/plugins:/opt/radiance/share/radiance \
-  stilldeadcode/radiance:2.12.1 --plugins
+  stilldeadcode/radiance:2.13.0 --plugins
 
 # Local Radiance installation:
 RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
@@ -30,11 +30,11 @@ RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
 ```bash
 docker build -f Dockerfile.overlay \
   --build-arg PLUGIN_SRC=radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz \
-  -t radiance-ktq:2.12.1 .
-docker run --rm --entrypoint rad-info radiance-ktq:2.12.1 --plugins
+  -t radiance-ktq:2.13.0 .
+docker run --rm --entrypoint rad-info radiance-ktq:2.13.0 --plugins
 ```
 
-### Option C: Build From Source (Radiance `v2.12.1` SDK)
+### Option C: Build From Source (Radiance `v2.13.0` SDK)
 
 ```bash
 ./install.sh --prefix /path/to/radiance-sdk --home ~/.local/share/radiance
@@ -94,7 +94,7 @@ Models use four support tiers toward `r1.0.0` (see [CONTRIBUTING.md](CONTRIBUTIN
 ## Documentation
 
 - **Build and Serving:** [Build and Packaging (`docs/BUILD.md`)](docs/BUILD.md) | [Serving Examples (`examples/README.md`)](examples/README.md) | [Conversion Recipes (`plugins/ktquant/recipes/README.md`)](plugins/ktquant/recipes/README.md) | [Plugin Options and Env Vars (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)
-- **Architecture and Features:** [Stock `v2.12.0` Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md) | [Glossary (`docs/GLOSSARY.md`)](docs/GLOSSARY.md)
+- **Architecture and Features:** [Stock `v2.13.0` Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md) | [Glossary (`docs/GLOSSARY.md`)](docs/GLOSSARY.md)
 - **Project and Operations:** [Contributing and Tiers (`CONTRIBUTING.md`)](CONTRIBUTING.md) | [CI and Release Automation (`docs/AUTOMATION.md`)](docs/AUTOMATION.md) | [Quantization and Eval Tooling (`keptn42/ktq-tooling`)](https://codeberg.org/keptn42/ktq-tooling) | [Security Policy (`SECURITY.md`)](SECURITY.md)
 
 ## Credits and License

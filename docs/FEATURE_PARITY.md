@@ -1,20 +1,20 @@
-# Stock Radiance v2.12.0 (ABI 52) Feature Parity Matrix
+# Stock Radiance v2.13.0 (ABI 53) Feature Parity Matrix
 
-This matrix compares unmodified stock Radiance `v2.12.0` (Plugin ABI 52) against the out-of-tree plugins in `radiance-ktq`.
+This matrix compares unmodified stock Radiance `v2.13.0` (Plugin ABI 53) against the out-of-tree plugins in `radiance-ktq`.
 
 Legend:
-- `YES`: Supported and verified on stock Radiance `v2.12.0` (ABI 52).
-- `CORE`: Requires upstream Radiance core support (no ABI 52 hook in stock `v2.12.0`).
+- `YES`: Supported and verified on stock Radiance `v2.13.0` (ABI 53).
+- `CORE`: Requires upstream Radiance core support (no ABI 53 hook in stock `v2.13.0`).
 - `N/A`: Does not apply to this architecture.
 
 ## 1. Architecture Plugin Feature Parity
 
-| Stock `v2.12.0` Feature | ABI 52 Hook / CLI Flag | `qwen35` | `qwen35moe` | `qwen4_ktq` | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` | `deepseek41_ktq` |
+| Stock `v2.13.0` Feature | ABI 53 Hook / CLI Flag | `qwen35` | `qwen35moe` | `qwen4_ktq` | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` | `deepseek41_ktq` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Tensor Parallelism | `--tp 1\|2\|4\|8` | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1..8) |
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | NO (stock) | YES | YES | YES | YES | YES |
-| ABI 52 Kernel Chaining | `chain_pays` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
+| ABI 53 Kernel Chaining | `chain_pays` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | KV Cache Quantization | `--kv-cache-dtype` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8` | `bf16` | `bf16/i8` | `bf16/i8` | `bf16/i8` | `bf16/fp8` |
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES | N/A | N/A | N/A | YES | N/A | N/A |
 | Mid-Chunk State Checkpoint | `ckpt_snap_ok` | YES | YES | YES | N/A | YES | YES | N/A | N/A | N/A |
@@ -53,7 +53,7 @@ Notes:
 | KTQ Embeddings & Rerank | YES | `embed_ktqi`, `embed_tq`, `embed_lookup_packed` (`ktq_hpack` lossless Huffman host tables and per-row `int8` planes), and `ktqi_rerank` with `vocab_off` and legacy `exl3i` compatibility. |
 | Delta Kernel Plugins (`libr4d_*`) | YES | `libr4d_qwen4_prefill` (zero-LDS `BQ=2`/`BQ=4` QSA prefill), `libr4d_qwen4moe` (BF16 WMMA HC Form G/S + Wave32 WMMA `qsa_score_h16` + opt-in f32 router/residual, `0` stock overrides), `libr4d_nemochonk` (F32 WMMA, exact+WHT6 10 MiB / 64-block wide-resid TP2/TP4/TP8 AR, packed 3840 AR, TP2/TP4/TP8 SDSA exchange, `bs16_fast` DSA score, `H=32 BQ=1` + fused `o_q` MQA, MTP, MXFP4 zskip+prefetch decode, 64-WG + Flash `VS=4` GDP, 66-WG PLE, `kpar2` `KW=2`, P2P + host AR twins), `libr4d_hy4flash` (16-head/i8 DSA, i8 latent KV, QSA select, 2-rank AR iHC junctions, `0` stock overrides), `libr4d_ricursive` (SWA fast path + chained `swiglu_clamped_bf16`), `libr4d_museglimmer` (WMMA `GQA=16`/`GQA=8` attention + sigmoid gate + tree verify, wave-packed QK-norm/RoPE/KV, 128-bit TP2/TP4 AR-sandwich, WMMA logits+softcap, chained BF16 rerank, P2P + host AR twins), `libr4d_bailing` (chained fused grouped sigmoid router GEMM + top-k scatter; stock `libr4d` provides MLA expand on `v2.12.0`), `libr4d_deepseek41` (ABI 52 8-rank mHC collectives, fused KV, GGML pair, MXFP4, sparse fast, router, DSpark walk, `0` spills). |
 
-## 3. Known Upstream Core Boundaries (Stock `v2.12.0`)
+## 3. Known Upstream Core Boundaries (Stock `v2.13.0`)
 
 1. **Runtime LoRA on `ktqi_dense`:** Stock `core/lora/lora.cpp` binds LoRA only to `gemm_nt*` ops. Plain BF16 projections remain LoRA-compatible, while LoRA on `ktqi_dense` requires an upstream `core/lora` update.
 2. **Hermes JSON-in-XML Tool Calls (`ricursive_ktq` / Ripple-65B):** Stock `v2.12.0` `core/text/chatfmt.cpp` lacks Hermes `TAG_WITH_JSON` tool parsing. `<think>` reasoning works; OpenAI `tools=[...]` awaits upstream `chatfmt.cpp` support.
