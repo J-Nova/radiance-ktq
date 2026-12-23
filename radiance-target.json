@@ -1,7 +1,7 @@
 {
-  "radiance_version": "2.12.1",
-  "radiance_abi": 52,
-  "radiance_image": "stilldeadcode/radiance:2.12.1",
+  "radiance_version": "2.13.0",
+  "radiance_abi": 53,
+  "radiance_image": "stilldeadcode/radiance:2.13.0",
   "upstream_repo": "StillDeadcode/radiance",
   "upstream_url": "https://codeberg.org/StillDeadcode/radiance.git",
   "vendored_headers": [

@@ -8,8 +8,8 @@ labels:
 
 ## Environment
 
-- Radiance version: (for example `v2.12.1`, ABI 52)
-- `radiance-ktq` release or commit: (for example `ktq-2.12.1-r0.7.0`)
+- Radiance version: (for example `v2.13.0`, ABI 53)
+- `radiance-ktq` release or commit: (for example `ktq-2.13.0-r0.7.0`)
 - Hardware and topology: (for example `2x R9700 gfx1201`, TP2, Docker or native)
 - Model and quant: (for example `qwen4-35b-a3b-ktq-v1-m594-dflash2.rad` or `*-ktq-v1-*.rad`)
 

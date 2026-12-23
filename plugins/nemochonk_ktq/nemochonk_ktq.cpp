@@ -396,7 +396,7 @@ static thread_local std::unique_ptr<Model> probe_model;
 
 static bool linear_needs_bf16_x(RadBuilder* b, const LinearQ& lin, const ActQ& act,
                                 const char* wn) {
-    if (!act.q8_fed || !act.q8_rot || !lin.probed_i8 || lin.viewed || lin.probed_g8 != act.g8)
+    if (!act.q8_fed || !act.q8_rot || !lin.probed_i8 || lin.probed_g8 != act.g8)
         return true;
     RadEncoding e{};
     if (!weight_enc(b, wn, &e)) return true;

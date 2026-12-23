@@ -52,8 +52,8 @@ jobs:
       - name: Dry-run OOT smoke, release, and GPU gate scripts
         run: |
           bash tools/smoke_docker_oot.sh --dry-run
-          bash tools/release_oot.sh --dry-run --version ktq-2.12.1-r0.7.0-ci
-          bash tools/auto_release_gate.sh --dry-run --version ktq-2.12.1-r0.7.0-ci
+          bash tools/release_oot.sh --dry-run --version ktq-2.13.0-r0.7.0-ci
+          bash tools/auto_release_gate.sh --dry-run --version ktq-2.13.0-r0.7.0-ci
           python3 -B tools/check_release_ready.py --version ktq-2.11.0-r0.7.0 --offline --skip-artifact-check
           python3 -B tools/create_draft_release.py --version ktq-2.11.0-r0.7.0 --dry-run --offline --skip-artifact-check
           if [ -f tools/gpu_gate_oot.sh ]; then
@@ -71,12 +71,12 @@ jobs:
       - name: Validate release_notes_draft.py dry-run
         run: |
           python3 -B tools/release_notes_draft.py \
-            --version ktq-2.12.1-r0.7.0-ci \
+            --version ktq-2.13.0-r0.7.0-ci \
             --out /tmp/release-notes-ci.md
           python3 -B -c '
           from pathlib import Path
           text = Path("/tmp/release-notes-ci.md").read_text(encoding="utf-8")
-          assert "# ktq-2.12.1-r0.7.0-ci" in text, "missing version heading"
+          assert "# ktq-2.13.0-r0.7.0-ci" in text, "missing version heading"
           assert "## Contributors" in text, "missing Contributors section"
           assert "CONTRIBUTORS.md" in text, "missing CONTRIBUTORS.md link"
           bad = [ch for ch in text if ord(ch) > 127]
@@ -89,7 +89,7 @@ jobs:
           python3 -B tools/lint_repo.py --privacy
 
   host-build:
-    name: Host Build and CTest (clang, Radiance v2.12.1 ABI 52, HIP=OFF)
+    name: Host Build and CTest (clang, Radiance v2.13.0 ABI 53, HIP=OFF)
     needs: [ checks ]
     if: needs.checks.outputs.needs_cpp == 'true'
     runs-on: codeberg-medium
@@ -116,9 +116,9 @@ jobs:
           ccache --version | head -n 1
           clang++ --version | head -n 1
 
-      - name: Stage Radiance v2.12.1 ABI 52 header-only SDK
+      - name: Stage Radiance v2.13.0 ABI 53 header-only SDK
         run: |
-          git clone --depth 1 --branch v2.12.1 https://codeberg.org/StillDeadcode/radiance.git /tmp/radiance-src
+          git clone --depth 1 --branch v2.13.0 https://codeberg.org/StillDeadcode/radiance.git /tmp/radiance-src
           cmake -S /tmp/radiance-src -B /tmp/radiance-cfg -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
@@ -170,7 +170,7 @@ jobs:
           test "$found" -ge 10
           echo "ELF .comment attribution verified on $found plugin(s)."
 
-      - name: Validate OOT kernel op schemas against stock Radiance v2.12.1 via rad-schemas
+      - name: Validate OOT kernel op schemas against stock Radiance v2.13.0 via rad-schemas
         run: |
           set -o pipefail
           cmake --build /tmp/radiance-cfg --target rad-schemas libref -j"$(nproc)"
@@ -217,9 +217,9 @@ jobs:
           ccache --version | head -n 1
           g++ --version | head -n 1
 
-      - name: Stage Radiance v2.12.1 ABI 52 header-only SDK
+      - name: Stage Radiance v2.13.0 ABI 53 header-only SDK
         run: |
-          git clone --depth 1 --branch v2.12.1 https://codeberg.org/StillDeadcode/radiance.git /tmp/radiance-src
+          git clone --depth 1 --branch v2.13.0 https://codeberg.org/StillDeadcode/radiance.git /tmp/radiance-src
           cmake -S /tmp/radiance-src -B /tmp/radiance-cfg -G Ninja \
             -DCMAKE_C_COMPILER=gcc \
             -DCMAKE_CXX_COMPILER=g++ \

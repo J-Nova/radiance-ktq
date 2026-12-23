@@ -15,7 +15,7 @@ set -euo pipefail
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_JSON="${SRC}/radiance-target.json"
 
-DEFAULT_VER="$(python3 -B -c 'import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["radiance_version"])' "$TARGET_JSON" 2>/dev/null || echo "2.12.1")"
+DEFAULT_VER="$(python3 -B -c 'import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["radiance_version"])' "$TARGET_JSON" 2>/dev/null || echo "2.13.0")"
 VERSION=""
 RADIANCE_VER="$DEFAULT_VER"
 IMAGE=""

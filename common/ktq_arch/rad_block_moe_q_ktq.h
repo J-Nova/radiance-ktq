@@ -2653,11 +2653,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                     ? src.shared_mlp_up
                                     : nm.ckpt("%s.up_proj.weight", src.shared);
         /* An architecture that sized the gate's code pair from this weight has probed it. */
-        /* qwen4exp_lora: mlp.shared_expert.down_proj is a LoRA module kind. The plain bf16
-         * view is taken only when a runtime adapter targets this source (see the gated attn
-         * block). Probing it as the view (reads_x, not probed_i8) makes the SwiGLU producer write
-         * the bf16 plane below; with no adapter the probe stays the int8 one. */
-        sh_down.plain_bf16_view = shared_down && rad_lora_source_targeted(b, shared_down);
+        /* mlp.shared_expert.down_proj is a LoRA module kind, carried on its own i8a8h GEMM (see
+         * the gated attention block). */
         Geom sh_dn_g = g;
         if (!w.sff.cq() && !w.sff.cs()) sh_dn_g.w_bf16 = true;
         const bool was_mapped = sh_down.mapped;
@@ -2675,17 +2672,13 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         } else if (!was_mapped) {
             const bool plain = sh_dn_known && rad_enc_is(&sh_dn_enc, "plain") &&
                                sh_dn_enc.n_planes == 1 && sh_dn_enc.plane[0].dtype == RAD_BF16;
-            const bool view = sh_down.plain_bf16_view && sh_dn_known && !plain &&
-                              lora_plain_view_enc(sh_dn_enc) &&
-                              lora_plain_view_src({ shared_down });
-            sh_down.viewed = view;
-            sh_down.probed_i8 = !view && sh_dn_known &&
+            sh_down.probed_i8 = sh_dn_known &&
                                 (linear_is_w8(sh_dn_enc) || linear_is_w8h(sh_dn_enc) ||
                                  linear_is_wnh(sh_dn_enc));
             sh_down.probed_g8 = sh_dn_known ? linear_w8h_group(sh_dn_enc)
                                             : (int64_t)RAD_SCALE_GROUP;
             const bool blocks = sh_dn_known && ggml_type_of(sh_dn_enc);
-            sh_down.reads_x = sh_dn_g.w_bf16 || plain || view || sh_down.probed_i8 || blocks ||
+            sh_down.reads_x = sh_dn_g.w_bf16 || plain || sh_down.probed_i8 || blocks ||
                               (sh_dn_known &&
                                (linear_is_w4(sh_dn_enc) || linear_is_row_i8(sh_dn_enc)));
         }
@@ -2761,7 +2754,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 &sh_gated_rows);
         else if (sh_limit <= 0 && !c.situ && !sh_gu_ktq && !sh_dn_ktq && sh_gate_up.i8 &&
                  sh_gate_up.i8_rot && !sh_gate_up.iqr && !sh_gate_up.w4 &&
-                 !sh_gate_up.plain_bf16_view && sh_gate_up.ws && w.h.q8_fed && w.h.q8_rot &&
+                 sh_gate_up.ws && w.h.q8_fed && w.h.q8_rot &&
                  w.h.g8 == RAD_SCALE_GROUP && w.sff.q8_fed && w.sff.q8_rot &&
                  w.sff.g8 == RAD_SCALE_GROUP)
             op_sh_gated = decl_gated_fold_i8(

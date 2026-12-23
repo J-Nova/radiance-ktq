@@ -4,7 +4,7 @@
 """validate_ci_configs.py -- CPU CI validation for serving YAML configs and KTQ recipes.
 
 Validates:
-1. examples/**/*.yaml and examples/**/*.yml against stock Radiance v2.12.1 allowed YAML keys.
+1. examples/**/*.yaml and examples/**/*.yml against stock Radiance v2.13.0 allowed YAML keys.
 2. .forgejo/workflows/*.yml YAML syntax.
 3. plugins/ktquant/recipes/*.recipe rule syntax, quantizers, and ktqi (plus legacy exl3i) option validity.
 """
@@ -232,7 +232,7 @@ ALLOWED_MODEL_KEYS = {
     "handoff-p2p-mib", "handoff-pool-mib", "host-pool-mib",
     "image-gen-max-pixels", "image-gen-max-refs", "image-max-pixels",
     "image-min-pixels", "image-tokens", "keep-token", "kld-corpus", "kld-lora",
-    "kld-lora-sources", "kld-out", "kld-record", "kld-ref", "kld-top",
+    "kld-lora-sources", "kld-out", "kld-progress", "kld-record", "kld-ref", "kld-top",
     "kv-cache-dtype", "kv-host-tokens", "kv-resident", "kv-streaming",
     "long-prefill-token-threshold", "lora", "lora-dir", "lora-merge",
     "lora-target-modules", "max-lora-rank", "max-loras", "max-model-len",
@@ -240,7 +240,8 @@ ALLOWED_MODEL_KEYS = {
     "max-source-pixels", "max-stop-bytes", "max-stop-strings",
     "max-tokens-cap", "min-p", "mixed-step-target-ms", "mm-max-patches",
     "model", "model-revision", "ngram-placement", "no-prefix-cache",
-    "num-speculative-tokens", "override-chat-template", "p2p", "park", "pin",
+    "num-speculative-tokens", "override-chat-template", "p2p", "park",
+    "per-card-budget", "pin",
     "placement", "pool", "preempt-wait-ms", "prefill-interleave",
     "prefill-model", "prefill-room-gate", "prefill-span", "prefill-span-first",
     "prefill-span-min", "prefill-span-pass", "prefill-tail-snapshot",

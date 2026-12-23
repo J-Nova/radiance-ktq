@@ -4,8 +4,8 @@
 
 include_guard(GLOBAL)
 
-set(KTQ_RADIANCE_VERSION "2.12.1")
-set(KTQ_RADIANCE_ABI 52)
+set(KTQ_RADIANCE_VERSION "2.13.0")
+set(KTQ_RADIANCE_ABI 53)
 set(KTQ_GIT_REV "" CACHE STRING "Optional override for short git revision embedded in plugin .comment section")
 
 # Resolve the short git revision once per CMake configure pass and register
