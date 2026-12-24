@@ -382,7 +382,7 @@ static int read_shape(Shape& s, const RadModelMeta* m) {
         s.engram_rows.push_back(rows);
     }
 
-    s.dfly_layers = top(m, "dfly_num_hidden_layers", 0);
+    s.dfly_layers = dfly_geti(m, "dfly_num_hidden_layers", 0);
     s.v_layers = top(m, "vision_config.num_hidden_layers", 0);
     s.v_embd = top(m, "vision_config.hidden_size", 0);
     s.v_ff = top(m, "vision_config.intermediate_size", 0);
@@ -451,7 +451,10 @@ struct Decl {
                const std::vector<int64_t>& parts = {}) {
         RadEncoding e{};
         if (defer && m.df.served && weight_enc(b, name, &e) && e.n_planes > 1) {
-            if (Dfly::lin_reads(e)) {
+            const int64_t k = shape.size() > 1 ? shape[1] : 0;
+            const int64_t k_local = (world > 1 && shard == RAD_SHARD_COL) ? (k / world) : k;
+            const int64_t g8 = linear_w8h_group(e);
+            if (Dfly::lin_reads(e) && g8 > 0 && k_local > 0 && k_local % g8 == 0) {
                 ++m.df.n_quant;
                 Decl self = *this;
                 defer->push_back([self, name, shape, shard, parts]() mutable {
@@ -461,9 +464,14 @@ struct Decl {
             }
             char en[256];
             rad_enc_format(&e, en, sizeof en);
-            m.df.why_buf = std::string("'") + name + "' is " + en +
-                           ", which a draft linear does not read (bf16, int8 i8*bf16[1x128] "
-                           "optionally /fwht128, IQ8R, or a form the rotated int8 GEMM decodes)";
+            if (Dfly::lin_reads(e) && g8 > 0 && k_local > 0 && k_local % g8 != 0)
+                m.df.why_buf = std::string("'") + name + "' is " + en + " (group " +
+                               std::to_string(g8) + "), which does not divide its K=" +
+                               std::to_string(k_local) + " (use group <= K or bf16)";
+            else
+                m.df.why_buf = std::string("'") + name + "' is " + en +
+                               ", which a draft linear does not read (bf16, int8 i8*bf16[1x128] "
+                               "optionally /fwht128, IQ8R, or a form the rotated int8 GEMM decodes)";
             m.df.refuse(m.df.why_buf.c_str());
         }
         return mat(name, shape, shard, parts);
@@ -544,7 +552,7 @@ struct Decl {
 /* The drafter's gated MLA, declared as the checkpoint holds it. `scope` is
  * "dfly.blk.<l>", `ap` the checkpoint's `...self_attn`. */
 static int attention(Decl& d, Names& nm, const Shape& s, const AttnGeom& a, const char* scope,
-                     const char* ap, int* has_post = nullptr) {
+                     const char* ap, int* has_post = nullptr, int post_cfg = -1) {
     RadBuilder* b = d.b;
     auto n = [&](const char* leaf) { return nm.f("%s.%s", scope, leaf); };
     const char* q_a = n("attn_q_a.weight");
@@ -580,12 +588,18 @@ static int attention(Decl& d, Names& nm, const Shape& s, const AttnGeom& a, cons
     RAD_ARCH_TRY(d.mat(kv_b, { a.kv_width(), s.kv_lora }, RAD_SHARD_ROW));
     RAD_ARCH_TRY(d.linear(gate, { a.v_width(), s.n_embd }, RAD_SHARD_ROW));
     RAD_ARCH_TRY(d.linear(out, { s.n_embd, a.v_width() }, RAD_SHARD_COL));
-    /* post_proj_norm is optional in vLLM's draft (present iff the checkpoint has it): a model
-     * that has q_a and lacks it is declared without; a builder with no model declares it. */
+    /* post_proj_norm is optional in vLLM's draft (present iff the checkpoint has it unless
+     * dfly_attn_post_proj_norm sets it explicitly): a model that has q_a and lacks it is declared
+     * without; a builder with no model declares it unless post_cfg == 0. */
     {
         RadEncoding e{};
         const bool model = weight_enc(b, q_a, &e);
-        const bool post_on = !model || weight_enc(b, post, &e);
+        const bool have_post = weight_enc(b, post, &e);
+        const bool post_on = post_cfg == 0 ? false
+                           : post_cfg == 1 ? true
+                                           : (!model || have_post);
+        if (post_cfg == 1 && model && !have_post)
+            d.m.df.refuse("dfly_attn_post_proj_norm=true but the checkpoint lacks post_proj_norm");
         if (has_post) *has_post = post_on;
         if (post_on) RAD_ARCH_TRY(d.f32(post, { s.n_embd }));
     }
@@ -644,8 +658,11 @@ static int drafter(RadBuilder* b, Model& m, bool dfly_sentinel_mapped) {
         RAD_ARCH_TRY(map_copy(b, fnorm, nm.ckpt("%s.post_attention_layernorm.weight", pre)));
         RAD_ARCH_TRY(d.f32(an, { s.n_embd }));
         int post_on = 1;
-        RAD_ARCH_TRY(attention(d, nm, s, s.sparse, scope, nm.ckpt("%s.self_attn", pre), &post_on));
+        RAD_ARCH_TRY(attention(d, nm, s, s.sparse, scope, nm.ckpt("%s.self_attn", pre), &post_on,
+                               m.df.attn_post_cfg));
         m.df.post.push_back(post_on);
+        if (i > 0 && m.df.post[(size_t)i] != m.df.post[0])
+            m.df.refuse("inconsistent dfly attention post_proj_norm across draft layers");
         RAD_ARCH_TRY(d.f32(fnorm, { s.n_embd }));
         /* Use dfly_intermediate_size when stated, else read from the checkpoint down projection
          * (9216, three times the hidden size, in the release). */
@@ -653,6 +670,8 @@ static int drafter(RadBuilder* b, Model& m, bool dfly_sentinel_mapped) {
         RAD_ARCH_TRY(mlp(d, nm, s, scope, nm.ckpt("%s.mlp", pre), 0, false, ff_dflt));
         const int64_t ff = d.extent(nm.f("%s.ffn_down.weight", scope), 1, ff_dflt);
         if (i == 0) m.df.ff = ff;
+        if (m.df.ff_cfg > 0 && ff != m.df.ff_cfg)
+            m.df.refuse("dfly_intermediate_size disagrees with the draft checkpoint's MLP width");
         if (ff != m.df.ff || ff % s.world)
             m.df.refuse(ff != m.df.ff ? "the draft layers' MLP widths differ"
                                       : "the draft MLP's width does not split evenly over the ranks");
@@ -693,28 +712,24 @@ static int drafter(RadBuilder* b, Model& m, bool dfly_sentinel_mapped) {
         one.push_back({ "dfly.correct_up.weight", "hidden_correction.up_proj.weight", false, hc_ff, 2 * E, true, hc_row });
         one.push_back({ "dfly.correct_down.weight", "hidden_correction.down_proj.weight", false, E, hc_ff, true, hc_col });
     }
-    if (m.df.enable_lc) {
-        const int64_t lc_ff = m.df.lc_ff > 0 ? m.df.lc_ff : E;
-        const int64_t lc_rank = m.df.lc_rank > 0 ? m.df.lc_rank : 128;
+    if (m.df.enable_lc && m.df.lc_ff > 0 && m.df.lc_rank > 0) {
+        const int64_t lc_ff = m.df.lc_ff;
+        const int64_t lc_rank = m.df.lc_rank;
         const bool lc_split = s.world > 1 && lc_ff % s.world == 0;
         const int lc_row = lc_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
         const int lc_col = lc_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
-        const int lc_vocab_row = s.world > 1 ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-        one.push_back({ "dfly.logit_correct_embed_norm.weight", "logit_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
-        one.push_back({ "dfly.logit_correct_hidden_norm.weight", "logit_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
-        one.push_back({ "dfly.logit_correct_gate.weight", "logit_correction.gate_proj.weight", false, lc_ff, 2 * E, true, lc_row });
-        one.push_back({ "dfly.logit_correct_up.weight", "logit_correction.up_proj.weight", false, lc_ff, 2 * E, true, lc_row });
-        one.push_back({ "dfly.logit_correct_down.weight", "logit_correction.down_proj.weight", false, lc_rank, lc_ff, true, lc_col });
-        one.push_back({ "dfly.logit_correct_out.weight", "logit_correction.out_proj.weight", false, s.n_vocab, lc_rank, true, lc_vocab_row });
+        const int lc_vocab_row = (s.world > 1 && s.n_vocab % s.world == 0)
+                               ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        one.push_back({ "dfly.correct_embed_norm.weight", "logit_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.correct_hidden_norm.weight", "logit_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.correct_gate.weight", "logit_correction.gate_proj.weight", false, lc_ff, 2 * E, true, lc_row });
+        one.push_back({ "dfly.correct_up.weight", "logit_correction.up_proj.weight", false, lc_ff, 2 * E, true, lc_row });
+        one.push_back({ "dfly.correct_down.weight", "logit_correction.down_proj.weight", false, lc_rank, lc_ff, true, lc_col });
+        one.push_back({ "dfly.correct_out.weight", "logit_correction.out_proj.weight", false, s.n_vocab, lc_rank, true, lc_vocab_row });
         if (m.df.lc_slots > 0)
-            one.push_back({ "dfly.logit_correct_slot_scale", "logit_correction.slot_scale", true, m.df.lc_slots, 0, false, RAD_SHARD_NONE });
+            one.push_back({ "dfly.correct_slot_scale", "logit_correction.slot_scale", true, m.df.lc_slots, 0, false, RAD_SHARD_NONE });
     }
     one.push_back({ "dfly.output_norm.weight", "final_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
-    if (m.df.enable_conf) {
-        const int64_t conf_in = E + (m.df.enable_lc && m.df.conf_with_lc ? m.df.lc_rank : 0);
-        one.push_back({ "dfly.confidence.weight", "confidence_head.proj.weight", false, 1, conf_in, false, RAD_SHARD_NONE });
-        one.push_back({ "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE });
-    }
     for (const auto& w : one) {
         const char* name = nm.f("%s", w.name);
         RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.%s", dp, w.src)));
@@ -722,6 +737,23 @@ static int drafter(RadBuilder* b, Model& m, bool dfly_sentinel_mapped) {
         if (w.gain) RAD_ARCH_TRY(dd.f32(name, { w.rows }));
         else RAD_ARCH_TRY(w.linear ? dd.linear(name, { w.rows, w.cols }, w.shard)
                                    : dd.mat(name, { w.rows, w.cols }, w.shard));
+    }
+    {
+        const char* conf_w = nm.f("dfly.confidence.weight");
+        const char* conf_b = nm.f("dfly.confidence.bias");
+        RAD_ARCH_TRY(map_copy(b, conf_w, nm.ckpt("%s.confidence_head.proj.weight", dp)));
+        RAD_ARCH_TRY(map_copy(b, conf_b, nm.ckpt("%s.confidence_head.proj.bias", dp)));
+        int64_t conf_in = (m.df.conf_with_lc && m.df.lc_rank > 0) ? (E + m.df.lc_rank) : E;
+        if (m.df.enable_lc && !m.df.conf_with_lc_set)
+            conf_in = d.extent(conf_w, 1, conf_in);
+        RadEncoding fe{}, ce{};
+        const bool has_model = weight_enc(b, nm.f("dfly.fusion.weight"), &fe);
+        const bool conf_on = m.df.conf_cfg == 1 || (!has_model && m.df.conf_cfg != 0) ||
+                             (has_model && weight_enc(b, conf_w, &ce));
+        if (conf_on) {
+            RAD_ARCH_TRY(d.mat(conf_w, { 1, conf_in }));
+            RAD_ARCH_TRY(d.f32(conf_b, { 1 }));
+        }
     }
     /* A draft-owned embedding (vLLM loads `dfly_layers.embed_tokens` where the checkpoint has
      * one, else shares the target's). Declared only where the model has it. */
@@ -1719,11 +1751,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     *out = RadArchProbe{};
-    const int has_dfly = top(meta, "dfly_num_hidden_layers", 0) > 0 ? 1 : 0;
-    const int64_t dfly_blk = top(meta, "dfly_block_size", 6);
-    const int64_t dfly_depth = dfly_blk >= 2 ? dfly_blk - 1 : 5;
-    out->draft_depth = has_dfly ? (int)dfly_depth : 0;
-    out->draft_depth_fixed = has_dfly;
+    const int64_t dfly_depth = dfly_max_depth(meta);
+    out->draft_depth = (int)dfly_depth;
+    out->draft_depth_fixed = dfly_depth > 0 ? 1 : 0;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->kv_stream_ok = 1;
     /* The gated streams are projected after every block's write (HcProject). */

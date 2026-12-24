@@ -112,6 +112,9 @@ void check_probe_and_declare(void* h) {
     init_hy4_meta(dfly21_meta, true);
     dfly21_meta.kv("dfly_num_hidden_layers", "5");
     dfly21_meta.kv("dfly_block_size", "8");
+    dfly21_meta.kv("dfly_sample_from_anchor", "1");
+    dfly21_meta.kv("dfly_enable_logit_correction", "1");
+    dfly21_meta.kv("dfly_logit_correction_num_slots", "7");
     dfly21_meta.build();
 
     /* AUD-21 + P2-9: enc_merge, DFly2/DFly2.1 draft_depth/draft_depth_fixed, shape_probe_ok,

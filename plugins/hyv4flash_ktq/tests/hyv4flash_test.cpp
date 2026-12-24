@@ -257,10 +257,7 @@ void add_ktq_recipe_encs(RadBuilder& b) {
     b.encs.push_back({ "dfly.correct_gate.weight", iq8r });
     b.encs.push_back({ "dfly.correct_up.weight", iq8r });
     b.encs.push_back({ "dfly.correct_down.weight", iq8r });
-    b.encs.push_back({ "dfly.logit_correct_gate.weight", iq8r });
-    b.encs.push_back({ "dfly.logit_correct_up.weight", iq8r });
-    b.encs.push_back({ "dfly.logit_correct_down.weight", iq8r });
-    b.encs.push_back({ "dfly.logit_correct_out.weight", bf });
+    b.encs.push_back({ "dfly.correct_out.weight", bf });
     /* Trunk u5 trellis */
     b.encs.push_back({ ".attn_q_a.", u5 });
     b.encs.push_back({ ".attn_q_nope.", u5 });
@@ -1599,11 +1596,11 @@ void test_dfly21_hy41_manifest_and_forward() {
             /* Manifest shapes for fuse012 + logit_correction + confidence_head_with_lc. */
             const RecWeight* g1 = find_w(b, "dfly.fusion_gate1");
             const RecWeight* g2 = find_w(b, "dfly.fusion_gate2");
-            const RecWeight* lcg = find_w(b, "dfly.logit_correct_gate.weight");
-            const RecWeight* lcu = find_w(b, "dfly.logit_correct_up.weight");
-            const RecWeight* lcd = find_w(b, "dfly.logit_correct_down.weight");
-            const RecWeight* lco = find_w(b, "dfly.logit_correct_out.weight");
-            const RecWeight* lcs = find_w(b, "dfly.logit_correct_slot_scale");
+            const RecWeight* lcg = find_w(b, "dfly.correct_gate.weight");
+            const RecWeight* lcu = find_w(b, "dfly.correct_up.weight");
+            const RecWeight* lcd = find_w(b, "dfly.correct_down.weight");
+            const RecWeight* lco = find_w(b, "dfly.correct_out.weight");
+            const RecWeight* lcs = find_w(b, "dfly.correct_slot_scale");
             const RecWeight* conf = find_w(b, "dfly.confidence.weight");
             assert(g1 && g1->d.shape[0] == 512);
             assert(g2 && g2->d.shape[0] == 512);
@@ -1613,7 +1610,8 @@ void test_dfly21_hy41_manifest_and_forward() {
             assert(lco && lco->d.shape[0] == 256 / world && lco->d.shape[1] == 128);
             assert(lcs && lcs->d.shape[0] == 7);
             assert(conf && conf->d.shape[0] == 1 && conf->d.shape[1] == 512 + 128);
-            assert(find_w(b, "dfly.correct_gate.weight") == nullptr);
+            for (int k = 0; k < 7; ++k)
+                assert(find_w(b, "dfly.correct_slot_scale." + std::to_string(k)) != nullptr);
 
             /* Verify scalar=1 mul_weight declared for slot_scale and eps=1e-5 on DFly norms. */
             int scalar_mul = 0;
@@ -1641,9 +1639,10 @@ void test_dfly21_hy41_manifest_and_forward() {
             auto vf = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_full.get() }, rank, world);
             CHECK_PASSES(b, vf);
             const auto ops_full = rad_fake::issued_ops(b, *vf[1]);
-            /* One batched lm_head across all 7 rounds, 7 row_topk, 3 fusion + 7 slot_scale mul_weights. */
+            /* One batched lm_head across all 7 rounds, 7 cast_row_topk (or row_topk), 3 fusion + 7 slot_scale mul_weights. */
             assert(rad_fake::count_issued(ops_full, "logits_gemm") == 1);
-            assert(rad_fake::count_issued(ops_full, "row_topk") == 7);
+            assert(rad_fake::count_issued(ops_full, "cast_row_topk") +
+                   rad_fake::count_issued(ops_full, "row_topk") == 7);
             assert(rad_fake::count_issued(ops_full, "mul_weight") == 10);
             assert(rad_fake::count_issued(ops_full, "all_gather") == (world > 1 ? 7 : 0));
             assert(rad_fake::count_issued(ops_full, "row_topk_merge") == (world > 1 ? 7 : 0));
@@ -1652,7 +1651,8 @@ void test_dfly21_hy41_manifest_and_forward() {
             CHECK_PASSES(b, vs);
             const auto ops_short = rad_fake::issued_ops(b, *vs[1]);
             assert(rad_fake::count_issued(ops_short, "logits_gemm") == 1);
-            assert(rad_fake::count_issued(ops_short, "row_topk") == 4);
+            assert(rad_fake::count_issued(ops_short, "cast_row_topk") +
+                   rad_fake::count_issued(ops_short, "row_topk") == 4);
             assert(rad_fake::count_issued(ops_short, "mul_weight") == 7);
             assert(rad_fake::count_issued(ops_short, "all_gather") == (world > 1 ? 4 : 0));
             assert(rad_fake::count_issued(ops_short, "row_topk_merge") == (world > 1 ? 4 : 0));
@@ -1701,13 +1701,31 @@ void test_dfly21_hy41_manifest_and_forward() {
         RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 7);
         assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
         assert(b.drafter.kind == RAD_DRAFT_BLOCK);
-        assert(find_w(b, "dfly.logit_correct_slot_scale") == nullptr);
+        assert(find_w(b, "dfly.correct_slot_scale") == nullptr);
         auto d_full = rad_fake::query_pass(b, 2, 7, 7);
         std::vector<int32_t> anchors = { 0, 1 };
         d_full->b.anchor_rows = anchors.data();
         auto vf = rad_fake::run_passes(b, hyv4flash::step, { d_full.get() });
         CHECK_PASSES(b, vf);
         assert(rad_fake::count_issued(rad_fake::issued_ops(b, *vf[0]), "mul_weight") == 3);
+    }
+
+    /* 4b. depth=1 with sample_from_anchor uses block=2 (ADV_BLOCK >= 2) and serves 1 round. */
+    {
+        Hy4Meta hm;
+        RadModelMeta* meta = make_hy41_meta(hm, 7);
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(b.drafter.kind == RAD_DRAFT_BLOCK && b.drafter.depth == 1 && b.drafter.block == 2);
+        auto d1 = rad_fake::query_pass(b, 1, 2, 1);
+        std::vector<int32_t> anchors = { 0 };
+        d1->b.anchor_rows = anchors.data();
+        auto v1 = rad_fake::run_passes(b, hyv4flash::step, { d1.get() });
+        CHECK_PASSES(b, v1);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v1[0]), "logits_gemm") == 1);
     }
 
     /* 5. Refusals decline serving cleanly while keeping manifest intact. */
@@ -1724,8 +1742,28 @@ void test_dfly21_hy41_manifest_and_forward() {
     {
         Hy4Meta hm;
         RadModelMeta* meta = make_hy41_meta(hm, 7);
-        expect_not_served(meta, 1);  /* sample_from_anchor requires depth >= 2 */
-        expect_not_served(meta, 8);  /* depth > dfly_block_size - 1 */
+        expect_not_served(meta, 8);  /* depth > lc_slots (7) */
+    }
+    /* Refusal when dfly.correct_out.weight (K=128) is quantized with group=256. */
+    {
+        Hy4Meta hm;
+        RadModelMeta* meta = make_hy41_meta(hm, 7);
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_ktq_recipe_encs(b);
+        RadEncoding iq8r{};
+        rad_enc_clear(&iq8r);
+        rad_enc_copy_str(iq8r.scheme, "affine");
+        rad_enc_copy_str(iq8r.transform, "fwht128");
+        rad_enc_add_plane(&iq8r, "codes", RAD_I8, 1, 256);
+        rad_enc_add_plane(&iq8r, "scale", RAD_U8, 1, 256);
+        rad_enc_add_plane(&iq8r, "scale2", RAD_BF16, 1, 0);
+        for (auto& kv : b.encs)
+            if (kv.first == "dfly.correct_out.weight") kv.second = iq8r;
+        RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 7);
+        int rc = RAD_OK;
+        stderr_of([&] { rc = hyv4flash::declare(&b, meta, &ctx); });
+        assert(rc == RAD_OK && b.drafter.kind == RAD_DRAFT_NONE);
     }
     {
         Hy4Meta hm;
