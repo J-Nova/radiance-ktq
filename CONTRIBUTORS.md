@@ -32,7 +32,7 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 - **[@Hermsi1337](https://codeberg.org/Hermsi1337)**: Upstream BF16 sigmoid router expert-prefetch fix (`StillDeadcode/radiance#1730`), ported into `MoeQKTQ` (PR #482).
 - **[@1337hero](https://huggingface.co/1337Hero)**: Initial rotated `int8` (`IQ8R`) trunk quantization recipe (`nemochonk-nano-iq8r.recipe`) for `NemoChonk-Nano-95B-A7B-Preview`.
 - **[@hugypufy](https://codeberg.org/hugypufy) and [@CyberMonkey](https://codeberg.org/CyberMonkey)**: Upstream `hugypufy/radiance` (`pp2xtp2`) pipeline-parallelism relay prototype adapted as opt-in `PP2xTP2` support in `radiance-ktq` (PR #284).
-- **[Dylan Johnston](https://github.com/Dyluhn)** ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0): Foundational EXL3 MoE op contract, host reference, device kernel design, and `MoeQ` wiring.
+- **[Dylan Johnston](https://github.com/Dyluhn)** ([Hugging Face](https://huggingface.co/Dyluhn), [radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0): Foundational EXL3 MoE op contract, host reference, device kernel design, `MoeQ` wiring, and the Apache-2.0 `ktq_eblock` lossless BF16 Engram block codec, `ktqquant` streaming packer, and `embed_lookup_eblock` host lookup (`engram-placement: disk|ram`, `-37 GiB` on Hy4.1-flash Engram tables).
 - **[Turboderp](https://github.com/turboderp-org)** ([exllamav3](https://github.com/turboderp-org/exllamav3), MIT): EXL3 trellis wire format and Hadamard reference decoding specification.
 
 ---

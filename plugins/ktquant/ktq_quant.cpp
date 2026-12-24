@@ -97,6 +97,7 @@
 #include "rad_quant.h"
 #include "rad_abi_layout.h"
 #include "ktq_decode.h"
+#include "ktq_eblock_quant.h"
 #include "ktq_hpack.h"
 #include "ktq_src.h"
 #include "ktqi_encoding.h"
@@ -1331,6 +1332,7 @@ int hpack_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* s
 int hpack_decode(const RadEncoding* e, const RadQuantWeight* w, const void* const* planes,
                  int64_t row0, int64_t rows, float* out) {
     if (!e || !planes || !out) return RAD_E_INVAL;
+    if (!ktq_hpack_encoding_is(e)) return RAD_E_UNSUPPORTED;   /* the core then asks the next decoder */
     int64_t enc_cols = 0, scap = 0, sbc = 0;
     int has_sc = 0, gsc = 0;
     uint32_t sdt = 0;
@@ -1407,6 +1409,7 @@ const RadQuantizerInfo kQuant[] = {
         kOptionsHpack, (int)(sizeof kOptionsHpack / sizeof kOptionsHpack[0]),
         hpack_encoding, hpack_row_block, hpack_quantize, hpack_decode,
     },
+    kEblockQuant,
 };
 
 const RadPluginInfo kInfo = {

@@ -2059,6 +2059,23 @@ class KtqRecipeCheckTest(unittest.TestCase):
                 res_b = _run_cli("--validate-only", str(bad))
                 self.assertNotEqual(res_b.returncode, 0, f"expected refusal for: {line}")
 
+    def test_ktq_eblock_recipe_validation_and_refusals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "eblock_good.recipe"
+            good.write_text(
+                "blk.*.engram_table.weight ktq_eblock\n"
+                "blk.*.ple_ngram.weight    ktq_eblock exc=0.01\n",
+                encoding="utf-8",
+            )
+            res = _run_cli("--validate-only", "--json", str(good))
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(json.loads(res.stdout)["recipes"][0]["rules"], 2)
+            for idx, opt in enumerate(("exc=1.5", "exc=-1", "exc=x", "payload=bf16")):
+                bad = Path(tmp) / f"eblock_bad_{idx}.recipe"
+                bad.write_text(f"blk.*.engram_table.weight ktq_eblock {opt}\n", encoding="utf-8")
+                res_b = _run_cli("--validate-only", str(bad))
+                self.assertNotEqual(res_b.returncode, 0, f"expected refusal for: {opt}")
+
     def test_museglimmer_base_and_selective_a8_recipes_and_act_overrides(self):
         base_recipe = RECIPES_DIR / "muse-glimmer-1.5-30b-ktq.recipe"
         s1_recipe = RECIPES_DIR / "muse-glimmer-1.5-30b-ktq-selective-a8-s1.recipe"

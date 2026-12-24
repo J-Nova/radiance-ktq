@@ -2139,6 +2139,43 @@ void test_ktq_hpack(const RadQuantizerInfo* qhp) {
     }
 }
 
+/* What the converter relies on; the values and the refusals are embed_eblock_test's. */
+void test_ktq_eblock(const RadQuantizerInfo* const* all, int n_all) {
+    const RadQuantizerInfo* q = all[n_all - 1];
+    const int64_t rows = 1000, cols = 96, band = 512;
+    RadQuantWeight w = weight("blk.1.engram_table.weight", rows, cols);
+    RadEncoding enc{};
+    check(q->encoding(nullptr, 0, &w, &enc) == RAD_OK && rad_enc_valid(&enc) == 1, "eblock encoding");
+    /* It streams: a TILED row-wise code plane first, and only small TABLE planes. */
+    check(!std::strcmp(enc.plane[0].role, "codes") && enc.plane[0].kind == RAD_PLANE_TILED &&
+              enc.plane[0].block[0] == 1 && q->row_block(nullptr, 0, &w) == 16,
+          "eblock codes plane streams in bands of whole blocks");
+    std::vector<float> f((size_t)(rows * cols));
+    for (size_t i = 0; i < f.size(); ++i) {
+        const uint32_t u = (0x3c00u - (uint32_t)(i * i % 5) * 128u + (uint32_t)(i * 37 % 128) +
+                            (i % 3 ? 0u : 0x8000u)) << 16;
+        std::memcpy(&f[i], &u, 4);
+    }
+    std::vector<uint8_t> codes((size_t)(rows * cols / 8 * 11));
+    std::vector<uint8_t> header((size_t)enc.plane[1].extent[1]);
+    std::vector<uint8_t> exc((size_t)(enc.plane[2].extent[0] * enc.plane[2].extent[1]));
+    std::vector<float> src = f;
+    for (int64_t r = 0; r < rows; r += band) {
+        const int64_t n = std::min(band, rows - r);
+        void* planes[3] = { codes.data() + r * cols / 8 * 11, header.data(), exc.data() };
+        check(q->quantize(nullptr, 0, &w, src.data() + r * cols, r, n, planes) == RAD_OK, "eblock band");
+    }
+    const void* in[3] = { codes.data(), header.data(), exc.data() };
+    std::vector<float> back((size_t)(rows * cols));
+    check(q->decode(&enc, &w, in, 0, rows, back.data()) == RAD_OK &&
+              std::memcmp(back.data(), f.data(), f.size() * 4) == 0,
+          "eblock decode is bit-exact");
+    /* The core asks each decoder in turn, and one that does not know the scheme must pass. */
+    for (int i = 0; i < n_all - 1; ++i)
+        check(all[i]->decode(&enc, &w, in, 0, 1, back.data()) == RAD_E_UNSUPPORTED,
+              "the other decoders pass on eblock");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2154,7 +2191,7 @@ int main(int argc, char** argv) {
     check(ver() == RAD_ABI_VERSION, "the plugin's ABI matches this radiance");
     const RadPluginInfo* pi = inf();
     check(pi && pi->kind == RAD_PLUGIN_QUANT && !std::strcmp(pi->name, "ktqquant"), "it is the quant plugin");
-    check(nq() == 3, "three quantiser entries (ktqi + legacy exl3i alias + ktq_hpack)");
+    check(nq() == 4, "four quantiser entries (ktqi + legacy exl3i alias + ktq_hpack + ktq_eblock)");
     QI = at(0);
     check(QI && !std::strcmp(QI->name, "ktqi") && QI->decode, "rad_quant_at(0) is ktqi, with a decoder");
     const RadQuantizerInfo* q_leg = at(1);
@@ -2164,7 +2201,10 @@ int main(int argc, char** argv) {
     const RadQuantizerInfo* q_hp = at(2);
     check(q_hp && !std::strcmp(q_hp->name, "ktq_hpack") && q_hp->decode,
           "rad_quant_at(2) is ktq_hpack, with a decoder");
-    check(at(3) == nullptr, "no fourth quantiser");
+    const RadQuantizerInfo* q_eb = at(3);
+    check(q_eb && !std::strcmp(q_eb->name, "ktq_eblock") && q_eb->decode,
+          "rad_quant_at(3) is ktq_eblock, with a decoder");
+    check(at(4) == nullptr, "no fifth quantiser");
     {
         /* Dual-read decode check: decode_i accepts legacy "exl3i" scheme identically to "ktqi" */
         RadEncoding e_leg{};
@@ -2205,6 +2245,10 @@ int main(int argc, char** argv) {
     test_gemma4_ple_and_mtp_stems();
     test_language_model_layers_prefix();
     test_ktq_hpack(q_hp);
+    {
+        const RadQuantizerInfo* const all[] = { QI, q_leg, q_hp, q_eb };
+        test_ktq_eblock(all, 4);
+    }
 
     std::vector<std::string> cleanup = {
         DIRI, DIRMOE, DIRMOE_G4, DIRR, DIRR_BAD, DIRL, DIRL_KDA,

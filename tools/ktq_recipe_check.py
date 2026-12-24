@@ -1044,7 +1044,7 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
 
 VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "qwen4", "qwen4moe", "qwen4exp")
 KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
-KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy")
+KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "ktq_eblock", "rtn", "cast", "gptq", "awq", "copy")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
 VALID_KTQ_HPACK_OPTS = {"payload", "scale", "group", "ratio"}
 VALID_KTQ_HPACK_PAYLOADS = ("i8", "fp8_e4m3", "fp8", "bf16")
@@ -1245,8 +1245,20 @@ def validate_ktq_hpack_opts(recipe, no, opts):
             sys.exit("%s:%d: invalid ktq_hpack ratio=%r (expected 0 or in (0, 1])" % (recipe, no, opts["ratio"]))
 
 
+def validate_ktq_eblock_opts(recipe, no, opts):
+    unknown = set(opts) - {"exc"}
+    if unknown:
+        sys.exit("%s:%d: unknown ktq_eblock option(s): %s" % (recipe, no, ", ".join(sorted(unknown))))
+    try:
+        ok = 0.0 <= float(opts.get("exc", 0)) <= 1.0
+    except ValueError:
+        ok = False
+    if not ok:
+        sys.exit("%s:%d: invalid ktq_eblock exc=%r (expected a fraction in [0, 1])" % (recipe, no, opts["exc"]))
+
+
 def validate_recipe_file(path):
-    """Parse and statically validate syntax, quantizers, and ktqi/ktq_hpack options in a recipe file."""
+    """Parse and statically validate syntax, quantizers, and ktqi/ktq_hpack/ktq_eblock options in a recipe file."""
     rules = parse_recipe(path)
     for no, _pattern, quant, opts in rules:
         if quant not in KNOWN_QUANTIZERS:
@@ -1255,6 +1267,8 @@ def validate_recipe_file(path):
             validate_ktqi_opts(path, no, opts)
         elif quant == "ktq_hpack":
             validate_ktq_hpack_opts(path, no, opts)
+        elif quant == "ktq_eblock":
+            validate_ktq_eblock_opts(path, no, opts)
     return rules
 
 
@@ -1396,9 +1410,11 @@ def main(argv):
         if quant in KTQI_QUANTIZERS:
             validate_ktqi_opts(recipe, no, opts)
             globs, names, taken, which = ktq_globs(pattern, layout, mtp_layer), level_names, taken_level, "level"
-        elif quant in ("rtn", "cast", "ktq_hpack") or (quant == "gptq" and layout == "hy4"):
+        elif quant in ("rtn", "cast", "ktq_hpack", "ktq_eblock") or (quant == "gptq" and layout == "hy4"):
             if quant == "ktq_hpack":
                 validate_ktq_hpack_opts(recipe, no, opts)
+            elif quant == "ktq_eblock":
+                validate_ktq_eblock_opts(recipe, no, opts)
             globs, names, taken, which = ckpt_globs(pattern, layout, mtp_layer), ckpt_names, taken_ckpt, "checkpoint"
         else:
             skipped_rules.append({"line": no, "pattern": pattern, "quant": quant})

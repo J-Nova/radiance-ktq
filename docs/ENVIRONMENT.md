@@ -13,7 +13,7 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 
 ## Plugin ABI 52 Per-Model Options (`plugin-options:` in `ktqi.so`)
 
-Radiance `v2.12.0` (Plugin ABI 52) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports five MoE options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
+Radiance `v2.12.0` (Plugin ABI 52) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports five MoE options and one for packed n-gram tables (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
 
 | Option | Type | Default | Values | Env Fallback | Stability | Description |
 |---|---|---|---|---|---|---|
@@ -22,6 +22,7 @@ Radiance `v2.12.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | `moe-i8-wide-mult` | int | `16` | `0..1024` | `KTQI_MOE_I8_WIDE` | Tuning | Enable wide `rw=64` prefill `I8` tiles at `T >= mult * n_expert` (`0` disables). |
 | `moe-ksn` | enum | `auto` | `auto`, `1`, `2`, `4`, `8` | `KTQI_MOE_KSN` | Tuning | Force MoE decode K-split slice count (`1` disables K-split). |
 | `moe-shared-suh` | enum | `auto` | `auto`, `on`, `off` | `KTQI_MOE_SHARED_SUH` | Tuning | Auto-detect layer-shared `suh == suh1` across routed experts on MoE INT8 prefill. |
+| `engram-placement` | enum | `auto` | `auto`, `disk`, `ram` | `RADIANCE_KTQ_EBLOCK_PLACEMENT` | Supported | Where a `ktq_eblock` table is served from: `disk` (default) reads the blocks of each step from the mapped container, `ram` also locks the whole table in memory in the background. The engine's `ngram-placement` does not reach these tables. |
 
 ## Plugin ABI 52 Per-Model Options (`plugin-options:` in `qwen4_ktq.so`)
 
@@ -52,6 +53,7 @@ Radiance `v2.12.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | `KTQI_MOE_BM128_MULT` | `64` (when `i8_wide=1`) | `0..1024` | Tuning | Enable `rw=128` (`BM=128`) prefill INT8 tiles for `down`/`down_gather`/`down_ragged`/`down_ragged_gather` when `K >= 768` and `T >= mult * n_expert` (`0` disables). |
 | `KTQI_MOE_UP_RW` | `64` | `64`, `96`, `128` | Tuning | Override MoE prefill `up` / `up_ragged` row tile height in `plugins/ktqi/moe.c` (`64` default; `96` and `128` opt-in). |
 | `KTQI_MOE_SHARED_SUH` | `1` | `0`, `1` | Tuning | Auto-detect layer-shared `suh == suh1` across routed experts on INT8 prefill (`0` disables). |
+| `RADIANCE_KTQ_EBLOCK_PLACEMENT` | `disk` | `disk`, `ram` | Supported | Placement of `ktq_eblock` tables. Prefer YAML `plugin-options: engram-placement:`. `ram` needs an unlimited `memlock` limit to pin the table. |
 | `KTQI_MOE_H_A8` | `1` | `0`, `1` | Tuning | Fuse compact `a8g128` quantization (`h_rot=3`) into `gate_up`/`up`/`up_ragged` `h_rot=1` epilogue on I8 prefill so `down`/`down_gather`/`down_ragged`/`down_ragged_gather` skips `moe_prep` (`0` opts out to `f16` `h`; decode stays `f16`). Prefer YAML `plugin-options: moe-h-a8:`. |
 | `KTQI_MOE_KSN` | unset (auto) | `0`, `1`, `2`, `4`, `8` | Tuning | Force MoE decode K-split slice count (`0` or `1` disables K-split). Prefer YAML `plugin-options: moe-ksn:`. |
 | `KTQI_DEC_MIN_BLOCKS`, `KTQI_NARROW_MIN_BLOCKS`, `KTQI_KS_OVERRIDE`, `KTQI_PREP_CHAIN_BLOCKS` | auto | integer | Tuning | Override dense `ktqi` decode/narrow-N K-split thresholds (`ks_slices` tuning) and chained `ktqi_nt_prep` block counts (`plugins/ktqi/`). |

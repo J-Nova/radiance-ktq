@@ -1167,7 +1167,7 @@ static void test_row_flags(void) {
     const int n0 = CHECKS;
     int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, up4 = -1, dg = -1, ur = -1, dr = -1, drg = -1;
     const int n = rad_kernel_count();
-    check(n == 28, "rows.c: the table's count");
+    check(n == 29, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const int ch = rad_kernel_chain(i);
@@ -2227,8 +2227,8 @@ static void test_issue_257_opts_ksplit_validation(void) {
     const int n0 = CHECKS;
 
     /* 1. ABI 52 plugin options exported and valid. */
-    check(rad_plugin_option_count() == 5, "T: rad_plugin_option_count == 5");
-    check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(5) == NULL,
+    check(rad_plugin_option_count() == 6, "T: rad_plugin_option_count == 6");
+    check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(6) == NULL,
           "T: rad_plugin_option_at out-of-range returns NULL");
     const RadOptionSpec* o0 = rad_plugin_option_at(0);
     const RadOptionSpec* o1 = rad_plugin_option_at(1);
@@ -2245,6 +2245,9 @@ static void test_issue_257_opts_ksplit_validation(void) {
           "T: option 3 is moe-ksn enum default auto");
     check(o4 && strcmp(o4->key, "moe-shared-suh") == 0 && o4->type == RAD_OPT_ENUM && strcmp(o4->deflt, "auto") == 0,
           "T: option 4 is moe-shared-suh enum default auto");
+    const RadOptionSpec* o5 = rad_plugin_option_at(5);
+    check(o5 && strcmp(o5->key, "engram-placement") == 0 && o5->type == RAD_OPT_ENUM && strcmp(o5->deflt, "auto") == 0,
+          "T: option 5 is engram-placement enum default auto");
 
     /* 2. ktqi_moe_init / fini parse valid options and reject invalid ones. */
     {

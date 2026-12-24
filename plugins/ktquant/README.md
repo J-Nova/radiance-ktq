@@ -13,6 +13,7 @@ Validated model recipes live in [`plugins/ktquant/recipes/`](recipes/README.md).
 - `rad_quant_at(0)`: `ktqi` (canonical quantizer name).
 - `rad_quant_at(1)`: `exl3i` (legacy compatibility alias).
 - `rad_quant_at(2)`: `ktq_hpack` (per-row lossless canonical Huffman packer for host lookup tables).
+- `rad_quant_at(3)`: `ktq_eblock` (lossless block packer for BF16 host lookup tables larger than memory).
 
 Recipe syntax:
 
@@ -30,9 +31,9 @@ blk.*.ffn_down.weight ktqi src=$LEVEL codebook=mad [rate=2.5] [rows=natural|r16]
 
 When `stamp.json` is present in `src`, `ktqquant` checks its last run's `args.codebook` against `codebook=` (`mad`, or `hash` with the `ktqi` constants). A mismatch fails with `RAD_E_DTYPE`; an unknown codebook name fails with `RAD_E_INVAL`.
 
-### Host Lookup Tables (`ktq_hpack` and per-row `rtn` int8)
+### Host Lookup Tables (`ktq_hpack`, `ktq_eblock` and per-row `rtn` int8)
 
-Host-resident lookup tables (`token_embd.weight`, Qwen 4 `blk.*.ple_ngram.weight`, Gemma 4 `ple_token_embd.weight`, and Hy4-flash `blk.*.engram_table.weight`) support two compact host formats served with zero VRAM:
+Host-resident lookup tables (`token_embd.weight`, Qwen 4 `blk.*.ple_ngram.weight`, Gemma 4 `ple_token_embd.weight`, and Hy4-flash `blk.*.engram_table.weight`) support two compact host formats served with zero VRAM, and Hy4.1-flash a third:
 
 1. **Per-row int8 planes (`embed_lookup_planes`):** uses stock `rtn` with `block=1x*` (`block[1] == 0`, one scale per row):
 
@@ -55,6 +56,14 @@ blk.*.engram_table.weight ktq_hpack payload=bf16 [ratio=0.75]
 | `scale` | `bf16` (default), `f32` | Scale plane dtype for `i8` and `fp8_e4m3` (ignored for `bf16`). |
 | `group` | `0` (default, per-row), positive divisor of `cols`, or `-1` (`fp8_e4m3` global scalar scale) | Scale granularity along row width. |
 | `ratio` | `0` (default, conservative auto cap) or `(0, 1]` | Stream buffer size budget as a fraction of raw payload bytes. If the packed stream exceeds the cap, `ktq_hpack` fails cleanly with `RAD_E_NOMEM` and prints the exact needed `ratio=`. |
+
+3. **Lossless BF16 block packing (`ktq_eblock`, served by host-only `embed_lookup_eblock` in `ktqi.so`):**
+
+```text
+blk.*.engram_table.weight ktq_eblock [exc=0.000244]
+```
+
+Stores 11 bits a value instead of 16, bit-exact, for tables whose rows are a multiple of 16 values wide (48 to 1024) and whose exponents cluster, as the Engram tables of Hy4.1-flash do. `rad-convert` streams it in bands, with about 0.6 GiB of memory of its own for a 165 M row table, where `ktq_hpack` holds the packed table in memory. (Its resident size reads higher, because pages of the mapped source file count; the kernel can take those back.) Served by `hyv4flash_ktq`; the other plugins' tables are not tested with it. Every 16-row block carries a check, and a lookup refuses a damaged block. `exc` is the room for rows the exponent table does not cover, as a fraction of the rows (default 1/4096); a table that needs more is refused with the value to pass. The layout is in `common/ktqimport/include/ktq_eblock.h` and `common/ktqimport/include/ktq_eblock_codec.h`.
 
 ## Tensor Name Mappings
 
@@ -140,7 +149,8 @@ Any tensor name that does not map to a KTQ rule declines with `RAD_E_UNSUPPORTED
 
 - Invalid rates (`RAD_E_FORMAT`: `m` must be even in `2..128`).
 - Unknown or mismatched codebooks in options or `stamp.json`.
-- Unknown option keys in `ktqi` or `ktq_hpack` rules (`RAD_E_INVAL`).
+- Unknown option keys in `ktqi`, `ktq_hpack` or `ktq_eblock` rules (`RAD_E_INVAL`).
+- `ktq_eblock` sources that are not BF16 values (`RAD_E_DTYPE`).
 - Tile counts that do not match the tensor dimensions.
 - A `rate=` option that disagrees with the source trellis width.
 - Stacked `gate_up` halves with different rates.

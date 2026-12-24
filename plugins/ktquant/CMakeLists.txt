@@ -8,6 +8,7 @@ find_package(Threads REQUIRED)
 rad_add_plugin(ktqquant quantizers
   SOURCES
     ktq_quant.cpp
+    ktq_eblock_quant.cpp
     ktq_src.cpp
     $<TARGET_OBJECTS:ktq_import_c>
   INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}

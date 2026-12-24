@@ -258,7 +258,7 @@ ALLOWED_MODEL_KEYS = {
     "weight-sidecar", "weights-disk-tier", "xtc-probability", "xtc-threshold",
 }
 
-KNOWN_QUANTIZERS = {"ktqi", "exl3i", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy"}
+KNOWN_QUANTIZERS = {"ktqi", "exl3i", "ktq_hpack", "ktq_eblock", "rtn", "cast", "gptq", "awq", "copy"}
 KNOWN_DELTA_KERNELS = frozenset({
     "libr4d_bailing", "libr4d_deepseek41", "libr4d_gemma4", "libr4d_hy4flash", "libr4d_museglimmer",
     "libr4d_nemochonk", "libr4d_qwen4_prefill", "libr4d_qwen4moe", "libr4d_ricursive",
@@ -445,6 +445,18 @@ def validate_recipe_file(path: Path) -> list[str]:
                 errors.append(f"{path}:{no}: invalid {quant} rows={opts['rows']!r}")
             if "strict_stamp" in opts and opts["strict_stamp"] not in ("0", "1"):
                 errors.append(f"{path}:{no}: invalid {quant} strict_stamp={opts['strict_stamp']!r}")
+        elif quant == "ktq_eblock":
+            unknown = sorted(set(opts) - {"exc"})
+            if unknown:
+                errors.append(f"{path}:{no}: unknown ktq_eblock option(s): {', '.join(unknown)}")
+            try:
+                exc_ok = 0.0 <= float(opts.get("exc", 0)) <= 1.0
+            except ValueError:
+                exc_ok = False
+            if not exc_ok:
+                errors.append(
+                    f"{path}:{no}: invalid ktq_eblock exc={opts['exc']!r} (expected a fraction in [0, 1])"
+                )
         elif quant == "ktq_hpack":
             unknown = sorted(set(opts) - VALID_KTQ_HPACK_OPTS)
             if unknown:
