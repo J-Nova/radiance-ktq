@@ -33,6 +33,10 @@
 #define HEPH_RECORD_H
 
 #include "heph_code.h"
+#include <stddef.h>
+#ifdef __BMI2__
+#include <immintrin.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -188,60 +192,91 @@ static inline int heph_decode(const HephCode* c, int ring, int64_t rows, int64_t
 }
 
 /* The writer's way in from an encode kept as MXFP4 only: labels of a weight whose rings lie on the code's trellis. codes: [rows][cols / 2]; -0 and 0 count as equal. lab as heph_pack_labels reads it.
- * Returns the rings with no closed path (0 = all found); any path found decodes to the same values. work: heph_find_work() bytes, one a thread. */
-static inline size_t heph_find_work(void) { return ((size_t)257 * 4096 * 2 + 4096 * 2) * sizeof(uint16_t); }
+ * Sets of states are 4,096-bit masks: from any state 64 positions before the ring's end only a few end states are left at every rate; one lap from each with short lists.
+ * Returns the rings with no closed path (0 = all found); any path found decodes to the same values. work: heph_find_work() bytes, one a thread; a call builds its tables first (~2 ms). */
+typedef struct HephFind {
+    uint64_t in[4][16][1 << (HEPH_STATE_BITS - 6)];   /* phase, nibble: the states that spell it */
+    uint8_t  fr[4][16][1 << HEPH_STATE_BITS];         /* 1 + the free bits that do, 0 = none */
+    uint32_t seen[1 << HEPH_STATE_BITS], epoch;
+    int      off[260];
+    uint32_t from[257 << HEPH_STATE_BITS];            /* one lap's states, all positions behind each other, and where each came from. Mostly short; a block of zeros can keep every state */
+    uint16_t st[257 << HEPH_STATE_BITS];
+} HephFind;
+static inline size_t heph_find_work(void) { return sizeof(HephFind); }
+/* bit i -> bits 2 i, 2 i + 1 (32 -> 64) and 4 i .. 4 i + 3 (16 -> 64) */
+static inline uint64_t heph_twice(uint64_t x) {
+#ifdef __BMI2__
+    return _pdep_u64(x, 0x5555555555555555u) * 3;
+#else
+    x &= 0xffffffffu;
+    x = (x | x << 16) & 0x0000ffff0000ffffu; x = (x | x << 8) & 0x00ff00ff00ff00ffu; x = (x | x << 4) & 0x0f0f0f0f0f0f0f0fu;
+    x = (x | x << 2) & 0x3333333333333333u; x = (x | x << 1) & 0x5555555555555555u;
+    return x | x << 1;
+#endif
+}
 static inline int64_t heph_find_labels(const HephCode* c, int ring, int64_t rows, int64_t cols, const uint8_t* codes, uint8_t* lab, void* work) {
-    enum { N = 1 << HEPH_STATE_BITS };
+    enum { N = 1 << HEPH_STATE_BITS, W = N / 64 };
     static const uint8_t pos[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 15 };
-    uint16_t *st = (uint16_t*)work, *from = st + (size_t)257 * N, *seen = from + (size_t)257 * N, *cand = seen + N;
+    HephFind* const w = (HephFind*)work;
     const int T = 64 * ring;
-    uint16_t place[4][N];   /* bit v of place: state s spells nibble v */
+    int col[64], kk[4], h, s, f, p, i;
     int64_t r, b, bad = 0;
-    int h, s, f, i, p;
     if (!heph_ring_ok(c->r4, ring) || rows % ring || cols % 128) return -1;
-    for (h = 0; h < 4; ++h)
-        for (s = 0; s < N; ++s) for (place[h][s] = 0, f = 0; f < 1 << c->ph[h % c->phases].free; ++f) place[h][s] |= (uint16_t)(1u << pos[heph_code_value(&c->ph[h % c->phases], s, f)]);
-    for (r = 0; r < rows; r += ring)
-        for (b = 0; b < cols / 64; ++b) {
-            uint8_t v[256];
-            int nc = 0, found = 0, k, m, q, a;
-            for (i = 0; i < ring; ++i) for (p = 0; p < 64; ++p) { const int x = heph_col(p); v[64 * i + p] = pos[codes[(r + i) * (cols / 2) + b * 32 + x / 2] >> 4 * (x & 1) & 15]; }
-            /* the states the ring can end in, from any state 28 positions before */
-            memset(seen, 0, N * sizeof *seen);
-            for (s = 0; s < N; ++s) if (place[(T - 28) & 3][s] >> v[T - 28] & 1) st[nc++] = (uint16_t)s;
-            for (p = T - 27; p < T; ++p) {
-                k = c->ph[(p & 3) % c->phases].coded;
-                for (m = 0, a = 0; a < nc; ++a) for (i = 0; i < 1 << k; ++i) { const int t = (st[a] << k | i) & (N - 1); if (seen[t] != p && place[p & 3][t] >> v[p] & 1) { seen[t] = (uint16_t)p; cand[m++] = (uint16_t)t; } }
-                memcpy(st, cand, (size_t)(nc = m) * sizeof *st);
-            }
-            memcpy(cand, st, (size_t)nc * sizeof *st);
-            memset(seen, 0, N * sizeof *seen);
-            for (q = 0; q < nc && !found; ++q) {   /* one lap from each */
-                static const int step = 257;
-                const int base = q % 240 * step;   /* marks of 240 laps stay apart */
-                if (q && !base) memset(seen, 0, N * sizeof *seen);
-                for (st[0] = cand[q], m = 1, p = 0; p < T && m; ++p) {
-                    const uint16_t* s0 = st + (size_t)p * N;
-                    uint16_t *s1 = st + (size_t)(p + 1) * N, *f1 = from + (size_t)(p + 1) * N;
-                    int n = 0;
-                    k = c->ph[(p & 3) % c->phases].coded;
-                    for (a = 0; a < m; ++a) for (i = 0; i < 1 << k; ++i) { const int t = (s0[a] << k | i) & (N - 1); if (seen[t] != base + p + 1 && place[p & 3][t] >> v[p] & 1) { seen[t] = (uint16_t)(base + p + 1); s1[n] = (uint16_t)t; f1[n++] = (uint16_t)a; } }
-                    m = n;
-                }
-                if (p < T) continue;
-                for (a = 0; a < m && !found; ++a) if (st[(size_t)T * N + a] == cand[q]) {
-                    for (found = 1, p = T - 1; p >= 0; --p) {
-                        const HephPhase* ph = &c->ph[(p & 3) % c->phases];
-                        const int t = st[(size_t)(p + 1) * N + a];
-                        for (f = 0; pos[heph_code_value(ph, t, f)] != v[p]; ++f) {}
-                        lab[(r + (p >> 6)) * cols + b * 64 + (p & 63)] = (uint8_t)((t & ((1 << ph->coded) - 1)) | f << ph->coded);
-                        a = from[(size_t)(p + 1) * N + a];
-                    }
-                    break;
-                }
-            }
-            bad += !found;
+    memset(w, 0, offsetof(HephFind, from));
+    for (h = 0; h < 4; ++h) {
+        const HephPhase* const ph = &c->ph[h % c->phases];
+        kk[h] = ph->coded;
+        for (s = 0; s < N; ++s) for (f = (1 << ph->free) - 1; f >= 0; --f) {
+            const int v = pos[heph_code_value(ph, (unsigned)s, (unsigned)f)];
+            w->in[h][v][s >> 6] |= (uint64_t)1 << (s & 63);
+            w->fr[h][v][s] = (uint8_t)(f + 1);
         }
+    }
+    for (p = 0; p < 64; ++p) col[p] = heph_col(p);
+    for (r = 0; r < rows; r += ring) for (b = 0; b < cols / 64; ++b) {
+        uint8_t v[256];
+        uint64_t S[W], A[W / 2];
+        int found = 0, q, a;
+        for (i = 0; i < ring; ++i) {
+            const uint8_t* const x = codes + (r + i) * (cols / 2) + b * 32;
+            for (p = 0; p < 64; ++p) v[64 * i + p] = pos[x[col[p] / 2] >> 4 * (col[p] & 1) & 15];
+        }
+        /* the states the ring can end in */
+        memcpy(S, w->in[0][v[T - 64]], sizeof S);
+        for (p = T - 63; p < T; ++p) {
+            const uint64_t* const m = w->in[p & 3][v[p]];
+            for (i = 0; i < W / 2; ++i) A[i] = S[i] | S[i + W / 2];
+            if (kk[p & 3] == 1) for (i = 0; i < W; ++i) S[i] = heph_twice(A[i / 2] >> 32 * (i & 1)) & m[i];
+            else for (i = 0; i < W; ++i) S[i] = heph_twice(heph_twice((A[i / 4] | A[i / 4 + W / 4]) >> 16 * (i & 3) & 0xffff)) & m[i];
+        }
+        for (q = 0; q < N && !found; ++q) {   /* one lap from each */
+            int n = 1;
+            if (!S[q >> 6]) { q |= 63; continue; }
+            if (!(S[q >> 6] >> (q & 63) & 1)) continue;
+            w->st[0] = (uint16_t)q; w->off[0] = 0; w->off[1] = 1;
+            for (p = 0; p < T; ++p) {
+                const uint8_t* const fr = w->fr[p & 3][v[p]];
+                const int k = kk[p & 3], n0 = n;
+                ++w->epoch;                      /* a call has far fewer than 2^32 steps for rows * cols < 2^32 / laps */
+                for (a = w->off[p]; a < w->off[p + 1]; ++a) for (i = 0; i < 1 << k; ++i) {
+                    const int t = (w->st[a] << k | i) & (N - 1);
+                    if (!fr[t] || w->seen[t] == w->epoch) continue;
+                    w->seen[t] = w->epoch; w->st[n] = (uint16_t)t; w->from[n++] = (uint32_t)a;
+                }
+                w->off[p + 2] = n;
+                if (n == n0) break;
+            }
+            if (p < T) continue;
+            for (a = w->off[T]; a < w->off[T + 1] && w->st[a] != q; ++a) {}
+            if (a == w->off[T + 1]) continue;
+            for (found = 1, p = T - 1; p >= 0; --p) {
+                const int t = w->st[a], k = kk[p & 3];
+                lab[(r + (p >> 6)) * cols + b * 64 + (p & 63)] = (uint8_t)((t & ((1 << k) - 1)) | (w->fr[p & 3][v[p]][t] - 1) << k);
+                a = w->from[a];
+            }
+        }
+        bad += !found;
+    }
     return bad;
 }
 
