@@ -9,7 +9,8 @@
  *   ids  = engram_ids(tokens)          [T, heads] hashed bi- and trigram ids, the history window a
  *                                      CONV state of the layer's own (one issue a layer a step)
  *   e    = embed_lookup_q(ids, table)  [T, heads * hd]: E4M3 codes and a bf16 scale a row (the
- *                                      bf16 recipe), or the bf16 table as shipped
+ *                                      bf16 recipe), or the bf16 table as shipped (a packed or
+ *                                      affine table goes through its own host op, ktq_host_table.h)
  *   e    = the E4M3 round trip of each row, for a bf16 table under engram_fp8_embedding (the model
  *          was trained to read its rows so): quant_act_fp8 with one group a row, dequant
  *   e    = engram_norm(e)              one rms a head
@@ -283,7 +284,7 @@ struct Engram {
                 b, nm, tn, nm.f("blk.%d.engram_table", l), rows, HD, te,
                 /*primary_name_is_src=*/true));
             table = host_table.w0;
-            table_scale = host_table.is_planes() ? host_table.w1 : host_table.w3;
+            table_scale = host_table.is_planes() ? host_table.w1 : host_table.w3;   /* 0: no scale */
         } else {
             const RadEncPlane* sc = rad_enc_plane(&te, "scale");
             if (!(te.n_planes == 2 && te.plane[0].dtype == RAD_F8E4M3 && sc &&
@@ -292,7 +293,7 @@ struct Engram {
                 rad_enc_format(&te, en, sizeof en);
                 fprintf(stderr, "radiance: hyv4flash: '%s' is %s; the Engram table is served "
                                 "bf16, E4M3 (fp8_e4m3*bf16|f32[1x*]), affine planes (i8/u8/i4/u4), "
-                                "or ktq_hpack\n",
+                                "ktq_hpack or ktq_eblock\n",
                         tn, en);
                 return RAD_E_UNSUPPORTED;
             }
@@ -303,9 +304,10 @@ struct Engram {
             if (!table_scale) return RAD_E_INVAL;
         }
         if (!table) return RAD_E_INVAL;
-        /* The bf16 table (plain or lossless BF16 ktq_hpack) is what the model reads only after
-         * each row's E4M3 round trip (`engram_fp8_embedding`); E4M3/int8 tables already quantize. */
-        roundtrip = (table_bf16 || (host_table.is_packed() && !host_table.has_scale)) && s.engram_fp8;
+        /* The bf16 table (plain, or lossless BF16 ktq_hpack or ktq_eblock) is what the model reads
+         * only after each row's E4M3 round trip, if it was trained so (`engram_fp8_embedding`: Hy4,
+         * not Hy4.1); E4M3/int8 tables already quantize. */
+        roundtrip = (table_bf16 || host_table.lossless_bf16()) && s.engram_fp8;
         /* The round trip's planes, declared where the trip is known to be taken (P-11b). The
          * model's Engram layers share them, so the first one that takes the trip declares them for
          * every later one, and the handle reaches them through the wire's copy. */
@@ -410,8 +412,8 @@ struct Engram {
             }
         }
         if (host_table.active()) {
-            op_gather = host_table.declare_op(b, T * H, "bf16", 1.0, w.ids, w.raw);
-            HY4_NEED(op_gather, host_table.is_packed() ? "embed_lookup_packed" : "embed_lookup_planes");
+            op_gather = host_table.declare_op(b, T * H, "bf16", 1.0, w.ids, w.raw, w.ahead);
+            HY4_NEED(op_gather, host_table.op_name());
         } else {
             const rad_weight ws[2] = { table, table_scale };
             const RadParam ps[] = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
@@ -611,7 +613,7 @@ struct Engram {
                   : RAD_NONE;
         t_ids.step(c, ids_k, T);
         if (host_table.active()) {
-            host_table.issue(c, op_gather, T * H, ids_k, brows(w.raw, T));
+            host_table.issue(c, op_gather, T * H, ids_k, brows(w.raw, T), ah_k);
         } else {
             RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table),
                         table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(w.raw, T), ah_k);

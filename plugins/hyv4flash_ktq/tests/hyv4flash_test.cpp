@@ -1534,6 +1534,34 @@ void test_engram_host_tables_i8_and_hpack() {
         auto v = rad_fake::run_passes(b, hyv4flash::step, { dec.get() });
         CHECK_PASSES(b, v);
     }
+
+    /* 4. ktq_eblock lossless BF16 -> embed_lookup_eblock; roundtrip follows engram_fp8_embedding */
+    {
+        for (int fp8_rt : { 1, 0 }) {
+            Hy4Meta hm_eb;
+            hm_eb.build(true, false, true);
+            hm_eb.set("engram_n_embed_per_ngram", "96");  /* 2 heads -> head_dim 48 (>= min 48) */
+            hm_eb.set("engram_fp8_embedding", fp8_rt ? "1" : "0");
+            RadModelMeta* m_eb = hm_eb.refresh();
+            RadEncoding eb{};
+            assert(ktq_eblock_encoding_make(48, 1024, &eb) == RAD_OK);
+            RadBuilder b{};
+            b.kv_block = 4;
+            b.encs.push_back({ "engram_table.weight", eb });
+            b.encs.push_back({ "engram_mult", make_bf16_enc() });
+            b.encs.push_back({ "ffn_gate_up_exps.", make_bf16_enc() });
+            b.encs.push_back({ "ffn_down_exps.", make_bf16_enc() });
+            b.encs.push_back({ ".", make_bf16_enc() });
+            RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+            assert(hyv4flash::declare(&b, m_eb, &ctx) == RAD_OK);
+            assert(rad_fake::count_op(b, "embed_lookup_eblock") > 0);
+            assert(rad_fake::count_op(b, "embed_lookup_q") == 0);
+            assert((rad_fake::count_op(b, "quant_act_fp8") > 0) == (fp8_rt != 0));
+            auto dec = rad_fake::kit(b, { 1 }, {});
+            auto v = rad_fake::run_passes(b, hyv4flash::step, { dec.get() });
+            CHECK_PASSES(b, v);
+        }
+    }
 }
 
 }  /* namespace */
