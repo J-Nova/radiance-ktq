@@ -9,7 +9,6 @@
 #   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.7+
 #   - Non-P2P rigs (no direct PCIe peer access): set p2p: off (host-mailbox AR twins select automatically).
 #   - Need even faster prefill on 1M all-VRAM? Use examples/nemochonk-nano-tp2-fast.yaml (tp-wire: wht6).
-#   - Want Layer-1 Sparse Engram Graft on True 1M all-VRAM? Use examples/nemochonk-nano-tp2-engram.yaml.
 
 server:
   host: "127.0.0.1"

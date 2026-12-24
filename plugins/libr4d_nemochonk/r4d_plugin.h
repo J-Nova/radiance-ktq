@@ -252,13 +252,6 @@ int r4d_shape_nemo_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int oper
 int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a, RadStream s);
 
-/* Chained Layer-1 Sparse Engram Graft on wide-residual S (BF16 or Q8_0 g128 sidecar adapter). */
-int     r4d_rad_nemo_engram_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
-void    r4d_rad_nemo_engram_fini(void* inst);
-int64_t r4d_rad_nemo_engram_scratch(const RadArgs* a);
-int     r4d_rad_nemo_engram_l1_graft(const RadArgs* a, RadStream s);
-int     r4d_shape_nemo_engram_l1_graft(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
-
 #ifdef __cplusplus
 }
 #endif

@@ -153,7 +153,7 @@ void test_claims_iq8r(const std::string& so) {
         const auto kc2 = reinterpret_cast<int (*)()>(dlsym(h2, "rad_kernel_count"));
         const auto ka2 = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h2, "rad_kernel_at"));
         const auto ch2 = reinterpret_cast<int (*)(int)>(dlsym(h2, "rad_kernel_chain"));
-        if (!kc2 || !ka2 || !ch2 || kc2() != 286) _exit(11);
+        if (!kc2 || !ka2 || !ch2 || kc2() != 285) _exit(11);
         const int nk2 = kc2();
         const int i768 = select_kernel_idx(
             nk2, ka2, "gemm_nt_q",
@@ -189,7 +189,7 @@ void test_claims_iq8r(const std::string& so) {
         int st = 0;
         waitpid(pid, &st, 0);
         check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
-              "IQ8R=1 child check (286 kernels + kpar2_iq8r_n768/n512/p2/n1536 claims)");
+              "IQ8R=1 child check (285 kernels + kpar2_iq8r_n768/n512/p2/n1536 claims)");
     }
 }
 
@@ -221,8 +221,8 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_nemochonk") == 0,
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn && sc_fn() == 49, "rad_kernel_schema_count == 49");
-    check(kc_fn && kc_fn() == 277, "rad_kernel_count == 277 (184 base + 93 host twins)");
+    check(sc_fn && sc_fn() == 48, "rad_kernel_schema_count == 48");
+    check(kc_fn && kc_fn() == 276, "rad_kernel_count == 276 (183 base + 93 host twins)");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -272,7 +272,7 @@ void test_claims(const std::string& so) {
                 check(p2p == nullptr, "non-AR kernel omits RAD_FACT_P2P");
             }
         }
-        check(n_chained == 205, "205 chained kernels");
+        check(n_chained == 204, "204 chained kernels");
         check(n_unchained == 72, "72 unchained prefill kernels");
         check(n_coll == 186, "186 collective kernels (93 P2P + 93 host twins)");
         check(n_coll_early == 132, "132 early-releasing collective kernels (rad_kernel_collective == 2)");
@@ -575,37 +575,6 @@ void test_claims(const std::string& so) {
                      "nemo_mqa_attn_sparse_stock_h32_bq2_h256_fp8ds", 0, 1, 0);
         assert_claim("nemo_mqa_attn_sparse", mqa32_p, 1,
                      "nemo_mqa_attn_sparse_h32_bq2_h256_fp8ds", 0, 1, 0);
-
-        /* 7. Layer-1 Sparse Engram Graft claims for both Nano-95B (d=3072) and Flash-422B (d=5632). */
-        for (int64_t dm : { (int64_t)3072, (int64_t)5632 }) {
-            const std::vector<RadParam> eg_p = {
-                RAD_INT("M", 16), RAD_INT("d_engram", 6144), RAD_INT("d_model", dm),
-                RAD_INT("streams", 3), RAD_F64("alpha", 1.0), RAD_F64("eps", 1e-5),
-                RAD_STR("adapter", "/tmp/dummy.safetensors"), RAD_STR("dtype", "bf16"),
-            };
-            assert_claim("nemo_engram_l1_graft", eg_p, 1, "nemo_engram_l1_graft_bf16", 0, 1, 2);
-            const int idx = select_kernel_idx(nk, ka_fn, "nemo_engram_l1_graft", eg_p, 1);
-            if (idx >= 0) {
-                const RadKernelInfo* k = ka_fn(idx);
-                check(k->init != nullptr && k->fini != nullptr && k->scratch != nullptr,
-                      "nemo_engram_l1_graft_bf16 init/fini/scratch present");
-                check(k->opd_shape != nullptr, "nemo_engram_l1_graft_bf16 opd_shape present");
-                if (k->opd_shape) {
-                    RadOpdDesc d0{}, d1{}, d2{};
-                    check(k->opd_shape(eg_p.data(), (int)eg_p.size(), 0, &d0) == RAD_OK &&
-                          d0.dtype == RAD_BF16 && d0.rank == 2 &&
-                          d0.shape[0] == 16 && d0.shape[1] == 3 * dm,
-                          "nemo_engram_l1_graft opd_shape(0) S [M, 3*d_model] BF16");
-                    check(k->opd_shape(eg_p.data(), (int)eg_p.size(), 1, &d1) == RAD_OK &&
-                          d1.dtype == RAD_BF16 && d1.rank == 2 &&
-                          d1.shape[0] == 16 && d1.shape[1] == 6144,
-                          "nemo_engram_l1_graft opd_shape(1) e_in [M, 6144] BF16");
-                    check(k->opd_shape(eg_p.data(), (int)eg_p.size(), 2, &d2) == RAD_OK &&
-                          d2.dtype == RAD_U8 && d2.rank == 1 && d2.shape[0] == 16,
-                          "nemo_engram_l1_graft opd_shape(2) valid [M] U8");
-                }
-            }
-        }
     }
 
     if (kfd_fn) {
@@ -642,7 +611,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (49 schemas, 277 kernels [184+93 host], 286 IQ8R, ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (48 schemas, 276 kernels [183+93 host], 285 IQ8R, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

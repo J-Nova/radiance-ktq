@@ -444,20 +444,3 @@ extern "C" int r4d_unrelayout_muse_ar_sandwich_norm_rot(const RadParam* p, int n
     if (operand < 4 || operand > 7) return RAD_E_UNSUPPORTED;
     return muse_suh_unrelayout(rad_param_geti(p, n_p, "n", 0), enc, sel, src, src_bytes, planes, n_sel);
 }
-
-extern "C" int r4d_shape_muse_engram_l1_graft(const RadParam* p, int n_p,
-                                              int operand, RadOpdDesc* out) {
-    if (!p || !out) return RAD_E_INVAL;
-    const int64_t M        = rad_param_getdim(p, n_p, "M", 0);
-    const int64_t d_engram = rad_param_geti(p, n_p, "d_engram", 0);
-    const int64_t d_model  = rad_param_geti(p, n_p, "d_model", 0);
-    const char*   dts      = r4d_pgets(p, n_p, "dtype");
-    if (M < 1 || d_engram < 1 || d_model < 1 || !dts) return RAD_E_SHAPE;
-    if (rad_dtype_parse(dts) != RAD_BF16) return RAD_E_DTYPE;
-    switch (operand) {
-        case 0: return set_2d(out, RAD_BF16, M, d_model);
-        case 1: return set_2d(out, RAD_BF16, M, d_engram);
-        case 2: return set_1d(out, RAD_U8, M);
-        default: return RAD_E_INVAL;
-    }
-}
