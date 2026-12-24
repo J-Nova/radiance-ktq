@@ -311,7 +311,7 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
                 return RAD_E_UNSUPPORTED;
             }
         }
-        op = decl_gemm_q(b, g.max_tok, N, K, (int)i8h_group, "i8a8h", w, ws, { q8, s8 }, y);
+        op = rad::ktq::decl_ktq_i8_gemm(b, g.max_tok, N, K, xw, q8, s8, y);
         return op ? RAD_OK : RAD_E_INVAL;
     }
 
