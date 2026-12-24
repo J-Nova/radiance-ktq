@@ -33,7 +33,7 @@ if str(TOOLS_DIR) not in sys.path:
 import bump_radiance_version  # noqa: E402
 import check_release_ready  # noqa: E402
 
-CODEBERG_API = "https://codeberg.org/api/v1"
+CODEBERG_API = "https://git.radiance.stilldeadco.de/api/v1"
 
 
 def _http_json(
@@ -82,8 +82,8 @@ def build_release_body(
             raise ValueError(f"CHANGELOG.md has no section for {version}")
         body = sec
 
-    # Expand relative CONTRIBUTORS.md link to absolute repo link for Codeberg release pages.
-    contrib_url = f"https://codeberg.org/{target_repo}/src/branch/main/CONTRIBUTORS.md"
+    # Expand relative CONTRIBUTORS.md link to absolute repo link for Forgejo release pages.
+    contrib_url = f"https://git.radiance.stilldeadco.de/{target_repo}/src/branch/main/CONTRIBUTORS.md"
     body = body.replace("[CONTRIBUTORS.md](CONTRIBUTORS.md)", f"[CONTRIBUTORS.md]({contrib_url})")
 
     if artifact_meta and artifact_meta.get("tarball") and "## Release Assets" not in body:
@@ -180,7 +180,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--risk-level", default="low", choices=["low", "medium", "high"])
     ap.add_argument("--allow-medium-risk", action="store_true")
     ap.add_argument("--allow-high-risk", action="store_true")
-    ap.add_argument("--target-repo", default="keptn42/radiance-ktq")
+    ap.add_argument("--target-repo", default="ktquant/radiance-ktq")
     ap.add_argument("--token-env", default="CODEBERG_TOKEN")
     ap.add_argument("--offline", action="store_true", help="Skip remote Codeberg checks (dry-run only)")
     ap.add_argument("--dry-run", action="store_true", help="Validate everything and print Draft payload without API writes")

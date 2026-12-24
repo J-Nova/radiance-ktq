@@ -34,16 +34,16 @@ if str(TOOLS_DIR) not in sys.path:
 import bump_radiance_version  # noqa: E402
 import validate_ci_configs  # noqa: E402
 
-CODEBERG_API = "https://codeberg.org/api/v1"
+CODEBERG_API = "https://git.radiance.stilldeadco.de/api/v1"
 DOCKER_HUB_TAG_API = "https://hub.docker.com/v2/repositories/{repo}/tags/{tag}"
 ABI_DEFINE_RE = re.compile(r"^\s*#\s*define\s+RAD_ABI_VERSION\s+(\d+)u?\b", re.MULTILINE)
 CONFIG_FLAG_RE = re.compile(r'^\+.*"(?:--)([a-z][a-z0-9-]{2,})"', re.MULTILINE)
 SEMVER_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
-# Codeberg keptn42/radiance-ktq label IDs (attached via POST /issues/<N>/labels).
-LABEL_FEATURE = 2380039
-LABEL_PACKAGING = 2380048
-LABEL_NEEDS_HW = 2380072
+# Forgejo ktquant/radiance-ktq label IDs (attached via POST /issues/<N>/labels).
+LABEL_FEATURE = 12
+LABEL_PACKAGING = 15
+LABEL_NEEDS_HW = 14
 
 
 def parse_semver(tag: str) -> tuple[int, int, int] | None:
@@ -404,7 +404,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     target = bump_radiance_version.load_target(root)
     cur_ver = str(target["radiance_version"])
     cur_abi = int(target["radiance_abi"])
-    upstream_repo = str(target.get("upstream_repo", "StillDeadcode/radiance"))
+    upstream_repo = str(target.get("upstream_repo", "radiance/radiance-ro"))
     token = os.environ.get(args.token_env, "") if args.token_env else ""
 
     rel = fetch_latest_upstream_release(upstream_repo, token=token)
@@ -627,7 +627,7 @@ def main(argv: list[str]) -> int:
     p_sync.add_argument("--target-version", required=True)
     p_sync.add_argument("--from-ref", default="")
     p_sync.add_argument("--to-ref", default="")
-    p_sync.add_argument("--target-repo", default="keptn42/radiance-ktq")
+    p_sync.add_argument("--target-repo", default="ktquant/radiance-ktq")
     p_sync.add_argument("--token-env", default="CODEBERG_TOKEN")
     p_sync.add_argument("--check-docker", action="store_true")
     p_sync.add_argument("--open-draft-pr", action="store_true")

@@ -48,7 +48,7 @@ jobs:
           cur="v${{ steps.check.outputs.current_version }}"
           tgt="${{ steps.check.outputs.latest_tag }}"
           git clone --filter=blob:none --no-checkout \
-            https://codeberg.org/StillDeadcode/radiance.git /tmp/radiance-up
+            https://git.radiance.stilldeadco.de/radiance/radiance-ro.git /tmp/radiance-up
           git -C /tmp/radiance-up fetch --depth=5 origin "refs/tags/${cur}:refs/tags/${cur}" "refs/tags/${tgt}:refs/tags/${tgt}"
           python3 -B tools/upstream_watch.py report \
             --upstream-dir /tmp/radiance-up \

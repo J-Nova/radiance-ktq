@@ -128,7 +128,7 @@ class TestCheckPrLabels(unittest.TestCase):
                 ev.write_text(
                     json.dumps({
                         "action": "opened",
-                        "repository": {"full_name": "keptn42/radiance-ktq"},
+                        "repository": {"full_name": "ktquant/radiance-ktq"},
                         "pull_request": {"number": 42, "labels": []},
                     }),
                     encoding="utf-8",
@@ -144,7 +144,7 @@ class TestCheckPrLabels(unittest.TestCase):
                 ev.write_text(
                     json.dumps({
                         "action": "unlabeled",
-                        "repository": {"full_name": "keptn42/radiance-ktq"},
+                        "repository": {"full_name": "ktquant/radiance-ktq"},
                         "pull_request": {"number": 42, "labels": [{"name": "area:ci"}]},
                     }),
                     encoding="utf-8",

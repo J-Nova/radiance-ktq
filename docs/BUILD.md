@@ -22,7 +22,7 @@ docker rm "$cid"
 **Option B: Build and install from upstream source (`v2.12.0`):**
 
 ```bash
-git clone --branch v2.12.0 https://codeberg.org/StillDeadcode/radiance.git
+git clone --branch v2.13.0 https://git.radiance.stilldeadco.de/radiance/radiance-ro.git
 cmake -S radiance -B radiance/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/path/to/radiance-sdk

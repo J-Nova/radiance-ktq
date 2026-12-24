@@ -2,8 +2,8 @@
   "radiance_version": "2.13.0",
   "radiance_abi": 53,
   "radiance_image": "stilldeadcode/radiance:2.13.0",
-  "upstream_repo": "StillDeadcode/radiance",
-  "upstream_url": "https://codeberg.org/StillDeadcode/radiance.git",
+  "upstream_repo": "radiance/radiance-ro",
+  "upstream_url": "https://git.radiance.stilldeadco.de/radiance/radiance-ro.git",
   "vendored_headers": [
     {
       "local": "plugins/gemma4_ktq/rad_block_gemma4_unified.h",

@@ -33,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
-CODEBERG_API = "https://codeberg.org/api/v1"
+CODEBERG_API = "https://git.radiance.stilldeadco.de/api/v1"
 
 import generate_plugin_manifest  # noqa: E402
 
@@ -351,7 +351,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--risk-level", default="low", choices=["low", "medium", "high"], help="Upstream risk classification")
     ap.add_argument("--allow-medium-risk", action="store_true", help="Allow MEDIUM risk release after review")
     ap.add_argument("--allow-high-risk", action="store_true", help="Allow HIGH risk release after manual review")
-    ap.add_argument("--target-repo", default="keptn42/radiance-ktq")
+    ap.add_argument("--target-repo", default="ktquant/radiance-ktq")
     ap.add_argument("--token-env", default="CODEBERG_TOKEN")
     ap.add_argument("--offline", action="store_true", help="Skip remote Codeberg API calls")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")

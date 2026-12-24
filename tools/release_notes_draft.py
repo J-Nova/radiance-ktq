@@ -37,7 +37,7 @@ KNOWN_HANDLES = {
     "1337hero": ("1337hero", "https://huggingface.co/1337Hero"),
 }
 
-REPO_WEB_URL = "https://codeberg.org/keptn42/radiance-ktq"
+REPO_WEB_URL = "https://git.radiance.stilldeadco.de/ktquant/radiance-ktq"
 CONTRIBUTORS_DOC_URL = f"{REPO_WEB_URL}/src/branch/main/CONTRIBUTORS.md"
 
 COMMIT_TYPES = [

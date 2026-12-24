@@ -7,6 +7,6 @@ __asm__(
     ".ident \"radiance-ktq:@_KTQ_IDENT_TARGET@ "
     "(Radiance @_KTQ_IDENT_RAD_VER@, ABI @_KTQ_IDENT_RAD_ABI@, rev @_KTQ_IDENT_REV@) "
     "Copyright 2026 keptn42 and contributors (Apache-2.0) "
-    "https://codeberg.org/keptn42/radiance-ktq\""
+    "https://git.radiance.stilldeadco.de/ktquant/radiance-ktq\""
 );
 #endif

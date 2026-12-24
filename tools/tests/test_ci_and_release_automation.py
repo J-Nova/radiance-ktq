@@ -202,7 +202,7 @@ class TestRiskAndDraftReleaseTools(unittest.TestCase):
                     ],
                 },
             )
-            ok, detail = check_release_ready.check_remote_ci("keptn42/radiance-ktq", "88e744bb18c0", "tok")
+            ok, detail = check_release_ready.check_remote_ci("ktquant/radiance-ktq", "88e744bb18c0", "tok")
             self.assertTrue(ok, detail)
             self.assertIn("1 success, 2 skipped", detail)
 
@@ -214,7 +214,7 @@ class TestRiskAndDraftReleaseTools(unittest.TestCase):
                     "statuses": [{"context": "CPU CI / Host Build (clang)", "status": "skipped"}],
                 },
             )
-            ok_all_skip, detail_all_skip = check_release_ready.check_remote_ci("keptn42/radiance-ktq", "88e744bb18c0", "tok")
+            ok_all_skip, detail_all_skip = check_release_ready.check_remote_ci("ktquant/radiance-ktq", "88e744bb18c0", "tok")
             self.assertFalse(ok_all_skip, detail_all_skip)
 
             # Any pending or failure status must fail even if combined state says success.
@@ -228,7 +228,7 @@ class TestRiskAndDraftReleaseTools(unittest.TestCase):
                     ],
                 },
             )
-            ok_fail, detail_fail = check_release_ready.check_remote_ci("keptn42/radiance-ktq", "88e744bb18c0", "tok")
+            ok_fail, detail_fail = check_release_ready.check_remote_ci("ktquant/radiance-ktq", "88e744bb18c0", "tok")
             self.assertFalse(ok_fail, detail_fail)
             self.assertIn("failure", detail_fail)
         finally:
@@ -303,14 +303,14 @@ class TestRiskAndDraftReleaseTools(unittest.TestCase):
         body = create_draft_release.build_release_body(
             REPO_ROOT,
             "ktq-2.9.0-r0.6.6",
-            target_repo="keptn42/radiance-ktq",
+            target_repo="ktquant/radiance-ktq",
             artifact_meta={
                 "tarball": "/tmp/radiance-ktq-ktq-2.9.0-r0.6.6-linux-x86_64-gfx1201.tar.gz",
                 "size_bytes": 27935173,
                 "sha256": "a" * 64,
             },
         )
-        self.assertIn("https://codeberg.org/keptn42/radiance-ktq/src/branch/main/CONTRIBUTORS.md", body)
+        self.assertIn("https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/src/branch/main/CONTRIBUTORS.md", body)
         self.assertIn("## Release Assets", body)
         self.assertIn("27,935,173", body)
         self.assertTrue(all(ord(c) < 128 for c in body))
