@@ -77,10 +77,7 @@ if(R4D_BUILD_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_mtp_fused.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_upstream_tamas.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_gemm_i8a8_nemo.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_nemo_engram.hip
   )
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/r4d_nemo_engram.hip
-    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
   rad_add_plugin(libr4d_nemochonk kernels
     SOURCES     r4d_rows.cpp r4d_shapes.cpp
@@ -135,27 +132,5 @@ if(R4D_BUILD_HIP)
     set_tests_properties(libr4d_nemochonk_gpu_test PROPERTIES
       LABELS "gpu" RESOURCE_LOCK card TIMEOUT 180
       ENVIRONMENT "GPU_MAX_HW_QUEUES=16")
-
-    add_executable(libr4d_nemochonk_engram_gpu_test tests/libr4d_nemochonk_engram_gpu_test.hip)
-    set_source_files_properties(tests/libr4d_nemochonk_engram_gpu_test.hip PROPERTIES
-      LANGUAGE HIP
-      COMPILE_OPTIONS "-ffp-contract=off")
-    target_include_directories(libr4d_nemochonk_engram_gpu_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}
-      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
-    if(TARGET ktq_test_headers)
-      target_link_libraries(libr4d_nemochonk_engram_gpu_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
-    else()
-      target_include_directories(libr4d_nemochonk_engram_gpu_test PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../common/tests)
-      target_link_libraries(libr4d_nemochonk_engram_gpu_test PRIVATE radiance::abi ${CMAKE_DL_LIBS})
-    endif()
-    set_target_properties(libr4d_nemochonk_engram_gpu_test PROPERTIES
-      HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON
-      HIP_ARCHITECTURES "${R4D_GPU_TARGETS}")
-    add_test(NAME libr4d_nemochonk_engram_gpu_test
-      COMMAND libr4d_nemochonk_engram_gpu_test $<TARGET_FILE:libr4d_nemochonk>)
-    set_tests_properties(libr4d_nemochonk_engram_gpu_test PROPERTIES
-      LABELS "gpu" RESOURCE_LOCK card TIMEOUT 180)
   endif()
 endif()

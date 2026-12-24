@@ -4,15 +4,13 @@
 
 rad_add_plugin(museglimmer_ktq architectures
   SOURCES museglimmer_ktq.cpp
-  INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../common
+  INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
   LIBS ktq_arch_common
 )
 
 if(KTQ_BUILD_TESTS)
   add_executable(museglimmer_ktq_test tests/museglimmer_ktq_test.cpp)
-  target_include_directories(museglimmer_ktq_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../common)
+  target_include_directories(museglimmer_ktq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(museglimmer_ktq_test PRIVATE ktq_arch_common ktq_test_headers)
   add_test(NAME museglimmer_ktq_test COMMAND museglimmer_ktq_test)
   set_tests_properties(museglimmer_ktq_test PROPERTIES LABELS "host;unit;fast")

@@ -4,7 +4,7 @@
 
 rad_add_plugin(nemochonk_ktq architectures
   SOURCES nemochonk_ktq.cpp
-  INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../common
+  INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
   LIBS ktq_arch_common
 )
 
@@ -14,7 +14,6 @@ if(KTQ_BUILD_TESTS)
   )
   target_include_directories(nemochonk_ktq_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../common
   )
   target_link_libraries(nemochonk_ktq_test PRIVATE ktq_arch_common ktq_test_headers)
   add_test(NAME nemochonk_ktq_test COMMAND nemochonk_ktq_test)

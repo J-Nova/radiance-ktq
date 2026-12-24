@@ -1106,22 +1106,3 @@ extern "C" int r4d_shape_nemo_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_
     };
     return pick(out, operand, l, 6);
 }
-
-extern "C" int r4d_shape_nemo_engram_l1_graft(const RadParam* p, int n_p,
-                                              int operand, RadOpdDesc* out) {
-    if (!p || !out) return RAD_E_INVAL;
-    const int64_t M        = pi(p, n_p, "M", 0);
-    const int64_t d_engram = pi(p, n_p, "d_engram", 0);
-    const int64_t d_model  = pi(p, n_p, "d_model", 0);
-    const int64_t streams  = pi(p, n_p, "streams", 3);
-    const char*   dts      = r4d_pgets(p, n_p, "dtype");
-    if (M < 1 || d_engram < 1 || d_model < 1 || streams < 1 || streams > 8 || !dts)
-        return RAD_E_SHAPE;
-    if (rad_dtype_parse(dts) != RAD_BF16) return RAD_E_DTYPE;
-    const RadOpdDesc l[3] = {
-        opd((uint32_t)RAD_BF16, M, streams * d_model),
-        opd((uint32_t)RAD_BF16, M, d_engram),
-        opd((uint32_t)RAD_U8,   M),
-    };
-    return pick(out, operand, l, 3);
-}

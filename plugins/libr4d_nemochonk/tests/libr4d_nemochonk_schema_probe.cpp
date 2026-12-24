@@ -89,10 +89,4 @@ int r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm(const RadArgs*, RadStr
 int r4d_rad_nemo_mtp_join_norm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
-int r4d_rad_nemo_engram_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
-void r4d_rad_nemo_engram_fini(void*) {}
-int64_t r4d_rad_nemo_engram_scratch(const RadArgs*) {
-    return 512LL * (6144LL + 2LL * 3072LL) * 2LL;
-}
-int r4d_rad_nemo_engram_l1_graft(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 }

@@ -129,19 +129,6 @@ if(KTQ_BUILD_TESTS)
   add_test(NAME ktq_arch_m1_test COMMAND ktq_arch_m1_test)
   set_tests_properties(ktq_arch_m1_test PROPERTIES LABELS "host;unit;fast")
 
-  add_executable(engram_l1_common_test
-    plugins/common/tests/engram_l1_common_test.cpp
-  )
-  target_include_directories(engram_l1_common_test PRIVATE
-    ${KTQ_OOT_ROOT}/plugins/common
-  )
-  target_link_libraries(engram_l1_common_test PRIVATE Threads::Threads)
-  if(KTQ_TEST_LIBM)
-    target_link_libraries(engram_l1_common_test PRIVATE ${KTQ_TEST_LIBM})
-  endif()
-  add_test(NAME engram_l1_common_test COMMAND engram_l1_common_test)
-  set_tests_properties(engram_l1_common_test PROPERTIES LABELS "host;unit;fast")
-
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(
     NAME ktq_tools_unit_test

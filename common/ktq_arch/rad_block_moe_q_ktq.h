@@ -3147,8 +3147,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
 
     /* The layer as the prefetch sees it, indexed by what the router ranks (model expert number,
      * or place + expert_base when experts were relabelled by rate). A plain sigmoid router
-     * (no named score, no groups, GlmRouter's f32 projection and correction) is ranked as
-     * sigmoid + correction. Supports both standard FP8/MXFP4 experts and KTQ-v1 experts. */
+     * (no named score, no groups, GlmRouter's projection in bf16 or f32 and its correction) is
+     * ranked as sigmoid + correction. Supports both standard FP8/MXFP4 experts and KTQ-v1 experts. */
     const bool xp_sig = c.sigmoid_router && !c.router_score && c.n_group <= 1 &&
                         glm_router.projection && !glm_router.correction_vl_w;
     const bool xp_ktq = c.expert_ktqi && ktq_bank.ncls > 0 &&
@@ -3199,7 +3199,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         xp.layer = layer;
         xp.router = w_router;
         xp.sigmoid = xp_sig ? 1 : 0;
-        xp.router_f32 = xp_sig ? 1 : 0;
+        xp.router_f32 = xp_sig && !glm_router.w_bf16 ? 1 : 0;
         xp.score_bias = xp_sig ? glm_router.correction : 0;
         xp.n_expert = na;
         xp.top_k = c.top_k;

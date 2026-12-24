@@ -52,11 +52,4 @@ void r4d_rad_muse_ar_fini(void*) {}
 int r4d_rad_muse_ar_post_norm_add(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_ar_sandwich_norm(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_ar_sandwich_norm_rot(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
-
-int r4d_rad_muse_engram_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
-void r4d_rad_muse_engram_fini(void*) {}
-int64_t r4d_rad_muse_engram_scratch(const RadArgs*) {
-    return 512LL * (6144LL + 2LL * 6656LL) * 2LL;
-}
-int r4d_rad_muse_engram_l1_graft(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 }
