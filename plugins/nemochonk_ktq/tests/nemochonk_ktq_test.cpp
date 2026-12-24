@@ -1543,6 +1543,7 @@ void test_flash422b_declare_tp4_tp8() {
                 /* fc2 sharded only when (1536 % (world * 128)) == 0: true on TP4, false on TP8. */
                 assert(lay.moe.fc2_sharded == (world == 4));
                 assert(lay.moe.moe.xp.n_parts == 4);
+                assert(!lay.moe.moe.glm_router.w_bf16);
                 assert(lay.moe.moe.xp.sigmoid == 1 && lay.moe.moe.xp.router_f32 == 1);
                 assert(lay.moe.moe.xp.score_bias != 0);
                 if (lay.moe.moe.xp_next != nullptr) ++n_xp_links;
@@ -5023,11 +5024,29 @@ void test_wave4_v212_arch_features() {
             ++n_moe;
             assert(lay.moe.moe.c.expert_ktqi);
             assert(lay.moe.moe.xp.n_parts == 4);
+            assert(!lay.moe.moe.glm_router.w_bf16);
             assert(lay.moe.moe.xp.sigmoid == 1 && lay.moe.moe.xp.router_f32 == 1);
             assert(lay.moe.moe.xp.score_bias != 0);
             if (lay.moe.moe.xp_next != nullptr) ++n_xp;
         }
         assert(n_moe == 3 && n_xp == 2);
+
+        /* 2c. Issue #481: BF16 sigmoid router sets xp.router_f32 == 0 (while F32 router above sets 1). */
+        {
+            RadBuilder b_bf16{};
+            b_bf16.encs = b.encs;
+            b_bf16.encs.push_back({ "glm_router.weight", mk_bf16() });
+            assert(nemochonk_ktq::declare(&b_bf16, &fx.meta, &ctx) == RAD_OK);
+            const auto& m_bf16 = *nemochonk_ktq::models[0];
+            int n_moe_bf16 = 0;
+            for (const auto& lay : m_bf16.layers) {
+                if (lay.bl.ffn != 'E') continue;
+                ++n_moe_bf16;
+                assert(lay.moe.moe.glm_router.w_bf16);
+                assert(lay.moe.moe.xp.sigmoid == 1 && lay.moe.moe.xp.router_f32 == 0);
+            }
+            assert(n_moe_bf16 == 3);
+        }
 
         /* #1589 guard: zero double-scoped "mtp.mtp." weight names. */
         for (const auto& rw : b.weights)
