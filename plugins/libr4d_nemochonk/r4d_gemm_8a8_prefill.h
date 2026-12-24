@@ -169,6 +169,10 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
         bm = blockIdx.x;
         bn = blockIdx.y;
     }
+    // nemo: the block's place is one value for all lanes, and known as such what derives from it stays in scalar
+    // registers. Without this the 256-group tile spills a vector register, and both groups run 1 to 2 % slower.
+    bm = __builtin_amdgcn_readfirstlane(bm);
+    bn = __builtin_amdgcn_readfirstlane(bn);
     const uint32_t m0 = bm * kBM, n0 = bn * kPBN;
     const uint32_t ksuper = K / kSuperK, nkb = K / SB;
     pre.begin(bm, bn, &s_a[0][0]);
