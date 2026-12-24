@@ -162,7 +162,7 @@ static __host__ __device__ constexpr int ktqi_nt_i8_lds_bytes(int mt, int npw, b
 template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false, bool PL = false>
 static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const Planes& w, int cb,
                                                [[maybe_unused]] int by, [[maybe_unused]] int bz,
-                                               int rc, int r1, float* lds, int m, int ksn = 1,
+                                               int rc, int r1, float* lds, int m KTQI_CODE_PARAM, int ksn = 1,
                                                float* kpart = nullptr, unsigned* kctr = nullptr, int r16 = 0,
                                                int cnt = 0) {
   constexpr int NW = R::NW;
@@ -171,7 +171,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   const int SK = p.sk;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
-  const R plan(lane, m);
+  KTQI_PLAN_CONST R plan(lane, m KTQI_CODE_ARG);
   static_assert(RG == 1 || (PREP && MT > 1 && KTQR4D_NT_ALDS), "row groups are the staged-slab form's");
   static_assert(!KS || (RG == 1 && (MT == 1 || (PREP && KTQR4D_NT_ALDS))),
                 "the K split across workgroups: the decode form, or the staged-slab form at one row group");
@@ -199,7 +199,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   const size_t kps = KS ? (size_t)(kb1 - kb0) * 8 : ksteps / SK;
   const size_t ks0 = KS ? (size_t)kb0 * 8 : (size_t)ksplit * kps;
   const int vl = col_local * NPW;
-  const int nt0 = cb * 8 + vl % 8;
+  const int nt0 = cb * 8 + vl % 8 KTQI_RING_START(plan, cb * 8, m);
   const size_t tile0 = ks0 * ntiles + nt0;
 #pragma unroll
   for (int j = 0; j < NPW; j++) wt[j] = (gu8)(const unsigned char*)(wexp + (tile0 + j) * WORDS);
@@ -252,7 +252,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
   // DQ (mad, KTQI_DEC_Q): WMMAs take exact fp16 grid indices q and scale sums once by step after the K loop
   // (ktqi_fin16q), skipping per-weight fp16 multiply across all nt_pass forms (decode, verify slab, and BM=128).
-  constexpr bool DQ = KTQI_DEC_Q && R::CBV == KTQI_DEV_CB_MAD;
+  constexpr bool DQ = KTQI_DEC_Q;
 
   // The K loop: the buffer form with KTQR4D_NT_PF stages; K = 4 takes three words a run, every other K four.
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =
@@ -494,7 +494,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
     }
   }
   if constexpr (DQ) {
-    const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)KTQI_I8_STEP);
+    const float step = KTQI_CODE_STEP;
 #pragma unroll
     for (int t = 0; t < MT; t++)
 #pragma unroll
@@ -561,8 +561,9 @@ KTQR4D_NT_WPE_ATTR
 #else
 __attribute__((amdgpu_waves_per_eu((MT > 1 || R::NW == 3 || NPW == 4) ? 6 : 8, (MT > 1 || R::NW == 3 || NPW == 4) ? 6 : 8)))
 #endif
-ktqi_gemm_nt_kernel(KtqiGemm q) {
+ktqi_gemm_nt_kernel(KtqiGemm KTQI_KARG) {
   if constexpr (CH::on) r4d_chain_wait();
+  KTQI_KARG_READ(KtqiGemm);
   KTQR4D_KARG_PREFETCH();
   /* Materialize architected ttmp workgroup IDs into plain SGPRs so LLVM cannot schedule
    * a ttmp read between v_cmp and v_cndmask in nt_pass (radisa ALU_WAIT_TTMP). */
@@ -579,7 +580,7 @@ ktqi_gemm_nt_kernel(KtqiGemm q) {
   if (cb < ncb && rc < (uint32_t)p.T) {
     const Planes w = planes_of(p, 0);   // the one weight
     nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL>(
-        p, w, (int)cb, (int)by, (int)bz, (int)rc, min((int)rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m,
+        p, w, (int)cb, (int)by, (int)bz, (int)rc, min((int)rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m KTQI_CODE_OF(q),
         q.ksn, q.part, q.kctr, q.r16, q.cnt);
   }
   if constexpr (CH::on) r4d_chain_done();
@@ -633,7 +634,7 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
   const int WORDS = R::words(m);
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
-  const R plan(lane, m);
+  KTQI_PLAN_CONST R plan(lane, m KTQI_CODE_OF(q));
   const int h = lane >> 4, nl = lane & 15;
   const int N = w.rows, K = w.cols, ntiles = N / 16, nkb = K / 128, nrows = r1 - rc;
   const int mats = w.suh1 != w.suh ? 2 : 1, mat_a = (mats == 2 && cb * 128 >= N / 2) ? 1 : 0;
@@ -646,7 +647,7 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
   const unsigned char* const xb8 = q.i8x + (size_t)mat_a * q.i8_mx;
   const unsigned xstride = (unsigned)q.i8_ld, soff = (unsigned)(q.i8_so + mat_a * (q.i8_ms - q.i8_mx));
 
-  const int nt0 = cb * 8 + wave * NPW;
+  const int nt0 = cb * 8 + wave * NPW KTQI_RING_START(plan, cb * 8, m);
   const __amdgpu_buffer_rsrc_t wrs =
       __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
   const __amdgpu_buffer_rsrc_t xrs =
@@ -1005,8 +1006,9 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
 template <class R, int NPW, int MT, bool KS, bool XL, class CH = R4dUnchained>
 __global__ void __launch_bounds__(KTQR4D_NT_LB)
 __attribute__((amdgpu_waves_per_eu((MT >= 4 && R::NW == 3) ? 5 : 6, (MT >= 4 && R::NW == 3) ? 5 : 6)))
-ktqi_gemm_nt_i8_kernel(KtqiGemm q) {
+ktqi_gemm_nt_i8_kernel(KtqiGemm KTQI_KARG) {
   if constexpr (CH::on) r4d_chain_wait();
+  KTQI_KARG_READ(KtqiGemm);
   uint32_t cb = (uint32_t)blockIdx.x;
   uint32_t by = (uint32_t)blockIdx.y;
   uint32_t bz = KS ? (uint32_t)blockIdx.z : 0u;
@@ -1252,8 +1254,13 @@ __global__ void __launch_bounds__(256) ktqi_wdec_kernel(KtqiGemm q) {
   const size_t tile = (size_t)blockIdx.x * 8 + (size_t)wave;
   if (tile >= (size_t)ntc * (w.cols / 16)) return;
   const size_t ks = tile / ntc, nt = tile % ntc;
+#if KTQI_V2
+  R plan(lane, q.m, q.code);
+  const gu8 tb = (gu8)(const unsigned char*)w.codes + (ks * ntiles + n0 / 16 + nt KTQI_RING_START(plan, n0 / 16 + (int)nt, q.m)) * WORDS * 4;
+#else
   const gu8 tb = (gu8)(const unsigned char*)w.codes + (ks * ntiles + n0 / 16 + nt) * WORDS * 4;
   const R plan(lane, q.m);
+#endif
   unsigned wd[2][NW];
   if constexpr (R::K4) {
     const unsigned m_ = *(gu32)(tb + 4u * (unsigned)plan.woff[0][0]);
@@ -1494,6 +1501,8 @@ static const void* nt_i8_fn_ch(int mt, bool ks, bool xl) {
 }
 template <class R>
 static const void* nt_i8_fn(int mt, bool ks, bool xl, bool chain) {
+  if constexpr (R::CBV == KTQI_DEV_CB_CUB) return nullptr;   // no int8 grid
+  else
   return chain ? nt_i8_fn_ch<R, r4dchain>(mt, ks, xl) : nt_i8_fn_ch<R, R4dUnchained>(mt, ks, xl);
 }
 
@@ -1633,7 +1642,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   if (own8) {   // its rows quantised once into the region (ktqi_dev.h i8x)
     const int64_t rb = KTQI_A8_ROW_BYTES(K);
     q.i8x = (const unsigned char*)a->xr;
-    q.i8_ld = (a->cls[0].suh1 && a->cls[0].suh1 != a->cls[0].suh ? 2 : 1) * rb;
+    q.i8_ld = (a->cls[0].suh1 && a->cls[0].suh1 != a->cls[0].suh ? 2 : 1) * rb;   // planes_of's count: suh.1 on suh's pointer is one plane
     q.i8_mx = rb;
     q.i8_so = K;
     q.i8_ms = rb;

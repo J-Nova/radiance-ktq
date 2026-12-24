@@ -62,6 +62,7 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "ktqi_encoding.h"
+#include "ktqi_code.h"
 
 #include <string.h>
 
@@ -505,6 +506,8 @@ typedef struct KtqiMoeGeom {
     int64_t n_expert, top_k;
     int64_t y_cols;             /* the output's width: gate_up N / 2, up / down N */
     int     m, cb, h_rot;
+    KtqiCode code;              /* cb KTQI_CB_MADW, KTQI_CB_PKB (the KTQ-V2 draft, ktqi_code.h): the code and its ring part */
+    int     ring_q;
     float   limit;              /* gate_up's clip of the gated product (step 4): 0 none, else as swiglu_clamped */
     int     glu;                /* gate_up's activation: 0 silu, 1 gelu_tanh */
     int     hc;                 /* down_gather HyperConn stream count (0 = none, 1..8) */
@@ -543,8 +546,12 @@ static inline int ktqi_moe_geom_parse(int op, const RadParam* p, int n_p, KtqiMo
     if (!dt || !cb) return RAD_E_SCHEMA;
     g->op = op;
     g->m = ktqi_rate_parse(dt);
-    g->cb = ktqi_codebook_from_name(cb);
+    g->cb = ktqi_code_from_param(cb, &g->code, &g->ring_q);
     if (g->m < 0 || g->cb < 0) return RAD_E_DTYPE;
+    if (g->cb >= KTQI_CB_MADW) {   /* V2: the two-class ops */
+        if (mod4 || is_rk) return RAD_E_UNSUPPORTED;
+        if (ktqi_code_unserved(&g->code, g->m)) return RAD_E_DTYPE;
+    }
     if (lm != 0.0 && !gate_up && !is_up) return RAD_E_INVAL;
     if (!(lm >= 0.0) || lm > 65504.0) return RAD_E_INVAL;
     g->limit = (gate_up || is_up) ? (float)lm : 0.0f;
@@ -634,6 +641,7 @@ static inline int ktqi_moe_geom_parse(int op, const RadParam* p, int n_p, KtqiMo
         g->y_cols > 0x7FFFFFFF) return RAD_E_SHAPE;
     g->M = rad_param_getdim(p, n_p, "M", 0);
     if (g->M < 1) return RAD_E_SHAPE;
+    if (g->cb >= KTQI_CB_MADW && g->code.ring > 1 && g->y_cols / 128 % g->ring_q) return RAD_E_SHAPE;   /* whole rings on this rank */
     return RAD_OK;
 }
 

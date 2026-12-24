@@ -80,6 +80,46 @@ Both host and device paths isolate codebook decoding to one point:
 
 `tests/ktqi_gpu_test.hip` section A checks the device decode policy bit-for-bit against the C99 oracle across all 64 rates.
 
+## KTQ-V2 draft
+
+Weights whose scheme is `ktq2.d1/...` (`common/ktqimport/include/ktqi_code.h`: record, codes, limits). **A draft: only builds of this draft number read it.** V1 files, kernels and options are unchanged.
+
+- **Serve:** as any KTQ file. The activation type is in the record; `ktq.act.<weight>` in the metadata overrides it. How to write one: ktquant `docs/ktq-v2-draft.md`.
+- **Codes:** `mad`, `pkb` and `n8` at K 2 .. 4 (dense, and the routed-expert gate_up / up / down / down_gather ops), windows 16 .. 24 where the rate's word reads reach, rings of up to 16 blocks; `cub` at K 5.5 .. 8, bf16 activations, dense only.
+- **One kernel a hash and rate:** constants, byte mask, window and ring are launch arguments (`KtqiCodeArg`), so a new constant needs no build. V2 kernels are their own units (`KTQI_V2`), so V1's object code stays the same.
+- **Values:** fp16 kernels and the byte-sum decode (dense GEMV, expert `dot`) use a code's exact values. The int8 GEMMs (dense int8 verify and A8 prefill, expert `i8` prefill) use them rounded to the int8 grid. For mad and a pkb with byte mask fc the two are equal; a pkb or an `n8` without a byte mask has quarter steps, so its decode and int8 prefill differ by about 1 % of an output.
+- **Tensor parallel:** a rank must hold whole ring parts (`parts` 4: up to four ranks). Anything else is refused at load.
+- **Refused:** row spans, R16 rows with a ring, the four-class (`_mod4`) and ragged expert ops, the token embedding, candidate reranking on a V2 head other than cub, expert banks in the model plugins (`ktqi_moe_bank.h` reads V1 only).
+- **Tests:** `test_v2` (every decoded value of the dense forms against the C reference), `test_moe --v2` (experts).
+
+### `n8`
+
+t = the sum of the window's 4-bit pieces, each times a 4-bit weight (one `v_dot8`), h = t a + b (one `v_mad_u32_u24`), value = byte sum of h less the code's own bias. Constants: `n8 c=<weights> sg=<uu|su|us|ss> d= a= b= mask= bias= step=`; byte mask ff to K 3, fc above (rounding quarter steps to int8 costs more than the mask there).
+
+- Pieces and weights are unsigned: `v_dot8` takes the signs as part of the instruction, so signed ones would be another set of kernels. The line has the field for them (`sg`: pieces, weights; `d`: the addend before the multiply, which an unsigned code folds into b); the loader and the encoder refuse a signed code by name.
+- Windows are 16, 20 or 24 bits (the highest weighted piece); 24 to K 2.625, 20 at every rate.
+- **Shared activation rows:** the row producers are V1's and write 126 times the row's sum. Each V2 kernel turns that into its own code's bias, one multiply per 128 inputs; the bias must be even (with mask fc a multiple of 4). So tensors that read one row may use any mix of codes, V1's included, and no producer changes.
+- A line with another bias, or whose byte sums leave the int8 grid after the bias is refused when it is read.
+
+### A new hash of the same shape
+
+1. `ktqi_decode.{h,c}`: a `KTQI_CB_*` number and its sum in `ktqi_code_sum`.
+2. `ktqi_code.h`: its line in `ktqi_code_text` / `ktqi_code_parse`, its window in `ktqi_code_reach`, its limits in `ktqi_code_unserved`, its row in `ktqi_code_table`.
+3. `ktqi_code_dev.h`: its constants in `KtqiCodeArg`, its `KTQI_UNIT_*`.
+4. `ktqi_code.hip.h`: its arm in `ktqi_code_hash4`; `ktqi_code_pack8` and the bias only if its byte sum is not mad's or pkb's.
+5. Units: as `ktqi_nt_v2_n8.hip` and `ktqi_moe_v2_n8.hip`, a case in `ktqi_a8_v2.hip`, and the kind's branch in the three V2 launches.
+6. Encoder (ktquant): `LwCode` and the hash in `lq_exl3v3_long.hip.h`, one unit as `lq_exl3v3_long_pkb.hip`, the oracle copy of `ktqi_decode.c`.
+7. A case in `test_v2`, `test_moe --v2` and `exl3v3_tool`.
+
+### Longer windows at more rates
+
+The V2 kernels cut a run's four states from the 32 bits that end with it, so a window fits where three steps' bits plus the window are at most 32: 24 bits to K 2.625, 22 to K 3.25, 20 to K 4.
+`ktqi_*_v2_wide.hip` serves the 24-bit windows whose oldest state starts above those bits but inside the two words a run loads anyway: mad at K 2.75, 2.875, 3 and 4, pkb without a mask at K 2.75, 2.875 and 3 (one more shift a run, no load).
+`ktqi_*_v2_pkb22.hip` serves pkb `s=8,14` (22-bit windows, byte mask ff) at K 2 .. 3.25; the other pkb forms take a pair of states' second bytes with one byte permute, this one needs a shift and a permute a state.
+At K 3.125 .. 3.875 and past K 4 (to K 5.25) a 24-bit window needs a third word a run: 4 or 5 loads a tile instead of 3 or 4. Not built; refused by name.
+
+A code of another shape (HEPH: a trellis over the MXFP4 grid with coded exponents; two weights a state) needs its own scheme name, planes and kernels: the record's text fields have room for the name, not for a different plane set.
+
 ## Files
 
 - `rows.c`: Op schemas, kernel rows, ABI 52 `plugin-options:`, `rad_plugin_open()`, and shape/constraint checks.

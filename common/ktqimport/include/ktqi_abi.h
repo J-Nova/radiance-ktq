@@ -71,6 +71,7 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "ktqi_encoding.h"
+#include "ktqi_code.h"
 #include "ktq_act.h"
 
 #include <stdlib.h>
@@ -268,6 +269,8 @@ typedef struct KtqiGeom {
     int64_t M, N, K;
     int     m, cb;     /* rate m / 16, KTQI_CB_* */
     KtqAct  act;
+    KtqiCode code;     /* cb KTQI_CB_MADW, KTQI_CB_PKB (the KTQ-V2 draft, ktqi_code.h): the code and its ring part */
+    int     ring_q;
 } KtqiGeom;
 
 /* RAD_OK, or: RAD_E_SCHEMA a required parameter absent; RAD_E_DTYPE a rate, codebook or act this interface has no
@@ -283,11 +286,12 @@ static inline int ktqi_geom_parse(const RadParam* p, int n_p, KtqiGeom* g) {
         if (!rad_param_find(p, n_p, req[c])) return RAD_E_SCHEMA;
     if (!rt || !cb) return RAD_E_SCHEMA;
     g->m = ktqi_rate_parse(rt);
-    g->cb = ktqi_codebook_from_name(cb);
-    if (g->m < 0 || g->cb < 0) return RAD_E_DTYPE;
+    g->cb = ktqi_code_from_param(cb, &g->code, &g->ring_q);
+    if (g->m < 0 || g->cb < 0 || !ktqi_cb_rate_ok(g->cb, g->m)) return RAD_E_DTYPE;
     if (ktq_act_parse(ac ? ac : "f16", &g->act) != 0) return RAD_E_DTYPE;
     g->N = rad_param_geti(p, n_p, "N", 0);
     g->K = rad_param_geti(p, n_p, "K", 0);
+    if (g->cb >= KTQI_CB_MADW && ktqi_code_unserved(&g->code, g->m)) return RAD_E_DTYPE;
     if (g->K < 1 || g->K % 128 || g->N < 1 || g->N % 128) return RAD_E_SHAPE;
     g->M = rad_param_getdim(p, n_p, "M", 0);
     if (g->M < 1) return RAD_E_SHAPE;

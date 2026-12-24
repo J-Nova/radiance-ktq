@@ -29,6 +29,7 @@
 
 static_assert(sizeof(KtqiAqArgs) <= RAD_CHAIN_KARG_OFF, "KtqiAqArgs must fit before RAD_CHAIN_KARG_OFF");
 
+#if !KTQI_V2   // a V2 unit takes the decode and the fused GEMM alone (ktqi_a8_v2.hip)
 // ============================================================================= actq
 // One wave a (mat, row, group) task: the group's 128-feature blocks rotated as the f16 path's prep kernel rotates
 // them (rotate128_math: fp16(x * suh), the transform in f32, x 1/sqrt(128), fp16), the group's absmax over the wave,
@@ -701,6 +702,7 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
   return hipLaunchKernel(fn, grid, dim3(256), args, 0, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
+#endif  // !KTQI_V2
 // ============================================================================= wdec8
 // One wave a (16-row tile, 64-k supertile) of the chunk, row tiles fastest (a block's eight waves read eight adjacent
 // tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy straight to their int8 indices (mad's q)
@@ -709,12 +711,18 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
 // stored whole: a wave writes its 1 KiB supertile contiguously.
 // One wave's (16-row tile rt of the chunk, 64-k supertile ks): wdec8's unit, also the fused GEMM's (below).
 template <class R>
-static __device__ __forceinline__ void wdec8_super(const KtqiA8Args& a, const R& plan, int rt, int ks, int lane) {
+static __device__ __forceinline__ void wdec8_super(const KtqiA8Args& a, const R& plan0, int rt, int ks, int lane) {
   constexpr int NW = R::NW;
   const int WORDS = R::words(a.m);
   const int ntiles = a.N / 16, ksuper = a.K / 64;
   const gu8 codes = (gu8)(const unsigned char*)a.codes;
+#if KTQI_V2
+  R plan = plan0;
+  const size_t tn = (size_t)a.c0 / 16 + rt KTQI_RING_START(plan, a.c0 / 16 + rt, a.m);
+#else
+  const R& plan = plan0;
   const size_t tn = (size_t)a.c0 / 16 + rt;
+#endif
   unsigned o[8];
 #pragma unroll
   for (int t = 0; t < 4; t++) {
@@ -760,7 +768,7 @@ __global__ void __launch_bounds__(256) ktqi_a8_wdec8_kernel(KtqiA8Args a) {
   const size_t st = (size_t)blockIdx.x * 8 + threadIdx.x / WAVE32;
   if (st >= (size_t)ntc * ksuper) return;   // wave-uniform
   const int rt = (int)(st % ntc), ks = (int)(st / ntc);
-  const R plan(lane, a.m);
+  const R plan(lane, a.m KTQI_CODE_OF(a));
   wdec8_super<R>(a, plan, rt, ks, lane);
 }
 
@@ -775,6 +783,7 @@ static int wdec8_go(const KtqiA8Args* a, void* stream) {
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
+#if !KTQI_V2
 // The rate's policy, as ktqi_launch_cb picks it (codebook mad).
 template <int CB>
 static int wdec8_cb(const KtqiA8Args* a, void* stream) {
@@ -804,6 +813,7 @@ extern "C" int ktqi_a8_wdec8(const KtqiA8Args* a, void* stream) {
   if (a->cb != KTQI_DEV_CB_MAD) return RAD_E_UNSUPPORTED;   /* the A8 plane is mad's */
   return wdec8_cb<KTQI_DEV_CB_MAD>(a, stream);
 }
+#endif  // !KTQI_V2
 
 // ============================================================================= the fused A8 GEMM (FUSE, mad)
 // The GEMM (ktqi_8a8.hip.h, ktqi_a8_gemm.hip's tile) decodes its own weight: a block first claims 16-row strips of
@@ -829,7 +839,7 @@ static __device__ __forceinline__ void ktqi_a8_gemmd_body(ktqi_8a8::Tile p, Ktqi
   __shared__ unsigned s_v;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32), ksuper = a.K / 64;
-  const R plan(lane, a.m);
+  const R plan(lane, a.m KTQI_CODE_OF(a));
   for (;;) {
     if (wave == 0) {
       unsigned v = __builtin_amdgcn_readfirstlane(__hip_atomic_load(c + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
@@ -876,6 +886,7 @@ void ktqi_a8_gemmd_64_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
 // The fused GEMM's counters: a block of KTQI_A8D_CTL a (device, stream, output), zero from module load.
 // Keyed by output too: ktqi_gemm_nt_a8 is marked rad_kernel_concurrent() == 1, so two non-overlapping launches
 // on one stream write two outputs and must never share a counter block.
+#if !KTQI_V2
 #define KTQI_A8D_SLOTS 256
 #define KTQI_A8D_CTL (3 * 4096)
 static __device__ unsigned ktqi_a8d_ctl[KTQI_A8D_SLOTS * KTQI_A8D_CTL];
@@ -894,6 +905,8 @@ extern "C" void ktqi_a8_freed(const void* base, int64_t bytes) {
   g_aq_rctr_tab.freed(base, bytes);
   g_a8d_ctl_tab.freed(base, bytes);
 }
+extern "C" unsigned* ktqi_a8d_ctl_shared(void* stream, const void* key) { return ktqi_a8d_ctl_for(stream, key); }   // ktqi_a8_v2.hip's
+#endif  // !KTQI_V2
 
 template <class R>
 static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
@@ -940,6 +953,7 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
+#if !KTQI_V2
 // wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mad); RAD_E_UNSUPPORTED when it does not apply (another
 // codebook, no counter block, K > 8192 at M <= 512) or is pinned off (KTQI_PIN_A8_FUSE_OFF, tests): the caller runs
 // the two passes. The claim loop's branches are wave-uniform (above): a compiler that split thread 0's claim and
@@ -982,3 +996,4 @@ static int gemmd_cb(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   if (m < 86) return gemmd_go<RateFrac<CB, 0, false>>(a, ctl, stream);
   return gemmd_go<RateFrac<CB, 2, true>>(a, ctl, stream);
 }
+#endif  // !KTQI_V2

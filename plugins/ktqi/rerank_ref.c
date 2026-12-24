@@ -63,12 +63,12 @@ int ktqi_rerank_ref(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_
                      const uint16_t* svh, const int32_t* idx_in, int32_t* idx, float* val, float* pairs, int64_t M,
                      int64_t R, int64_t N, int64_t K, int64_t voff, int m, int cb, int r16) {
     if (!x || !record || !suh || !svh || !idx_in || !idx || !val || M < 0 || R < 1 || R > KTQI_RERANK_MAX_R ||
-        N < 128 || N % 128 || K < 128 || K % 128 || !ktqi_rate_ok(m) || cb != KTQI_CB_MAD)
+        N < 128 || N % 128 || K < 128 || K % 128 || !ktqi_cb_rate_ok(cb, m) || !ktqi_codebook_name(cb))
         return -1;
     const int W = m / 2;
     const int64_t kt = K / 16;
-    const int dq = cb == KTQI_CB_MAD;
-    const float s4 = 4.0f * ktq_half_to_float(0x1EEE), step = ktq_half_to_float(0x26EE);
+    const int cub = cb == KTQI_CB_CUB;
+    const float s4 = 4.0f * ktq_half_to_float(0x1EEE), step = ktq_half_to_float(cub ? KTQI_CUB_S : 0x26EE);
     uint16_t* xr = (uint16_t*)malloc((size_t)K * 2);
     float* xf = (float*)malloc((size_t)K * 4);
     int32_t* id = (int32_t*)malloc((size_t)R * 4);
@@ -97,12 +97,12 @@ int ktqi_rerank_ref(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_
                     for (int64_t cc = 0; cc < K / 128; ++cc)
                         for (int tq = 0; tq < 4; ++tq) {
                             const int64_t tk = 8 * cc + 4 * hf + tq;
-                            uint16_t v16[256];
+                            uint16_t v16[256], st16[256];
                             float v[16][16];   /* [rt (k)][ct (n)] */
-                            ktqi_decode_tile(record + (tn * kt + tk) * W, m, cb, v16, NULL);
+                            ktqi_decode_tile(record + (tn * kt + tk) * W, m, cb, v16, st16);
                             for (int p = 0; p < 256; ++p) {
                                 const float f = ktq_half_to_float(v16[p]);
-                                v[tr[p]][tc[p]] = dq ? rintf(f / s4) : f;
+                                v[tr[p]][tc[p]] = cub ? ktq_half_to_float(ktqi_cub_w(st16[p])) : rintf(f / s4);
                             }
                             for (int ct = 0; ct < 16; ++ct)
                                 for (int rt = 0; rt < 16; ++rt) A[hf][ct] = fmaf(v[rt][ct], xf[16 * tk + rt], A[hf][ct]);
@@ -110,7 +110,7 @@ int ktqi_rerank_ref(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_
                 }
                 for (int ct = 0; ct < 16; ++ct) {
                     const float a = A[0][ct] + A[1][ct];
-                    z[16 * st + ct] = dq ? a * step : a;
+                    z[16 * st + ct] = a * step;
                 }
             }
             for (int w = 64, h = 1; w >= 1; w >>= 1, h <<= 1)

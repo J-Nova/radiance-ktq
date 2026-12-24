@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
         const int cb = ktqi_codebook_from_name(cbn.c_str());
         for (const Shape& s : SHAPES) {
             RadEncoding e;
-            ktqi_encoding_make(m, cb, s.stacked, s.N, s.K, &e);
+            if (ktqi_encoding_make(m, cb, s.stacked, s.N, s.K, &e) != RAD_OK) continue;   // a rate the codebook lacks
             const int W = ktqi_row_words(s.K, m);
             std::vector<uint32_t> rec((size_t)(s.N / 16) * W);
             for (auto& x : rec) x = rnd() ^ (rnd() << 16);

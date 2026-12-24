@@ -67,6 +67,12 @@ static inline bool ktqi_chain_unbounded() {
 static_assert(sizeof(KtqiMoe) <= RAD_CHAIN_KARG_OFF, "KtqiMoe must fit before RAD_CHAIN_KARG_OFF");
 static_assert(sizeof(KtqiMoe) <= 512, "KtqiMoe + implicit kernargs must fit in 768 B AQL slot");
 
+#if KTQI_V2   // the KTQ-V2 draft's code (ktqi_code_dev.h) sits in the class record its launches never use
+#define KTQI_MOE_CODE(p) , *(const KtqiCodeArg*)&(p).cls[KTQI_MOE_CODE_CLS]
+#else
+#define KTQI_MOE_CODE(p)
+#endif
+
 #ifndef KTQI_MOE_NPW     // column tiles a wave: gate_up 16 waves a workgroup (two matrices), down 4
 #define KTQI_MOE_NPW 2
 #endif
@@ -1234,9 +1240,10 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   const int kps = KS ? (kb1 - kb0) * 8 : ksteps;
   const int vl = col_local * NPW;
   const int mat = vl / 8;
-  const int nt0 = mat * (width / 16) + cb * 8 + vl % 8;
+  KTQI_PLAN_CONST int nt0 = mat * (width / 16) + cb * 8 + vl % 8;
 
-  const R plan(lane, m);
+  KTQI_PLAN_CONST R plan(lane, m KTQI_MOE_CODE(p));
+  KTQI_RING_MOVE(nt0, plan, cb * 8, m);
   const unsigned* wexp = w.codes;
   const size_t kbytes = (size_t)ntiles * WORDS * 4;
 
@@ -1485,7 +1492,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
 #undef MOE_LOAD_W
 
   if constexpr (DQ) {
-    const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)KTQI_I8_STEP);
+    const float step = KTQI_CODE_STEP;
 #pragma unroll
     for (int t = 0; t < MT; t++)
 #pragma unroll
@@ -1585,8 +1592,9 @@ static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, floa
 template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained, bool KS = false, int DNG = 1>
 __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : (MT == 1 ? 8 : 6), (MATS == 2 && MT > 1) ? 4 : (MT == 1 ? 8 : 6))))
-ktqi_moe_gemm_kernel(KtqiMoe q) {
+ktqi_moe_gemm_kernel(KtqiMoe KTQI_KARG) {
   if constexpr (CH::on) r4d_chain_wait();
+  KTQI_KARG_READ(KtqiMoe);
   int bx = (int)blockIdx.x;
   int by = (int)blockIdx.y;
   int bz = KS ? (int)blockIdx.z : 0;
@@ -1670,7 +1678,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
                                                     uint32_t xr_stride, float* lds, int m, int unit_id = 0,
                                                     int ksn = 1, float* kpart = nullptr, unsigned* kctr = nullptr,
                                                     bool h_a8 = false, int z_slice = -1, uint32_t inv_k = 0u) {
-  static_assert(R::CBV == KTQI_DEV_CB_MAD, "dot_run is mad's");
+  static_assert(R::CBV != KTQI_DEV_CB_CUB, "dot_run is the byte sums'");
   constexpr int NW = R::NW, PF = MATS == 1 ? KTQI_MOE_DOT_PF : KTQI_MOE_PF;
   static_assert(8 % PF == 0, "the load stages must divide a block's 8 k-steps");
   const int WORDS = R::words(m);
@@ -1699,12 +1707,13 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
   }
   const int nkb_s = kb1 - kb0, kps = nkb_s * 8;
   const int vl = wave * NPW, mat = vl / 8, w_mat = wave & 3;
-  const int nt0 = mat * (width / 16) + cb * 8 + vl % 8;
+  KTQI_PLAN_CONST int nt0 = mat * (width / 16) + cb * 8 + vl % 8;
 
   const size_t RB = (size_t)KTQI_MAD_ROW_BYTES(K);
   const unsigned char* const reg = (const unsigned char*)ktqi_uniform_ptr(p.xr) + (size_t)mat * RB;
 
-  const R plan(lane, m);
+  KTQI_PLAN_CONST R plan(lane, m KTQI_MOE_CODE(p));
+  KTQI_RING_MOVE(nt0, plan, cb * 8, m);
   const __amdgpu_buffer_rsrc_t wrs =
       __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t xrs =
@@ -1875,7 +1884,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 #pragma unroll
           for (int t = 0; t < NR; t++) {
             sa[t] = ((const float*)q)[t * kSlot + 128];
-            bs[t] = ((const int*)q)[t * kSlot + 129 + h];
+            bs[t] = KTQI_CODE_BIAS(((const int*)q)[t * kSlot + 129 + h]);
 #pragma unroll
             for (int j = 0; j < NPW; j++) ai[j][t] = 0;
           }
@@ -1936,7 +1945,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
       for (int t = 0; t < TT; t++) {
         if (t < nrows) {
           sa[t] = sa_cur[t];
-          bs[t] = bs_cur[2 * t + h];
+          bs[t] = KTQI_CODE_BIAS(bs_cur[2 * t + h]);
         }
       }
       v4u nxv4 = (v4u)(0u);
@@ -1994,7 +2003,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
     lds_barrier();
   }
 
-  const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)KTQI_I8_STEP);
+  const float step = KTQI_CODE_STEP;
   float* const tr = lds + wave * (NPW * TT * 16);
   if constexpr (KS) {
     // Deterministic K-split reduction: each slice writes MATS * TT * 128 floats to kpart; the last
@@ -2132,7 +2141,7 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
   const int vl = w_loc * NPW, mat = vl / 8;
   const int w_mat = (NPW == 1 || CBG == 2 || (SSUH && MATS == 2)) ? wave : (wave & 3);
   const int tid_mat = w_mat * WAVE32 + lane;
-  const int nt0 = mat * (width / 16) + cb_load * 8 + vl % 8;
+  KTQI_PLAN_CONST int nt0 = mat * (width / 16) + cb_load * 8 + vl % 8;
 
   const size_t RB = (size_t)(moe_mode == KTQI_MOE_MODE_I8 ? KTQI_A8_ROW_BYTES(K) : KTQI_MAD_ROW_BYTES(K));
   const unsigned char* const reg = (const unsigned char*)ktqi_uniform_ptr(p.xr) + (SSUH ? (size_t)0 : (size_t)mat * RB);
@@ -2144,7 +2153,8 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
   uint8_t* const s_a = (uint8_t*)lds + (SSUH ? (size_t)0 : (size_t)mat * (RBLK * P));
   float* const s_as = (float*)((uint8_t*)lds + (size_t)ACT_MATS * (RBLK * P)) + (SSUH ? (size_t)0 : (size_t)mat * RBLK);
 
-  const R plan(lane, m);
+  KTQI_PLAN_CONST R plan(lane, m KTQI_MOE_CODE(p));
+  KTQI_RING_MOVE(nt0, plan, cb_load * 8, m);
   const __amdgpu_buffer_rsrc_t wrs =
       __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
   const unsigned bso = (unsigned)((size_t)nt0 * WORDS * 4), kbytes = (unsigned)ntiles * WORDS * 4, jbytes = WORDS * 4;
@@ -2505,8 +2515,9 @@ static __device__ __forceinline__ void ktqi_moe_dot_body(const KtqiMoe& q, float
 template <class R, int NPW, int MATS, int TT, bool DIRECT, bool RELU2 = false, bool KS = false, class CH = R4dUnchained>
 __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu(6, 6)))
-ktqi_moe_dot_kernel(KtqiMoe q) {
+ktqi_moe_dot_kernel(KtqiMoe KTQI_KARG) {
   if constexpr (CH::on) r4d_chain_wait();
+  KTQI_KARG_READ(KtqiMoe);
   int bx = (int)blockIdx.x;
   int by = (int)blockIdx.y;
   int bz = KS ? (int)blockIdx.z : 0;
@@ -2605,8 +2616,9 @@ template <class R, int NPW, int MATS, int MT, bool DIRECT, bool RELU2 = false, c
 __global__ void __launch_bounds__(8 * MATS * CBG / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1 && !SSUH) ? 4 : 6,
                                    (MATS == 2 && MT > 1 && !SSUH) ? 4 : 6)))
-ktqi_moe_i8_kernel(KtqiMoe q) {
+ktqi_moe_i8_kernel(KtqiMoe KTQI_KARG) {
   if constexpr (CH::on) r4d_chain_wait();
+  KTQI_KARG_READ(KtqiMoe);
   int bx = (int)blockIdx.x;
   int by = (int)blockIdx.y;
 #ifdef __HIP_DEVICE_COMPILE__
@@ -2644,8 +2656,9 @@ static __device__ __forceinline__ void ktqi_moe_auto_body(const KtqiMoe& q, floa
 template <class R, int NPW, int MATS, bool RELU2 = false, bool KS = false, class CH = R4dUnchained>
 __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu(6, 6)))
-ktqi_moe_auto_kernel(KtqiMoe q) {
+ktqi_moe_auto_kernel(KtqiMoe KTQI_KARG) {
   if constexpr (CH::on) r4d_chain_wait();
+  KTQI_KARG_READ(KtqiMoe);
   int bx = (int)blockIdx.x;
   int by = (int)blockIdx.y;
   int bz = (int)blockIdx.z;

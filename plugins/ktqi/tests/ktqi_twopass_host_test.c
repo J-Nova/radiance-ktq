@@ -26,6 +26,7 @@
 #define _POSIX_C_SOURCE 200809L   /* posix_memalign */
 #include "ktqi.h"
 #include "ktqi_dev.h"
+#include "ktqi_code_dev.h"
 #include "ktqi_moe.h"
 #include "ktqi_moe_dev.h"
 #include "ktqi_rerank.h"
@@ -64,6 +65,12 @@ static KtqiA8Args last_actq, wdec_log[64], gemm_log[64];
 static KtqiPrepArgs last_prep;
 static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = n_prep = 0; }
 int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; memcpy(&last_nt, a, sizeof last_nt); return RAD_OK; }
+int ktqi_launch_nt_cub(const KtqiGemm* a, int npw, void* s) { return ktqi_launch_nt_mad(a, npw, s); }
+/* the KTQ-V2 draft's launches: no host form */
+int ktqi_launch_nt_v2(const KtqiGemm2* a, int npw, void* s) { (void)a; (void)npw; (void)s; return RAD_E_UNSUPPORTED; }
+int ktqi_launch_gemv_v2(const KtqiGemm2* a, void* s) { (void)a; (void)s; return RAD_E_UNSUPPORTED; }
+int ktqi_a8_gemmd_v2(const KtqiA8Args2* a, void* s) { (void)a; (void)s; return RAD_E_UNSUPPORTED; }
+int ktqi_a8_wdec8_v2(const KtqiA8Args2* a, void* s) { (void)a; (void)s; return RAD_E_UNSUPPORTED; }
 int ktqi_launch_mad_gemv(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; memcpy(&last_mad, a, sizeof last_mad); return RAD_OK; }
 int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* s) { (void)s; ++n_prep; memcpy(&last_prep, a, sizeof last_prep); return RAD_OK; }
 /* the routed-expert rows' (rows.c lists them; moe.c is compiled in) */
@@ -71,6 +78,7 @@ static int n_moe;
 static KtqiMoe last_moe;
 static KtqiMoeFinalize last_moe_fin;
 int ktqi_launch_moe_mad(const KtqiMoe* a, void* s) { (void)s; ++n_moe; memcpy(&last_moe, a, sizeof last_moe); return RAD_OK; }
+int ktqi_launch_moe_v2(const KtqiMoe* a, void* s) { (void)a; (void)s; return RAD_E_UNSUPPORTED; }
 int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* s) { (void)s; memcpy(&last_moe_fin, f, sizeof last_moe_fin); return RAD_OK; }
 /* ktqi_rerank's (rows.c lists its row; rerank.c is compiled in) */
 static int n_rr;
@@ -140,7 +148,7 @@ static void test_codebook(void) {
         if (q < -127 || q > 127 || ktqi_a8_wq(h2f(v)) != q || h2f(ktq_half_from_double((double)((float)q * ws))) != h2f(v)) ++bad;
     }
     check(bad == 0, "A: mad values on the int8 grid");
-    check(ktqi_codebook_value(0u, 1) == 0, "A: a codebook other than mad has no value");
+    check(ktqi_codebook_value(0u, 2) == 0 && ktqi_codebook_value(0u, KTQI_CB_CUB) != 0, "A: an unknown codebook has no value, cub has one");
     printf("A codebook: 65536 mad states on the grid, %d off\n", bad);
 }
 
@@ -362,7 +370,7 @@ static const Shape TRUNK[] = {
 #define N_TRUNK (int)(sizeof TRUNK / sizeof TRUNK[0])
 
 static RadParam PBUF[6];
-static char PRATE[16], PCB[16], PACT[16];
+static char PRATE[16], PCB[128], PACT[16];
 static const RadParam* params(int64_t M, int64_t N, int64_t K, const char* rate, const char* cb, const char* act) {
     snprintf(PRATE, sizeof PRATE, "%s", rate); snprintf(PCB, sizeof PCB, "%s", cb); snprintf(PACT, sizeof PACT, "%s", act);
     PBUF[0] = RAD_INT("M", M); PBUF[1] = RAD_INT("N", N); PBUF[2] = RAD_INT("K", K);
@@ -694,9 +702,15 @@ static void test_refusals(void) {
     }
     check(!row_takes(rf, "mad", "a8g2048") && !row_takes(ra, "mad", "a8g2048"), "H: a8g2048 (parses) has no row");
     /* a codebook other than mad: no dense or A8 row takes it */
-    check(!row_takes(rf, "other", "f16") && !row_takes(ra, "other", "a8g128") && !row_takes(ra, "other", "a8t") &&
-          row_takes(rf, "mad", "f16"),
-          "H: no dense / A8 row takes a codebook other than mad");
+    {   /* the f16 row lists no codebooks (a KTQ-V2 draft code is a line of constants): its shape hook refuses unknown ones */
+        RadOpdDesc d;
+        check(rf->opd_shape(params(8, 256, 256, "4", "other", "f16"), 6, KTQI_OPD_A, &d) != RAD_OK && ra->opd_shape(params(8, 256, 256, "4", "other", "a8g128"), 6, KTQI_OPD_A, &d) != RAD_OK &&
+              rf->opd_shape(params(8, 256, 256, "4", "mad", "f16"), 6, KTQI_OPD_A, &d) == RAD_OK,
+              "H: no dense / A8 row takes a codebook other than mad");
+        check(rf->opd_shape(params(8, 256, 256, "3", "pkb a=cd521f53 s=pair mask=ff step=1eee l=21 c=2 q=2", "f16"), 6, KTQI_OPD_A, &d) == RAD_OK &&
+              rf->opd_shape(params(8, 256, 256, "3", "pkb a=cd521f53 s=pair mask=ff step=1eee l=20 c=2 q=2", "f16"), 6, KTQI_OPD_A, &d) != RAD_OK,
+              "H: a KTQ-V2 code at its window is taken, at another is not");
+    }
     /* A8 on a codebook other than mad: refused by the scratch hook (declare) and at launch (the parse names no codebook) */
     rc = run(ra, 2048, 2048, 5120, 5120, "4", 64, "other", "a8g128", 0, RAD_BF16, 1 << 20, &o);
     check(rc == RAD_E_DTYPE && n_actq + n_nt[3] == 0, "H: A8 on a codebook other than mad refused at launch");

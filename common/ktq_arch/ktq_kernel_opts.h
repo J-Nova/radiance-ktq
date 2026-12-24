@@ -25,6 +25,7 @@
 #define KTQ_KERNEL_OPTS_H
 
 #include "ktqi_encoding.h"
+#include "ktqi_code.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -131,6 +132,13 @@ inline void ktq_kopt_survey_weight(RadBuilder* b, const char* name, KtqKoptSurve
     int64_t shape[RAD_MAX_RANK] = { 0 };
     uint32_t rank = 0;
     if (!b || !name || !sv || rad_weight_encoding(b, name, &enc, shape, &rank) != RAD_OK) return;
+    if (ktq2_encoding_is(&enc)) {   /* the KTQ-V2 draft */
+        const RadEncPlane& p = enc.plane[KTQI_PLANE_RECORD];
+        const char* k = std::strstr(enc.transform, "/k");
+        const int m2 = k ? ktq2_rate_parse(k + 2) : -1;
+        if (m2 > 0) sv->add(m2, p.extent[0] * 16, enc.plane[KTQI_PLANE_CODES].block[1]);
+        return;
+    }
     if (!ktqi_encoding_is(&enc)) return;
     int m = 0, cb = 0, stacked = 0, r16 = 0;
     int64_t er = 0, ec = 0;

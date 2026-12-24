@@ -84,6 +84,8 @@ static int check_table(const RadTensor* t, int p, int64_t N, int64_t K, int64_t 
     return RAD_OK;
 }
 
+int ktqi_moe_ref_int8;   /* a test's: 1 = the values an int8 kernel uses (KtqiView.int8) */
+
 int ktqi_moe_ref_launch(const RadArgs* a, int op) {
     KtqiMoeGeom g;
     const KtqiMoePos* at = ktqi_moe_positions(op);
@@ -173,6 +175,12 @@ int ktqi_moe_ref_launch(const RadArgs* a, int op) {
         v.suh = (const uint16_t*)entry(tab[c][KTQI_MP_SUH], j);
         v.svh = (const uint16_t*)entry(tab[c][KTQI_MP_SVH], j);
         const uint16_t* suh1 = gate_up ? (const uint16_t*)entry(tab[c][KTQI_MP_SUH1], j) : 0;
+        if (g.cb >= KTQI_CB_MADW) {
+            v.code = &g.code;
+            v.ring_q = g.ring_q;
+            v.suh1 = suh1;   /* the rings are a matrix's */
+            v.int8 = ktqi_moe_ref_int8;
+        }
         const uint16_t* dn = tok_in && g.h_rot ? (const uint16_t*)entry(tab[c][KTQI_MP_DN_SUH], j) : 0;
         if (ktqi_decode_what_rows(&v, 0, N, what) != 0) { rc = RAD_E_INVAL; break; }   /* the codebook hook */
         for (int64_t i = off[e]; i < off[e + 1]; ++i) {

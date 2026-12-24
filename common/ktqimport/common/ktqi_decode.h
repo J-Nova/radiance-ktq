@@ -33,20 +33,51 @@ extern "C" {
 
 #define KTQI_DECODE_API_VERSION 4   /* 4: the codebook enum is mad alone */
 
-enum { KTQI_CB_MAD = 0 };   /* the one codebook */
+/* The codebooks. mad is the released one (KTQ-V1). The rest are the KTQ-V2 draft's (include/ktqi_code.h): cub with its constants below, MADW and PKB with a
+ * KtqiCode's (MADW: mad's hash with any constants, window and ring). */
+enum { KTQI_CB_MAD = 0, KTQI_CB_CUB = 1, KTQI_CB_MADW = 2, KTQI_CB_PKB = 3, KTQI_CB_N8 = 4 };
+enum { KTQI_PKB_PAIR = 99 };
+/* A code's constants (its line in include/ktqi_code.h), window and ring.
+ *   mad  h = state a + b mod 2^32
+ *   pkb  h = (u a.lo + S mod 2^16) | (u a.hi + S mod 2^16) << 16, u the state's 16 newest bits, S two bytes of the window: bits 8 .. 15 (low) and s1 .. s1 + 7
+ *        (high); s1 = PAIR: positions 2 j and 2 j + 1 take each other's bits 8 .. 15 as the high byte
+ *   n8   h = (t mod 2^24) a + b mod 2^32, t = d + the sum of the window's 4-bit pieces, each times its 4-bit weight in s1 (piece 0, the newest bits, times s1's lowest
+ *        digit; signed when sg has bit 0 (pieces) or 1 (weights)); S4 = bytesum(h & mask in every byte), bias = off, index
+ *        floor((S4 - off + 1) / 4)
+ *   mad, pkb: S4 = bytesum(h & mask in every byte), value (S4 - bias) step, bias 2 (mask); an int8 kernel's index floor((S4 + 3) / 4) - 128 or, a masked
+ *        pkb, S4 / 4 - bias / 4; mad: S4 - 126 */
+typedef struct KtqiCode {
+    int      kind;               /* KTQI_CB_* */
+    uint32_t a, b, mask, step;   /* step: fp16 bits. cub: a, b its dot weights, step its last factor */
+    int      s1, off;            /* pkb: s1. cub: s1 fp16 bits, off. n8: its weights, its bias */
+    int      window, ring, parts;
+    uint32_t d;                  /* n8: added to t; 0 for unsigned codes (b takes it) */
+    int      sg;                 /* n8: 1 signed pieces, 2 signed weights */
+} KtqiCode;
 /* mad's constants: the hash's multiplier (< 2^24) and addend */
 #define KTQI_MAD_A 0xD0474Bu
 #define KTQI_MAD_B 0x2545F491u
+/* cub (fp16 values, no int8 grid; act f16 only; rates K5.5 .. K8): h = state * CUB_A mod 2^32, v = fp16(dot4_u8(h,
+ * CUB_DOT) - CUB_OFF), a = fp16(v CUB_S1), a2 = fp16(a a), w = fp16(fma(a2, a, a)); value fp16(w CUB_S). S1 and S are
+ * fp16. A kernel may multiply w and scale its sums by CUB_S once (as mad's q and step). */
+#define KTQI_CUB_A 0x8CE21Du
+#define KTQI_CUB_DOT 0x0F101010u
+#define KTQI_CUB_OFF 8031
+#define KTQI_CUB_S1 0x06E5u   /* 1.0520e-4 */
+#define KTQI_CUB_S 0x42FCu    /* 3.4922 */
+#define KTQI_CUB_M_MIN 88
 enum { KTQI_M_MIN = 2, KTQI_M_MAX = 128 };   /* rates 1/8 .. 8 */
 
 static inline const char* ktqi_codebook_name(int cb) {
-    return cb == KTQI_CB_MAD ? "mad" : 0;
+    return cb == KTQI_CB_MAD ? "mad" : cb == KTQI_CB_CUB ? "cub" : 0;
 }
 static inline int ktqi_codebook_from_name(const char* s) {
-    return s && !strcmp(s, "mad") ? KTQI_CB_MAD : -1;   /* mad is the one codebook */
+    return !s ? -1 : !strcmp(s, "mad") ? KTQI_CB_MAD : !strcmp(s, "cub") ? KTQI_CB_CUB : -1;
 }
 /* A rate this format has: m even, 2 <= m <= 128 (at m = 128 no extra bits, K8). */
 static inline int ktqi_rate_ok(int m) { return m >= KTQI_M_MIN && m <= KTQI_M_MAX && m % 2 == 0; }
+/* ... and codebook cb has it (cub: K5.5 up). */
+static inline int ktqi_cb_rate_ok(int cb, int m) { return ktqi_rate_ok(m) && (cb != KTQI_CB_CUB || m >= KTQI_CUB_M_MIN); }
 
 /* The canonical text of rate m / 16 ("%g": 0.125, 2.25, 4) into buf (>= 16 bytes); the parse of one, -1 unless it
  * is exactly a canonical spelling of a rate that exists. Inline: include/ktqi_encoding.h is header-only. */
@@ -71,7 +102,8 @@ static inline int ktqi_rate_parse(const char* s) {
  * floor((i + 1) n / 16) - floor(i n / 16) = 1. n = 0: integer K. */
 int ktqi_mask(int n);
 
-/* A 16-bit state's value in codebook cb, as fp16 bits (mad; 0 for any other cb). */
+/* A 16-bit state's value in codebook cb, as fp16 bits (0 for an unknown cb). ktqi_cub_w: cub's unscaled w. */
+uint16_t ktqi_cub_w(uint32_t state);
 uint16_t ktqi_codebook_value(uint32_t state, int cb);
 /* mad: S, the byte sum of a state's masked hash (q = S - 126); the int8 grid index q of a state's value (mad: value
  * fp16(q 4 K_INV)), what the integer kernels multiply; 0 for any other cb. */
@@ -82,6 +114,20 @@ int ktqi_codebook_q(uint32_t state, int cb);
  * too when `states` is not null. -1 for a bad rate or codebook. */
 int ktqi_decode_tile(const uint32_t* words, int m, int cb, uint16_t values[256], uint16_t* states);
 
+/* The same in a V2 code (any kind, its window; m to 160), the bits before the tile's own bit 0 read from the end of `prev`, the tile before it in its ring
+ * (prev = words: the tile closes on itself). values: the exact fp16 values; q8 (or null): the int8 kernels' grid indices (mad, pkb). */
+int ktqi_decode_tile_code(const uint32_t* words, const uint32_t* prev, int m, const KtqiCode* c, uint16_t values[256], int8_t* q8, uint32_t* states);
+/* The byte sum of ring position i's state (window bits, newest lowest) in a mad or pkb code. */
+uint32_t ktqi_code_sum(const KtqiCode* c, int m, int i, uint32_t state);
+
+/* The output block (128 rows) before block g of a matrix, in its ring of at most n blocks inside g's part of q blocks: a part is cut into the fewest near-equal
+ * rings, the longer first (ktquant long_run). */
+static inline int64_t ktqi_ring_prev(int64_t g, int64_t q, int64_t n) {
+    const int64_t h = q > 0 ? g % q : 0, nr = q > 0 ? (q + n - 1) / n : 1, len = q > 0 ? q / nr : 1, big = q > 0 ? q % nr : 0;
+    const int64_t i = h < big * (len + 1) ? h / (len + 1) : big + (h - big * (len + 1)) / len, first = i * len + (i < big ? i : big), l = len + (i < big);
+    return g - h + first + (h - first + l - 1) % l;
+}
+
 /* One weight, or a 16-row-aligned row slice of one, as the planes hold it. */
 typedef struct KtqiView {
     int64_t         rows, cols;   /* n, k */
@@ -90,6 +136,9 @@ typedef struct KtqiView {
     const uint16_t* suh;          /* f16 [cols] */
     const uint16_t* suh1;         /* f16 [cols], the up half of a stacked weight, or null */
     const uint16_t* svh;          /* f16 [rows] */
+    const KtqiCode* code;         /* a V2 code in cb's place, or null; the rows are then a whole weight's (its rings) */
+    int             ring_q;       /* its ring part in 128-row blocks (KtqiCode ring > 1) */
+    int             int8;         /* 1: the values an int8 kernel uses (pkb without a byte mask rounds) */
 } KtqiView;
 
 /* W_hat (the values a kernel multiplies) of rows [row0, row0 + n) as f32 [n][cols]; rows, cols multiples of 16.

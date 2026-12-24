@@ -56,7 +56,11 @@ __device__ __forceinline__ int tile_pos(int r, int c) {
 // A state's value: mad's grid index q (the int8 grid; the step is applied after the sum).
 template <int CB>
 __device__ __forceinline__ float value_of(unsigned state) {
-  static_assert(CB == KTQI_CB_MAD, "the rerank row serves mad");
+  if constexpr (CB == KTQI_CB_CUB) {   // cub's unscaled w (ktqi_rate.hip.h ktqi_cub_w2), the scale after the sum
+    const _Float16 v = (_Float16)(short)__builtin_amdgcn_udot4((state & 0xFFFFu) * KTQI_CUB_A, KTQI_CUB_DOT, (unsigned)-KTQI_CUB_OFF, false);
+    const _Float16 a = v * __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_S1), a2 = a * a;
+    return (float)__builtin_fmaf16(a2, a, a);
+  }
   const unsigned h = (state * KTQI_MAD_A + KTQI_MAD_B) & 0x3F3F3F3Fu;
   return (float)((int)__builtin_amdgcn_sad_u8(h, 0u, 0u) - 126);
 }
@@ -171,7 +175,7 @@ __device__ __forceinline__ void rr_score_body(const KtqiRerankCall& c, unsigned 
   lds_barrier();
   if (!hf) {
     const float a = __fadd_rn(acc, part[i]);
-    part[i] = __fmul_rn(a, h2f(0x26EE));   // the grid step (mad's DQ form); own slot: read above by this thread only
+    part[i] = __fmul_rn(a, h2f(CB == KTQI_CB_CUB ? KTQI_CUB_S : 0x26EE));   // the grid step (mad's DQ form); own slot: read above by this thread only
   }
   lds_barrier();
   if (t == 0) {
@@ -280,6 +284,10 @@ extern "C" int ktqi_launch_rerank(const KtqiRerankCall* c, void* stream) {
   case KTQI_CB_MAD:
     score_fn = use_chain ? (const void*)rr_score<KTQI_CB_MAD, r4dchain>
                          : (const void*)rr_score<KTQI_CB_MAD, R4dUnchained>;
+    break;
+  case KTQI_CB_CUB:
+    score_fn = use_chain ? (const void*)rr_score<KTQI_CB_CUB, r4dchain>
+                         : (const void*)rr_score<KTQI_CB_CUB, R4dUnchained>;
     break;
   default: return RAD_E_INVAL;
   }

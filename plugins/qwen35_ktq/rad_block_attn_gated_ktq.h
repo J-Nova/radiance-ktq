@@ -307,7 +307,6 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     RAD_ARCH_TRY(decl_ktq_weight_span(b, nm.f("blk.%d.attn_v.weight", l), kv_dim, g.n_embd,
                                        RAD_SHARD_ROW, grp_layer(l), 0, nullptr, &wt_v, g.world,
                                        kv_lo, kv_hi, kv_tot));
-    RAD_ARCH_TRY(ktq_act_same("attn qg / k / v", l, {&wt_qg, &wt_k, &wt_v}));
 
     w_q_norm = decl_w(b, nm.f("blk.%d.attn_q_norm.weight", l), RAD_F32,  {g.head_dim},
                       RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
@@ -326,10 +325,10 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     op_addnorm = decl_addnorm(b, g, g.wadd, w_norm, w.x, w.h);
 
     RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_qg, &wt_k, &wt_v},
-                               w.aq, w.x, 0, w_norm, 0));
+                               w.aq, w.x, 0, w_norm, 0, true, 0.0, false, w.h));
     if (want_arn && (!aq_in.op || arn_aq)) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
     if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
-    RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h, {&wt_qg, &wt_k, &wt_v}));
+    RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h, {&wt_qg, &wt_k, &wt_v}, true));
     op_qg = decl_ktq_proj(b, g.max_tok, qg_dim, g.n_embd, g.dtype, wt_qg, w.h, w.qg, &aq_in,
                            KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_qg));
     op_kp = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, &aq_in,

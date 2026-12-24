@@ -33,7 +33,13 @@
 #include "ktqi_decode.h"   // KTQI_MAD_A / _B
 
 // mad, the one codebook (common/ktqi_decode.h).
-enum { KTQI_DEV_CB_MAD = 0 };
+enum { KTQI_DEV_CB_MAD = 0, KTQI_DEV_CB_CUB = 1,
+       KTQI_DEV_CB_MADW = 2, KTQI_DEV_CB_PKB = 3, KTQI_DEV_CB_PKBM = 4, KTQI_DEV_CB_MADL = 5, KTQI_DEV_CB_PKBL = 6, KTQI_DEV_CB_PKB22 = 7, KTQI_DEV_CB_N8 = 8, KTQI_DEV_CB_N8M = 9 };   // the KTQ-V2 draft's, in a KTQI_V2 unit (ktqi_code.hip.h)
+
+// KTQI_V2 (KTQ-V2 DRAFT): this unit's kernels serve codes whose constants, window and ring come with the launch. A V1 unit reads none of it.
+#ifndef KTQI_V2
+#define KTQI_V2 0
+#endif
 
 // mad (ktqi_decode.h): one 16-bit state's masked hash, ((s A + B) mod 2^32) & 0x3F3F3F3F, A = 0xD0474B < 2^24. Plain C:
 // every caller's s is a ubfe / mask of 16 bits, so LLVM proves s A fits the u24 multiply and selects v_mad_u32_u24 itself,
@@ -76,28 +82,86 @@ static __device__ __forceinline__ unsigned ktqi_fin16x(unsigned h0, unsigned h1)
 // mad's int8 indices of two hashes as (n0 | n1 << 16), n = q + 128 = S + 2 in [2, 254] (ktqi_pack8 makes bytes).
 template <int CB>
 static __device__ __forceinline__ unsigned ktqi_fin8(unsigned h0, unsigned h1) {
-  static_assert(CB == KTQI_DEV_CB_MAD, "the int8 indices are mad's");
+  static_assert(CB != KTQI_DEV_CB_CUB, "the int8 indices are the byte sums'");
   return sad_hi(h1, sad_lo(h0, 0x00020002u));
 }
+
+// cub (ktqi_decode.h; RESEARCH id): the hash is the 24-bit product alone; w = a^3 + a, a = fp16(dot4 - 8031) S1, four
+// packed fp16 ops a pair past two dot4 and two conversions. w times KTQI_CUB_S is the value: the forms with DQ scale
+// their sums once instead.
+static __device__ __forceinline__ unsigned ktqi_cub_hash(unsigned s) { return (s & 0xFFFFu) * KTQI_CUB_A; }
+static __device__ __forceinline__ v2h ktqi_cub_w2(unsigned h0, unsigned h1) {
+  const v2h v = {(_Float16)(short)__builtin_amdgcn_udot4(h0, KTQI_CUB_DOT, (unsigned)-KTQI_CUB_OFF, false),
+                 (_Float16)(short)__builtin_amdgcn_udot4(h1, KTQI_CUB_DOT, (unsigned)-KTQI_CUB_OFF, false)};
+  const _Float16 s1 = __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_S1);
+  const v2h a = v * (v2h){s1, s1}, a2 = a * a;
+  return __builtin_elementwise_fma(a2, a, a);
+}
+template <>
+__device__ __forceinline__ unsigned ktqi_fin16x<KTQI_DEV_CB_CUB, true>(unsigned h0, unsigned h1) {
+  return __builtin_bit_cast(unsigned, ktqi_cub_w2(h0, h1));
+}
+template <>
+__device__ __forceinline__ unsigned ktqi_fin16x<KTQI_DEV_CB_CUB, false>(unsigned h0, unsigned h1) {
+  const _Float16 s = __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_S);
+  return __builtin_bit_cast(unsigned, ktqi_cub_w2(h0, h1) * (v2h){s, s});
+}
+// The factor a DQ form multiplies its f32 sums by.
+template <int CB>
+static __device__ __forceinline__ float ktqi_dq_step() {
+  return (float)__builtin_bit_cast(_Float16, (unsigned short)(CB == KTQI_DEV_CB_CUB ? KTQI_CUB_S : KTQI_I8_STEP));
+}
+
+#if KTQI_V2
+#define KTQI_CODE_PARAM , const KtqiCodeArg& code
+#define KTQI_CODE_ARG , code
+#define KTQI_CODE_INIT : code(code)
+#define KTQI_CODE_MEMBER const KtqiCodeArg& code;
+#define KTQI_CODE_OF(q) , (q).code
+#define KTQI_CODE_STEP (plan.code.step)          // what a unit of the byte sum is worth
+#define KTQI_CODE_BIAS(b) ktqi_code_bias<R::CBV>(plan.code, b)   // the GEMV rows' bias, V1's, in this code
+// A chained kernel's arguments, read from the argument segment behind r4d_chain_wait: as a parameter the compiler loads some of them before the wait's
+// s_dcache_inv, where the scalar cache may still hold the ring slot's last launch (tools/chain_scalar_audit_oot.py, rule 1).
+#define KTQI_KARG karg_
+#define KTQI_KARG_READ(T) const T q = ktqi_karg_read<T>()
+#else
+#define KTQI_CODE_PARAM
+#define KTQI_CODE_ARG
+#define KTQI_CODE_INIT
+#define KTQI_CODE_MEMBER
+#define KTQI_CODE_OF(q)
+#define KTQI_CODE_STEP ktqi_dq_step<R::CBV>()
+#define KTQI_CODE_BIAS(b) (b)
+#define KTQI_KARG q
+#define KTQI_KARG_READ(T)
+#endif
 
 // Two ktqi_fin8 pairs (elements 0, 1 in lo, 2, 3 in hi) -> four int8 bytes.
 static __device__ __forceinline__ unsigned ktqi_pack8(unsigned lo, unsigned hi) {
   return __builtin_amdgcn_perm(hi, lo, 0x06040200u) ^ 0x80808080u;
 }
 
+#if KTQI_V2
+#include "ktqi_code.hip.h"
+#endif
+
 // Four states -> their hashes (mad's one state at a time, masked).
 template <int CB>
 static __device__ __forceinline__ void ktqi_hash4(const unsigned (&st)[4], unsigned (&h)[4]) {
-  static_assert(CB == KTQI_DEV_CB_MAD, "the state hash is mad's");
 #pragma unroll
-  for (int i = 0; i < 4; i++) h[i] = ktqi_mad_hash(st[i]);
+  for (int i = 0; i < 4; i++) h[i] = CB == KTQI_DEV_CB_CUB ? ktqi_cub_hash(st[i]) : ktqi_mad_hash(st[i]);
 }
 
 // The run's state extraction up to the hashes (the same words and shifts as the lane plan), for the codebook: the run's
 // four positions q0 .. q0 + 3 -> h[0..3]. mad hashes a state at a time from its own 16 bits (a ubfe each).
 template <int BITS, int NW, int CB = KTQI_DEV_CB_MAD>
-static __device__ __forceinline__ void ktqi_hash_run(const unsigned (&w)[NW], unsigned s, unsigned (&h)[4]) {
+static __device__ __forceinline__ void ktqi_hash_run(const unsigned (&w)[NW], unsigned s, unsigned (&h)[4] KTQI_CODE_PARAM) {
   const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], s);   // the 32 stream bits ending at e3
+#if KTQI_V2
+  static_assert(NW == 2 || !ktqi_code_long(CB), "the wide windows are two-word rates'");
+  ktqi_code_hash4<CB, true>(code, lo, ktqi_code_long(CB) ? w[0] >> s : 0u, 3 * BITS, 2 * BITS, BITS, h);
+  return;
+#endif
   unsigned mid = 0;
   if constexpr (3 * BITS + 16 > 32) {
     const unsigned hi = NW == 3 ? __builtin_amdgcn_alignbit(w[0], w[1], s) : (w[0] >> s);
@@ -135,7 +199,8 @@ struct RateInt {
   int woff[2][NW];
   unsigned shift[2];
   bool jsel;
-  __device__ __forceinline__ RateInt(int lane, int) {
+  KTQI_CODE_MEMBER
+  __device__ __forceinline__ RateInt(int lane, int KTQI_CODE_PARAM) KTQI_CODE_INIT {
     const Plan<BITS> P(lane);
 #pragma unroll
     for (int r = 0; r < 2; r++) {
@@ -151,34 +216,46 @@ struct RateInt {
     if constexpr (JOIN) {
       if (r == 0) {
         const unsigned w0[2] = {w[0][0], jsel ? w[1][0] : w[1][1]};
-        ktqi_hash_run<BITS, NW, CB>(w0, shift[0], h);
+        ktqi_hash_run<BITS, NW, CB>(w0, shift[0], h KTQI_CODE_ARG);
         return;
       }
     } else if constexpr (JOIN3) {
       if (r == 0) {
         const unsigned w0[3] = {w[0][0], w[0][1], jsel ? w[1][1] : w[1][0]};
-        ktqi_hash_run<BITS, NW, CB>(w0, shift[0], h);
+        ktqi_hash_run<BITS, NW, CB>(w0, shift[0], h KTQI_CODE_ARG);
         return;
       }
     }
-    ktqi_hash_run<BITS, NW, CB>(w[r], shift[r], h);
+    ktqi_hash_run<BITS, NW, CB>(w[r], shift[r], h KTQI_CODE_ARG);
   }
   // Q: mad's unscaled indices (ktqi_fin16q; the decode form's DQ), else the codebook's fp16 values.
   template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
-    static_assert(!Q || CB == KTQI_DEV_CB_MAD, "DQ is mad's");
     // element order of the fragment: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
     v4u xu;
 #pragma unroll
     for (int r = 0; r < 2; r++) {
       unsigned h[4];
       hash_run(w, r, h);
+#if KTQI_V2
+      xu[r] = ktqi_code_fin16x<Q>(code, h[0], h[1]);
+      xu[2 + r] = ktqi_code_fin16x<Q>(code, h[2], h[3]);
+#else
       xu[r] = ktqi_fin16x<CB, Q>(h[0], h[1]);
       xu[2 + r] = ktqi_fin16x<CB, Q>(h[2], h[3]);
+#endif
     }
     return __builtin_bit_cast(v8h, xu);
   }
   __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
+#if KTQI_V2
+    unsigned a[4], b[4];
+    hash_run(w, 0, a);
+    hash_run(w, 1, b);
+    d[0] = ktqi_code_pack8<CB>(code, a[0], a[1], b[0], b[1]);
+    d[1] = ktqi_code_pack8<CB>(code, a[2], a[3], b[2], b[3]);
+    return;
+#endif
     unsigned p[4];
 #pragma unroll
     for (int r = 0; r < 2; r++) {
@@ -192,7 +269,7 @@ struct RateInt {
   }
   // mad: the eight masked hashes in element order (the byte-sum GEMV)
   __device__ __forceinline__ void madh(const unsigned (&w)[2][NW], unsigned (&h)[8]) const {
-    static_assert(CB == KTQI_DEV_CB_MAD, "madh is mad's");
+    static_assert(CB != KTQI_DEV_CB_CUB, "madh is the byte sums'");
 #pragma unroll
     for (int r = 0; r < 2; r++) {
       unsigned hr[4];
@@ -224,7 +301,8 @@ struct RateFrac {
   int woff[2][NW];
   unsigned shift[2], off[2][3], xp[2][2];
   bool jsel;   // JOIN: de1 != de0; JOIN3: de1 - de0 == 1 (w[0][2] == jsel ? w[1][1] : w[1][0])
-  __device__ __forceinline__ RateFrac(int lane, int m) {
+  KTQI_CODE_MEMBER
+  __device__ __forceinline__ RateFrac(int lane, int m KTQI_CODE_PARAM) KTQI_CODE_INIT {
     // the lane's four dwords (and the salts at sub-1), read once
     const uint4 e = *(const uint4*)ktqi_plan_tab.e[m >> 1][lane];
     const unsigned ev[4] = {e.x, e.y, e.z, e.w};
@@ -280,8 +358,13 @@ struct RateFrac {
   // where every offset is <= 15; an alignbit of {hi, lo} and a mask at KA 5..7), no packed pairs; the sub-1 rates (their
   // salts are packed pairs) through pairs().
   __device__ __forceinline__ void hashes(const unsigned (&w)[NW], int r, unsigned (&h)[4]) const {
-    if constexpr (CB == KTQI_DEV_CB_MAD && MODE != 1) {
+    if constexpr (MODE != 1) {
       const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);
+#if KTQI_V2
+      static_assert(NW == 2 || !ktqi_code_long(CB), "the wide windows are two-word rates'");
+      ktqi_code_hash4<CB>(code, lo, ktqi_code_long(CB) ? w[0] >> shift[r] : 0u, off[r][0], off[r][1], off[r][2], h);
+      return;
+#endif
       unsigned st[4];
       if constexpr (MODE == 2) {
         // For m=86..126, off[1] <= 16 and off[2] <= 16 across all 32 lanes (host-checked in ktqi_plan_tab_test.cpp),
@@ -322,7 +405,7 @@ struct RateFrac {
   // mad: the eight masked hashes in element order (the byte-sum GEMV). JOIN/JOIN3: shared word picked at use,
   // so the kernel's loads stay in flight until then.
   __device__ __forceinline__ void madh(const unsigned (&w)[2][NW], unsigned (&h)[8]) const {
-    static_assert(CB == KTQI_DEV_CB_MAD, "madh is mad's");
+    static_assert(CB != KTQI_DEV_CB_CUB, "madh is the byte sums'");
 #pragma unroll
     for (int r = 0; r < 2; r++) {
       unsigned hr[4];
@@ -333,18 +416,30 @@ struct RateFrac {
   // element order of the fragment: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
   template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
-    static_assert(!Q || CB == KTQI_DEV_CB_MAD, "DQ is mad's");
     v4u xu;
 #pragma unroll
     for (int r = 0; r < 2; r++) {
       unsigned h[4];
       hashes_run(w, r, h);
+#if KTQI_V2
+      xu[r] = ktqi_code_fin16x<Q>(code, h[0], h[1]);
+      xu[2 + r] = ktqi_code_fin16x<Q>(code, h[2], h[3]);
+#else
       xu[r] = ktqi_fin16x<CB, Q>(h[0], h[1]);
       xu[2 + r] = ktqi_fin16x<CB, Q>(h[2], h[3]);
+#endif
     }
     return __builtin_bit_cast(v8h, xu);
   }
   __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
+#if KTQI_V2
+    unsigned a[4], b[4];
+    hashes_run(w, 0, a);
+    hashes_run(w, 1, b);
+    d[0] = ktqi_code_pack8<CB>(code, a[0], a[1], b[0], b[1]);
+    d[1] = ktqi_code_pack8<CB>(code, a[2], a[3], b[2], b[3]);
+    return;
+#endif
     unsigned p[4];
 #pragma unroll
     for (int r = 0; r < 2; r++) {
@@ -357,3 +452,4 @@ struct RateFrac {
     d[1] = ktqi_pack8(p[2], p[3]);
   }
 };
+#include "ktqi_ring.hip.h"

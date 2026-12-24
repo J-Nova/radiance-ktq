@@ -48,7 +48,7 @@ static_assert(8 % KTQI_MAD_PF_FRAC == 0, "KTQI_MAD_PF_FRAC divides a block's 8 k
 template <class R, int NPW, int TT, bool KS>
 static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, float* lds, int cb,
                                                           [[maybe_unused]] int bz) {
-  static_assert(R::CBV == KTQI_DEV_CB_MAD, "the byte-sum GEMV is mad's");
+  static_assert(R::CBV != KTQI_DEV_CB_CUB, "the byte-sum GEMV is the byte sums'");
   constexpr int NW = R::NW, WV = 8 / NPW, PF = (R::FRAC && NW == 2) ? KTQI_MAD_PF_FRAC : KTQI_MAD_PF;
 #ifdef KTQI_MAD_PFX
   constexpr int PFX = KTQI_MAD_PFX;
@@ -62,7 +62,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
   const int WORDS = R::words(q.m);
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
-  const R plan(lane, q.m);
+  KTQI_PLAN_CONST R plan(lane, q.m KTQI_CODE_OF(q));
   const int h = lane >> 4, nl = lane & 15;
   const int T = p.T;
   const int N = w.rows, K = w.cols, ntiles = q.cnt > 0 ? q.cnt : N / 16, nkb = K / 128;   // cnt: a row span's stride
@@ -80,7 +80,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
   const size_t xld = (size_t)q.xq_ld;
 
   // ---- the weight's plan and its first load stages (they do not wait for the rows)
-  const int nt0 = cb * 8 + wave * NPW;
+  const int nt0 = cb * 8 + wave * NPW KTQI_RING_START(plan, cb * 8, q.m);
   const size_t tile0 = (size_t)kb0 * 8 * ntiles + nt0;
   const __amdgpu_buffer_rsrc_t wrs =
       __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
@@ -154,7 +154,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
     for (int t = 0; t < TT; t++) {
       const size_t ro = (size_t)(t < T ? t : 0) * xld / 4;
       sa[t] = sa0[ro + kb0 + g];
-      bs[t] = bs0[ro + 2 * (kb0 + g) + h];
+      bs[t] = KTQI_CODE_BIAS(bs0[ro + 2 * (kb0 + g) + h]);
     }
     // Bit-exact kRbBias fold (|sum| <= 64*126*128 < 2^20 < 2^22): seed int32 accumulators with
     // kRbBias - bs[t] so post-loop bits cast directly to f32 = kRbBiasF + (ai - bs[t]) for VOPD add/fma.
@@ -200,7 +200,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
   }
 
   // ---- the lane pair's halves, x the step, into the WMMA accumulator layout (lane: row l % 16, columns 8 (l / 16) + e)
-  const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)KTQI_I8_STEP);
+  const float step = KTQI_CODE_STEP;
   /* tr [NPW][TT][16] (<= 4 KiB) is completely consumed before __syncthreads() below, so it
    * reuses lds[0..] ahead of epilogue_block (8 KiB), halving shared memory from 16 KiB to 8 KiB. */
   float* const tr = lds + wave * (NPW * TT * 16);
@@ -256,8 +256,9 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
 
 template <class R, int NPW, int TT, bool KS, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256)
-ktqi_mad_gemv_kernel(KtqiGemm q) {
+ktqi_mad_gemv_kernel(KtqiGemm KTQI_KARG) {
   if constexpr (CH::on) r4d_chain_wait();
+  KTQI_KARG_READ(KtqiGemm);
   uint32_t cb = (uint32_t)blockIdx.x;
   uint32_t bz = KS ? (uint32_t)blockIdx.z : 0u;
 #ifdef __HIP_DEVICE_COMPILE__
@@ -399,6 +400,7 @@ static int ktqi_mad_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   return hipLaunchKernel(fn, grid, block, qargs, (size_t)(ks ? 8192 + 16 : 8192), (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
+#if !KTQI_V2   // V1's rates in V1's code
 static int ktqi_mad_launch_int(const KtqiGemm* a, int npw, void* stream) {
   constexpr int CB = KTQI_DEV_CB_MAD;
   const int m = a->m;
@@ -424,3 +426,4 @@ static int ktqi_mad_launch_frac(const KtqiGemm* a, int npw, void* stream) {
   if (m < 86) return ktqi_mad_launch_t<RateFrac<CB, 0>>(a, npw, stream);   // K4.125..K5.25: max_off0 <= 16 (NW=2)
   return ktqi_mad_launch_t<RateFrac<CB, 2, true>>(a, npw, stream);   // K5.375..K7.875: JOIN3 (5 loads/tile)
 }
+#endif

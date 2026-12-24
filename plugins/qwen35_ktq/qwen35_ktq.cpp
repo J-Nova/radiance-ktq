@@ -921,7 +921,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             int64_t sh[RAD_MAX_RANK] = {0};
             uint32_t rk = 0;
             if (rad_weight_encoding(b, nm.f("blk.%d.ssm_ab.weight", l), &enc, sh, &rk) == RAD_OK &&
-                (ktqi_encoding_is(&enc) || ktq_i8_encoding(enc))) {
+                (ktqi_encoding_is(&enc) || ktq2_encoding_is(&enc) || ktq_i8_encoding(enc))) {
                 if (rk != 2 || sh[0] != ab_rows || sh[1] != g.n_embd) {
                     fprintf(stderr, QWEN35_KTQ_TAG ": blk.%d.ssm_ab is [%lld, %lld]; a | b | padding is [%lld, %lld]\n", l,
                             (long long)sh[0], (long long)sh[1], (long long)ab_rows, (long long)g.n_embd);

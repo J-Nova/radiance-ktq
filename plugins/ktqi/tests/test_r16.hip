@@ -55,7 +55,8 @@ int main(int argc, char** argv) {
     struct Case { int N, K; const char* rate; const char* cb; };
     // a head-shaped N (rows / 8 a multiple of 16), the trunk's K; mad at K4, K2.5, K7 (the head) and K6.5
     const Case cases[] = { { 4096, 5120, "4", "mad" }, { 4096, 5120, "2.5", "mad" }, { 2048, 5120, "7", "mad" },
-                           { 248320, 1024, "6.5", "mad" }, { 4096, 5120, "2.5", "mad" }, { 248320, 1024, "4.125", "mad" } };
+                           { 248320, 1024, "6.5", "mad" }, { 4096, 5120, "2.5", "mad" }, { 248320, 1024, "4.125", "mad" },
+                           { 4096, 5120, "7.5", "cub" }, { 248320, 1024, "8", "cub" } };
     int n = 0;
     for (const Case& c : cases) {
         const int m = ktqi_rate_parse(c.rate), cb = ktqi_codebook_from_name(c.cb);

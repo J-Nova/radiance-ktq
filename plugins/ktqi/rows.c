@@ -53,6 +53,7 @@ static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     KtqiGeom g;
     int64_t row0, rec;
     if (ktqi_geom_parse(p, n_p, &g) != RAD_OK) return RAD_E_UNSUPPORTED;
+    if (g.cb == KTQI_CB_CUB && g.act.kind != KTQ_ACT_F16) return RAD_E_UNSUPPORTED;   /* no int8 grid */
     if (ktqi_span_parse(p, n_p, g.N, &row0, &rec) != RAD_OK) return RAD_E_SHAPE;
     if (operand < 0 || operand >= KTQI_N_OPD || !out) return RAD_E_SHAPE;
     RadOpdDesc v[KTQI_N_OPD];
@@ -69,9 +70,9 @@ static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return RAD_OK;
 }
 
+/* The codebook is the shape hook's to check (nt_shape): a KTQ-V2 draft code is spelled out with its constants (ktqi_code_param), not one of a list. */
 static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
     RAD_CIN("act", "f16"),      /* the f16 WMMA row; the int8 / int4 activation modes are other rows' */
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -83,7 +84,6 @@ static const RadConstraint c_nt[] = {
 /* The A8 modes the row lists (ktq_act.h spells any multiple of 128; these are the options the allocation search prices). */
 static const RadConstraint c_a8[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
     RAD_CIN("act", "a8t a8g128 a8g256 a8g512 a8g1024"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -117,7 +117,7 @@ static const RadConstraint c_rr[] = {
     RAD_CGE("M", 1),
     RAD_CGE("R", 1),
     RAD_CLE("R", KTQI_RERANK_MAX_R),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -145,9 +145,9 @@ static const RadConstraint c_embed_ktqi[] = {
 /* moe_ktq_gate_up / moe_ktq_down (include/ktqi_moe_abi.h): the stock op names and schema, ktqi experts whole,
  * any rate in the dtype slot, the codebook the library decodes, a_rot = 0 (gate_up: the a_rot = 1 form is not
  * implemented), f16 rows; the output width in 128s (gate_up: N / 2). */
+/* The two-class ops check the codebook in their shape hook, as c_nt. */
 static const RadConstraint c_moe_gu[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
     RAD_CEQ("a_rot", 0),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -159,7 +159,6 @@ static const RadConstraint c_moe_gu[] = {
 #define N_MOE_GU (int)(sizeof c_moe_gu / sizeof c_moe_gu[0])
 static const RadConstraint c_moe_dn[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -170,7 +169,6 @@ static const RadConstraint c_moe_dn[] = {
 #define N_MOE_DN (int)(sizeof c_moe_dn / sizeof c_moe_dn[0])
 static const RadConstraint c_moe_up[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
     RAD_CIN("act", "relu2"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),

@@ -90,6 +90,7 @@ static inline const RadOpSchema* ktqi_moe_dnrkg_schema(void) {
     return &s;
 }
 
+extern int ktqi_moe_ref_int8;
 /* the host reference (moe_ref.c): op = KTQI_MOE_GATE_UP / _DOWN / _UP; tables in the container's form */
 int ktqi_moe_ref_launch(const RadArgs* a, int op);
 int ktqi_moe_ref_gate_up(const RadArgs* a, RadStream s);

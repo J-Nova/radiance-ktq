@@ -25,6 +25,7 @@
 #include "ktqi_dev.h"
 #include "ktqi_a8.h"
 #include "ktqi_a8_dev.h"
+#include "ktqi_code_dev.h"
 #include "ktqi_pin.h"
 #include "rad_types.h"
 #include <stdlib.h>
@@ -36,6 +37,9 @@
 #ifndef KTQI_MAD_NPW
 #define KTQI_MAD_NPW 2   /* the byte-sum GEMV's (ktqi_mad.hip.h; the same macro there) */
 #endif
+
+/* A codebook on the int8 grid, its sums bytes (mad and the V2 draft's): the A8 path, the byte-sum GEMV and nt_pass_i8 serve it. */
+static int grid_cb(int cb) { return cb == KTQI_CB_MAD || cb == KTQI_CB_MADW || cb == KTQI_CB_PKB || cb == KTQI_CB_N8; }
 
 static int64_t flat_width(const RadTensor* t) {
     if (t->rank < 2 || t->rank > 3) return -1;
@@ -63,10 +67,14 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
     int64_t row0, rec;
     if (ktqi_span_parse(a->p, a->n_p, g->N, &row0, &rec) != RAD_OK) return RAD_E_SHAPE;
     if (g->act.kind != KTQ_ACT_F16) {
-        if (g->cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
+        if (!grid_cb(g->cb)) return RAD_E_UNSUPPORTED;
         if (!ktqi_a8_group(g->act.kind, g->act.group, g->K)) return RAD_E_SHAPE;
     }
     if (*ts1 && g->N % 256) return RAD_E_SHAPE;
+    if (g->cb >= KTQI_CB_MADW) {   /* V2: no row spans (a span's place in its ring is not passed); whole rings on this rank */
+        if (row0 || rec != g->N) return RAD_E_UNSUPPORTED;
+        if (g->code.ring > 1 && g->N / (*ts1 ? 256 : 128) % g->ring_q) return RAD_E_SHAPE;
+    }
     if ((*x)->dtype != RAD_BF16 && (*x)->dtype != RAD_F16) return RAD_E_DTYPE;
     if ((*y)->dtype != RAD_BF16 && (*y)->dtype != RAD_F32 && (*y)->dtype != RAD_F16) return RAD_E_DTYPE;
     const int64_t xw = flat_width(*x), yw = flat_width(*y);
@@ -79,7 +87,7 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
     /* The record, as the layout hook stored it. KTQI_DT_TILES_R16 (rows in R16 order) is the f16
      * row's; a mad R16 weight also takes a8g128 (the byte-sum GEMV's epilogue stores R16 rows; the
      * A8 tile does not, so its launches past 8 rows take the f16 path). */
-    const int mad_a8g128 = g->cb == KTQI_CB_MAD && g->act.kind == KTQ_ACT_A8G &&
+    const int mad_a8g128 = grid_cb(g->cb) && g->act.kind == KTQ_ACT_A8G &&
                            g->act.group == 128;
     if ((*tr)->dtype == KTQI_DT_TILES_R16 &&
         ((g->act.kind != KTQ_ACT_F16 && !mad_a8g128) || *ts1 || g->N % 128))
@@ -277,7 +285,21 @@ static void ks_attach(KtqiGemm* q, const RadArgs* a, int64_t T, int64_t N, int64
     }
 }
 
-static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
+/* The launches by codebook; code: the V2 draft's constants. */
+static int launch_nt(const KtqiGemm* q, const KtqiCodeArg* code, RadStream s) {
+    if (q->cb == KTQI_CB_MAD) return ktqi_launch_nt_mad(q, KTQI_NPW, s);
+    if (q->cb == KTQI_CB_CUB) return ktqi_launch_nt_cub(q, KTQI_NPW, s);   /* act f16 only: geom */
+    if (q->cb < KTQI_CB_MADW) return RAD_E_UNSUPPORTED;   /* rows.c's constraint refuses the rest at selection */
+    KtqiGemm2 v = { *q, *code };
+    return ktqi_launch_nt_v2(&v, KTQI_NPW, s);
+}
+static int launch_gemv(const KtqiGemm* q, const KtqiCodeArg* code, RadStream s) {
+    if (q->cb == KTQI_CB_MAD) return ktqi_launch_mad_gemv(q, KTQI_MAD_NPW, s);
+    KtqiGemm2 v = { *q, *code };
+    return ktqi_launch_gemv_v2(&v, s);
+}
+
+static int fill(const RadArgs* a, KtqiGemm* q, KtqiCodeArg* code) {
     const RadTensor *x, *y, *tr, *ts, *ts1, *tv;
     KtqiGeom g;
     const int rc = geom(a, &g, &x, &y, &tr, &ts, &ts1, &tv);
@@ -326,8 +348,7 @@ static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
     q->cb = g.cb;
     q->r16 = tr->dtype == KTQI_DT_TILES_R16;
     q->chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
-    *cb = g.cb;
-    return RAD_OK;
+    return g.cb >= KTQI_CB_MADW ? ktqi_code_arg(&g.code, g.ring_q, g.m, code) : RAD_OK;
 }
 
 /* The A8 threshold and chunk: KTQI_A8_MIN_ROWS and KTQI_A8_CHUNK_BYTES, or a test's pins (ktqi_pin.h). */
@@ -398,12 +419,22 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     } else {
         rc = ktqi_a8_actq(&q, s);
     }
+    KtqiCodeArg code;
+    const int v2 = g.cb >= KTQI_CB_MADW;
+    if (rc == RAD_OK && v2) rc = ktqi_code_arg(&g.code, g.ring_q, g.m, &code);
     for (int64_t c0 = 0; rc == RAD_OK && c0 < g.N; c0 += pl.chunk) {
         q.c0 = (int32_t)c0;
         q.nc = (int32_t)(g.N - c0 < pl.chunk ? g.N - c0 : pl.chunk);
-        rc = ktqi_a8_gemmd(&q, s);   /* FUSE: the GEMM decodes its own weight tiles (mad) */
-        if (rc != RAD_E_UNSUPPORTED) continue;
-        rc = ktqi_a8_wdec8(&q, s);
+        if (v2) {
+            const KtqiA8Args2 v = { q, code };
+            rc = ktqi_a8_gemmd_v2(&v, s);
+            if (rc != RAD_E_UNSUPPORTED) continue;
+            rc = ktqi_a8_wdec8_v2(&v, s);
+        } else {
+            rc = ktqi_a8_gemmd(&q, s);   /* FUSE: the GEMM decodes its own weight tiles (mad) */
+            if (rc != RAD_E_UNSUPPORTED) continue;
+            rc = ktqi_a8_wdec8(&q, s);
+        }
         if (rc == RAD_OK) rc = ktqi_a8_gemm(&q, s);
     }
     return rc;
@@ -450,9 +481,10 @@ static int act_kind(const RadArgs* a) {
 
 int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     KtqiGemm q;
-    int cb = 0;
-    const int rc = fill(a, &q, &cb);
+    KtqiCodeArg code;
+    const int rc = fill(a, &q, &code);
     if (rc != RAD_OK) return rc;
+    const int cb = q.cb, grid = grid_cb(cb);
     const int kind = act_kind(a);
     if (q.cnt) {   /* a row span (version 9): the decode band's forms only (nt_pass's decode form, the byte-sum GEMV) */
         if (q.g.T > KTQI_SPAN_MAX_ROWS) return RAD_E_SHAPE;
@@ -465,12 +497,12 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
      * (decode, slab, and T2 prefill), and A8 modes in their f16 band below a8_min_rows when not in int8_verify. */
     const int i8v_band = int8_verify_on(a) && act_a8g128(a) && !q.r16 &&
                          q.g.T >= KTQI_AQ_I8V_MIN_ROWS && q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
-    const int aq_f16 = aq_on && aq->dtype == RAD_F16 && cb == KTQI_CB_MAD &&
+    const int aq_f16 = aq_on && aq->dtype == RAD_F16 && (grid || cb == KTQI_CB_CUB) &&
                        (kind == KTQ_ACT_F16 || (q.g.T < a8_min_rows() && !i8v_band));
     /* version 4: a mad a8g128 launch of 1 .. KTQI_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
-    const int aq_xb = aq_on && !aq_f16 && cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
+    const int aq_xb = aq_on && !aq_f16 && grid && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
     /* INT8 VERIFY: from KTQI_AQ_I8V_MIN_ROWS rows below the A8 threshold aq is the int8 form, read by nt_pass_i8 */
-    const int aq_i8 = aq_on && !aq_f16 && !aq_xb && i8v_band && cb == KTQI_CB_MAD && q.g.T < a8_min_rows();
+    const int aq_i8 = aq_on && !aq_f16 && !aq_xb && i8v_band && grid && q.g.T < a8_min_rows();
     if (aq_on && !aq_f16 && !aq_xb && !aq_i8 && (kind != KTQ_ACT_A8G || q.g.T < a8_min_rows() || q.r16))   /* R16: no A8 path to read it */
         return RAD_E_SHAPE;
     if (aq_f16) {
@@ -485,7 +517,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         q.g.xr = (char*)aq->data + p0 * K * 2;
         q.g.xr_pitch = aq->stride[0];
         q.xr_ext = 1;
-        return ktqi_launch_nt_mad(&q, KTQI_NPW, s);
+        return launch_nt(&q, &code, s);
     }
     if (aq_i8) {   /* aq's planes as the A8 path reads them (a8_launch), into nt_pass_i8's row fields (ktqi_dev.h) */
         const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
@@ -503,7 +535,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         q.i8_mx = K;
         q.i8_so = np * K - p0 * K + p0 * nkb * 4;
         q.i8_ms = nkb * 4;
-        return ktqi_launch_nt_mad(&q, KTQI_NPW, s);
+        return launch_nt(&q, &code, s);
     }
     if (aq_xb) {
         const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
@@ -521,7 +553,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         q.xq_ld = aq->stride[0];
         q.xq_plane = (int32_t)p0;
         ks_attach(&q, a, T, N, K, mad_region_bytes(T, K));
-        return ktqi_launch_mad_gemv(&q, KTQI_MAD_NPW, s);
+        return launch_gemv(&q, &code, s);
     }
     if (kind != KTQ_ACT_F16) {
         if (q.g.T >= a8_min_rows() && !q.r16 && !q.cnt) return a8_launch(a, s);
@@ -549,26 +581,25 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
                 sq.chain = 0;
                 sq.kctr_key = q.g.y;
                 ks_attach(&sq, a, tc, N, K, region_bytes(tc, K));
-                const int src = ktqi_launch_nt_mad(&sq, KTQI_NPW, s);
+                const int src = launch_nt(&sq, &code, s);
                 if (src != RAD_OK) return src;
             }
             return RAD_OK;
         }
         q.g.raw = 0;   /* below the threshold: nt_pass (the arena holds the region, not T2's chunk) */
-        if (cb == KTQI_CB_MAD && q.g.T <= mad_gemv_rows(q.m, q.g.y_cols) && mad_gemv_on(a)) {   /* the byte-sum GEMV */
+        if (grid && q.g.T <= mad_gemv_rows(q.m, q.g.y_cols) && mad_gemv_on(a)) {   /* the byte-sum GEMV */
             const int64_t T = q.g.T, N = q.g.y_cols, K = q.g.cls[0].cols;
             const int64_t at = mad_region_bytes(T, K);
             if (q.g.xr && a->scratch_bytes >= at) {
                 ks_attach(&q, a, T, N, K, at);
-                return ktqi_launch_mad_gemv(&q, KTQI_MAD_NPW, s);
+                return launch_gemv(&q, &code, s);
             }
         }
     }
     if (!q.g.xr) return RAD_E_INVAL;
     q.i8 = kind == KTQ_ACT_A8G && act_a8g128(a) && int8_verify_on(a) && !q.r16 && q.g.T >= KTQI_AQ_I8V_MIN_ROWS &&
            q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
-    if (cb == KTQI_CB_MAD) return ktqi_launch_nt_mad(&q, KTQI_NPW, s);
-    return RAD_E_UNSUPPORTED;   /* mad is the one codebook (rows.c's constraint refuses the rest at selection) */
+    return launch_nt(&q, &code, s);
 }
 
 /* Room for KS's partial sums past the region across every splittable band up to min(M, KTQI_KS_MAX_ROWS).
@@ -593,11 +624,11 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
         /* the hook sees no operands (rad_builder.cpp: a scratch hook depends only on geometry), so whether suh.1 is
          * there is unknown: a shape that could be stacked (N % 256) is sized for both halves' activation planes */
         const int stacked = g.N % 256 == 0;
-        if (g.cb != KTQI_CB_MAD) return -1;
+        if (!grid_cb(g.cb)) return -1;
         if (ktqi_a8_plan(g.M, g.N, g.K, stacked, ktqi_a8_group(g.act.kind, g.act.group, g.K), a8_chunk_bytes(),
                           a8_min_rows(), &pl) != 0)
             return -1;
-        if (g.cb == KTQI_CB_MAD && g.act.kind == KTQ_ACT_A8G && g.act.group == 128) {   /* the GEMV's rows + KS */
+        if (g.act.kind == KTQ_ACT_A8G && g.act.group == 128) {   /* the GEMV's rows + KS */
             const int64_t T = g.M < KTQI_MAD_MAX_ROWS ? g.M : KTQI_MAD_MAX_ROWS;
             const int64_t need = mad_region_bytes(T, g.K) + ks_bytes(T, g.N, g.K);
             if (need > pl.total) pl.total = need;
@@ -635,11 +666,17 @@ static int check(int operand, const RadParam* p, int n_p, const RadEncoding* enc
     if (operand < 0 || operand >= KTQI_N_OPD || !role[operand]) return RAD_E_UNSUPPORTED;
     int em, ecb, stacked, o16;
     int64_t er, ec;
-    if (ktqi_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
-    if (r16) *r16 = o16;
     KtqiGeom g;
     int64_t row0, rec;
     if (ktqi_geom_parse(p, n_p, &g) != RAD_OK) return RAD_E_SHAPE;
+    if (ktq2_encoding_is(enc)) {   /* V2: the parameter spells the encoding's code out */
+        Ktq2Weight w;
+        char line[KTQ2_CODE_STR], cbs[KTQ2_CB_STR];
+        if (ktq2_encoding_read(enc, ktqi_code_text(&g.code, line), &w, 0) != RAD_OK) return RAD_E_DTYPE;
+        if (strcmp(ktqi_code_param(&w.code, w.rows, w.stacked, cbs), rad_param_gets(p, n_p, "codebook", ""))) return RAD_E_DTYPE;
+        em = w.m; ecb = g.cb; stacked = w.stacked; er = w.rows; ec = w.cols; o16 = w.r16;
+    } else if (ktqi_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
+    if (r16) *r16 = o16;
     if (ktqi_span_parse(p, n_p, g.N, &row0, &rec) != RAD_OK) return RAD_E_SHAPE;
     g.N = rec;   /* a row span's planes are the whole weight's (version 9) */
     if (g.m != em || g.cb != ecb) return RAD_E_DTYPE;
@@ -855,7 +892,7 @@ static int aq_check(int operand, const RadParam* p, int n_p, const RadEncoding* 
     int planes_n, pre, em, ecb, stacked, o16;
     if (operand < KTQI_AQ_S0 || operand >= KTQI_AQ_S0 + KTQI_AQ_MAX_PLANES) return RAD_E_UNSUPPORTED;
     if (ktqi_aq_parse(p, n_p, &M, &K, &planes_n, &pre) != RAD_OK) return RAD_E_SHAPE;
-    if (ktqi_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
+    if (!ktq2_encoding_is(enc) && ktqi_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
     /* The producer's K is the consumer's K as the consumer's rank reads it (its suh's numel): a column-sharded
      * consumer's container has the full K, the plane holds the rank's slice, checked below. */
     (void) er; (void) ec;
@@ -1004,7 +1041,7 @@ static int prep_check(int operand, const RadParam* p, int n_p, const RadEncoding
     int planes_n, em, ecb, stacked, o16;
     if (operand < KTQI_PREP_S0 || operand >= KTQI_PREP_S0 + KTQI_PREP_MAX_PLANES) return RAD_E_UNSUPPORTED;
     if (ktqi_prep_parse(p, n_p, &M, &K, &planes_n) != RAD_OK) return RAD_E_SHAPE;
-    if (ktqi_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
+    if (!ktq2_encoding_is(enc) && ktqi_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
     (void) er; (void) ec;
     if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes) return RAD_E_SHAPE;
     if (strcmp(enc->plane[sel[0]].role, "suh") != 0 && strcmp(enc->plane[sel[0]].role, "suh.1") != 0) return RAD_E_SHAPE;

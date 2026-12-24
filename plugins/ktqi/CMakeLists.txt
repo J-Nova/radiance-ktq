@@ -33,9 +33,12 @@ if(KTQ_BUILD_TESTS)
   add_test(NAME ktqi_plan_test COMMAND ktqi_plan_test)
   set_tests_properties(ktqi_plan_test PROPERTIES LABELS "host;unit;fast")
 
-  add_executable(ktqi_plan_tab_test tests/ktqi_plan_tab_test.cpp)
+  add_executable(ktqi_plan_tab_test tests/ktqi_plan_tab_test.cpp $<TARGET_OBJECTS:ktq_import_c>)
   target_include_directories(ktqi_plan_tab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(ktqi_plan_tab_test PRIVATE ktq_import_headers)
+  if(KTQI_LIBM)
+    target_link_libraries(ktqi_plan_tab_test PRIVATE ${KTQI_LIBM})
+  endif()
   add_test(NAME ktqi_plan_tab_test COMMAND ktqi_plan_tab_test)
   set_tests_properties(ktqi_plan_tab_test PROPERTIES LABELS "host;unit;fast")
 
@@ -168,7 +171,7 @@ endif()
 
 if(KTQ_OOT_HIP)
   set(KTQI_TARGETS "${KTQ_OOT_GFX12_TARGETS}")
-  set_source_files_properties(ktqi_a8_prep.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  set_source_files_properties(ktqi_a8_prep.hip ktqi_a8_v2.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   rad_add_plugin(ktqi kernels
     SOURCES
       rows.c nt.c rerank.c pin.c moe.c moe_ref.c
@@ -177,8 +180,20 @@ if(KTQ_OOT_HIP)
     HIP_SOURCES
       ktqi_nt_mad_int.hip
       ktqi_nt_mad_frac.hip
+      ktqi_nt_cub.hip
+      ktqi_nt_v2_mad.hip
+      ktqi_nt_v2_pkb.hip
+      ktqi_nt_v2_wide.hip
+      ktqi_nt_v2_pkb22.hip
+      ktqi_nt_v2_n8.hip
+      ktqi_a8_v2.hip
       ktqi_moe_mad_int.hip
       ktqi_moe_mad_frac.hip
+      ktqi_moe_v2_mad.hip
+      ktqi_moe_v2_pkb.hip
+      ktqi_moe_v2_wide.hip
+      ktqi_moe_v2_pkb22.hip
+      ktqi_moe_v2_n8.hip
       ktqi_a8_prep.hip
       ktqi_a8_gemm.hip
       ktqi_rerank.hip
@@ -228,6 +243,10 @@ if(KTQ_OOT_HIP AND KTQ_BUILD_TESTS)
   set_source_files_properties(tests/test_ks.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(test_ks PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+  add_executable(test_v2 tests/test_v2.hip $<TARGET_OBJECTS:ktq_import_c>)
+  set_source_files_properties(tests/test_v2.hip PROPERTIES LANGUAGE HIP COMPILE_OPTIONS "-ffp-contract=off")
+  target_include_directories(test_v2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
   add_executable(test_r16 tests/test_r16.hip $<TARGET_OBJECTS:ktq_import_c>)
   set_source_files_properties(tests/test_r16.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(test_r16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -261,7 +280,7 @@ if(KTQ_OOT_HIP AND KTQ_BUILD_TESTS)
   set_source_files_properties(tests/embed_ktqi_gpu_test.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(embed_ktqi_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
-  foreach(t ktqi_gpu_test test_twopass test_ks test_r16 test_aq test_rerank test_moe bench_twopass embed_ktqi_gpu_test)
+  foreach(t ktqi_gpu_test test_twopass test_ks test_v2 test_r16 test_aq test_rerank test_moe bench_twopass embed_ktqi_gpu_test)
     target_link_libraries(${t} PRIVATE ktq_import_headers)
     if(KTQI_DL)
       target_link_libraries(${t} PRIVATE ${KTQI_DL})
@@ -280,6 +299,8 @@ if(KTQ_OOT_HIP AND KTQ_BUILD_TESTS)
   set_tests_properties(ktqi_twopass_nofuse PROPERTIES LABELS "gpu" RESOURCE_LOCK card TIMEOUT 600)
   add_test(NAME ktqi_ks COMMAND test_ks $<TARGET_FILE:ktqi>)
   set_tests_properties(ktqi_ks PROPERTIES LABELS "gpu" RESOURCE_LOCK card TIMEOUT 300)
+  add_test(NAME ktqi_v2 COMMAND test_v2 $<TARGET_FILE:ktqi>)
+  set_tests_properties(ktqi_v2 PROPERTIES LABELS "gpu" RESOURCE_LOCK card TIMEOUT 600)
   add_test(NAME ktqi_r16 COMMAND test_r16 $<TARGET_FILE:ktqi>)
   set_tests_properties(ktqi_r16 PROPERTIES LABELS "gpu" RESOURCE_LOCK card TIMEOUT 300)
   add_test(NAME ktqi_aq COMMAND test_aq $<TARGET_FILE:ktqi>)

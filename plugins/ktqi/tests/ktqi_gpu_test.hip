@@ -104,35 +104,41 @@ static const void* dec_fn(int m) {   // the launcher's choice (ktqi_nt.hip.h ktq
     return KF<RateFrac<CB, 2>>::f();
 }
 
+static const void* dec_fn_cub(int m) {
+    constexpr int CB = KTQI_DEV_CB_CUB;
+    return m == 96 ? k_dec_t<RateInt<6, CB>>::f() : m == 112 ? k_dec_t<RateInt<7, CB>>::f()
+         : m == 128 ? k_dec_t<RateInt<8, CB>>::f() : k_dec_t<RateFrac<CB, 2>>::f();
+}
+
 static void test_decode() {
     const int T = 128;
     unsigned* dw; unsigned short* dout;
     HIPCHECK(hipMalloc(&dw, (size_t)T * 64 * 4));
     HIPCHECK(hipMalloc(&dout, (size_t)T * 256 * 2));
     long bad = 0, n = 0, badq = 0;
-    for (int form = 0; form < 2; ++form)   // 0: the decode (fp16 values); 1: mad's madh (the masked-hash form)
-        for (int m = 2; m <= 128; m += 2) {
+    for (int form = 0; form < 3; ++form)   // 0: the decode (fp16 values); 1: mad's madh (the masked-hash form); 2: cub's decode
+        for (int m = form == 2 ? KTQI_CUB_M_MIN : 2; m <= 128; m += 2) {
             const int W = m / 2;
             std::vector<uint32_t> h((size_t)T * W);
             for (auto& x : h) x = rnd() ^ (rnd() << 16);
             HIPCHECK(hipMemcpy(dw, h.data(), h.size() * 4, hipMemcpyHostToDevice));
             void* args[] = { &dw, (void*)&m, &dout };
-            const void* fn = form ? dec_fn<KTQI_DEV_CB_MAD, k_madh_t>(m) : dec_fn<KTQI_DEV_CB_MAD, k_dec_t>(m);
+            const void* fn = form == 2 ? dec_fn_cub(m) : form ? dec_fn<KTQI_DEV_CB_MAD, k_madh_t>(m) : dec_fn<KTQI_DEV_CB_MAD, k_dec_t>(m);
             HIPCHECK(hipLaunchKernel(fn, dim3(T), dim3(32), args, 0, 0));
             std::vector<uint16_t> o((size_t)T * 256);
             HIPCHECK(hipMemcpy(o.data(), dout, o.size() * 2, hipMemcpyDeviceToHost));
             long b = 0;
             for (int t = 0; t < T; ++t) {
                 uint16_t va[256];
-                ktqi_decode_tile(&h[(size_t)t * W], m, KTQI_CB_MAD, va, nullptr);
+                ktqi_decode_tile(&h[(size_t)t * W], m, form == 2 ? KTQI_CB_CUB : KTQI_CB_MAD, va, nullptr);
                 for (int p = 0; p < 256; ++p)
-                    b += form ? (int)(int16_t)o[(size_t)t * 256 + p] != ktqi_a8_wq(h2f(va[p])) : o[(size_t)t * 256 + p] != va[p];
+                    b += form == 1 ? (int)(int16_t)o[(size_t)t * 256 + p] != ktqi_a8_wq(h2f(va[p])) : o[(size_t)t * 256 + p] != va[p];
             }
             if (b) { char s[96]; std::snprintf(s, sizeof s, "A decode m %d form %d: %ld values differ", m, form, b); fail(s); }
-            (form ? badq : bad) += b; n += form ? 0 : (long)T * 256;
+            (form == 1 ? badq : bad) += b; n += form == 1 ? 0 : (long)T * 256;
         }
     dfree(dw); dfree(dout);
-    std::printf("A decode: %ld values over 64 rates x mad, %ld differ; mad's madh: %ld of %ld grid indices differ\n", n, bad,
+    std::printf("A decode: %ld values over 64 rates x mad + 21 x cub, %ld differ; mad's madh: %ld of %ld grid indices differ\n", n, bad,
                 badq, 64L * T * 256);
 }
 
@@ -393,8 +399,8 @@ static bool gemm_case(int m, int cb, int N, int K, bool stacked, const Run& r, s
 static void test_rates() {
     int n = 0, bad = 0;
     double worst = 0, dq_worst = 0;
-    for (int cb : { KTQI_CB_MAD })
-        for (int m = 2; m <= 128; m += 2) {
+    for (int cb : { KTQI_CB_MAD, KTQI_CB_CUB })
+        for (int m = cb == KTQI_CB_CUB ? KTQI_CUB_M_MIN : 2; m <= 128; m += 2) {
             const uint64_t seed = RNG;
             std::vector<char> y1, y17;
             double r1 = 0, r17 = 0;
@@ -436,6 +442,7 @@ static void test_shapes() {
             const int N = j == 2 ? 384 : 512, K = j == 0 ? 1024 : 256;
             bad += !gemm_case(m, KTQI_CB_MAD, N, K, stacked, r);
             ++n;
+            if (m >= KTQI_CUB_M_MIN) { bad += !gemm_case(m, KTQI_CB_CUB, N, K, stacked, r); ++n; }
         }
     // GDN ssm_out: [T, 48, 128] read as [T, 6144]; and a padded 3-D pitch
     for (int m : { 40, 64, 100 }) {
@@ -452,14 +459,15 @@ static void test_t2() {
     int n = 0, bad = 0;
     double worst = 0;
     for (int m : { 8, 36, 40, 64, 100, 128 })
-        for (int cb : { KTQI_CB_MAD }) {
+        for (int cb : { KTQI_CB_MAD, KTQI_CB_CUB }) {
+            if (!ktqi_cb_rate_ok(cb, m)) continue;
             const uint64_t seed = RNG;
             std::vector<char> ya, yb;
             test_pin(KTQI_PIN_T2_OFF, 0);
-            const bool a = gemm_case(m, cb, 512, 512, cb == KTQI_CB_MAD, Run{600, RAD_F16, RAD_BF16, 0, false}, &ya);
+            const bool a = gemm_case(m, cb, 512, 512, true, Run{600, RAD_F16, RAD_BF16, 0, false}, &ya);
             RNG = seed;
             test_pin(KTQI_PIN_T2_OFF, 1);
-            const bool b = gemm_case(m, cb, 512, 512, cb == KTQI_CB_MAD, Run{600, RAD_F16, RAD_BF16, 0, false}, &yb);
+            const bool b = gemm_case(m, cb, 512, 512, true, Run{600, RAD_F16, RAD_BF16, 0, false}, &yb);
             test_pin(KTQI_PIN_T2_OFF, 0);
             // T2 decodes exact fp16 codebook values in wdec while nt_pass uses DQ (grid q scaled once after K loop).
             double mx = 0, ref = 0;

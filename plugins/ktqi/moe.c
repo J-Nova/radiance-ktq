@@ -20,6 +20,7 @@
  * Sized at the declared M (T = M top_k rows); a launch's T is its output's rows. */
 #include "ktqi_moe.h"
 #include "ktqi_moe_dev.h"
+#include "ktqi_code_dev.h"
 #include "ktqi_ragged_abi.h"
 #include "rad_types.h"
 
@@ -1386,12 +1387,20 @@ static int fill_dnrkg(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     return RAD_OK;
 }
 
+/* The codebook's launch; a V2 code goes in the class record its ops never use. */
+static int launch_code(const RadArgs* a, int op, KtqiMoe* q, RadStream s) {
+    KtqiMoeGeom g;
+    if (q->q.cb == KTQI_CB_MAD) return ktqi_launch_moe_mad(q, s);
+    if (q->q.cb < KTQI_CB_MADW) return RAD_E_UNSUPPORTED;   /* a new codebook: its translation unit's launch here (README "The codebook hook") */
+    int rc = ktqi_moe_geom_parse(op, a->p, a->n_p, &g);
+    if (rc == RAD_OK) rc = ktqi_code_arg(&g.code, g.ring_q, g.m, (KtqiCodeArg*)&q->q.g.cls[KTQI_MOE_CODE_CLS]);
+    return rc == RAD_OK ? ktqi_launch_moe_v2(q, s) : rc;
+}
 static int op_launch(const RadArgs* a, RadStream s, int op) {
     KtqiMoe q;
     const int rc = (op == KTQI_MOE_UP_RK || op == KTQI_MOE_DN_RK) ? fill_rk(a, op, &q) : fill(a, op, &q);
     if (rc != RAD_OK) return rc;
-    if (q.q.cb == KTQI_CB_MAD) return ktqi_launch_moe_mad(&q, s);
-    return RAD_E_UNSUPPORTED;   /* a new codebook: its translation unit's launch here (README "The codebook hook") */
+    return launch_code(a, op, &q, s);
 }
 int ktqi_moe_gu_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, KTQI_MOE_GATE_UP); }
 int ktqi_moe_dn_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, KTQI_MOE_DOWN); }
@@ -1406,8 +1415,7 @@ int ktqi_moe_dng_launch(const RadArgs* a, RadStream s) {
     KtqiMoeFinalize fin;
     const int rc = fill_dng(a, &q, &fin);
     if (rc != RAD_OK) return rc;
-    if (q.q.cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
-    const int lrc = ktqi_launch_moe_mad(&q, s);
+    const int lrc = launch_code(a, KTQI_MOE_DOWN_GATHER, &q, s);
     if (lrc != RAD_OK) return lrc;
     return ktqi_launch_moe_finalize(&fin, s);
 }
@@ -1434,8 +1442,14 @@ static int check(int op, int operand, const RadParam* p, int n_p, const RadEncod
     const int pl = ktqi_moe_plane_of(op, operand, &cls);
     if (pl < 0) return RAD_E_UNSUPPORTED;
     if (ktqi_moe_geom_parse(op, p, n_p, &g) != RAD_OK) return RAD_E_SHAPE;
-    if (ktqi_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
-    if (o16 || ecb != g.cb) return RAD_E_DTYPE;
+    if (ktq2_encoding_is(enc)) {   /* a V2 weight: the parameter spells its code out (nt.c); dn_suh is a plane of DOWN, whose code is its own */
+        Ktq2Weight w;
+        char line[KTQ2_CODE_STR], cbs[KTQ2_CB_STR];
+        if (ktq2_encoding_read(enc, g.cb >= KTQI_CB_MADW ? ktqi_code_text(&g.code, line) : 0, &w, 0) != RAD_OK) return RAD_E_DTYPE;
+        if (pl != KTQI_MP_DN_SUH && strcmp(ktqi_code_param(&w.code, w.rows, w.stacked, cbs), rad_param_gets(p, n_p, "codebook", ""))) return RAD_E_DTYPE;
+        em = w.m; stacked = w.stacked; er = w.rows; ec = w.cols; o16 = w.r16; ecb = g.cb;
+    } else if (ktqi_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
+    if (o16 || (pl != KTQI_MP_DN_SUH && ecb != g.cb)) return RAD_E_DTYPE;
     if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes) return RAD_E_SHAPE;
     if (strcmp(enc->plane[sel[0]].role, ktqi_moe_role(pl)) != 0) return RAD_E_SHAPE;
     if (planes[0].rank != 2) return RAD_E_SHAPE;
@@ -1559,7 +1573,7 @@ static void desc(RadOpdDesc* d, uint32_t dt, uint32_t rank, const int64_t* shape
 static int op_shape(int op, const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     KtqiMoeGeom g;
     const KtqiMoePos* at = ktqi_moe_positions(op);
-    if (ktqi_moe_geom_parse(op, p, n_p, &g) != RAD_OK) return RAD_E_UNSUPPORTED;
+    if (ktqi_moe_geom_parse(op, p, n_p, &g) != RAD_OK || g.cb == KTQI_CB_CUB) return RAD_E_UNSUPPORTED;
     if (operand < 0 || operand >= at->n_opd || !out) return RAD_E_SHAPE;
     const int64_t T = g.M * g.top_k;
     const int gate_up = op == KTQI_MOE_GATE_UP || op == KTQI_MOE_GATE_UP4;

@@ -8,7 +8,8 @@
 //
 // Usage:
 //   test_moe KTQI.so [--mode <f16|auto|dot|i8>]
-//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]] [--rate K] [--cold N]
+//   test_moe KTQI.so --v2                                  the KTQ-V2 draft's codes only
+//   test_moe KTQI.so --bench [--code "<line>" L RING] [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]] [--rate K] [--cold N]
 //     (--shapes: only the bench shapes whose name contains one of the substrings; --tokens: those pass lengths;
 //      --rate: both projections of every bench shape at rate K instead of the shape's own;
 //      --cold N: consecutive launches cycle through N routings, so short passes read experts the cache does not hold)
@@ -125,6 +126,8 @@ struct DevOp {
     int64_t scratch_bytes = 0;
 };
 
+static const char* LAUNCH_CB = nullptr;   // the launch's codebook in place of the one the tables were laid out with (test_v2_suite)
+
 static int build_dev(const Case& c, int op, bool stacked, bool one_class, const RadTensor& x, const RadTensor& y,
                      Arena& ar, DevOp* d, const HostOp& ho, bool verify_unrelayout = true, bool chain = false,
                      int64_t container_W = 0) {
@@ -143,8 +146,8 @@ static int build_dev(const Case& c, int op, bool stacked, bool one_class, const 
     d->t[(size_t)at->sorted] = vec_t(ar.up(c.rt.sorted.data(), (size_t)c.rt.T * 4), RAD_I32, c.rt.T);
     d->t[(size_t)at->offset] = vec_t(ar.up(c.rt.off.data(), (size_t)(ne + 1) * 4), RAD_I32, ne + 1);
     RadEncoding enc_gu, enc_dn;
-    if (ktqi_encoding_make(c.m, KTQI_CB_MAD, gate_up ? 1 : 0, gate_up ? 2 * enc_W : enc_W, c.D, &enc_gu) != RAD_OK ||
-        ktqi_encoding_make(c.m, KTQI_CB_MAD, 0, c.D, enc_W, &enc_dn) != RAD_OK)
+    if (code_encoding(c.m, gate_up, gate_up ? 2 * enc_W : enc_W, c.D, &enc_gu) != RAD_OK ||
+        code_encoding(c.m, false, c.D, enc_W, &enc_dn) != RAD_OK)
         return RAD_E_INVAL;
     const int n_class = one_class ? 1 : 2;
     for (int cl = 0; cl < n_class; ++cl)
@@ -203,6 +206,8 @@ static int build_dev(const Case& c, int op, bool stacked, bool one_class, const 
             }
             d->t[(size_t)opd] = t;
         }
+    if (LAUNCH_CB)
+        for (RadParam& q : d->p) if (!std::strcmp(q.key, "codebook")) q = RAD_STR("codebook", LAUNCH_CB);
     RadArgs a{};
     a.p = d->p.data();
     a.n_p = (int)d->p.size();
@@ -1618,6 +1623,122 @@ static void test_refusals() {
     std::printf("C refusals: %d\n", n);
 }
 
+// ============================================================================= the KTQ-V2 draft's codes (ktqi_code.h)
+// Every weight the kernels decode, through the reference: a row's input is one row of the 128-point Hadamard matrix, so its output is one column of the
+// decoded matrix, and one wrong window in a 128-row block of it stands out against the output's rounding (the worst block's rel_rms, bounds below). The
+// reference decodes the values the form uses: exact ones in the fp16 forms and in the byte-sum (dot) decode, those rounded to the int8 grid in the int8
+// tile forms. They differ for a pkb without a byte mask (quarter steps), by about 1 % of an output.
+static double worst_block(const std::vector<uint16_t>& got, const std::vector<uint16_t>& ref, int64_t width, bool bf) {
+    double w = 0;
+    for (size_t b = 0; b + 128 <= ref.size() && width; b += 128) {
+        double se = 0, sr = 0;
+        for (size_t i = b; i < b + 128; ++i) {
+            const double x = bf ? bf2f(got[i]) : h2f(got[i]), y = bf ? bf2f(ref[i]) : h2f(ref[i]);
+            se += (x - y) * (x - y); sr += y * y;
+        }
+        w = std::max(w, std::isfinite(se) ? (sr > 0 ? std::sqrt(se / sr) : se > 0) : 1e30);
+    }
+    return w;
+}
+
+static void test_down_gather_suite();
+
+static void test_v2_suite() {
+    struct Code { const char* name; int line, L, ring, parts; };
+    static const Code codes[] = {
+        { "mad L16", KTQI_LINE_MAD, 16, 1, 1 }, { "mad L20 c8", KTQI_LINE_MAD, 20, 8, 1 }, { "mad L20 c3p2", KTQI_LINE_MAD, 20, 3, 2 }, { "mad L24 c8", KTQI_LINE_MAD, 24, 8, 1 },
+        { "pkb L16", KTQI_LINE_PKB16, 0, 1, 1 }, { "pkb c8", KTQI_LINE_PKB, 0, 8, 1 }, { "pkb masked c8", KTQI_LINE_PKBM, 0, 8, 1 }, { "pkb L24 c8", KTQI_LINE_PKB24, 0, 8, 1 },
+        { "mad L22 c8", KTQI_LINE_MAD, 22, 8, 1 }, { "pkb L22 c8", KTQI_LINE_PKB22, 0, 8, 1 },
+        { "n8 K3 c8", KTQI_LINE_N8, 0, 8, 1 }, { "n8 K2", KTQI_LINE_N8K2, 0, 1, 1 }, { "n8 K2.5", KTQI_LINE_N8K25, 0, 1, 1 }, { "n8 K4", KTQI_LINE_N8K4, 0, 1, 1 },
+    };
+    long n = 0, v1 = 0, bad = 0;
+    double worst[2] = {0, 0};
+    for (const Code& k : codes)
+        for (int m : {32, 36, 40, 44, 46, 48, 50, 52, 56, 64}) {
+            std::memset(&CODE, 0, sizeof CODE);
+            if (ktqi_code_parse(ktqi_code_table(k.line), &CODE)) { fail("a code's line"); return; }
+            CODE.window = k.L ? k.L : ktqi_code_reach(&CODE, m); CODE.ring = k.ring; CODE.parts = k.parts;
+            if (ktqi_code_unserved(&CODE, m)) continue;
+            // 5 blocks and 6: rings that wrap at an odd length, and a column pair's kernels (an even count of blocks). own: each matrix's own rows (KTQI_MOE_SHARED_SUH=0;
+            // this test's input scales are all ones, which the int8 prefill otherwise takes as shared).
+            struct Form { const char *mode, *shape; bool int8, up, own; int64_t W, D; std::vector<int> lens; const char* up_rw; };
+            static const Form forms[] = {
+                { "f16", "decode", false, false, false, 640, 896, {33, 0, 40}, nullptr },  { "f16", "prefill", false, false, false, 640, 896, {33, 0, 40}, nullptr },
+                { "dot", "decode", false, false, false, 640, 896, {1, 2, 2, 1}, nullptr },  { "i8", "prefill", true, false, false, 640, 896, {33, 0, 40}, nullptr },
+                { "i8", "prefill", true, false, false, 768, 1024, {70, 64}, nullptr },     { "i8", "prefill", true, false, true, 640, 896, {33, 0, 40}, nullptr },
+                { "i8", "prefill", true, false, true, 768, 1024, {150, 140}, nullptr },    { "f16", "decode", false, true, false, 640, 896, {33, 0, 40}, nullptr },
+                { "i8", "prefill", true, true, false, 640, 896, {33, 0, 40}, nullptr },    { "i8", "prefill", true, true, true, 768, 1024, {150, 140}, nullptr },
+                { "i8", "prefill", true, true, true, 640, 896, {150, 140}, "96" },         { "i8", "prefill", true, true, false, 640, 896, {150, 140}, "128" },
+            };
+            int form = -1;
+            for (const Form& F : forms) {
+                ++form;
+                const bool int8 = F.int8, up = F.up;
+                const int64_t W = F.W, D = F.D;
+                const std::vector<int>& lens = F.lens;
+                CODE_V2 = true;
+                Case c = make_custom_case(m, W, D, lens, 0, 0, {}, 0, true, up);
+                for (auto* w : {&c.gu, &c.dn})
+                    for (Expert& e : *w) {
+                        std::fill(e.suh.begin(), e.suh.end(), f2h(1.f));
+                        std::fill(e.suh1.begin(), e.suh1.end(), f2h(1.f));
+                        std::fill(e.svh.begin(), e.svh.end(), f2h(1.f / 11));
+                    }
+                std::fill(c.a.begin(), c.a.end(), (uint16_t)0);
+                std::vector<uint16_t> h((size_t)(c.rt.T * W), 0), hr, y0, hd, yd;
+                const int first = (int)(rnd() & 1023);
+                for (int64_t t = 0; t < c.rt.T; ++t) {
+                    const int a = (int)((first + t * 37) % D), b = (int)((first + t * 37) % W);
+                    for (int i = 0; i < 128; ++i) {
+                        c.a[(size_t)(t * D + a / 128 * 128 + i)] = __builtin_parity((unsigned)(i & (a & 127))) ? 0xBF80 : 0x3F80;
+                        h[(size_t)(t * W + b / 128 * 128 + i)] = __builtin_parity((unsigned)(i & (b & 127))) ? 0xBC00 : 0x3C00;
+                    }
+                }
+                ktqi_moe_ref_int8 = int8;
+                HostOp hd_op;
+                hr.assign(h.size(), 0);
+                y0.assign((size_t)(c.rt.T * D), 0);
+                std::vector<uint16_t> unused;
+                int rc = ref_pair(c, false, false, &hr, &unused);
+                build_op(c, KTQI_MOE_DOWN, false, false, mat_t(h.data(), RAD_F16, c.rt.T, W), mat_t(y0.data(), RAD_BF16, c.rt.T, D), &hd_op);
+                RadArgs a = args_of(hd_op);
+                if (rc == RAD_OK) rc = ktqi_moe_ref_launch(&a, KTQI_MOE_DOWN);
+                ktqi_moe_ref_int8 = 0;
+                set_env_opt("KTQI_MOE_MODE", F.mode);
+                set_env_opt("KTQI_MOE_FORM", F.shape);
+                set_env_opt("KTQI_MOE_SHARED_SUH", F.own ? "0" : nullptr);
+                set_env_opt("KTQI_MOE_UP_RW", F.up_rw);
+                const DevRun r = run_dev(c, false, false, &h);
+                char s[200];
+                std::snprintf(s, sizeof s, "V2 %s m%d form %d %s %s%s W%lld", k.name, m, form, F.mode, F.shape, up ? " up" : "", (long long)W);
+                if (rc != RAD_OK || r.rc != RAD_OK) { fail(std::string(s) + ": rc " + std::to_string(rc) + " / " + std::to_string(r.rc)); ++bad; continue; }
+                const double eh = worst_block(r.h, hr, W, false), ey = worst_block(r.y, y0, D, true);
+                worst[0] = std::max(worst[0], eh); worst[1] = std::max(worst[1], ey);
+                ++n;
+                if (!(eh < 3e-3) || !(ey < 4e-3)) { ++bad; fail(std::string(s) + ": worst block h " + std::to_string(eh) + " y " + std::to_string(ey)); }
+                if (k.line == KTQI_LINE_MAD && k.L == 16) {   // read "mad" so far: V1's kernels. The same code spelled out takes the V2 ones: the same bytes
+                    char cb[KTQ2_CB_STR];
+                    std::snprintf(cb, sizeof cb, "%s l=16 c=1 q=1", ktqi_code_table(KTQI_LINE_MAD));
+                    LAUNCH_CB = cb;
+                    const DevRun q = run_dev(c, false, false, &h);
+                    LAUNCH_CB = nullptr;
+                    ++v1;
+                    if (q.rc != RAD_OK || q.h != r.h || q.y != r.y) { ++bad; fail(std::string(s) + ": the V2 kernels do not give V1's bytes"); }
+                }
+            }
+        }
+    for (const char* o : {"KTQI_MOE_MODE", "KTQI_MOE_FORM", "KTQI_MOE_SHARED_SUH", "KTQI_MOE_UP_RW"}) set_env_opt(o, nullptr);
+    for (int line : {KTQI_LINE_MAD, KTQI_LINE_PKB, KTQI_LINE_N8}) {   // down_gather: against the V2 down just checked (its cases at K 2.5)
+        std::memset(&CODE, 0, sizeof CODE);
+        ktqi_code_parse(ktqi_code_table(line), &CODE);
+        CODE.window = line == KTQI_LINE_MAD ? 20 : ktqi_code_reach(&CODE, 40); CODE.ring = 8; CODE.parts = 1;
+        CODE_V2 = true;
+        test_down_gather_suite();
+    }
+    CODE_V2 = false;
+    std::printf("V2 codes: %ld launches' pairs, %ld against V1's kernels, %ld bad; worst block rel_rms h %.2g (bound 3e-3) y %.2g (4e-3)\n", n, v1, bad, worst[0], worst[1]);
+}
+
 // ============================================================================= --bench (bench_moe)
 static double now_us() {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1801,7 +1922,7 @@ struct BenchWeights {
     std::vector<RadParam> dn_p;
     char rate_gu[16]{};
     char rate_dn[16]{};
-    char cbn[8]{"mad"};
+    char cbn[KTQ2_CB_STR], cbd[KTQ2_CB_STR];   // the two projections' codebook parameters
 };
 
 static bool BENCH_SHARED_SUH = false;            // --shared-suh: identical suh == suh1 across all gate_up experts
@@ -1813,6 +1934,8 @@ static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* 
     const int first_op = sh.ungated ? KTQI_MOE_UP : KTQI_MOE_GATE_UP;
     const int64_t N_first = sh.ungated ? sh.W : 2 * sh.W;
 
+    code_param(N_first, !sh.ungated, bw->cbn);
+    code_param(sh.D, false, bw->cbd);
     bw->gu_p = {
         RAD_INT("M", 1), RAD_INT("N", N_first), RAD_INT("K", sh.D), RAD_INT("n_expert", sh.ne),
         RAD_INT("top_k", sh.k), RAD_STR("dtype", bw->rate_gu), RAD_STR("codebook", bw->cbn),
@@ -1824,13 +1947,12 @@ static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* 
 
     bw->dn_p = {
         RAD_INT("M", 1), RAD_INT("N", sh.D), RAD_INT("K", sh.W), RAD_INT("n_expert", sh.ne),
-        RAD_INT("top_k", sh.k), RAD_STR("dtype", bw->rate_dn), RAD_STR("codebook", bw->cbn),
+        RAD_INT("top_k", sh.k), RAD_STR("dtype", bw->rate_dn), RAD_STR("codebook", bw->cbd),
         RAD_INT("h_rot", sh.h_rot),
     };
 
     RadEncoding enc_gu, enc_dn;
-    if (ktqi_encoding_make(sh.m_gu, KTQI_CB_MAD, sh.ungated ? 0 : 1, N_first, sh.D, &enc_gu) != RAD_OK ||
-        ktqi_encoding_make(sh.m_dn, KTQI_CB_MAD, 0, sh.D, sh.W, &enc_dn) != RAD_OK)
+    if (code_encoding(sh.m_gu, !sh.ungated, N_first, sh.D, &enc_gu) != RAD_OK || code_encoding(sh.m_dn, false, sh.D, sh.W, &enc_dn) != RAD_OK)
         return false;
 
     const float gs = 12.f / std::sqrt((float)sh.D), ds = 12.f / std::sqrt((float)sh.W);
@@ -1925,6 +2047,7 @@ static void test_down_gather_suite() {
                             int64_t M, bool ew_f32, bool with_sh, bool sig_act, int hc, bool write_y,
                             float ew_scale, int drop_every) {
         ++n_cases;
+        if (CODE_V2) m = 40;
         RNG = 0xD6000000ull ^ (uint64_t)(m * 97 + W * 13 + M * 29 + hc * 7 + (ew_f32 ? 1 : 0) + (with_sh ? 2 : 0));
         Case c = make_case(m, W, D, ne, k, M, 1, 1, drop_every ? 1 : 0, drop_every, 1);
         const int64_t T = c.rt.T;
@@ -4445,7 +4568,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..] [--rate K] [--cold N]] [--mode <f16|auto|dot|i8>]\n");
         return 2;
     }
-    bool bench_mode = false;
+    bool bench_mode = false, v2_only = false;
     std::string cli_mode;
     auto split = [](const char* v) {
         std::vector<std::string> out;
@@ -4473,6 +4596,14 @@ int main(int argc, char** argv) {
             if (BENCH_COLD < 1) { std::fprintf(stderr, "--cold %s: want N >= 1\n", argv[i]); return 2; }
         } else if (!std::strcmp(argv[i], "--shared-suh")) {
             BENCH_SHARED_SUH = true;
+        } else if (!std::strcmp(argv[i], "--v2")) {
+            v2_only = true;
+        } else if (!std::strcmp(argv[i], "--code") && i + 3 < argc) {   // --code "<line>" L RING: the bench's experts in a KTQ-V2 draft code
+            std::memset(&CODE, 0, sizeof CODE);
+            if (ktqi_code_parse(argv[i + 1], &CODE)) { std::fprintf(stderr, "--code %s: not a code's line\n", argv[i + 1]); return 2; }
+            CODE.window = std::atoi(argv[i + 2]); CODE.ring = std::atoi(argv[i + 3]); CODE.parts = 1;
+            CODE_V2 = true;
+            i += 3;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
@@ -4494,6 +4625,12 @@ int main(int argc, char** argv) {
         set_env_opt("KTQI_MOE_MODE", orig_mode.empty() ? nullptr : orig_mode.c_str());
         set_env_opt("KTQI_MOE_FORM", orig_form.empty() ? nullptr : orig_form.c_str());
         return 0;
+    }
+
+    if (v2_only) {
+        test_v2_suite();
+        std::printf(FAILS ? "FAIL (%d)\n" : "PASS\n", FAILS);
+        return FAILS ? 1 : 0;
     }
 
     const std::string active_mode = !cli_mode.empty() ? cli_mode : orig_mode;
@@ -4523,6 +4660,7 @@ int main(int argc, char** argv) {
         test_i8_wide_units();
         test_shared_suh_suite();
         test_down_gather_suite();
+        test_v2_suite();
     }
 
     set_env_opt("KTQI_MOE_MODE", orig_mode.empty() ? nullptr : orig_mode.c_str());

@@ -34,8 +34,21 @@ int ktqi_codebook_q(uint32_t state, int cb) {
     return 0;
 }
 
+uint16_t ktqi_cub_w(uint32_t state) {
+    const uint32_t h = (state & 0xFFFFu) * KTQI_CUB_A;
+    int q = -KTQI_CUB_OFF, i;
+    for (i = 0; i < 4; ++i) q += (int)((h >> (8 * i) & 255u) * (KTQI_CUB_DOT >> (8 * i) & 255u));
+    {   /* every product and the fma are exact in double: one rounding an op */
+        const double v = ktq_half_to_float(ktq_half_from_double((double)q));
+        const double a = ktq_half_to_float(ktq_half_from_double(v * (double)ktq_half_to_float(KTQI_CUB_S1)));
+        const double a2 = ktq_half_to_float(ktq_half_from_double(a * a));
+        return ktq_half_from_double(a2 * a + a);
+    }
+}
+
 static uint16_t g_mad_lut[65536];
 static float g_mad_lut_f32[65536];
+static uint16_t g_cub_lut[65536];
 static int g_pos_tr[256];
 static int g_pos_tc[256];
 
@@ -47,6 +60,7 @@ static void ktqi_build_luts(void) {
         const int q = (int)ktqi_mad_sum(s) - 126;
         g_mad_lut[s] = ktq_half_from_double((double)((float)q * s4));
         g_mad_lut_f32[s] = ktq_half_to_float(g_mad_lut[s]);
+        g_cub_lut[s] = ktq_half_from_double((double)ktq_half_to_float(ktqi_cub_w(s)) * (double)ktq_half_to_float(KTQI_CUB_S));
     }
     for (p = 0; p < 256; ++p) ktq_pos_to_tile(p, &g_pos_tr[p], &g_pos_tc[p]);
 }
@@ -71,6 +85,10 @@ static void ktqi_init_luts(void) {
 uint16_t ktqi_codebook_value(uint32_t state, int cb) {
     /* mad: fp16(q 4 K_INV): q 4 K_INV is exact in f32, one rounding.
      * 16-bit states use the bit-exact uint16_t[65536] LUT; wider states fall back to the formula. */
+    if (cb == KTQI_CB_CUB) {
+        ktqi_init_luts();
+        return g_cub_lut[state & 0xFFFFu];
+    }
     if (cb != KTQI_CB_MAD) return 0;
     if (state < 65536u) {
         ktqi_init_luts();
@@ -80,6 +98,65 @@ uint16_t ktqi_codebook_value(uint32_t state, int cb) {
         const float s4 = 4.0f * ktq_half_to_float(0x1EEE);
         return ktq_half_from_double((double)((float)ktqi_codebook_q(state, cb) * s4));
     }
+}
+
+uint32_t ktqi_code_sum(const KtqiCode* c, int m, int i, uint32_t state) {
+    uint32_t h;
+    if (c->kind == KTQI_CB_PKB) {
+        const uint32_t u = state & 0xFFFFu;
+        uint32_t s = u >> 8;
+        int at = c->s1;
+        if (at == KTQI_PKB_PAIR) {   /* k: the bits of the pair's newer position */
+            const int n = m % 16, j = (i & 15) | 1, k = m / 16 + ((j + 1) * n / 16 - j * n / 16);
+            at = i & 1 ? 8 + k : 16 - k;
+        }
+        s |= (state >> at & 255u) << 8;
+        h = ((u * (c->a & 0xFFFFu) + s) & 0xFFFFu) | (u * (c->a >> 16) + s) << 16;
+    } else if (c->kind == KTQI_CB_N8) {
+        uint32_t t = c->d;
+        int j;
+        for (j = 0; j < 8; ++j) {
+            int x = (int)(state >> 4 * j & 15u), w = (int)((uint32_t)c->s1 >> 4 * j & 15u);
+            if (c->sg & 1 && x > 7) x -= 16;
+            if (c->sg & 2 && w > 7) w -= 16;
+            t += (uint32_t)(x * w);
+        }
+        h = (t & 0xFFFFFFu) * c->a + c->b;
+    } else h = state * c->a + c->b;
+    h &= c->mask * 0x01010101u;
+    return (h & 255u) + (h >> 8 & 255u) + (h >> 16 & 255u) + (h >> 24);
+}
+
+int ktqi_decode_tile_code(const uint32_t* words, const uint32_t* prev, int m, const KtqiCode* c, uint16_t values[256], int8_t* q8, uint32_t* states) {
+    const int ka = m / 16, mask = ktqi_mask(m % 16), nw = m / 2, L = c ? c->window : 0;
+    float step;
+    int i, S = 0, bias;
+    if (!words || !prev || !values || m < 2 || m > 160 || m % 2 || L < 16 || L > 24 || 32 * nw < L) return -1;
+    if (c->kind != KTQI_CB_CUB && c->kind != KTQI_CB_MADW && c->kind != KTQI_CB_PKB && c->kind != KTQI_CB_N8) return -1;
+    if (c->kind == KTQI_CB_CUB && (c->a != KTQI_CUB_A || c->b != KTQI_CUB_DOT || c->off != KTQI_CUB_OFF || c->s1 != KTQI_CUB_S1 || c->step != KTQI_CUB_S || q8)) return -1;
+    step = ktq_half_to_float((uint16_t)c->step);
+    bias = c->kind == KTQI_CB_N8 ? c->off : 2 * (int)c->mask;
+    for (i = 0; i < 256; ++i) {
+        const int d = ka + ((mask >> (i & 15)) & 1);
+        int start, wi, o;
+        uint64_t w2;
+        uint32_t st;
+        S += d;
+        start = S - L;   /* may be negative: the last bits of prev */
+        wi = start >= 0 ? start >> 5 : -1;
+        o = start - 32 * wi;
+        w2 = ((uint64_t)(wi < 0 ? prev[nw - 1] : words[wi]) << 32) | (uint64_t)(wi + 1 < nw ? words[wi + 1] : 0u);
+        st = (uint32_t)(w2 >> (64 - L - o)) & ((1u << L) - 1u);
+        if (states) states[i] = st;
+        if (!d) st ^= salt16(i);
+        if (c->kind == KTQI_CB_CUB) values[i] = ktqi_codebook_value(st, KTQI_CB_CUB);
+        else {
+            const int s = (int)ktqi_code_sum(c, m, i, st);
+            values[i] = ktq_half_from_double((double)((float)(s - bias) * step));
+            if (q8) q8[i] = (int8_t)(c->kind == KTQI_CB_MADW ? s - bias : c->kind == KTQI_CB_N8 ? ((s - bias + 1025) >> 2) - 256 : c->mask == 255u ? ((s + 3) >> 2) - 128 : (s - bias) / 4);
+        }
+    }
+    return 0;
 }
 
 int ktqi_decode_tile(const uint32_t* words, int m, int cb, uint16_t values[256], uint16_t* states) {
@@ -111,15 +188,25 @@ int ktqi_decode_what_rows(const KtqiView* v, int64_t row0, int64_t n, float* out
     uint16_t val[256];
     int p;
     int64_t tn, tk, rw;
-    if (!v || !v->record || !out || !ktqi_rate_ok(v->m) || !ktqi_codebook_name(v->cb)) return -1;
+    int64_t mrows, m0;
+    float q8s = 0;
+    int8_t q8[256];
+    if (!v || !v->record || !out || (!v->code && (!ktqi_rate_ok(v->m) || !ktqi_codebook_name(v->cb)))) return -1;
     if (v->rows <= 0 || v->cols <= 0 || v->rows % 16 || v->cols % 16 || row0 < 0 || n < 0 ||
         n > v->rows || row0 > v->rows - n)
         return -2;
     ktqi_init_luts();
     rw = (v->cols / 16) * (v->m / 2);
+    mrows = v->suh1 ? v->rows / 2 : v->rows;
+    if (v->code && v->code->ring > 1 && (mrows % 128 || v->ring_q < 1 || mrows / 128 % v->ring_q)) return -2;
+    q8s = 4.0f * ktq_half_to_float(0x1EEE);   /* the int8 grid */
     for (tn = row0 / 16; tn * 16 < row0 + n; ++tn)
-        for (tk = 0; tk < v->cols / 16; ++tk) {
-            ktqi_decode_tile(v->record + tn * rw + tk * (v->m / 2), v->m, v->cb, val, 0);
+        for (tk = 0, m0 = v->suh1 && tn * 16 >= mrows ? mrows / 16 : 0; tk < v->cols / 16; ++tk) {
+            if (v->code) {   /* the rings are a matrix's: a stacked weight's halves have their own */
+                const int64_t tm = tn - m0, tp = v->code->ring > 1 ? m0 + ktqi_ring_prev(tm / 8, v->ring_q, v->code->ring) * 8 + tm % 8 : tn;
+                if (ktqi_decode_tile_code(v->record + tn * rw + tk * (v->m / 2), v->record + tp * rw + tk * (v->m / 2), v->m, v->code, val, v->int8 ? q8 : 0, 0)) return -1;
+                if (v->int8) for (p = 0; p < 256; ++p) val[p] = ktq_half_from_double((double)((float)q8[p] * q8s));
+            } else ktqi_decode_tile(v->record + tn * rw + tk * (v->m / 2), v->m, v->cb, val, 0);
             for (p = 0; p < 256; ++p) {   /* position p decodes W_hat[k = 16 tk + r][n = 16 tn + c] */
                 const int64_t i = tn * 16 + g_pos_tc[p];
                 if (i < row0 || i >= row0 + n) continue;

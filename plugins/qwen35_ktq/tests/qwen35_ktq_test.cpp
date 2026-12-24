@@ -399,8 +399,8 @@ void test_act_modes() {
         const char* mixed[] = { "a8g128", "a8t", "a8g256" };   /* ssm qkv a8t, ssm z a8g256: one group, three modes */
         m.kv_val = mixed;
         RadBuilder b{};
-        assert(qwen35_ktq::declare(&b, &m, &ctx) != RAD_OK);
-        printf("  -> OK (a shared-input group with two modes refused)\n");
+        assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        printf("  -> OK (a shared-input group with two modes)\n");
     }
     {
         const char* bad[] = { "a8g100", "a8t", "a8t" };
@@ -1232,9 +1232,9 @@ void test_ab() {
 
     /* refusals */
     {
-        vals[2 * 0 + 0] = "f16";   /* layer 0's ssm_qkv f16 against z / ab a8g128 */
+        vals[2 * 0 + 0] = "f16";   /* layer 0's ssm_qkv f16 beside z / ab a8g128: a mixed group (test_int8_records) */
         RadBuilder b1{};
-        assert(qwen35_ktq::declare(&b1, &m, &ctx) == RAD_E_FORMAT);
+        assert(qwen35_ktq::declare(&b1, &m, &ctx) == RAD_OK);
         vals[0] = "a8g128";
         for (auto& w : v3) if (std::strstr(w.name, "ssm_ab")) w.rows = 256;
         RadBuilder b2{};
@@ -5085,20 +5085,79 @@ void test_int8_records() {
         V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
         printf("  -> OK (an int8 ssm_ab: the layer fuses, ab reads the qkv / z pair; whole at TP2; lint clean)\n");
     }
-    {   /* a group mixing int8 with ktqi: refused by name */
-        for (auto& w : v3) if (!std::strcmp(w.name, "blk.0.ssm_z.weight")) w.i8 = 0;
-        RadBuildCtx ctx = make_ctx(0, 1, 4096, 262144);
-        RadBuilder b{};
-        int st = 0;
-        std::string err;
-        {
-            AbStderr ce;
-            st = qwen35_ktq::declare(&b, &m, &ctx);
-            err = ce.text();
-        }
-        for (auto& w : v3) if (!std::strcmp(w.name, "blk.0.ssm_z.weight")) w.i8 = 1;
-        assert(st == RAD_E_FORMAT && err.find("int8 as a whole") != std::string::npos &&
-               err.find("blk.0.ssm_qkv.weight") != std::string::npos);
+    {   /* mixed groups: int8 records, a8g128 and f16 (mad and cub) weights on one input. The AQ site serves the a8g128
+         * members alone (its planes) and writes the group's bf16 input for the others; one pair for the int8 members */
+        struct Mx { const char* qkv; const char* z; const char* qg; const char* k; const char* v; };
+        const Mx mx[] = { { "i8", "a8g128", "a8g128", "i8", "f16" }, { "f16", "a8g128", "cub", "a8g128", "a8g128" },
+                          { "a8g128", "i8", "i8", "a8g128", "i8" }, { "i8", "f16", "a8g128", "a8g128", "i8" },
+                          { "f16", "cub", "f16", "cub", "i8" } };
+        for (const Mx& x : mx)
+            for (int world : { 1, 2 }) {
+                std::vector<V3Weight> vm = v3;
+                std::vector<const char*> vv = vals;
+                auto put = [&](const char* n, const char* kind) {
+                    for (size_t i = 0; i < vm.size(); ++i)
+                        if (!std::strcmp(vm[i].name, n)) {
+                            vm[i].i8 = !std::strcmp(kind, "i8");
+                            const bool cub = !std::strcmp(kind, "cub");
+                            if (cub) { vm[i].cb = KTQI_CB_CUB; vm[i].m = 120; }
+                            vv[i] = cub || !std::strcmp(kind, "f16") ? "f16" : "a8g128";
+                        }
+                };
+                put("blk.0.ssm_qkv.weight", x.qkv); put("blk.0.ssm_z.weight", x.z);
+                put("blk.3.attn_qg.weight", x.qg); put("blk.3.attn_k.weight", x.k); put("blk.3.attn_v.weight", x.v);
+                V3_WEIGHTS = vm.data(); N_V3 = (int)vm.size();
+                RadModelMeta mm = m;
+                mm.kv_val = vv.data();
+                RadBuildCtx ctx = make_ctx(0, world, 4096, 262144);
+                RadBuilder b{};
+                assert(qwen35_ktq::declare(&b, &mm, &ctx) == RAD_OK);
+                const char* kinds[5] = { x.qkv, x.z, x.qg, x.k, x.v };
+                const char* names5[5] = { "blk.0.ssm_qkv.weight", "blk.0.ssm_z.weight", "blk.3.attn_qg.weight",
+                                          "blk.3.attn_k.weight", "blk.3.attn_v.weight" };
+                for (int i = 0; i < 5; ++i) {
+                    const bool i8 = !std::strcmp(kinds[i], "i8"), a8 = !std::strcmp(kinds[i], "a8g128");
+                    int members = 0, seen = 0;
+                    for (int j = i < 2 ? 0 : 2; j < (i < 2 ? 2 : 5); ++j) members += !std::strcmp(kinds[j], "a8g128");
+                    for (const auto& op : b.ops) {
+                        const std::string w = op.w.empty() ? std::string() : b.weights[op.w[0] - 1].name;
+                        if (w == names5[i]) { ++seen; assert(i8 && op.op == "gemm_nt_q"); }
+                        if (w == std::string(names5[i]) + ".record") {
+                            ++seen;
+                            assert(!i8 && op.op == qwen35_ktq::kKtqiDenseOp && pint(op, "aq_planes", 0) == (a8 ? members : 0));
+                            assert(pstr(op, "codebook") == (!std::strcmp(kinds[i], "cub") ? "cub" : "mad"));
+                            assert(!a8 || pint(op, "aq_plane", -1) < members);
+                        }
+                    }
+                    assert(seen == 1);
+                }
+                for (int64_t T : { (int64_t)1, (int64_t)8, (int64_t)64, (int64_t)1024 }) {
+                    std::vector<int32_t> toks((size_t)T, 0);
+                    int32_t out1[1] = { 0 }, cu[3] = { 0, (int32_t)T, (int32_t)T };
+                    RadCtx c{};
+                    c.rank = 0; c.world = world;
+                    RadBatch batch{};
+                    batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+                    batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+                    qwen35_ktq::step(&c, &batch);
+                    assert(report_lint(lint_step(b, { &c })) == 0);
+                    /* every reader of the group's bf16 input runs after a launch that writes it */
+                    for (size_t i = 0; i < c.issues.size(); ++i) {
+                        const auto* d = b.op_of(c.issues[i].op);
+                        if (!d || d->op != "had_quant_act_i8g" || buf_name(b, d->reads[0]) != "h") continue;
+                        bool wrote = false;
+                        for (size_t j = i; j-- > 0;) {
+                            const auto* e = b.op_of(c.issues[j].op);
+                            if (!e || (e->op != KTQI_OP_ACTQ && e->op.find("rmsnorm") == std::string::npos)) continue;
+                            wrote = std::find(e->writes.begin(), e->writes.end(), d->reads[0]) != e->writes.end();
+                            break;   /* the group's producer */
+                        }
+                        assert(wrote);
+                    }
+                }
+            }
+        V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+        printf("  -> OK (mixed groups: int8 / a8g128 / f16 / cub siblings, 5 mixes at TP1 and TP2, 1 .. 1024 rows, lint clean)\n");
     }
     {   /* an int8 head: refused by name */
         static std::vector<V3Weight> vh;
@@ -5116,7 +5175,7 @@ void test_int8_records() {
         }
         assert(st == RAD_E_FORMAT && err.find("'output.weight' is an int8 weight") != std::string::npos);
     }
-    printf("  -> OK (refused by name: ssm_qkv int8 beside a ktqi ssm_z, an int8 head)\n");
+    printf("  -> OK (refused by name: an int8 head)\n");
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 

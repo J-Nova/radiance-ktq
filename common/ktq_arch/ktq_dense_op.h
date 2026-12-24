@@ -82,6 +82,9 @@ struct KtqDenseWeight {
     }
 };
 
+/* A codebook on the int8 grid (mad and the KTQ-V2 draft's mad and pkb): its a8g128 weights take producer-quantised rows. */
+inline bool ktq_grid_cb(int cb) { return cb == KTQI_CB_MAD || cb == KTQI_CB_MADW || cb == KTQI_CB_PKB || cb == KTQI_CB_N8; }
+
 /* The container metadata the weights' activation modes are read from (ktq_act.h keys), set for the length of one
  * declare by KtqActScope: the block helpers declare weights without the model metadata in hand. */
 inline const RadModelMeta*& ktq_act_meta() { static thread_local const RadModelMeta* m = nullptr; return m; }
@@ -150,6 +153,19 @@ inline int ktq_act_of(const char* name, char* out) {
     }
     ktq_act_str(&a, out);
     return RAD_OK;
+}
+
+/* A KTQ-V2 draft weight's record (ktqi_code.h; its code from the file's metadata when the build's table lacks it). Refuses, by name and reason, another
+ * draft, an unknown code and a code no kernel here serves. */
+inline int ktq2_read_weight(const char* name, const RadEncoding& enc, Ktq2Weight* w) {
+    char key[48];
+    const char* why = nullptr;
+    const RadModelMeta* m = ktq_act_meta();
+    const int rc = ktq2_encoding_read(&enc, m ? rad_meta_gets(m, ktq2_code_key(&enc, key), nullptr) : nullptr, w, &why);
+    if (rc == RAD_OK) why = ktqi_code_unserved(&w->code, w->m);
+    if (!why) return RAD_OK;
+    std::fprintf(stderr, "radiance: %s: '%s' (%s, %s): %s: refused at load\n", ktq_log_tag(), name, enc.scheme, enc.transform, why);
+    return RAD_E_FORMAT;
 }
 
 /* Declared names outlive the declare that made them (rad_arch.h Names); the helpers here have no Names in hand. The engine's
@@ -306,10 +322,21 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         std::snprintf(out->rate, sizeof out->rate, "i8");
         if (ktq_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
         out->codes_bytes = rows * cols;
-    } else if (status == RAD_OK && ktqi_encoding_is(&enc)) {
+    } else if (status == RAD_OK && (ktqi_encoding_is(&enc) || ktq2_encoding_is(&enc))) {
         int m = 0, cb = 0, r16 = 0;
         int64_t er = 0, ec = 0;
-        if (ktqi_encoding_read_r16(&enc, &m, &cb, &stacked, &er, &ec, &r16) != RAD_OK) {
+        Ktq2Weight v2{};
+        const bool is_v2 = ktq2_encoding_is(&enc);
+        if (is_v2) {
+            RAD_ARCH_TRY(ktq2_read_weight(name, enc, &v2));
+            m = v2.m; cb = v2.code.kind; stacked = v2.stacked; er = v2.rows; ec = v2.cols; r16 = v2.r16;
+            /* a rank's rows are whole rings: every part belongs to one rank */
+            if (v2.code.ring > 1 && (spanned || (shard == RAD_SHARD_ROW && world > 1 && (er / (stacked ? 256 : 128) % v2.code.parts || v2.code.parts % world)))) {
+                std::fprintf(stderr, "radiance: %s: '%s' has rings of tiles in %d part(s) of its rows: %d rank(s) or a row span would cut them\n",
+                             ktq_log_tag(), name, v2.code.parts, world);
+                return RAD_E_UNSUPPORTED;
+            }
+        } else if (ktqi_encoding_read_r16(&enc, &m, &cb, &stacked, &er, &ec, &r16) != RAD_OK) {
             std::fprintf(stderr, "radiance: %s: '%s' is a ktqi weight with an encoding ktqi does not serve "
                                  "(mad, any rate in 1/8 steps): refused at load\n", ktq_log_tag(), name);
             return RAD_E_FORMAT;
@@ -344,7 +371,15 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         out->bits = m;   /* ktqi: 16 K */
         out->codebook = cb;
         out->cb_name = ktqi_codebook_name(cb);
-        if (ktq_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
+        if (is_v2) {   /* the code spelled out; the record's activations, unless the metadata names this weight */
+            char p[KTQ2_CB_STR];
+            out->cb_name = ktq_name(ktqi_code_param(&v2.code, er, stacked, p));
+            if (!std::strcmp(out->cb_name, "mad")) out->codebook = KTQI_CB_MAD;
+            std::snprintf(out->act, sizeof out->act, "%s", v2.act == KTQ2_ACT_I8 ? "a8g128" : "f16");
+            char key[320];
+            if (ktq_act_meta() && ktq_act_key(name, key, sizeof key) == 0 && rad_meta_gets(ktq_act_meta(), key, nullptr) &&
+                ktq_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
+        } else if (ktq_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
 
         /* ktqi_dense takes K and N in whole 128-feature blocks (the rank's extents at tp > 1) */
         if ((rows % 128 != 0) || (cols % 128 != 0)) {
@@ -516,11 +551,11 @@ inline KtqTestPins& ktq_test_pins() {
 
 inline bool ktq_aq_weight(const KtqDenseWeight& w) {
     /* R16 weights (lm_head) do not accept aq past T > 8 (nt.c); never attach KtqAq to them. */
-    return w.is_ktqi && !w.r16 && w.codebook == KTQI_CB_MAD && std::strcmp(w.act, "a8g128") == 0;
+    return w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook) && std::strcmp(w.act, "a8g128") == 0;
 }
 inline bool ktq_aq_f16_weight(const KtqDenseWeight& w) {
     /* MAD f16 weights accept form="f16" aq_f16 at all T >= 1 (nt.c). */
-    return w.is_ktqi && !w.r16 && w.codebook == KTQI_CB_MAD && std::strcmp(w.act, "f16") == 0;
+    return w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook) && std::strcmp(w.act, "f16") == 0;
 }
 inline bool ktq_aq_enabled() { return !ktq_test_pins().aq_off; }
 /* The decode band's AQ (form xb, mad consumers). */
@@ -588,8 +623,18 @@ struct KtqAq {
     int64_t max_tok = 0, K = 0, x_width = 0;   /* declare's, for declare_res / issue_rows */
     double  eps = 0, wadd = 0;
     bool    all_mad = false;
+    bool    mixed = false;   /* declare's mix_h: some of the group's weights are not consumers (plane_in) */
 
     bool any() const { return op != 0 || op_f16 != 0; }
+
+    /* The plane weight w starts at when it is one of the site's consumers, -1 when it is not (a mixed group's int8, f16
+     * or bf16 sibling, which reads the group's bf16 input h). */
+    int plane_in(const KtqDenseWeight& w) const {
+        for (int i = 0; i < planes; ++i) if (w.w_suh && s[i] == w.w_suh) return i;
+        return -1;
+    }
+
+    bool serves(const KtqDenseWeight& w) const { return !mixed || plane_in(w) >= 0; }
 
     /* The plane consumer i's weight starts at (its aq_plane). */
     static int plane_of(std::initializer_list<const KtqDenseWeight*> ws, const KtqDenseWeight* w) {
@@ -602,10 +647,12 @@ struct KtqAq {
     }
 
     /* Declares the site when every consumer is an AQ weight and the planes fit; else leaves op 0 (the caller declares
-     * its consumers without aq). */
+     * its consumers without aq). mix_h (the group's bf16 input): a group of A8 weights and others (int8 records, act f16,
+     * bf16) turns the site on for its A8 weights alone and has it write the bf16 value to mix_h for the others. */
     int declare(RadBuilder* b, int64_t max_tok, int64_t K, const char* pre, double eps, double wadd, uint32_t act_dtype,
                 std::initializer_list<const KtqDenseWeight*> ws, KtqAqBuf* ab, rad_buf x_buf, rad_buf x2_buf,
-                rad_weight gain, rad_buf h_buf, bool allow_xb = true, double limit = 0.0, bool reserve_xb = false) {
+                rad_weight gain, rad_buf h_buf, bool allow_xb = true, double limit = 0.0, bool reserve_xb = false,
+                rad_buf mix_h = 0) {
         *this = KtqAq{};
         if (!b || !pre || !x_buf || max_tok <= 0 || K <= 0) return RAD_E_INVAL;
         const bool norm = std::strcmp(pre, "rmsnorm") == 0;
@@ -617,8 +664,13 @@ struct KtqAq {
         int n = 0;
         bool all_a8 = true;
         bool all_f16 = true;
+        int n_a8 = 0, n_other = 0;
+        for (const KtqDenseWeight* w : ws) if (w) ++(ktq_aq_weight(*w) ? n_a8 : n_other);
+        mixed = mix_h && n_a8 && n_other;
+        if (mixed && !h_buf) h_buf = mix_h;
         for (const KtqDenseWeight* w : ws) {
             if (!w) return RAD_OK;
+            if (mixed && !ktq_aq_weight(*w)) continue;
             all_a8 = all_a8 && ktq_aq_weight(*w);
             all_f16 = all_f16 && ktq_aq_f16_weight(*w);
             if (!all_a8 && !all_f16) return RAD_OK;
@@ -681,7 +733,7 @@ struct KtqAq {
         this->eps = eps; this->wadd = wadd;
         /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad */
         all_mad = true;
-        for (const KtqDenseWeight* w : ws) all_mad = all_mad && w->codebook == KTQI_CB_MAD;
+        for (const KtqDenseWeight* w : ws) all_mad = all_mad && (ktq_grid_cb(w->codebook) || (mixed && !ktq_aq_weight(*w)));
         if (allow_xb && all_mad && ktq_aq_xb_enabled()) {
             const int64_t mx = std::min<int64_t>(max_tok, KTQI_AQ_XB_ISSUE_ROWS);
             RadParam px[7] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
@@ -1003,7 +1055,7 @@ inline int64_t ktq_aq_f16_row_width(std::initializer_list<std::pair<int64_t, int
  * KTQ_FUSE_NT_PREP=0 disables; KTQ_FUSE_NT_PREP_MIN_T (default 1) sets minimum T to fuse. */
 
 inline bool ktq_nt_prep_weight(const KtqDenseWeight& w) {
-    return w.is_ktqi && !w.r16 && w.codebook == KTQI_CB_MAD;
+    return w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook);
 }
 inline bool ktq_nt_prep_enabled() {
     if (ktq_test_pins().nt_prep_off) return false;
@@ -1143,8 +1195,8 @@ struct KtqNtPrep {
  * had_quant_act_i8g over the group's bf16 input `x` (the 128-wide Hadamard, then int8 with an f32 scale a (row, group)),
  * written once for all int8 members, as stock LinearQ reads a fed pair (rad_linear.h ActQ::q8_fed / q8_rot). Plain bf16
  * siblings may share the group and read `x` directly, while mixing int8 with ktqi members in one group is refused by
- * name and all int8 members must share one scale group. Its producer writes the bf16 input as for a bf16 weight (the
- * group's KtqAq site is off: its consumers are not ktqi A8 weights). */
+ * name (unless the block declared its KtqAq site with mix_h and says so: `mixed`) and all int8 members must share one scale
+ * group. Its producer writes the bf16 input as for a bf16 weight (the group's KtqAq site is off, or writes it as its h). */
 struct KtqI8In {
     rad_op  op_q = 0;   /* 0: the group has no int8 member */
     rad_buf x = 0, q8 = 0, s8 = 0;
@@ -1152,7 +1204,7 @@ struct KtqI8In {
 
     /* `site` names the pair's buffers (`<site>.q8`, `<site>.s8`); x_buf [max_tok, K] bf16, the members' input. */
     int declare(RadBuilder* b, const char* site, int64_t max_tok, int64_t K_in, rad_buf x_buf,
-                std::initializer_list<KtqDenseWeight*> ws) {
+                std::initializer_list<KtqDenseWeight*> ws, bool mixed = false) {
         *this = KtqI8In{};
         const KtqDenseWeight* i8w = nullptr;
         const KtqDenseWeight* ktqw = nullptr;
@@ -1162,7 +1214,7 @@ struct KtqI8In {
             else if (w->is_ktq || w->is_ktqi) ktqw = w;
         }
         if (!i8w) return RAD_OK;
-        if (ktqw) {
+        if (ktqw && !mixed) {
             std::fprintf(stderr, "radiance: %s: %s: a shared-input group is int8 as a whole or not at all: '%s' is int8 "
                                  "and a sibling is a ktqi weight\n", ktq_log_tag(), site, i8w->name);
             return RAD_E_FORMAT;
@@ -1231,7 +1283,8 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
         std::vector<rad_weight> wts = { wt.w_codes, wt.w_suh, wt.w_svh };
         if (wt.w_suh1) wts.push_back(wt.w_suh1);
 
-        const bool aq      = wt.is_ktqi && site && site->any();
+        const bool aq      = wt.is_ktqi && site && site->any() && site->serves(wt);   /* else it reads in_act */
+        if (aq && site->mixed) aq_plane = site->plane_in(wt);
         const bool prep_on = wt.is_ktqi && prep && prep->op;
         if (aq && prep_on && site->planes != prep->planes) return 0;
         const int n_planes = aq ? site->planes : (prep_on ? prep->planes : 0);
@@ -1310,6 +1363,7 @@ inline void issue_ktq_proj(RadCtx* c, rad_op op, int64_t T,
                     RAD_W(wt.w_i8), RAD_W(wt.w_i8_scale), rad::arch::brows(out_act, T), RAD_NONE, RAD_NONE);
         return;
     }
+    if (aq && !aq->serves(wt)) aq = nullptr;   /* a mixed group's sibling: the site wrote in_act too */
     if (wt.is_ktq && aq) {
         RAD_ISSUE_N(c, op, T, rad::arch::brows(aq->x, T),
                   RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
@@ -1347,6 +1401,7 @@ inline void issue_ktq_proj_rows(RadCtx* c, rad_op op, int64_t rows, int64_t r0,
                     brow_slice(out_act, yr0, rows, out_w), RAD_NONE, RAD_NONE);
         return;
     }
+    if (aq && !aq->serves(wt)) aq = nullptr;
     if (wt.is_ktq && aq) {
         const int64_t aw = aq->x_width > 0 ? aq->x_width : in_w;
         RAD_ISSUE_N(c, op, rows, brow_slice(aq->x, r0, rows, aw),
@@ -1381,7 +1436,7 @@ inline void issue_ktq_proj_rows(RadCtx* c, rad_op op, int64_t rows, int64_t r0,
  * rr_w[0..2] with {w_codes, w_suh, w_svh}. */
 inline rad_op decl_ktqi_rerank(RadBuilder* b, const KtqDenseWeight& head, const rad::arch::Geom& g,
                                int64_t sr, int64_t rerank_r, bool dh_shard, rad_weight rr_w[3]) {
-    if (!head.is_ktqi || (!dh_shard && g.world > 1) || !rad_op_declared(b, KTQI_OP_RERANK))
+    if (!head.is_ktqi || head.codebook >= KTQI_CB_MADW || (!dh_shard && g.world > 1) || !rad_op_declared(b, KTQI_OP_RERANK))
         return 0;
     if (ktq_test_pins().rerank_off) return 0;
     const rad_weight hw[3] = { head.w_codes, head.w_suh, head.w_svh };

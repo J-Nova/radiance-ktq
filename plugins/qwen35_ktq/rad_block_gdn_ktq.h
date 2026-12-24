@@ -201,8 +201,6 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
     /* ssm_z KTQ / BF16 weight */
     RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("blk.%d.ssm_z.weight", l), v_dim, g.n_embd,
                                   RAD_SHARD_ROW, grp_layer(l), 0, nullptr, &wt_z, g.world));
-    if (cfg.ab_rows > 0) RAD_ARCH_TRY(ktq_act_same("ssm qkv / z / ab", l, {&wt_in, &wt_z, &wt_ab}));
-    else                 RAD_ARCH_TRY(ktq_act_same("ssm qkv / z", l, {&wt_in, &wt_z}));
 
     w_conv     = decl_w(b, nm.f("blk.%d.ssm_conv1d.weight", l),     RAD_BF16,
                         {conv_dim, cfg.conv_width},
@@ -229,9 +227,9 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
         /* ssm_ab is the site's third consumer: its own plane (its suh is its own after the scale refit), the same
          * launch; nothing reads h on the AQ path then, so the site does not write it */
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
-                                   {&wt_in, &wt_z, &wt_ab}, w.aq, w.x, 0, w_norm, 0));
+                                   {&wt_in, &wt_z, &wt_ab}, w.aq, w.x, 0, w_norm, 0, true, 0.0, false, w.h));
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
-        RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h, {&wt_in, &wt_z, &wt_ab}));
+        RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h, {&wt_in, &wt_z, &wt_ab}, true));
         op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
                                KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_in));
         op_ab = decl_ktq_proj(b, g.max_tok, cfg.ab_rows, g.n_embd, g.dtype, wt_ab, w.h, w.ab, &aq_in,
@@ -240,9 +238,9 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_z));
     } else {
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_in, &wt_z}, w.aq,
-                                   w.x, 0, w_norm, w.h));
+                                   w.x, 0, w_norm, w.h, true, 0.0, false, w.h));
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
-        RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h, {&wt_in, &wt_z}));
+        RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h, {&wt_in, &wt_z}, true));
         op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
                                KtqAq::plane_of({&wt_in, &wt_z}, &wt_in));
         /* a/b: plain bf16 projections, the GDN ops' separate gate and beta operands. */

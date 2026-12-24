@@ -8,6 +8,7 @@
 // empty experts), and the operands as RadTensors over HOST memory in the container's form (pointer tables or stacked).
 #pragma once
 #include "ktqi_moe.h"
+#include "ktqi_code.h"
 #include "ktqi_decode.h"
 #include "ktq_decode.h"
 
@@ -27,6 +28,22 @@ static inline uint16_t f2h(float f) { return rad_f32_to_f16(f); }
 static inline float h2f(uint16_t u) { return rad_f16_to_f32(u); }
 static inline uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); u += 0x7FFF + ((u >> 16) & 1); return (uint16_t)(u >> 16); }
 static inline float bf2f(uint16_t b) { return rad_bf16_to_f32(b); }
+
+// The experts' code: V1's mad, or a KTQ-V2 draft code (ktqi_code.h) with its window and ring.
+static KtqiCode CODE;
+static bool CODE_V2 = false;
+static inline const char* code_param(int64_t rows, bool stacked, char* buf) {
+    if (CODE_V2) return ktqi_code_param(&CODE, rows, stacked, buf);
+    std::strcpy(buf, "mad");
+    return buf;
+}
+static inline int code_encoding(int m, bool stacked, int64_t rows, int64_t cols, RadEncoding* e) {
+    if (!CODE_V2) return ktqi_encoding_make(m, KTQI_CB_MAD, stacked, rows, cols, e);
+    Ktq2Weight w;
+    std::memset(&w, 0, sizeof w);
+    w.code = CODE; w.m = m; w.stacked = stacked; w.rows = rows; w.cols = cols;
+    return ktq2_encoding_make(&w, e);
+}
 
 struct Expert {   // one projection of one expert, the container's planes
     std::vector<uint32_t> rec;
@@ -124,7 +141,7 @@ struct HostOp {
     std::vector<RadParam> p;
     std::vector<std::vector<const void*>> ptrs;       // pointer tables
     std::vector<std::vector<uint8_t>> stack;          // stacked tables
-    char cbn[8];
+    char cbn[KTQ2_CB_STR];
 };
 
 static inline RadTensor vec_t(void* d, uint32_t dt, int64_t n) {
@@ -155,7 +172,7 @@ static inline void build_op(const Case& c, int op, bool stacked, bool one_class,
     const bool first_proj = gate_up || is_up;
     const KtqiMoePos* at = ktqi_moe_positions(op);
     const int64_t N = gate_up ? 2 * c.W : is_up ? c.W : c.D, K = first_proj ? c.D : c.W, ne = c.rt.n_expert;
-    std::snprintf(o->cbn, sizeof o->cbn, "mad");
+    code_param(N, gate_up, o->cbn);
     o->p = { RAD_INT("M", c.rt.n_tok), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", ne),
              RAD_INT("top_k", c.rt.top_k), RAD_STR("dtype", c.rate), RAD_STR("codebook", o->cbn), RAD_INT("h_rot", c.h_rot) };
     if (gate_up) o->p.push_back(RAD_INT("a_rot", 0));
