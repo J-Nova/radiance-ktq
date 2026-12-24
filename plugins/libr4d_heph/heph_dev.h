@@ -10,9 +10,9 @@
 /* The rates of the kernels, r4 = 4 K. A launch of one rate runs that rate's kernels. A launch of several runs a kernel built for a set of rates that holds them all: one launch, and a wave picks the loop
  * by its expert's rate. To serve more, add entries: X(rates..); every entry is a kernel of its own (up: 2, down: 2, each chained and not). */
 #ifndef HEPH_UP_SETS
-#define HEPH_UP_SETS(X) X(9) X(12) X(13) X(14) X(15)
-#define HEPH_DOWN_SETS(X) X(8) X(10) X(12) X(13) X(14)
-#define HEPH_PREFILL_RATES(X) X(8) X(9) X(10) X(12) X(13) X(14) X(15)      /* prefill launches a run of one rate at a time */
+#define HEPH_UP_SETS(X) X(9) X(10) X(12) X(13) X(14) X(15) X(16)
+#define HEPH_DOWN_SETS(X) X(8) X(10) X(11) X(12) X(13) X(14) X(15) X(16)
+#define HEPH_PREFILL_RATES(X) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15) X(16)      /* prefill launches a run of one rate at a time */
 #endif
 enum { HEPH_UP_RING = 4, HEPH_DOWN_RING = 2, HEPH_UP_K = 768 };      /* the rings the kernels decode; raw buckets have none */
 

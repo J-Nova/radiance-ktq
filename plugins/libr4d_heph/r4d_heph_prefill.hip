@@ -292,7 +292,7 @@ template <bool UP, int R4> int launch(const uint8_t* a, const float* as, const i
     const int n = m.lo[b + 1] - m.lo[b], rows = m.T / m.experts, last = b + 1 == m.runs;
 #define HEPH_PF(BM, CT, TR) R4D_EMIT(st, (heph_prefill_kernel<BM, CT, TR, UP, R4>), dim3((unsigned)((m.N + kCols * CT - 1) / (kCols * CT)), (unsigned)((m.T + BM - 1) / BM + n)), dim3(256), 0, \
                                      a, as, sorted, offset + m.lo[b], y, s, b, n, last, m)
-    if constexpr (!(UP && R4 == 15)) if (rows >= 64) return HEPH_PF(128, 1, 2);      /* up at K 3.75 needs one register more than there are in 128-row jobs */
+    if constexpr (!(UP && R4 >= 15)) if (rows >= 64) return HEPH_PF(128, 1, 2);      /* up at K 3.75 and 4 needs one register more than there are in 128-row jobs */
     if (rows >= 24) return HEPH_PF(64, (UP ? 2 : 1), 1);
     return HEPH_PF(32, (UP ? 2 : 1), 1);
 #undef HEPH_PF

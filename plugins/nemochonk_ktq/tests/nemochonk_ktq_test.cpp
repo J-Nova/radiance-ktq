@@ -5764,7 +5764,7 @@ std::unique_ptr<HephCase> heph_case(int world, int rank, bool width_split, const
     };
     for (size_t e = 0; e < rates.size(); ++e) {
         RadEncoding u{}, d{};
-        assert(heph_encoding_make(rates[e].first, 4, 4096, 768, &u) == RAD_OK && heph_encoding_make(rates[e].second, 2, 768, 4096, &d) == RAD_OK);
+        assert(heph_encoding_make(rates[e].first, rates[e].first == HEPH_RAW ? 1 : 4, 4096, 768, &u) == RAD_OK && heph_encoding_make(rates[e].second, rates[e].second == HEPH_RAW ? 1 : 2, 768, 4096, &d) == RAD_OK);
         b.encs.push_back({ "blk.4.ffn_up_exps." + std::to_string(e) + ".weight", u });
         b.encs.push_back({ "blk.4.ffn_down_exps." + std::to_string(e) + ".weight", d });
     }
@@ -5877,6 +5877,16 @@ void test_heph_experts() {
         std::vector<std::pair<int, int>> few(32, { 12, 12 });
         few[3] = { 15, 15 };
         assert(heph_case(1, 0, true, few)->rc == RAD_E_UNSUPPORTED);
+    }
+    /* Raw experts have no ring and sit beside coded ones, on either projection. */
+    {
+        std::vector<std::pair<int, int>> r(32, { 14, HEPH_RAW });
+        for (int e = 0; e < 15; ++e) r[(size_t)e] = { HEPH_RAW, 14 };
+        auto h = heph_case(1, 0, true, r);
+        assert(h->rc == RAD_OK && h->moe.moe.heph_bank.launches.size() == 2);
+        const auto* up = find_op(h->b, HEPH_OP_UP);
+        const auto* dn = find_op(h->b, HEPH_OP_DOWN);
+        assert(op_param_i(*up, "ring") == 4 && op_param_i(*dn, "ring") == 2 && op_param_i(*up, "r4") != op_param_i(*dn, "r4"));
     }
     /* Four ranks would cut the down exponents' segments; whole experts a rank are fine, at one rate. */
     assert(heph_case(4, 0, true, std::vector<std::pair<int, int>>(32, { 12, 12 }))->rc == RAD_E_UNSUPPORTED);

@@ -3,7 +3,7 @@
 /* heph_gpu_test.cpp -- the kernels of libr4d_heph on a card, through the plugin ABI.
  *
  *   heph_gpu_test LIB                                             the test: exit 0 = pass, 77 = no gfx12 card
- *   heph_gpu_test LIB --bench ROUTES M[,M..] ROUNDS ARM[,ARM..] [--native NEMO.so STOCK.so]   us a launch; ARM = r4 (12), several (15:12:9, over the eight tables in turn), UP/DOWN where they differ, native, stock or patch (--patch LIB: radiance's down kernel from another build)
+ *   heph_gpu_test LIB --bench ROUTES M[,M..] ROUNDS ARM[,ARM..] [--native NEMO.so STOCK.so]   us a launch; ARM = r4 (12), several (15:12:9, over the eight tables in turn), several launches (15x231+12x205+9x76), UP/DOWN where they differ, native, stock or patch (--patch LIB: radiance's down kernel from another build)
  *   heph_gpu_test LIB --same M[,M..] --native NEMO.so STOCK.so    outputs against the native kernels' on the decoded weights, bit for bit. Fails if they differ where all sums are exact
  *
  * Weights are random labels and exponents; what they decode to comes from the reference decoder (heph_record.h). The test asks three things of every rate and shape:
@@ -147,16 +147,16 @@ static void random_step(Step& s, int M, int tk, bool up, int K, int ne, bool edg
 
 /* ---- launches */
 struct Out { Buf q, s, y; };
-static int run(const Plugin& P, const Bank& W, const Step& s, Out& o, bool chain, float limit = 16, int round = 1) {
+static int run(const Plugin& P, const Bank& W, const Step& s, Out& o, bool chain, float limit = 16, int round = 1, int first = 0) {      /* first: the launch's first expert */
     const int N = W.w[0].N, K = W.w[0].K, T = s.M * s.tk; const bool small = s.M <= HEPH_X_ROWS; static const char* const kR4[HEPH_TABLES] = { "r4", "r4_1", "r4_2", "r4_3", "r4_4", "r4_5", "r4_6", "r4_7" };
     RadTensor t[HEPH_UP_N] = {}; std::vector<RadParam> p = { RAD_INT("M", s.band ? s.band : s.M), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", W.ne), RAD_INT("top_k", s.tk), RAD_INT("ring", s.up ? HEPH_UP_RING : HEPH_DOWN_RING), RAD_INT("chain", chain) };
     for (int b = 0; b < HEPH_TABLES; ++b) p.push_back(RAD_INT(kR4[b], W.of(b).r4));
     if (s.up) {
         if (small) t[HEPH_UP_X] = tensor(s.dx.p, RAD_BF16, { s.M, K }); else { t[HEPH_UP_A] = tensor(s.da.p, RAD_F8E4M3, { s.M, K }); t[HEPH_UP_AS] = tensor(s.das.p, RAD_F32, { s.M, K / 32 }); }
-        t[HEPH_UP_SORTED] = tensor(s.dso.p, RAD_I32, { T }); t[HEPH_UP_OFFSET] = tensor(s.doff.p, RAD_I32, { W.ne + 1 }); W.operands(t + HEPH_UP_W0); t[HEPH_UP_Q] = tensor(o.q.p, RAD_F8E4M3, { T, N }); t[HEPH_UP_S] = tensor(o.s.p, RAD_F32, { T, N / 32 });
+        t[HEPH_UP_SORTED] = tensor(s.dso.p, RAD_I32, { T }); t[HEPH_UP_OFFSET] = tensor((int32_t*)s.doff.p + first, RAD_I32, { W.ne + 1 }); W.operands(t + HEPH_UP_W0); t[HEPH_UP_Q] = tensor(o.q.p, RAD_F8E4M3, { T, N }); t[HEPH_UP_S] = tensor(o.s.p, RAD_F32, { T, N / 32 });
         p.push_back(RAD_F64("limit", limit)); p.push_back(RAD_INT("round", round));
     } else {
-        t[HEPH_DN_A] = tensor(s.da.p, RAD_F8E4M3, { T, K }); t[HEPH_DN_AS] = tensor(s.das.p, RAD_F32, { T, K / 32 }); t[HEPH_DN_SORTED] = tensor(s.dso.p, RAD_I32, { T }); t[HEPH_DN_OFFSET] = tensor(s.doff.p, RAD_I32, { W.ne + 1 }); W.operands(t + HEPH_DN_W0); t[HEPH_DN_Y] = tensor(o.y.p, RAD_BF16, { T, N });
+        t[HEPH_DN_A] = tensor(s.da.p, RAD_F8E4M3, { T, K }); t[HEPH_DN_AS] = tensor(s.das.p, RAD_F32, { T, K / 32 }); t[HEPH_DN_SORTED] = tensor(s.dso.p, RAD_I32, { T }); t[HEPH_DN_OFFSET] = tensor((int32_t*)s.doff.p + first, RAD_I32, { W.ne + 1 }); W.operands(t + HEPH_DN_W0); t[HEPH_DN_Y] = tensor(o.y.p, RAD_BF16, { T, N });
     }
     RadArgs a{}; a.t = t; a.n_t = s.up ? HEPH_UP_N : HEPH_DN_N; a.p = p.data(); a.n_p = (int)p.size();
     static const RadKernelInfo *ku = P.get("heph_up_relu2_fp8"), *kd = P.get("heph_down");
@@ -336,10 +336,12 @@ static int same(const Plugin& P, const Plugin& nemo, const Plugin& stock, const 
     }
     printf("same: %s\n", bad ? "FAILED" : "PASS"); return bad;
 }
+static int parts(const Plugin& P, const std::vector<Bank*>& B, const Step& s, Out& o) { int at = 0; for (const Bank* b : B) { if (int r = run(P, *b, s, o, false, 16, 1, at)) return r; at += b->ne; } return RAD_OK; }
 /* Unchained: a chained form reads the engine's record at byte 992 of its arguments, which HIP does not allocate, and thousands of launches reach the end of its argument buffer. */
 static int bench(const Plugin& P, const Plugin* nemo, const Plugin* stock, const std::string& dir, const std::vector<int>& Ms, int rounds, const std::vector<std::string>& arms) {
-    std::map<std::string, Bank*> B[2]; Native* Z[2] = {};
-    for (int up = 0; up < 2; ++up) for (auto& a : arms) { const int N = up ? 2048 : 768, K = up ? 768 : 2048; if (a == "native" || a == "stock" || a == "patch") { if (!Z[up]) Z[up] = new Native(make_weights(12, up, N, K, 16, 0), 512); continue; } std::vector<Weights> v; const auto ud = split(a, '/'); for (auto& r : split(up ? ud[0] : ud.back(), ':')) v.push_back(make_weights(atoi(r.c_str()), up, N, K, 16, 0)); B[up][a] = new Bank(std::move(v), 512, false); }
+    std::map<std::string, std::vector<Bank*>> B[2]; Native* Z[2] = {};
+    for (int up = 0; up < 2; ++up) for (auto& a : arms) { const int N = up ? 2048 : 768, K = up ? 768 : 2048; if (a == "native" || a == "stock" || a == "patch") { if (!Z[up]) Z[up] = new Native(make_weights(12, up, N, K, 16, 0), 512); continue; } const auto ud = split(a, '/');
+        for (auto& part : split(up ? ud[0] : ud.back(), '+')) { const auto rn = split(part, 'x'); std::vector<Weights> v; for (auto& r : split(rn[0], ':')) v.push_back(make_weights(atoi(r.c_str()), up, N, K, 16, 0)); B[up][a].push_back(new Bank(std::move(v), rn.size() > 1 ? atoi(rn[1].c_str()) : 512, false)); } }
     for (int M : Ms) {
         FILE* f = fopen((dir + "/r" + std::to_string(M) + ".bin").c_str(), "rb"); int sets_ = 0; if (!f || fread(&sets_, 4, 1, f) != 1) { fprintf(stderr, "no routes for %d\n", M); return 2; } std::vector<Step> S[2]; double live = 0;
         for (int up = 0; up < 2; ++up) S[up] = std::vector<Step>(sets_);
@@ -348,7 +350,7 @@ static int bench(const Plugin& P, const Plugin* nemo, const Plugin* stock, const
         hipEvent_t e0, e1; HC(hipEventCreate(&e0)); HC(hipEventCreate(&e1)); std::map<std::string, std::vector<float>> t[2]; const int rep = M > 64 ? 1 : M <= 4 ? 6 : 3;
         for (int r = -1; r < rounds; ++r) for (size_t i = 0; i < arms.size(); ++i) for (int up = 1; up >= 0; --up) {
             const std::string& a = arms[(i + r + 1) % arms.size()]; const bool nat = a == "native" || a == "stock" || a == "patch"; HC(hipDeviceSynchronize()); HC(hipEventRecord(e0, nullptr));
-            for (int k = 0; k < rep; ++k) for (auto& s : S[up]) if ((nat ? run_native(a == "native" && M <= 32 ? nemo : nullptr, *stock, *Z[up], s, o[up], false, a == "patch") : run(P, *B[up][a], s, o[up], false)) != RAD_OK) { fprintf(stderr, "%s refused\n", a.c_str()); return 2; }
+            for (int k = 0; k < rep; ++k) for (auto& s : S[up]) if ((nat ? run_native(a == "native" && M <= 32 ? nemo : nullptr, *stock, *Z[up], s, o[up], false, a == "patch") : parts(P, B[up][a], s, o[up])) != RAD_OK) { fprintf(stderr, "%s refused\n", a.c_str()); return 2; }
             HC(hipEventRecord(e1, nullptr)); HC(hipEventSynchronize(e1)); float ms; HC(hipEventElapsedTime(&ms, e0, e1)); if (r >= 0) t[up][a].push_back(ms * 1e3f / (rep * sets_)); }
         for (auto& a : arms) { float m[2]; for (int up = 0; up < 2; ++up) { auto v = t[up][a]; std::sort(v.begin(), v.end()); m[up] = v[v.size() / 2]; } printf("time M %4d live %5.1f %-10s up %8.2f down %8.2f pair %8.2f us\n", M, live / sets_, a.c_str(), m[1], m[0], m[0] + m[1]); } fflush(stdout);
     }

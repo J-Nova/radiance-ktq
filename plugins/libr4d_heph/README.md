@@ -24,7 +24,7 @@ Operands and parameters: [`common/heph/heph_abi.h`](../../common/heph/heph_abi.h
 
 - **Every row is written.** Rows of dropped slots and past the last expert's are zero.
 - **NaN:** an E8M0 byte of 255 gives NaN in the outputs that use it, as in MXFP4.
-- **Rates:** `HEPH_UP_SETS`, `HEPH_DOWN_SETS` and `HEPH_PREFILL_RATES` in `heph_dev.h` list what is built, now K 2.25, 3, 3.25, 3.5 and 3.75 for up and K 2, 2.5, 3, 3.25 and 3.5 for down. An entry with several rates is a kernel that serves a layer mixing them in one launch (to 64 rows; prefill launches once a rate). A launch without a kernel is refused.
+- **Rates:** `HEPH_UP_SETS`, `HEPH_DOWN_SETS` and `HEPH_PREFILL_RATES` in `heph_dev.h` list what is built, now K 2.25, 2.5, 3, 3.25, 3.5, 3.75 and 4 (raw) for up and K 2, 2.5, 2.75, 3, 3.25, 3.5, 3.75 and 4 for down. An entry with several rates is a kernel that serves a layer mixing them in one launch (to 64 rows; prefill launches once a rate). A launch without a kernel is refused.
 
 ## Usage
 

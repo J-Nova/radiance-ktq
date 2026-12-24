@@ -68,12 +68,17 @@ struct HephMoeBank {
         s = shape;
         launches.clear();
         const bool slice = s.F != s.F_full;
+        int ring[2] = { 1, 1 };      /* of the runs with a code; raw ones have none and take any */
         for (const Run& r : runs) {
             const int rc = check_slice(l, s, r);
             if (rc != RAD_OK) return rc;
-            if (r.ring[0] != runs[0].ring[0] || r.ring[1] != runs[0].ring[1]) {
-                std::fprintf(stderr, "radiance: layer %d: its HEPH experts have rings of different sizes; the ops take one a projection\n", l);
-                return RAD_E_DTYPE;
+            for (int p = 0; p < 2; ++p) {
+                if (r.r4[p] == HEPH_RAW) continue;
+                if (ring[p] != 1 && r.ring[p] != ring[p]) {
+                    std::fprintf(stderr, "radiance: layer %d: its HEPH experts have rings of different sizes; the ops take one a projection\n", l);
+                    return RAD_E_DTYPE;
+                }
+                ring[p] = r.ring[p];
             }
         }
         static const char* const stem[2] = { "ffn_up_exps", "ffn_down_exps" };
@@ -109,7 +114,7 @@ struct HephMoeBank {
             for (Launch& a : launches) {
                 std::vector<rad_weight> tab;
                 std::vector<RadParam> ps = { RAD_RANGE("M", 1, s.rows), RAD_INT("N", p ? s.D : s.F), RAD_INT("K", p ? s.F : s.D), RAD_INT("n_expert", a.len),
-                                             RAD_INT("top_k", s.top_k), RAD_INT("ring", runs[0].ring[p]) };
+                                             RAD_INT("top_k", s.top_k), RAD_INT("ring", ring[p]) };
                 for (int t = 0; t < HEPH_TABLES; ++t) {
                     const int64_t at = a.base + heph_table_at((int)a.len, t), end = a.base + heph_table_at((int)a.len, t + 1);
                     for (const std::vector<rad_weight>* v : { labels[p], exps[p] }) tab.insert(tab.end(), v->begin() + at, v->begin() + end);

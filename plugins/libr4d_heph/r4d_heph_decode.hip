@@ -207,6 +207,7 @@ __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_down_kernel(const uint8
                             });
                         });
                         fetch(b[q], c0 + q + PR);
+                        if constexpr (BL == 2 && R4 == 15) lds_fence();      /* K 3.75 at 4,096 columns spills otherwise */
                     });
                     /* the sums over the wave, two columns and up to four rows at once: a lane keeps one of the 2 NR sums */
                     float v[4] = { 0, 0, 0, 0 }, z;
