@@ -501,28 +501,40 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_kv_group_head_span(b, m.kv_full, head_off, g.n_head_kv_all));
     }
 
-    /* Probe trunk ffn_down encodings at TP > 1 before sizing activation buffers: hybrid IQ8R
-     * trunks (group=256) on TP4 where n_ff_all / world is not a multiple of 256 (for example
-     * 19968 / 4 = 4992) use an uneven block-aligned split [ff_lo, ff_hi). Map each ffn_down once
-     * here so rad-convert sees the container encoding and never duplicates the name map. */
+    /* Probe trunk ffn_gate_up and ffn_down encodings at TP > 1 before sizing activation buffers:
+     * hybrid IQ8R (group=256) and W8hForm::Trellis (tcq_rows=256, kFK=256) trunks on TP4 where
+     * n_ff_all / world is not a multiple of 256 (for example 19968 / 4 = 4992) use an uneven
+     * block-aligned split [ff_lo, ff_hi). Map each weight once here so rad-convert sees the
+     * container encoding and never duplicates the name map. */
     const char* const pre = "model.language_model.layers";
     int64_t ff_lo = 0, ff_hi = 0;
     bool ff_down_mapped = false;
+    bool ff_gu_mapped = false;
     if (g.world > 1) {
         int64_t ff_align = 0;
         for (int l = 0; l < g.n_layer; ++l) {
+            const char* wn_gu = nm.f("blk.%d.ffn_gate_up.weight", l);
             const char* wn_dn = nm.f("blk.%d.ffn_down.weight", l);
+            RAD_ARCH_TRY(map_concat(b, wn_gu, { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, l),
+                                                nm.ckpt("%s.%d.mlp.up_proj.weight", pre, l) }));
             RAD_ARCH_TRY(map_copy(b, wn_dn, nm.ckpt("%s.%d.mlp.down_proj.weight", pre, l)));
             RadEncoding e{};
+            if (rad_weight_encoding(b, wn_gu, &e, nullptr, nullptr) == RAD_OK) {
+                if (ktq_i8_encoding(e)) {
+                    ff_align = ktq_i8_lcm(ff_align, ktq_i8_row_align(e));
+                } else if (ktqi_encoding_is(&e)) {
+                    ff_align = ktq_i8_lcm(ff_align, 128);
+                }
+            }
             if (rad_weight_encoding(b, wn_dn, &e, nullptr, nullptr) == RAD_OK) {
                 if (ktq_i8_encoding(e)) {
-                    const int64_t wg = linear_w8h_group(e);
-                    if (wg > ff_align) ff_align = wg;
-                } else if (ktqi_encoding_is(&e) && ff_align < 128) {
-                    ff_align = 128;
+                    ff_align = ktq_i8_lcm(ff_align, ktq_i8_col_align(e));
+                } else if (ktqi_encoding_is(&e)) {
+                    ff_align = ktq_i8_lcm(ff_align, 128);
                 }
             }
         }
+        ff_gu_mapped = true;
         ff_down_mapped = true;
         if (ff_align == 0 && (g.n_ff % 128) != 0) ff_align = 128;
         if (ff_align > 0 && (g.n_ff_all % ff_align) == 0 && (g.n_ff % ff_align) != 0 &&
@@ -759,8 +771,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(map_copy(b, wn_k,    nm.ckpt("%s.%d.self_attn.k_proj.weight", pre, l)));
         RAD_ARCH_TRY(map_copy(b, wn_v,    nm.ckpt("%s.%d.self_attn.v_proj.weight", pre, l)));
         RAD_ARCH_TRY(map_copy(b, wn_o,    nm.ckpt("%s.%d.self_attn.o_proj.weight", pre, l)));
-        RAD_ARCH_TRY(map_concat(b, wn_gu, { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, l),
-                                            nm.ckpt("%s.%d.mlp.up_proj.weight", pre, l) }));
+        if (!ff_gu_mapped)
+            RAD_ARCH_TRY(map_concat(b, wn_gu, { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, l),
+                                                nm.ckpt("%s.%d.mlp.up_proj.weight", pre, l) }));
         if (!ff_down_mapped)
             RAD_ARCH_TRY(map_copy(b, wn_dn,   nm.ckpt("%s.%d.mlp.down_proj.weight", pre, l)));
 

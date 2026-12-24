@@ -2204,6 +2204,176 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
     std::printf("  -> OK\n");
 }
 
+void test_hybrid_w8h_trellis_tp1_tp2_tp4() {
+    std::printf("[TEST] Hybrid ktqi + W8hForm::Trellis (u5/u6/u7, rowf, group=128, tcq_rb) + BF16/IQ8R on TP1/TP2/TP4...\n");
+    auto make_tcq = [](uint32_t dt, int64_t tcq_rows, bool rowf, int64_t w_rb = 1) {
+        RadEncoding e{};
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_copy_str(e.transform, "fwht128");
+        rad_enc_add_plane(&e, "codes", dt, 1, 1);
+        const int tp = rad_enc_add_table(&e, "trellis", RAD_I8, 65536, 1);
+        e.plane[tp].block[0] = tcq_rows;
+        e.plane[tp].block[1] = w_rb;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        if (rowf) {
+            rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+            rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        } else {
+            rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+        }
+        return e;
+    };
+
+    const RadEncoding u6_rowf   = make_tcq(RAD_U6, 256, true);
+    const RadEncoding u7_g128   = make_tcq(RAD_U7, 256, false);
+    const RadEncoding u5_rb8    = make_tcq(RAD_U5, 256, false, 8);
+    assert(rad::ktq::ktq_i8_encoding(u6_rowf));
+    assert(rad::ktq::ktq_i8_encoding(u7_g128));
+    assert(rad::ktq::ktq_i8_encoding(u5_rb8));
+    assert(rad::ktq::ktq_i8_row_align(u6_rowf) == 256);
+    assert(rad::ktq::ktq_i8_col_align(u6_rowf) == 256);
+    assert(rad::ktq::ktq_i8_col_align(u7_g128) == 256);
+
+    /* 1. TP1 & TP2 hybrid mix:
+     *    - Layer 0: attn_q/gate = u6 rowf trellis, attn_k/v = BF16, attn_output = u7 g128 trellis,
+     *               ffn_gate_up = u6 rowf trellis, ffn_down = u5 tcq_rb=8 trellis.
+     *    - Layer 1: attn = ktqi, attn_output = ktqi, ffn_gate_up = IQ8R, ffn_down = u6 rowf trellis.
+     *    - Rest: ktqi + DFlash-2 + vision metadata intact. */
+    for (int world : { 1, 2 }) {
+        fill_ktq_trunk(64);
+        add_dflash2_i8_weights();
+        /* Remove layer 0 attn_k/attn_v from g_weights so they stay plain BF16. */
+        g_weights.erase(
+            std::remove_if(g_weights.begin(), g_weights.end(),
+                           [](const TestWeight& w) {
+                               return w.name == "blk.0.attn_k.weight" || w.name == "blk.0.attn_v.weight";
+                           }),
+            g_weights.end());
+        for (auto& w : g_weights) {
+            if (w.name == "blk.0.attn_q.weight" || w.name == "blk.0.attn_gate.weight" ||
+                w.name == "blk.0.ffn_gate_up.weight" || w.name == "blk.1.ffn_down.weight") {
+                w.has_enc = true;
+                w.enc = u6_rowf;
+            } else if (w.name == "blk.0.attn_output.weight") {
+                w.has_enc = true;
+                w.enc = u7_g128;
+            } else if (w.name == "blk.0.ffn_down.weight") {
+                w.has_enc = true;
+                w.enc = u5_rb8;
+            } else if (w.name == "blk.1.ffn_gate_up.weight") {
+                w.i8 = 2;  /* IQ8R */
+            }
+        }
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.set("ktq.act.*", "a8g128");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_spec = 15;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+
+        /* Verify trellis views, scale views, exact codes_bytes, and w_rb=8 param on blk.0.ffn_down. */
+        const RecWeight* wq0 = find_w(b, "blk.0.attn_q.weight");
+        const RecWeight* sq0 = find_w(b, "blk.0.attn_q.scale");
+        const RecWeight* wo0 = find_w(b, "blk.0.attn_output.weight");
+        const RecWeight* so0 = find_w(b, "blk.0.attn_output.scale");
+        const RecWeight* dn0 = find_w(b, "blk.0.ffn_down.weight");
+        auto planes_eq = [](const RecWeight* w, const char* want) {
+            return w && w->d.planes && std::strcmp(w->d.planes, want) == 0;
+        };
+        assert(planes_eq(wq0, "codes,trellis,trellis.mad") && wq0->d.dtype == RAD_U6);
+        assert(planes_eq(sq0, "scale,scale.col") && sq0->d.dtype == RAD_F32);
+        assert(planes_eq(wo0, "codes,trellis,trellis.mad") && wo0->d.dtype == RAD_U7);
+        assert(planes_eq(so0, "scale") && so0->d.dtype == RAD_BF16);
+        assert(planes_eq(dn0, "codes,trellis,trellis.mad") && dn0->d.dtype == RAD_U5);
+
+        bool saw_w_rb8 = false;
+        int n_trunk_gemm_q = 0;
+        for (const auto& op : b.ops) {
+            if (op.op != "gemm_nt_q" || param_s(op, "dtype") != "i8a8h") continue;
+            if (param_i(op, "w_rb", 0) == 8) saw_w_rb8 = true;
+            if (!op.w.empty() && op.w[0] >= 1 && (size_t)op.w[0] <= b.weights.size()) {
+                const std::string& wn = b.weights[(size_t)op.w[0] - 1].name;
+                if (wn == "blk.0.attn_q.weight" || wn == "blk.0.attn_output.weight" ||
+                    wn == "blk.0.ffn_down.weight")
+                    ++n_trunk_gemm_q;
+            }
+        }
+        assert(saw_w_rb8);
+        assert(n_trunk_gemm_q == 3);
+
+        /* Exact packed codes_bytes on rank 0: u6 [q_dim, kEmbd] * 6 / 8. */
+        const auto& m0 = museglimmer_ktq::g_model[0];
+        const int64_t q_dim_r = (kHeads * kHd) / world;
+        assert(m0.layers[0].wq.bits == 6);
+        assert(m0.layers[0].wq.codes_bytes == (q_dim_r * kEmbd * 6 + 7) / 8);
+        assert(m0.layers[0].wo.bits == 7);
+        assert(m0.layers[0].wdown.bits == 5 && m0.layers[0].wdown.i8_w_rb == 8);
+
+        /* Step + lint at decode (T=1), verify (T=16), and prefill (T=200). */
+        for (int T : { 1, 16, 200 }) {
+            auto pk = (T == 200) ? kit(b, {}, { 200 }) : kit(b, { T }, {});
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(steps_ok(passes));
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+        }
+    }
+
+    /* 2. TP4 uneven FFN split (Muse Glimmer 1.5 n_ff=19968 -> 5120/5120/4864/4864) when FFN uses
+     *    W8hForm::Trellis (tcq_rows=256, kFK=256) so every rank's N and K align to 256. */
+    {
+        const int64_t kE15 = 6656, kH15 = 48, kKv15 = 4, kFf15 = 19968;
+        MetaKV mk15 = muse_meta();
+        mk15.m.n_embd = kE15;
+        mk15.m.n_head = kH15;
+        mk15.m.n_head_kv = kKv15;
+        mk15.m.n_ff = kFf15;
+        g_weights.clear();
+        for (int l = 0; l < kLayers; ++l) {
+            auto push_ktq = [&](const char* suf, int64_t r, int64_t c) {
+                g_weights.push_back({ "blk." + std::to_string(l) + "." + suf, 64, KTQI_CB_MAD, 0, r, c });
+            };
+            push_ktq("attn_q.weight",      kH15 * kHd,  kE15);
+            push_ktq("attn_gate.weight",   kH15 * kHd,  kE15);
+            push_ktq("attn_k.weight",      kKv15 * kHd, kE15);
+            push_ktq("attn_v.weight",      kKv15 * kHd, kE15);
+            push_ktq("attn_output.weight", kE15,        kH15 * kHd);
+            TestWeight wgu{ "blk." + std::to_string(l) + ".ffn_gate_up.weight", 0, 0, 0, 2 * kFf15, kE15 };
+            wgu.has_enc = true;
+            wgu.enc = u6_rowf;
+            TestWeight wdn{ "blk." + std::to_string(l) + ".ffn_down.weight", 0, 0, 0, kE15, kFf15 };
+            wdn.has_enc = true;
+            wdn.enc = (l % 2 == 0) ? u6_rowf : u7_g128;
+            g_weights.push_back(wgu);
+            g_weights.push_back(wdn);
+        }
+        const int64_t exp_ff[4] = { 5120, 5120, 4864, 4864 };
+        for (int rank = 0; rank < 4; ++rank) {
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            assert(museglimmer_ktq::declare(&b, mk15.meta(), &ctx) == RAD_OK);
+            assert(museglimmer_ktq::g_model[rank].g.n_ff == exp_ff[rank]);
+        }
+    }
+
+    /* 3. Mixing W8hForm::Trellis with ktqi inside one shared-input group (attn_q vs attn_gate) -> refused. */
+    {
+        fill_ktq_trunk(64);
+        for (auto& w : g_weights) {
+            if (w.name == "blk.0.attn_q.weight") {
+                w.has_enc = true;
+                w.enc = u6_rowf;
+            }
+        }
+        RadBuilder b;
+        MetaKV mk = muse_meta();
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_FORMAT);
+    }
+
+    std::printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -2223,6 +2393,7 @@ int main() {
     test_mixed_iq8r_bf16_attn_and_act_mul_fallback();
     test_dflash2_u4_tcq_tp4_and_iqr_rerank();
     test_r080_glimmer_tuning_fusions_and_parity();
+    test_hybrid_w8h_trellis_tp1_tp2_tp4();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }
