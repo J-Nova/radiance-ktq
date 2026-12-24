@@ -199,8 +199,8 @@ typedef struct HephFind {
     uint8_t  fr[4][16][1 << HEPH_STATE_BITS];         /* 1 + the free bits that do, 0 = none */
     uint32_t seen[1 << HEPH_STATE_BITS], epoch;
     int      off[260];
-    uint32_t from[257 << HEPH_STATE_BITS];            /* one lap's states, all positions behind each other, and where each came from. Mostly short; a block of zeros can keep every state */
-    uint16_t st[257 << HEPH_STATE_BITS];
+    uint16_t st[1 << 13], from[1 << 13];              /* one lap's states, all positions behind each other, and where each came from: mostly a few a position */
+    uint64_t lap[257][1 << (HEPH_STATE_BITS - 6)];    /* the same as masks, for a block that keeps many states (zeros keep them all) */
 } HephFind;
 static inline size_t heph_find_work(void) { return sizeof(HephFind); }
 /* bit i -> bits 2 i, 2 i + 1 (32 -> 64) and 4 i .. 4 i + 3 (16 -> 64) */
@@ -214,6 +214,15 @@ static inline uint64_t heph_twice(uint64_t x) {
     return x | x << 1;
 #endif
 }
+/* the states after a position with k coded bits, out of those before it, that spell its nibble (m) */
+static inline void heph_mask_step(const uint64_t* s0, int k, const uint64_t* m, uint64_t* s1) {
+    enum { W = 1 << (HEPH_STATE_BITS - 6) };
+    uint64_t a[W / 2];
+    int i;
+    for (i = 0; i < W / 2; ++i) a[i] = s0[i] | s0[i + W / 2];
+    if (k == 1) for (i = 0; i < W; ++i) s1[i] = heph_twice(a[i / 2] >> 32 * (i & 1)) & m[i];
+    else for (i = 0; i < W; ++i) s1[i] = heph_twice(heph_twice((a[i / 4] | a[i / 4 + W / 4]) >> 16 * (i & 3) & 0xffff)) & m[i];
+}
 static inline int64_t heph_find_labels(const HephCode* c, int ring, int64_t rows, int64_t cols, const uint8_t* codes, uint8_t* lab, void* work) {
     enum { N = 1 << HEPH_STATE_BITS, W = N / 64 };
     static const uint8_t pos[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 15 };
@@ -222,7 +231,7 @@ static inline int64_t heph_find_labels(const HephCode* c, int ring, int64_t rows
     int col[64], kk[4], h, s, f, p, i;
     int64_t r, b, bad = 0;
     if (!heph_ring_ok(c->r4, ring) || rows % ring || cols % 128) return -1;
-    memset(w, 0, offsetof(HephFind, from));
+    memset(w, 0, offsetof(HephFind, st));
     for (h = 0; h < 4; ++h) {
         const HephPhase* const ph = &c->ph[h % c->phases];
         kk[h] = ph->coded;
@@ -235,7 +244,7 @@ static inline int64_t heph_find_labels(const HephCode* c, int ring, int64_t rows
     for (p = 0; p < 64; ++p) col[p] = heph_col(p);
     for (r = 0; r < rows; r += ring) for (b = 0; b < cols / 64; ++b) {
         uint8_t v[256];
-        uint64_t S[W], A[W / 2];
+        uint64_t S[W];
         int found = 0, q, a;
         for (i = 0; i < ring; ++i) {
             const uint8_t* const x = codes + (r + i) * (cols / 2) + b * 32;
@@ -243,12 +252,7 @@ static inline int64_t heph_find_labels(const HephCode* c, int ring, int64_t rows
         }
         /* the states the ring can end in */
         memcpy(S, w->in[0][v[T - 64]], sizeof S);
-        for (p = T - 63; p < T; ++p) {
-            const uint64_t* const m = w->in[p & 3][v[p]];
-            for (i = 0; i < W / 2; ++i) A[i] = S[i] | S[i + W / 2];
-            if (kk[p & 3] == 1) for (i = 0; i < W; ++i) S[i] = heph_twice(A[i / 2] >> 32 * (i & 1)) & m[i];
-            else for (i = 0; i < W; ++i) S[i] = heph_twice(heph_twice((A[i / 4] | A[i / 4 + W / 4]) >> 16 * (i & 3) & 0xffff)) & m[i];
-        }
+        for (p = T - 63; p < T; ++p) heph_mask_step(S, kk[p & 3], w->in[p & 3][v[p]], S);
         for (q = 0; q < N && !found; ++q) {   /* one lap from each */
             int n = 1;
             if (!S[q >> 6]) { q |= 63; continue; }
@@ -261,7 +265,8 @@ static inline int64_t heph_find_labels(const HephCode* c, int ring, int64_t rows
                 for (a = w->off[p]; a < w->off[p + 1]; ++a) for (i = 0; i < 1 << k; ++i) {
                     const int t = (w->st[a] << k | i) & (N - 1);
                     if (!fr[t] || w->seen[t] == w->epoch) continue;
-                    w->seen[t] = w->epoch; w->st[n] = (uint16_t)t; w->from[n++] = (uint32_t)a;
+                    if (n == 1 << 13) goto wide;
+                    w->seen[t] = w->epoch; w->st[n] = (uint16_t)t; w->from[n++] = (uint16_t)a;
                 }
                 w->off[p + 2] = n;
                 if (n == n0) break;
@@ -273,6 +278,19 @@ static inline int64_t heph_find_labels(const HephCode* c, int ring, int64_t rows
                 const int t = w->st[a], k = kk[p & 3];
                 lab[(r + (p >> 6)) * cols + b * 64 + (p & 63)] = (uint8_t)((t & ((1 << k) - 1)) | (w->fr[p & 3][v[p]][t] - 1) << k);
                 a = w->from[a];
+            }
+            continue;
+        wide:
+            memset(w->lap[0], 0, sizeof w->lap[0]);
+            w->lap[0][q >> 6] = (uint64_t)1 << (q & 63);
+            for (p = 0; p < T; ++p) heph_mask_step(w->lap[p], kk[p & 3], w->in[p & 3][v[p]], w->lap[p + 1]);
+            if (!(w->lap[T][q >> 6] >> (q & 63) & 1)) continue;
+            for (found = 1, a = q, p = T - 1; p >= 0; --p) {
+                const int k = kk[p & 3];
+                int before = a >> k;
+                lab[(r + (p >> 6)) * cols + b * 64 + (p & 63)] = (uint8_t)((a & ((1 << k) - 1)) | (w->fr[p & 3][v[p]][a] - 1) << k);
+                while (!(w->lap[p][before >> 6] >> (before & 63) & 1)) before += N >> k;   /* one of them is in the mask before */
+                a = before;
             }
         }
         bad += !found;
