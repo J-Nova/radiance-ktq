@@ -5745,6 +5745,149 @@ void test_engram_l1_graft() {
     std::printf("  -> Unified Layer-1 Engram Graft (Nano BF16+Q8_0, Flash Q8_0, k==0 nr suppress, Tekken mask, async/preload/sim, v2.13.0 compose, refusals) OK\n");
 }
 
+/* HEPH experts (heph_moe_bank.h) on the MXFP4 experts' activations: rates[e] = 4 K of expert e's up and down. */
+struct HephCase {
+    RadBuilder   b{};
+    NemoChonkMoe moe{};
+    int          rc = RAD_OK;
+};
+std::unique_ptr<HephCase> heph_case(int world, int rank, bool width_split, const std::vector<std::pair<int, int>>& rates) {
+    auto hc = std::make_unique<HephCase>();
+    RadBuilder& b = hc->b;
+    const char* pre = "layers.4";
+    b.encs = {
+        { "blk.4.ffn_latent_in.weight", mk_iq8r(128) },    { "layers.4.routed_expert_down_proj.weight", mk_iq8r(128) },
+        { "blk.4.ffn_latent_out.weight", mk_iq8r(128) },   { "layers.4.routed_expert_up_proj.weight", mk_iq8r(128) },
+        { "blk.4.ffn_up_shexp.weight", mk_iq8r(128) },     { "blk.4.ffn_down_shexp.weight", mk_iq8r(128) },
+        { "layers.4.shared_experts.w1.weight", mk_iq8r(128) }, { "layers.4.shared_experts.w2.weight", mk_iq8r(128) },
+        { "blk.4.ffn_gate_inp.weight", mk_bf16() },        { "layers.4.router.weight", mk_bf16() },
+    };
+    for (size_t e = 0; e < rates.size(); ++e) {
+        RadEncoding u{}, d{};
+        assert(heph_encoding_make(rates[e].first, 4, 4096, 768, &u) == RAD_OK && heph_encoding_make(rates[e].second, 2, 768, 4096, &d) == RAD_OK);
+        b.encs.push_back({ "blk.4.ffn_up_exps." + std::to_string(e) + ".weight", u });
+        b.encs.push_back({ "blk.4.ffn_down_exps." + std::to_string(e) + ".weight", d });
+    }
+    NemoChonkFfnShape s{};
+    s.experts = (int64_t)rates.size();
+    s.top_k = 2;
+    Geom g{};
+    g.n_embd = 3072;
+    g.max_tok = 128;
+    g.max_seqs = 4;
+    g.world = world;
+    g.rank = rank;
+    g.dtype = "bf16";
+    g.act_dtype = RAD_BF16;
+    g.eps = 1e-5;
+    g.i8_group = 128;
+    NemoChonkMoe::Config cfg{};
+    cfg.combine = false;
+    assert(NemoChonkMoe::configure_tp(s, world, rank, width_split, &cfg) == RAD_OK);
+    Names nm{};
+    NemoChonkMoe::Wire w{};
+    auto pair = [&](ActQ& a, const char* n) {
+        a.x = decl_b(&b, nm.f("%s_x", n), RAD_BF16, { 128, 3072 }, RAD_BUF_PERSIST);
+        a.q8 = decl_b(&b, nm.f("%s_q", n), RAD_I8, { 128, 3072 }, RAD_BUF_PERSIST);
+        a.s8 = decl_b(&b, nm.f("%s_s", n), RAD_F32, { 128, 24 }, RAD_BUF_PERSIST);
+        a.g8 = 128;
+        a.q8_fed = a.q8_rot = true;
+    };
+    pair(w.shortcut, "sc");
+    pair(w.in, "in");
+    w.out = decl_b(&b, "out", RAD_BF16, { 128, 3072 }, RAD_BUF_PERSIST);
+    assert(NemoChonkMoe::declare_wire(&b, nm, g, s, cfg, &w, false, 128) == RAD_OK);
+    hc->rc = hc->moe.declare(&b, nm, g, 4, s, cfg, w, pre);
+    return hc;
+}
+
+void test_heph_experts() {
+    /* the ops issued by a step of T tokens, and that nothing of the MXFP4 or KTQ arm runs beside them */
+    auto issued = [](HephCase& h, int64_t T) {
+        int32_t cu[2] = { 0, (int32_t)T };
+        RadBatch batch{};
+        batch.n_tok = T;
+        batch.n_seq = 1;
+        batch.cu_seqlens = cu;
+        RadCtx c{ &h.b, &batch };
+        h.moe.step(&c, &batch);
+        std::vector<RecIssue> v;
+        for (const RecIssue& i : c.issues) {
+            const std::string& n = h.b.op_of(i.op)->op;
+            assert(n.rfind("moe_gemm", 0) != 0 && n.rfind("moe_mxfp4", 0) != 0 && n.rfind("moe_ktq", 0) != 0 && n != "relu2_clamped_quant_fp8");
+            if (n == HEPH_OP_UP || n == HEPH_OP_DOWN) v.push_back(i);
+        }
+        assert(report_lint(lint_step(h.b, { &c })) == 0);
+        return v;
+    };
+    /* One rate, two ranks: a width slice of every expert, one launch a projection, one table. */
+    for (int rank : { 0, 1 }) {
+        auto h = heph_case(2, rank, true, std::vector<std::pair<int, int>>(16, { 13, 14 }));
+        assert(h->rc == RAD_OK && h->moe.has_lat_q && h->moe.moe.c.expert_heph && h->moe.moe.heph_bank.launches.size() == 1);
+        struct { const char* name; int64_t rows, cols; int shard; } const want[4] = {
+            { "blk.4.ffn_up_exps.5.weight.labels", 2048, 768 / 128 * 13, RAD_SHARD_ROW }, { "blk.4.ffn_up_exps.5.weight.exps", 2048, 7, RAD_SHARD_ROW },
+            { "blk.4.ffn_down_exps.5.weight.labels", 768, 2048 / 128 * 14, RAD_SHARD_COL }, { "blk.4.ffn_down_exps.5.weight.exps", 768, 17, RAD_SHARD_COL } };
+        for (const auto& x : want) {
+            const auto* w = find_weight(h->b, x.name);
+            assert(w && w->d.shape[0] == x.rows && w->d.shape[1] == x.cols && w->d.shard == x.shard && w->d.access == RAD_ACCESS_CONDITIONAL);
+        }
+        const auto* up = find_op(h->b, HEPH_OP_UP);
+        assert(up && op_param_i(*up, "ring") == 4 && op_param_i(*up, "N") == 2048 && op_param_i(*up, "r4") == 13 && op_param_i(*up, "r4_7") == 13 && up->w.size() == 32);
+        const auto* dn = find_op(h->b, HEPH_OP_DOWN);
+        assert(dn && op_param_i(*dn, "ring") == 2 && op_param_i(*dn, "K") == 2048 && op_param_i(*dn, "r4") == 14);
+        for (int64_t T : { 1, 4, 64, 100 }) {   /* the up op reads bf16 x at decode heights, the pair above */
+            const auto v = issued(*h, T);
+            assert(v.size() == 2 && (v[0].opd[HEPH_UP_X].kind != RAD_OPK_NONE) == (T <= HEPH_X_ROWS) && (v[0].opd[HEPH_UP_A].kind != RAD_OPK_NONE) == (T > HEPH_X_ROWS));
+        }
+        assert(find_weight(h->b, "blk.4.glm_router.weight") == nullptr || find_weight(h->b, "blk.4.glm_router.weight")->row_order.empty());
+    }
+    /* Two rates in turn: the router is read in the experts' new order; runs of 8 fit tables of 2, so it stays one launch. */
+    {
+        std::vector<std::pair<int, int>> r(16);
+        for (int e = 0; e < 16; ++e) r[(size_t)e] = e % 2 ? std::make_pair(9, 8) : std::make_pair(15, 13);
+        auto h = heph_case(1, 0, true, r);
+        assert(h->rc == RAD_OK && h->moe.moe.heph_bank.launches.size() == 1);
+        const auto* up = find_op(h->b, HEPH_OP_UP);
+        assert(up && op_param_i(*up, "r4") == 15 && op_param_i(*up, "r4_3") == 15 && op_param_i(*up, "r4_4") == 9 && op_param_i(*up, "r4_7") == 9);
+        const auto* dn = find_op(h->b, HEPH_OP_DOWN);
+        assert(op_param_i(*dn, "r4_3") == 13 && op_param_i(*dn, "r4_4") == 8);
+        const std::vector<int32_t> order = { 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15 };
+        int ordered = 0;
+        for (const auto& w : h->b.weights)
+            if (!w.row_order.empty()) { assert(w.row_order == order && w.d.shape[0] == 16); ++ordered; }
+        assert(ordered == 2);   /* the projection and the bias */
+        const auto v = issued(*h, 4);
+        assert(v.size() == 2 && v[0].opd.size() == HEPH_UP_N && v[1].opd.size() == HEPH_DN_N);
+        /* table 4's first expert is the file's expert 1 */
+        const auto& first = h->b.weights[(size_t)v[0].opd[HEPH_UP_W0 + 8].handle - 1];
+        assert(first.name == "blk.4.ffn_up_exps.1.weight.labels" && first.d.shape[1] == 768 / 128 * 9);
+    }
+    /* Runs of 9 and 23 fit no equal tables: a launch a run, over its own window of the counts. */
+    {
+        std::vector<std::pair<int, int>> r(32, { 12, 12 });
+        for (int e = 0; e < 32; e += 4) r[(size_t)e] = { 15, 15 };
+        r[1] = { 15, 15 };
+        auto h = heph_case(1, 0, true, r);
+        assert(h->rc == RAD_OK && h->moe.moe.heph_bank.launches.size() == 2);
+        const auto v = issued(*h, 4);
+        assert(v.size() == 4 && v[0].opd[HEPH_UP_OFFSET].offset == 0 && v[0].opd[HEPH_UP_OFFSET].rows == 10 && v[1].opd[HEPH_UP_OFFSET].offset == 9 &&
+               v[1].opd[HEPH_UP_OFFSET].rows == 24);
+        assert(v[0].opd[HEPH_UP_W0].rows == 2 && v[0].opd[HEPH_UP_W0 + 2].rows == 1 && v[1].opd[HEPH_UP_W0 + 12].rows == 3 && v[1].opd[HEPH_UP_W0 + 14].rows == 2);
+        /* fewer experts of a rate than tables */
+        std::vector<std::pair<int, int>> few(32, { 12, 12 });
+        few[3] = { 15, 15 };
+        assert(heph_case(1, 0, true, few)->rc == RAD_E_UNSUPPORTED);
+    }
+    /* Four ranks would cut the down exponents' segments; whole experts a rank are fine, at one rate. */
+    assert(heph_case(4, 0, true, std::vector<std::pair<int, int>>(32, { 12, 12 }))->rc == RAD_E_UNSUPPORTED);
+    {
+        auto h = heph_case(4, 1, false, std::vector<std::pair<int, int>>(32, { 12, 12 }));
+        assert(h->rc == RAD_OK && find_weight(h->b, "blk.4.ffn_down_exps.8.weight.labels") && !find_weight(h->b, "blk.4.ffn_down_exps.0.weight.labels"));
+        assert(issued(*h, 4).size() == 2);
+    }
+    std::printf("  -> HEPH experts: TP2 slices, one launch a layer, mixed rates and router order OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -5778,6 +5921,7 @@ int main() {
     test_wave4_v212_arch_features();
     test_v2130_parity();
     test_engram_l1_graft();
+    test_heph_experts();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

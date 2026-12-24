@@ -8,6 +8,7 @@ find_package(Threads REQUIRED)
 rad_add_plugin(ktqquant quantizers
   SOURCES
     ktq_quant.cpp
+    heph_quant.cpp
     ktq_src.cpp
     $<TARGET_OBJECTS:ktq_import_c>
   INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
@@ -19,6 +20,12 @@ if(KTQQUANT_LIBM)
 endif()
 
 if(KTQ_BUILD_TESTS)
+  add_executable(heph_quant_test tests/heph_quant_test.cpp heph_quant.cpp ktq_src.cpp)
+  target_include_directories(heph_quant_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(heph_quant_test PRIVATE ktq_import_headers Threads::Threads)
+  add_test(NAME heph_quant_test COMMAND heph_quant_test)
+  set_tests_properties(heph_quant_test PROPERTIES LABELS "host;unit;fast")
+
   add_executable(ktqquant_test
     tests/ktqquant_test.cpp
     $<TARGET_OBJECTS:ktq_import_c>
