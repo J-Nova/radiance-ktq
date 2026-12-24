@@ -1726,6 +1726,57 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertEqual(data["untaken_ckpt"], [])
             self.assertEqual(data["skipped_rules"], [])
 
+    def test_hy41_dfly21_recipe_strict_json(self):
+        hy41_recipe = REPO_ROOT / "plugins" / "ktquant" / "recipes" / "hy41-flash-ktq.recipe"
+        hy41_level = [
+            "model.layers.1.mlp.experts.0.gate_proj.trellis",
+            "model.layers.1.mlp.experts.0.gate_proj.suh",
+            "model.layers.1.mlp.experts.0.gate_proj.svh",
+            "model.layers.1.mlp.experts.0.up_proj.trellis",
+            "model.layers.1.mlp.experts.0.up_proj.suh",
+            "model.layers.1.mlp.experts.0.up_proj.svh",
+            "model.layers.1.mlp.experts.0.down_proj.trellis",
+            "model.layers.1.mlp.experts.0.down_proj.suh",
+            "model.layers.1.mlp.experts.0.down_proj.svh",
+        ]
+        hy41_ckpt = [
+            "model.layers.0.self_attn.q_a_proj.weight",
+            "model.layers.0.self_attn.q_b_proj.weight",
+            "model.layers.0.self_attn.linear_gate.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.0.mlp.up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+            "model.layers.1.mlp.shared_experts.gate_proj.weight",
+            "model.layers.1.mlp.shared_experts.up_proj.weight",
+            "model.layers.1.mlp.shared_experts.down_proj.weight",
+            "model.layers.1.mlp.routed_expert_down_proj.weight",
+            "model.layers.1.mlp.routed_expert_up_proj.weight",
+            "model.layers.1.engram_layer.multi_head_embedding.embedding.weight",
+            "lm_head.weight",
+            "model.dfly_layers.0.self_attn.q_a_proj.weight",
+            "model.dfly_layers.0.self_attn.q_b_proj.weight",
+            "model.dfly_layers.0.self_attn.linear_gate.weight",
+            "model.dfly_layers.0.self_attn.o_proj.weight",
+            "model.dfly_layers.0.mlp.gate_proj.weight",
+            "model.dfly_layers.0.mlp.up_proj.weight",
+            "model.dfly_layers.0.mlp.down_proj.weight",
+            "model.dfly_layers.mtp_fusion.eh_proj.weight",
+            "model.dfly_layers.logit_correction.gate_proj.weight",
+            "model.dfly_layers.logit_correction.up_proj.weight",
+            "model.dfly_layers.logit_correction.down_proj.weight",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            lvl, ckpt = _write_pair(tmp, hy41_level, hy41_ckpt)
+            res = _run_cli("--strict", "--json", "--recipe", str(hy41_recipe), lvl, ckpt)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["layout"], "hy4")
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["untaken_level"], [])
+        self.assertEqual(data["untaken_ckpt"], [])
+        self.assertEqual(data["skipped_rules"], [])
+
     def test_qwen35_dense_mlp_mtp_stems_strict_and_option_validation(self):
         recipe_text = "\n".join([
             "blk.*.ffn_gate_up.weight ktqi src=lvl codebook=mad rate=4",
