@@ -43,6 +43,7 @@ option(KTQ_BUILD_QWEN4_PREFILL_KERNELS "Build libr4d_qwen4_prefill gfx12 prefill
 option(KTQ_BUILD_DEEPSEEK41 "Build deepseek41_ktq architecture plugin and libr4d_deepseek41 gfx12 kernel plugin (DeepSeek-V4.1-Flash)" ON)
 option(KTQ_BUILD_MUSEGLIMMER "Build museglimmer_ktq architecture plugin and libr4d_museglimmer gfx12 kernel plugin" ON)
 option(KTQ_BUILD_NEMOCHONK "Build nemochonk_ktq architecture plugin and libr4d_nemochonk gfx12 kernel plugin (NemoChonk / Mistral Large 5)" ON)
+option(KTQ_BUILD_HEPH "Build libr4d_heph gfx12 kernel plugin (trellis-coded MXFP4 experts, draft record)" ${KTQ_BUILD_HIP})
 
 if(KTQ_BUILD_TESTS)
   enable_testing()
@@ -50,7 +51,7 @@ endif()
 
 # Enable HIP at root scope when the installed Radiance SDK has HIP and gfx12 targets.
 set(KTQ_OOT_HIP OFF)
-if((KTQ_BUILD_KERNELS OR KTQ_BUILD_GEMMA4 OR KTQ_BUILD_HY4 OR KTQ_BUILD_RICURSIVE OR KTQ_BUILD_QWEN4 OR KTQ_BUILD_BAILING_KERNELS OR KTQ_BUILD_QWEN4_PREFILL_KERNELS OR KTQ_BUILD_DEEPSEEK41 OR KTQ_BUILD_MUSEGLIMMER OR KTQ_BUILD_NEMOCHONK) AND KTQ_BUILD_HIP)
+if((KTQ_BUILD_KERNELS OR KTQ_BUILD_GEMMA4 OR KTQ_BUILD_HY4 OR KTQ_BUILD_RICURSIVE OR KTQ_BUILD_QWEN4 OR KTQ_BUILD_BAILING_KERNELS OR KTQ_BUILD_QWEN4_PREFILL_KERNELS OR KTQ_BUILD_DEEPSEEK41 OR KTQ_BUILD_MUSEGLIMMER OR KTQ_BUILD_NEMOCHONK OR KTQ_BUILD_HEPH) AND KTQ_BUILD_HIP)
   if(RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
     if(NOT DEFINED KTQ_OOT_GFX12_TARGETS OR NOT KTQ_OOT_GFX12_TARGETS)
       rad_plugin_gpu_targets(KTQ_OOT_GFX12_TARGETS "^gfx12")
@@ -81,6 +82,7 @@ add_library(ktq_import_headers INTERFACE)
 target_include_directories(ktq_import_headers INTERFACE
   ${KTQ_OOT_ROOT}/common/ktqimport/include
   ${KTQ_OOT_ROOT}/common/ktqimport/common
+  ${KTQ_OOT_ROOT}/common/heph
 )
 target_link_libraries(ktq_import_headers INTERFACE radiance::abi)
 
@@ -204,6 +206,9 @@ if(KTQ_BUILD_NEMOCHONK)
   add_subdirectory(plugins/nemochonk_ktq)
   add_subdirectory(plugins/libr4d_nemochonk)
 endif()
+if(KTQ_BUILD_HEPH)
+  add_subdirectory(plugins/libr4d_heph)
+endif()
 
 # Embed ELF .comment attribution into every built OOT plugin binary.
 foreach(_ktq_plugin IN ITEMS
@@ -229,6 +234,7 @@ foreach(_ktq_plugin IN ITEMS
   libr4d_deepseek41
   libr4d_museglimmer
   libr4d_nemochonk
+  libr4d_heph
   libr4d_gemma4)
   if(TARGET ${_ktq_plugin})
     ktq_add_binary_ident(${_ktq_plugin})

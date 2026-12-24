@@ -12,7 +12,7 @@ usage: $0 [--skip-isolated] [--no-ccache] <radiance-sdk-prefix> <build-root> [ex
 Options:
   --skip-isolated   Run steps 1-5d (full build, host tests, install, rad-info, rad-schemas,
                     chain ISA audit, recipe compile, spill audit) and skip step 6
-                    (16 isolated plugin builds).
+                    (17 isolated plugin builds).
   --no-ccache       Disable automatic ccache launcher detection for C, CXX, and HIP.
   -h, --help        Show this help message.
 
@@ -154,14 +154,14 @@ for rel in \
   fi
 done
 if [ "$EXPECT_HIP" -eq 1 ]; then
-  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so kernels/libr4d_deepseek41.so kernels/libr4d_museglimmer.so kernels/libr4d_nemochonk.so kernels/libr4d_gemma4.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so kernels/libr4d_deepseek41.so kernels/libr4d_museglimmer.so kernels/libr4d_nemochonk.so kernels/libr4d_heph.so kernels/libr4d_gemma4.so; do
     if [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: expected HIP kernel plugin missing: $HOME_OUT/$rel" >&2
       exit 1
     fi
   done
 else
-  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so kernels/libr4d_deepseek41.so kernels/libr4d_museglimmer.so kernels/libr4d_nemochonk.so kernels/libr4d_gemma4.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so kernels/libr4d_deepseek41.so kernels/libr4d_museglimmer.so kernels/libr4d_nemochonk.so kernels/libr4d_heph.so kernels/libr4d_gemma4.so; do
     if [ -f "$FULL_B/radiance_home/$rel" ] && [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: $rel was built but missing from $HOME_OUT/$rel" >&2
       exit 1
@@ -203,6 +203,7 @@ if [ -x "$PREFIX/bin/rad-schemas" ]; then
     "$HOME_OUT/kernels/libr4d_deepseek41.so" \
     "$HOME_OUT/kernels/libr4d_museglimmer.so" \
     "$HOME_OUT/kernels/libr4d_nemochonk.so" \
+    "$HOME_OUT/kernels/libr4d_heph.so" \
     "$HOME_OUT/kernels/libr4d_gemma4.so"; do
     [ -f "$oot_so" ] && SCHEMA_LIBS+=("$oot_so")
   done
@@ -258,6 +259,7 @@ if [ "$EXPECT_HIP" -eq 1 ]; then
     "$HOME_OUT/kernels/libr4d_deepseek41.so" \
     "$HOME_OUT/kernels/libr4d_museglimmer.so" \
     "$HOME_OUT/kernels/libr4d_nemochonk.so" \
+    "$HOME_OUT/kernels/libr4d_heph.so" \
     "$HOME_OUT/kernels/libr4d_gemma4.so"; do
     [ -f "$extra_so" ] && STRICT_SO+=("$extra_so")
   done
@@ -282,7 +284,7 @@ if [ "$SKIP_ISOLATED" -eq 1 ]; then
   echo "=== 6. Per-plugin isolated configure & build checks (skipped: --skip-isolated) ==="
 else
   echo "=== 6. Per-plugin isolated configure & build checks ==="
-  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED NEMOTRON35_DECISION HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41 MUSEGLIMMER NEMOCHONK; do
+  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED NEMOTRON35_DECISION HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41 MUSEGLIMMER NEMOCHONK HEPH; do
     PB="$WORK/only-$p"
     rm -rf "$PB"
     cmake -S "$SRC" -B "$PB" -G Ninja \
@@ -305,6 +307,7 @@ else
       -DKTQ_BUILD_DEEPSEEK41=OFF \
       -DKTQ_BUILD_MUSEGLIMMER=OFF \
       -DKTQ_BUILD_NEMOCHONK=OFF \
+      -DKTQ_BUILD_HEPH=OFF \
       "-DKTQ_BUILD_${p}=ON" \
       "${CCACHE_ARGS[@]}" \
       "${EXTRA_ARGS[@]}"

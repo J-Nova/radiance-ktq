@@ -70,6 +70,7 @@ for rel in \
   kernels/libr4d_deepseek41.so \
   kernels/libr4d_museglimmer.so \
   kernels/libr4d_nemochonk.so \
+  kernels/libr4d_heph.so \
   kernels/libr4d_gemma4.so \
   quantizers/ktqquant.so \
   architectures/qwen35_ktq.so \

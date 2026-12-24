@@ -149,7 +149,8 @@ jobs:
             -DCMAKE_PREFIX_PATH=/tmp/radiance-sdk \
             -DKTQ_BUILD_HIP=OFF \
             -DKTQ_BUILD_BAILING_KERNELS=ON \
-            -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=ON
+            -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=ON \
+            -DKTQ_BUILD_HEPH=ON
           cmake --build build-host -j"$(nproc)"
 
       - name: Run host CTests
@@ -186,6 +187,7 @@ jobs:
             build-host/plugins/libr4d_qwen4_prefill/libr4d_qwen4_prefill_schema_probe.so \
             build-host/plugins/libr4d_ricursive/libr4d_ricursive_schema_probe.so \
             build-host/plugins/libr4d_nemochonk/libr4d_nemochonk_schema_probe.so \
+            build-host/plugins/libr4d_heph/libr4d_heph_schema_probe.so \
             /tmp/radiance-cfg/radiance_home/kernels/libref.so | tee /tmp/rad-schemas-diff.txt
           grep -q "0 disagree" /tmp/rad-schemas-diff.txt
 
@@ -250,7 +252,8 @@ jobs:
             -DCMAKE_PREFIX_PATH=/tmp/radiance-sdk \
             -DKTQ_BUILD_HIP=OFF \
             -DKTQ_BUILD_BAILING_KERNELS=ON \
-            -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=ON
+            -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=ON \
+            -DKTQ_BUILD_HEPH=ON
           cmake --build build-host -j"$(nproc)"
 
       - name: Run host CTests
@@ -274,7 +277,7 @@ jobs:
       - name: Run isolated HIP=OFF per-plugin builds and host CTests
         run: |
           export CCACHE_DIR=/tmp/ccache-gcc
-          for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED NEMOTRON35_DECISION HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41 MUSEGLIMMER NEMOCHONK; do
+          for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED NEMOTRON35_DECISION HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41 MUSEGLIMMER NEMOCHONK HEPH; do
             echo "=== Isolated HIP=OFF build: KTQ_BUILD_${p}=ON ==="
             PB="/tmp/build-only-${p}"
             rm -rf "$PB"
@@ -302,6 +305,7 @@ jobs:
               -DKTQ_BUILD_DEEPSEEK41=OFF \
               -DKTQ_BUILD_MUSEGLIMMER=OFF \
               -DKTQ_BUILD_NEMOCHONK=OFF \
+              -DKTQ_BUILD_HEPH=OFF \
               "-DKTQ_BUILD_${p}=ON"
             cmake --build "$PB" -j"$(nproc)"
             ctest --test-dir "$PB" -L host -E '^(ktq_tools_unit_test|bailing_ktq_test|nemotronh_ktq_test)$' --output-on-failure -j"$(nproc)"
