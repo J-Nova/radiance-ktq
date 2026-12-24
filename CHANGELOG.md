@@ -2,24 +2,38 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
-## ktq-2.13.0-r0.7.8 (2026-12-24)
+## ktq-2.13.0-r0.7.8 (2026-12-25)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 23 plugins. Replace your plugin folder or tarball and restart. Both current KTQ-v1 models and existing legacy EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.
 
 ### Highlights
 
-- **Fixed long-context MoE prefill graph-replay aborts:** Fixes a live graph-replay mismatch on 4096-token NemoChonk prefill passes reported by `@Hero422` and eliminates 520 B of latent private scratch in the MoE work-unit setup kernel (`0` spills, `0` private scratch, `0` waterfalls across all `2,190` `ktqi.so` kernels).
-- **Fixed BF16 sigmoid router detection for expert prefetch:** Fixes expert prefetch misreading BF16 sigmoid router weights as FP32 on NemoChonk Nano (`5.1%` -> `84.7%` prediction accuracy, reported by `@Sergey7210`, ported from upstream `StillDeadcode/radiance#1730` by `@Hermsi1337`).
-- **Opt-in FP8 MTP KV cache sharing on NemoChonk:** Adds an opt-in option on NemoChonk to keep the speculative draft head on the shared FP8 KV cache (~7.4% extra KV capacity on 2 cards with zero output quality impact, requested by `@devmilan`).
-- **Single-GPU multi-rank test hang fix and updated NemoChonk 2.13.0 configs:** Prevents multi-rank GPU test suites from hanging single-GPU systems (reported by `@Hero422`), adds automatic expert-split option forwarding, and refreshes the NemoChonk Nano `2.13.0` serving examples.
+- **Hy4.1-flash DFly2.1 drafter and lossless Engram compression:** Adds Hy4.1-flash DFly2.1 speculative decoding support and Apache-2.0 lossless BF16 Engram table compression (by Dylan Johnston / Dyluhn), cutting Hy4.1-flash Engram storage by ~37 GiB (118 GiB down to 81.1 GiB) with selectable disk or RAM placement.
+- **Faster Muse Glimmer padded KTQ heads and hybrid trellis serving:** Adds 128-row padded KTQ language-model head support with zero-all-gather multi-GPU sharding, fused softcap post-processing, and hybrid stock trellis plus KTQ serving on Muse Glimmer and Gemma 4.
+- **Fixed long-context MoE prefill graph-replay aborts:** Fixes a live graph-replay crash on 4096-token NemoChonk prefill passes reported by `@Hero422` and eliminates 520 B of latent private scratch in the MoE work-unit setup path.
+- **Fixed BF16 sigmoid router detection for expert prefetch:** Fixes expert prefetch misreading BF16 sigmoid router weights as FP32 on NemoChonk Nano (`5.1%` -> `84.7%` prediction accuracy, reported by `@Sergey7210`, ported from `@Hermsi1337`).
+- **Opt-in FP8 draft KV sharing, single-GPU test safety, and new Git home:** Adds an opt-in NemoChonk flag to share the FP8 KV cache with the speculative draft head (~7.4% extra KV capacity on 2 cards, requested by `@devmilan`), prevents multi-rank GPU test hangs on single-GPU machines (reported by `@Hero422`), and migrates repository metadata to `git.radiance.stilldeadco.de/ktquant/radiance-ktq`.
 
 ### Added
 
+- **Hy4.1-flash DFly2.1 speculative drafter support in `hyv4flash` (PR #480):**
+  - Added DFly2.1 draft head support in `plugins/hyv4flash_ktq/hyv4flash_dfly.h` and `hyv4flash.cpp` with canonical `dfly.correct_{embed_norm,hidden_norm,gate,up,down,out}.weight` and `dfly.correct_slot_scale` naming, direct f32 + bf16 logit correction add with fused `cast_row_topk`, `dfly_mtp_fusion="slot0"` default, `text_config.dfly_*` fallback, `k_local % g8 == 0` alignment guard (`K=128` `dfly.correct_out.weight`), `plugins/ktquant/recipes/hy41-flash-ktq.recipe`, and host regression tests in `hyv4flash_test.cpp` and `hyv4flash_claim_test.cpp`.
+- **Apache-2.0 `ktq_eblock` lossless BF16 Engram block codec in `ktqi` and `ktqquant` (PR #485, derived from Dylan Johnston / Dyluhn):**
+  - Integrated the bit-exact block-packed BF16 host table codec (`common/ktqimport/include/{engram_codec,ktq_eblock,ktq_eblock_codec}.h`), streaming packer (`plugins/ktquant/ktq_eblock_quant.{h,cpp}`), and host lookup kernel `embed_lookup_eblock` (`plugins/ktqi/embed_eblock.{h,cpp}`) with `-o engram-placement=auto|disk|ram` (and `RADIANCE_KTQ_EBLOCK_PLACEMENT`), `ngram_hint` lookahead prefetch, page-alignment tail-lock fix in `Helper::loop()`, `NOTICE` / `CONTRIBUTORS.md` attribution, and `embed_eblock_test` / `ktqquant_test` / `hyv4flash_test` coverage (`~37 GiB` savings on Hy4.1-flash Engram tables).
+- **Hybrid `W8hForm::Trellis` (`i8a8h`) and 128-row padded `ktqi` LM head on `museglimmer_ktq` and `gemma4_ktq` (PR #487):**
+  - Extended `common/ktq_arch/ktq_dense_op.h` (`ktq_i8_encoding`, `decl_ktq_weight_span`) to accept stock Radiance `W8hForm::Trellis` forms (`u5/u6/u7 tcq=16 tcq_code=mad` under `fwht128`, row-f32 and `group=128` bf16 / `dyn=1`, plus `tcq_rb`) alongside `ktqi`, `IQ8R`, and `BF16`.
+  - Added `--set ktq.head_pad=1` / `--set ktq.head_pad_rows=<N>` (`RAD_MAP_PAD` along dim 0, e.g. `202048 -> 202112` or `202240`) on `museglimmer_ktq` with automatic serve-time padded row detection, DFlash-2 `ktqi_rerank` support, and host test coverage in `museglimmer_ktq_test.cpp`.
 - **Opt-in `-o mtp-kv-fp8=true` plugin option on `nemochonk_ktq` (PR #476, Closes #455, requested by `@devmilan`):**
   - Added `RAD_OPT_BOOL` option `mtp-kv-fp8` (default `false`) allowing users serving with `--kv-cache-dtype fp8` to keep the MTP SDSA layer on the shared FP8 `kv_sdsa_core` cache even when `mtp.dsa.fp8_kv_cache = 0` (~7.4% extra FP8 KV capacity on TP2, strictly a draft-acceptance tradeoff with zero output quality impact). Added host unit coverage in `nemochonk_ktq_test.cpp` and `nemochonk_ktq_claim_test.cpp` and documented the option in `docs/ENVIRONMENT.md`.
-- **NemoChonk Nano `2.13.0` serving configs, `expert-split=auto`, and `plugin-options` validation (PR #472):**
+- **NemoChonk Nano `2.13.0` serving configs, `expert-split=auto`, and `plugin-options` validation (PR #472, PR #484):**
   - Registered `expert-split` (`RAD_OPT_ENUM`: `auto|experts|width`, default `auto`) alongside `mtp-kv-fp8` on `nemochonk_ktq.so` so Radiance `2.13.0` option forwarding preserves `RADIANCE_NEMO_WIDTH_SPLIT=1` unless explicitly overridden.
   - Refreshed `examples/nemochonk-nano-tp2-{1m,640k,fast}.yaml` for Radiance `2.13.0` and added top-level and per-model `plugin-options` validation to `tools/validate_ci_configs.py`.
+
+### Performance
+
+- **Zero-`all_gather` TP-sharded natural padded `ktqi` LM head and fused slice-softcap on `museglimmer_ktq` (PR #487):**
+  - Natural-order padded `ktqi` heads (`rows=natural`) at `TP > 1` shard `output.weight` across 128-row Hadamard spans via `decl_ktq_weight_span` (`span_lo` forwarded into `decl_ktqi_rerank`), eliminating the full-vocab FP32 `all_gather`, halving per-GPU head VRAM and read bandwidth across all batch sizes `M = 1..max_logit_rows`, and keeping DFlash-2 `ktqi_rerank` sharded with zero overlap.
+  - Fused the `[head_col_off, head_col_off + head_vocab)` column slice directly into chained `logit_softcap` whenever `softcap > 0` (both `rows=natural` and `rows=r16`, TP1/TP2/TP4), removing the separate unchained `cast_f32_f32` copy.
 
 ### Fixed
 
@@ -31,20 +45,27 @@ All notable changes to `radiance-ktq` are documented in this file.
 - **Fixed BF16 sigmoid router expert-prefetch dtype in `MoeQKTQ` (PR #482, Closes #481, reported by `@Sergey7210`, ported from upstream `StillDeadcode/radiance#1730` by `@Hermsi1337`):**
   - Changed `xp.router_f32` in `common/ktq_arch/rad_block_moe_q_ktq.h` from `xp_sig ? 1 : 0` to `xp_sig && !glm_router.w_bf16 ? 1 : 0` so expert prefetch reads BF16 sigmoid routers (such as NemoChonk Nano) as BF16 instead of FP32 (`5.1%` -> `84.7%` prediction accuracy), and added BF16 and F32 sigmoid router regression checks in `nemochonk_ktq_test.cpp`.
 
+### Changed
+
+- **Repository host migration to `git.radiance.stilldeadco.de` (PR #486):**
+  - Updated repository URLs, binary `.comment` identification (`cmake/ktq_binary_ident.cpp.in`), `plugin-manifest.json` generator, `radiance-target.json` (`radiance/radiance-ro`), Forgejo workflows, release/changelog scripts, and documentation to `https://git.radiance.stilldeadco.de/ktquant/radiance-ktq`.
+
 ### Verified
 
 - **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.13.0` SDK (Plugin ABI 53, `gfx1201`):**
-  - `23/23` shipped OOT plugins rebuilt cleanly and verified via `readelf -p .comment`, `53/53` host unit and ABI 53 claim tests PASS (plus `99/99` Python tool tests), stock `stilldeadcode/radiance:2.13.0` overlay and standalone `rad-info --plugins` (`23` OOT plugins loaded, stock retained) and `rad-schemas` (`0` disagree), `chain_scalar_audit_oot.py --check` (`0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` (`0` VGPR spills, `0` private scratch, `0` waterfalls across all `10` kernel libraries), `tools/validate_ci_configs.py` (`21` examples, `3` workflows, `27` recipes), `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
-- **Live RDNA 4 (`gfx1201`) GPU suites (`stilldeadcode/radiance:2.13.0`):**
-  - `ktqi_gpu_test` (`10.9s`), `ktqi_moe` (`144.8s`, including all `36` shared-`suh` checks across `{MT=2, MT=4, mismatch}` x `{gu, up}`), plus all 4 multi-rank GPU suites (`libr4d_qwen4moe_gpu_test`, `libr4d_deepseek41_gpu_test`, `libr4d_museglimmer_gpu_test`, `libr4d_nemochonk_gpu_test`) verified across 1x RDNA 4 (`4/4` PASS with clean `[SKIP]` on multi-rank, zero hangs), 2x RDNA 4 default (`4/4` PASS, 2-rank native), and 2x RDNA 4 + `KTQ_GPU_TEST_ALLOW_OVERSUBSCRIBE=1` (`4/4` PASS, full 2/4/8-rank coverage).
-- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py --strict`):** `100.0%` instructions decoded across all `10` packaged `gfx1201` kernel libraries, **`0` errors, `0` warnings, `0` incomplete**.
+  - `23/23` shipped OOT plugins rebuilt cleanly and verified via `readelf -p .comment` (`git.radiance.stilldeadco.de/ktquant/radiance-ktq`), `54/54` host unit and ABI 53 claim tests PASS (including `embed_eblock_test`, `hyv4flash_test`, `museglimmer_ktq_test`, and `101/101` Python tool tests), stock `stilldeadcode/radiance:2.13.0` `rad-info --plugins` (`23` OOT plugins loaded, stock retained) and `rad-schemas` (`394` shared ops, `0` disagree), `chain_scalar_audit_oot.py --check` (`2,230` chained kernels, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` (`4,526` kernels across `10` kernel libraries: `0` VGPR spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py` (`21` examples, `3` workflows, `28` recipes), `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **Live RDNA 4 (`gfx1201`) GPU suites and hardware gates (`stilldeadcode/radiance:2.13.0`):**
+  - `ktqi_gpu_test` (`10.9s`), `ktqi_moe` (`144.8s`, all `36` shared-`suh` checks), and all 4 multi-rank GPU suites (`libr4d_qwen4moe_gpu_test`, `libr4d_deepseek41_gpu_test`, `libr4d_museglimmer_gpu_test`, `libr4d_nemochonk_gpu_test`) verified across 1x RDNA 4 (`4/4` PASS with clean `[SKIP]` on multi-rank, zero hangs), 2x RDNA 4 default (`4/4` PASS), and 2x RDNA 4 + `KTQ_GPU_TEST_ALLOW_OVERSUBSCRIBE=1` (`4/4` PASS).
+  - Live RDNA 4 TP1/TP2 Muse Glimmer 1.5 30B gate on PR #487 (`K6.5-r16`/`K7.0-r16` padded `202240` `ktqi` head + hybrid `W8hForm::Trellis` + DFlash-2 `3/3` byte-exact parity, vision, 32K needle, tool calling, `0 RAD_E_`).
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py --strict`):** `4,718` kernels, `142` functions, `16,753,338 / 16,753,338` instructions decoded (`100.0%`) across all `10` packaged `gfx1201` kernel libraries, **`0` errors, `0` warnings, `0` incomplete**.
 - **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.13.0`):** verified on `radiance-ktq-ktq-2.13.0-r0.7.8-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `23` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
 
 ### Contributors
 - [@devmilan](https://codeberg.org/devmilan): Analyzed the BF16 MTP SDSA KV cache capacity drop and requested the opt-in FP8 override (Issue #455, implemented in PR #476).
+- [Dylan Johnston](https://github.com/Dyluhn) ([Hugging Face](https://huggingface.co/Dyluhn)): Authored the Apache-2.0 `ktq_eblock` lossless BF16 Engram block codec, streaming packer, and `embed_lookup_eblock` host lookup (`-37 GiB` on Hy4.1-flash Engram tables, integrated in PR #485).
 - [@Hermsi1337](https://codeberg.org/Hermsi1337): Authored the upstream BF16 sigmoid router expert-prefetch fix (`StillDeadcode/radiance#1730`), ported into `MoeQKTQ` in PR #482.
 - [@Hero422](https://codeberg.org/Hero422): Reported and diagnosed the single-GPU multi-rank spin-wait GPU test hangs across `libr4d_museglimmer` and `libr4d_nemochonk` (Issue #474, fixed in PR #475), and reported the live 4096-token NemoChonk prefill `KtqiMoe` byte-504 graph-replay abort (fixed in PR #478).
-- [@keptn42](https://codeberg.org/keptn42): Guarded multi-rank GPU CTests against single-GPU oversubscription (PR #475), added `-o mtp-kv-fp8=true` and `-o expert-split=auto` on `nemochonk_ktq` (PRs #472, #476), moved `ktqi` SSUH generation out of `KtqiMoe` kernargs and eliminated `ktqi_moe_units_kernel` private scratch / `v_cmpx_eq_u64` sites (PR #478), ported the BF16 sigmoid router expert-prefetch fix with regression tests (PR #482), refreshed NemoChonk Nano `2.13.0` example configs and `validate_ci_configs.py` `plugin-options` support, and verified and packaged `ktq-2.13.0-r0.7.8`.
+- [@keptn42](https://codeberg.org/keptn42): Added Hy4.1-flash DFly2.1 drafter support (PR #480), integrated `ktq_eblock` with `Helper::loop()` page-alignment fix and tests (PR #485), added hybrid `W8hForm::Trellis`, 128-row padded `ktqi` LM heads, zero-`all_gather` TP sharding, and fused slice-softcap (PR #487), guarded multi-rank GPU CTests against single-GPU oversubscription (PR #475), added `-o mtp-kv-fp8=true` and `-o expert-split=auto` on `nemochonk_ktq` (PRs #472, #476), fixed `KtqiMoe` byte-504 prefill replay and `ktqi_moe_units_kernel` private scratch (PR #478), ported the BF16 sigmoid router expert-prefetch fix (PR #482), migrated the repository to `git.radiance.stilldeadco.de/ktquant/radiance-ktq` (PR #486), and verified and packaged `ktq-2.13.0-r0.7.8`.
 - [@Sergey7210](https://codeberg.org/Sergey7210): Reported and live-verified the BF16 sigmoid router expert-prefetch mismatch on NemoChonk Nano TP1 `expert_tiered` (`5.1%` -> `84.7%` prediction accuracy, Issue #481, fixed in PR #482).
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
