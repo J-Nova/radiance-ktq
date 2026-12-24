@@ -1455,14 +1455,16 @@ inline rad_op decl_ktqi_rerank(RadBuilder* b, const KtqDenseWeight& head, const 
         return 0;
     if (ktq_test_pins().rerank_off) return 0;
     const rad_weight hw[3] = { head.w_codes, head.w_suh, head.w_svh };
+    const int64_t N = head.rows > 0 ? head.rows : (head.replicated ? g.n_vocab_all : g.n_vocab);
+    const int64_t voff = (head.replicated || head.rows >= g.n_vocab_all) ? 0 : g.vocab_off;
     RadParam rp[7] = {
         RAD_RANGE("M", 1, sr),
         RAD_INT("R", rerank_r),
-        RAD_INT("N", head.replicated ? g.n_vocab_all : g.n_vocab),
+        RAD_INT("N", N),
         RAD_INT("K", g.n_embd),
         RAD_STR("rate", head.rate),
         RAD_STR("codebook", head.cb_name),
-        RAD_INT("vocab_off", head.replicated ? 0 : g.vocab_off),
+        RAD_INT("vocab_off", voff),
     };
     const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, dh_shard ? 7 : 6, hw, 3);
     if (!o || !rad_op_resolved(b, o)) return 0;
