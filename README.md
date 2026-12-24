@@ -84,7 +84,7 @@ Models use four support tiers toward `r1.0.0` (see [CONTRIBUTING.md](CONTRIBUTIN
 | `architectures/nemochonk_ktq.so` | NemoChonk-Nano-95B and Flash-422B hybrid KTQ-v1 + Ragged-KTQ-v1 + MXFP4 + coupled MTP architecture plugin | Tier 1 |
 | [`architectures/museglimmer_ktq.so`](plugins/museglimmer_ktq/README.md) | Meta Muse Glimmer 1.0 / 1.5 30B dense KTQ, BF16 vision, and DFlash2 architecture plugin | Tier 2 |
 | [`architectures/bailing_ktq.so`](plugins/bailing_ktq/README.md) | InclusionAI Ling 3.0 / 3.1 Air VL / 3.2 hybrid KDA + MLA + MoE architecture plugin | Tier 2 |
-| [`architectures/hyv4flash.so`](plugins/hyv4flash_ktq/README.md) | Tencent Hy4-flash MoE, Engram, DFly2, and vision architecture plugin | Tier 3 |
+| [`architectures/hyv4flash.so`](plugins/hyv4flash_ktq/README.md) | Tencent Hy4-flash / Hy4.1-flash MoE, Engram (`ktq_eblock`), DFly2 / DFly2.1, and vision architecture plugin | Tier 3 |
 | [`architectures/ricursive_ktq.so`](plugins/ricursive_ktq/README.md) | Ricursive Ripple-65B-Preview dense + DFlash2 architecture plugin | Tier 4 |
 | [`architectures/nemotronh_ktq.so`](plugins/nemotronh_ktq/README.md) | NVIDIA Nemotron-H / Bolt 74B-A9B hybrid Mamba-2 + Latent MoE architecture plugin | Tier 4 |
 | [`architectures/deepseek41_ktq.so`](plugins/deepseek41_ktq/README.md) | DeepSeek-V4.1-Flash `_mod4` ETP, mixed GGUF + KTQ, and DSpark architecture plugin | Tier 4 |
@@ -102,7 +102,7 @@ Models use four support tiers toward `r1.0.0` (see [CONTRIBUTING.md](CONTRIBUTIN
 - **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance inference engine, plugin ABI, out-of-tree SDK, and stock model architectures.
 - **[Deadcode](https://codeberg.org/StillDeadcode) (`mad` codebook and `iqr_gemv_kernel`)**: Solo author of the computed `mad` codebook and byte-sum `iqr_gemv_kernel` decode form designed for Radiance IQR.
 - **[Turboderp](https://github.com/turboderp-org) ([exllamav3](https://github.com/turboderp-org/exllamav3), MIT)**: EXL3 trellis wire format and Hadamard reference decoding specification.
-- **[Dylan Johnston](https://github.com/Dyluhn) ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0)**: Foundational EXL3 MoE op contract, host reference, device kernel design, and `MoeQ` wiring.
+- **[Dylan Johnston](https://github.com/Dyluhn) ([Hugging Face](https://huggingface.co/Dyluhn), [radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0)**: Foundational EXL3 MoE op contract, host reference, device kernel design, `MoeQ` wiring, and the Apache-2.0 `ktq_eblock` lossless BF16 Engram block codec.
 - **[Hero422](https://codeberg.org/Hero422) ([Hugging Face](https://huggingface.co/Hero422), [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: EXL3-V3 `mad` quantization stack (`rad-exl3-mix`), foundational RDNA 4 dense kernels and performance optimizations, initial `ktqi`/`mad` MoE port, `ktqquant` importer base, and Qwen 3.5 dense plugin.
 - **[Code000](https://github.com/Code000-211) ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash))**: External Hy4-flash plugin and HIP kernel foundation (adapted to OOT and KTQ by keptn42), initial `qwen35_exl3` skeleton, and upstream draft-coupling and GPU kernel-chaining foundations.
 - **[keptn42](https://codeberg.org/keptn42) ([Hugging Face](https://huggingface.co/keptn))**: Out-of-tree plugin monorepo and KTQ architecture, RDNA 4 MoE kernel extensions and delta kernel plugins, and multi-architecture KTQ plugins (Qwen 4, Qwen 3.5-3.8, Gemma 4, NemoChonk, Muse Glimmer, Ling, Hy4-flash, Ripple-65B, Nemotron-H, Nemotron-3.5 Embed/Decision).
@@ -110,3 +110,9 @@ Models use four support tiers toward `r1.0.0` (see [CONTRIBUTING.md](CONTRIBUTIN
 For the complete project contributor list (maintainers, code/review contributors including [@C_Tamas](https://codeberg.org/C_Tamas), [@eddie168](https://codeberg.org/eddie168), [@Nunze](https://codeberg.org/Nunze), [@rkcth](https://codeberg.org/rkcth), and [@Sergey7210](https://codeberg.org/Sergey7210), bug reporters, and upstream foundations), see [CONTRIBUTORS.md](CONTRIBUTORS.md). For individual fixes, kernel optimizations, and bug reports per release, see [CHANGELOG.md](CHANGELOG.md).
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+---
+
+**KTQuant** - Made of bits and pixels.
+A quantization and inference research project by Hero and keptn42
+[Hugging Face](https://huggingface.co/ktquant) | [Radiance KTQ Plugins](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq)
