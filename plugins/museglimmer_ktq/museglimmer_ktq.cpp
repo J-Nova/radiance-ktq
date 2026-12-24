@@ -343,7 +343,8 @@ struct Model {
     rad_op         op_embed_norm = 0, op_final_norm = 0, op_gather = 0;
     rad_op         op_logits = 0, op_logits_cap = 0, op_logits_span = 0, op_logits_gather = 0;
     rad_op         op_logits_slice = 0, op_cap = 0;
-    int64_t        head_span_rows = 0, head_rows = 0;
+    int64_t        head_span_rows = 0, head_rows = 0, head_vocab = 0, head_col_off = 0;
+    bool           cap_from_pad = false;
 
     /* Vision tower (complete BF16) */
     bool         media = false;
@@ -651,6 +652,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* LM head: ktqi trellis (unpadded or 128-row padded), or stock BF16 / int8 per-128 via logits_gemm. */
     bool     head_is_ktqi    = false;
     bool     head_plain_bf16 = false;
+    bool     head_r16        = false;
     int64_t  head_enc_rows   = g.n_vocab_all;
     uint32_t head_dt         = RAD_BF16;
     {
@@ -663,10 +665,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             head_is_ktqi = true;
             int hm = 0, hcb = 0, hstk = 0, hr16 = 0;
             int64_t her = 0, hec = 0;
-            if (ktqi_encoding_read_r16(&he, &hm, &hcb, &hstk, &her, &hec, &hr16) == RAD_OK && her > 0)
+            if (ktqi_encoding_read_r16(&he, &hm, &hcb, &hstk, &her, &hec, &hr16) == RAD_OK && her > 0) {
                 head_enc_rows = her;
-            else if (hrank == 2 && hshape[0] > 0)
+                head_r16 = hr16 != 0;
+            } else if (hrank == 2 && hshape[0] > 0) {
                 head_enc_rows = hshape[0];
+            }
         } else if (have_he && hrank == 2 && hshape[0] > 0) {
             head_enc_rows = hshape[0];
         }
@@ -681,18 +685,40 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 (long long)head_enc_rows, (long long)g.n_vocab_all);
         return RAD_E_SHAPE;
     }
+    bool head_sharded_pad = false;
     if (head_is_ktqi) {
         if (head_padded) {
-            /* Padded ktqi head (e.g. 202048 -> 202112): serve whole so non-128-multiple vocab
-             * sizes stay 128-aligned for ktqi_dense and ktqi_rerank, then slice [0, n_vocab_all). */
-            RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), head_enc_rows, g.n_embd,
-                                         RAD_SHARD_NONE, grp_model(), 0, nullptr, &m.wt_head, g.world));
-            if (g.world > 1) m.wt_head.replicated = true;
-            m.head_rows = head_enc_rows;
+            const int64_t span_lo = (g.vocab_off / 128) * 128;
+            const int64_t span_hi = ((g.vocab_off + g.n_vocab + 127) / 128) * 128;
+            const int64_t span_n  = span_hi - span_lo;
+            if (!head_r16 && g.world > 1 && span_hi <= head_enc_rows && span_n > 0) {
+                /* Natural-order padded ktqi head at TP > 1: shard by 128-row Hadamard blocks
+                 * covering [vocab_off, vocab_off + n_vocab) so each rank reads only ~1/world of
+                 * the head with zero all_gather, then slices [col_off, col_off + n_vocab) into
+                 * the sharded logits buffer (overlapping at most one 128-row seam block). */
+                RAD_ARCH_TRY(decl_ktq_weight_span(b, nm.f("output.weight"), span_n, g.n_embd,
+                                                  RAD_SHARD_ROW, grp_model(), 0, nullptr,
+                                                  &m.wt_head, g.world, span_lo, span_hi,
+                                                  head_enc_rows));
+                m.head_rows = span_n;
+                m.head_col_off = g.vocab_off - span_lo;
+                head_sharded_pad = true;
+            } else {
+                /* TP1 or replicated R16 padded ktqi head (e.g. 202048 -> 202112 / 202240):
+                 * serve whole so non-128-multiple vocab sizes stay 128-aligned for ktqi_dense
+                 * and ktqi_rerank, then slice [0, n_vocab_all). */
+                RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), head_enc_rows, g.n_embd,
+                                             RAD_SHARD_NONE, grp_model(), 0, nullptr, &m.wt_head,
+                                             g.world));
+                if (g.world > 1) m.wt_head.replicated = true;
+                m.head_rows = head_enc_rows;
+                m.head_col_off = 0;
+            }
         } else {
             RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), g.n_vocab, g.n_embd,
                                          RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_head, g.world));
             m.head_rows = m.wt_head.replicated ? g.n_vocab_all : g.n_vocab;
+            m.head_col_off = 0;
         }
     } else {
         head_dt = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
@@ -701,7 +727,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!m.w_lm_head) return RAD_E_INVAL;
     }
 
-    const int64_t head_vocab = (head_padded || m.wt_head.replicated) ? g.n_vocab_all : g.n_vocab;
+    const int64_t head_vocab = ((head_padded && !head_sharded_pad) || m.wt_head.replicated)
+                                   ? g.n_vocab_all : g.n_vocab;
+    m.head_vocab = head_vocab;
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, head_vocab});
     if (!m.b_logits) return RAD_E_INVAL;
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
@@ -1450,9 +1478,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.b_logits_pad = decl_b(b, nm.f("logits_pad"), RAD_F32, {g.max_logit_rows, m.head_rows});
             if (!m.b_logits_pad) return RAD_E_INVAL;
             logits_dst = m.b_logits_pad;
-            m.op_logits_slice = cast_op(b, g.max_logit_rows, g.n_vocab_all, "f32", "f32",
-                                        m.b_logits_pad, m.b_logits);
-            if (!m.op_logits_slice) return RAD_E_INVAL;
         }
         m.op_logits = decl_ktq_proj(b, g.max_logit_rows, logits_n, g.n_embd, g.dtype,
                                     m.wt_head, m.b_hout, logits_dst);
@@ -1512,17 +1537,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    /* When softcap is active on a padded ktqi head, fuse the [head_col_off, head_col_off + head_vocab)
+     * column slice directly into chained logit_softcap (both libr4d_museglimmer and libgeneric support
+     * pitched x -> contiguous y in one vectorized pass), avoiding a separate cast_f32_f32 copy. */
     if (m.softcap > 0.0f) {
+        const rad_buf cap_in = m.b_logits_pad ? m.b_logits_pad : m.b_logits;
         m.op_cap = rw(b, RAD_OP(b, "logit_softcap",
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                            RAD_INT("n", head_vocab),
                                            RAD_F64("cap", (double)m.softcap),
                                            RAD_STR("dtype", "f32")),
                                 RAD_NOWEIGHTS),
-                      {m.b_logits}, {m.b_logits});
-        if (!m.op_cap)
+                      {cap_in}, {m.b_logits});
+        if (m.op_cap) {
+            m.cap_from_pad = (m.b_logits_pad != 0);
+        } else {
             rad_note(b, "warning: no kernel serves logit_softcap; skipping %g * tanh(x / %g)",
                      (double)m.softcap, (double)m.softcap);
+        }
+    }
+    if (m.b_logits_pad && !m.cap_from_pad) {
+        m.op_logits_slice = cast_op(b, g.max_logit_rows, head_vocab, "f32", "f32",
+                                    m.b_logits_pad, m.b_logits);
+        if (!m.op_logits_slice) return RAD_E_INVAL;
     }
 
     /* Complete BF16 vision tower, declared after trunk buffers so activations share the arena. */
@@ -2379,7 +2416,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             }
             if (m.op_logits_slice) {
                 RAD_ISSUE_N(c, m.op_logits_slice, batch->n_out,
-                            bcol(m.b_logits_pad, 0, m.g.n_vocab_all, batch->n_out),
+                            bcol(m.b_logits_pad, m.head_col_off, m.head_vocab, batch->n_out),
                             brows(m.b_logits, batch->n_out));
             }
         } else if (m.op_logits_cap && batch->n_out <= kMuseLogitsCapMaxM) {
@@ -2392,9 +2429,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
                         brows(m.b_logits, batch->n_out));
         }
-        if (m.op_cap && !cap_done)
-            RAD_ISSUE_N(c, m.op_cap, batch->n_out, brows(m.b_logits, batch->n_out),
-                        brows(m.b_logits, batch->n_out));
+        if (m.op_cap && !cap_done) {
+            if (m.cap_from_pad)
+                RAD_ISSUE_N(c, m.op_cap, batch->n_out,
+                            bcol(m.b_logits_pad, m.head_col_off, m.head_vocab, batch->n_out),
+                            brows(m.b_logits, batch->n_out));
+            else
+                RAD_ISSUE_N(c, m.op_cap, batch->n_out, brows(m.b_logits, batch->n_out),
+                            brows(m.b_logits, batch->n_out));
+        }
     }
 }
 

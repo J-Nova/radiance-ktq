@@ -72,6 +72,7 @@ struct KtqDenseWeight {
     int64_t i8_group = 0;                  /* the scale group along K, which the activation pair shares */
     int64_t i8_w_rb = 0;                   /* trellis tcq_rb row-block scale stride (0 when per-row / non-rb) */
     int64_t rows = 0;                      /* logical rows declared on this rank (or whole replicated head rows) */
+    int64_t span_lo = 0;                   /* row-span start in container rows when spanned RAD_SHARD_ROW (else 0) */
     rad_buf i8_q8 = 0, i8_s8 = 0;          /* the activation pair, set by the group's KtqI8In::declare */
     const char* name = nullptr;            /* the logical weight's name, for refusals */
 
@@ -395,6 +396,7 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         out->is_ktq = true;
         out->is_ktqi = true;
         out->rows = rows;
+        out->span_lo = (spanned && shard == RAD_SHARD_ROW) ? span_lo : 0;
         ktqi_rate_str(m, out->rate);
         out->bits = m;   /* ktqi: 16 K */
         out->codebook = cb;
@@ -1456,7 +1458,9 @@ inline rad_op decl_ktqi_rerank(RadBuilder* b, const KtqDenseWeight& head, const 
     if (ktq_test_pins().rerank_off) return 0;
     const rad_weight hw[3] = { head.w_codes, head.w_suh, head.w_svh };
     const int64_t N = head.rows > 0 ? head.rows : (head.replicated ? g.n_vocab_all : g.n_vocab);
-    const int64_t voff = (head.replicated || head.rows >= g.n_vocab_all) ? 0 : g.vocab_off;
+    const int64_t voff = head.replicated ? 0
+                       : (head.span_lo > 0 ? head.span_lo
+                                           : (head.rows >= g.n_vocab_all ? 0 : g.vocab_off));
     RadParam rp[7] = {
         RAD_RANGE("M", 1, sr),
         RAD_INT("R", rerank_r),
