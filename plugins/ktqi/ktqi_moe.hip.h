@@ -1788,60 +1788,45 @@ template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS ==
 static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, float* lds, int bx, int by, int bz) {
   const Ktqr4dGemm& p = q.q.g;
   const bool can_dot = q.moe_mode == KTQI_MOE_MODE_AUTO || q.moe_mode == KTQI_MOE_MODE_DOT;
-  if constexpr (DIRECT && MATS == 1 && DNG == 1) {
-    if (p.n_class < 0 && p.rk.cb_step > 0) {
-      const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
-      const uint32_t n_tiles = (uint32_t)__builtin_amdgcn_readfirstlane(u_ptr[1]);
-      const uint32_t ksn_u = KS ? (uint32_t)q.q.ksn : 1u;
-      const uint32_t n_total = n_tiles * ksn_u;
-      uint32_t t_raw = (uint32_t)bx;
-      if (t_raw >= n_total) return;
-      unsigned* const ticket_ptr = (unsigned*)ktqi_uniform_ptr(q.units + 2);
-      const int tid = (int)threadIdx.x;
-      for (;;) {
-        const uint32_t t = KS ? (t_raw / ksn_u) : t_raw;
-        const int z_cur = KS ? (int)(t_raw - t * ksn_u) : 0;
-        uint32_t u_cur = 0u;
-        int cb_cur = 0, e = 0, rc = 0, r1 = 0;
-        if (ktqi_moe_rk_tile_unpack(q, t, 1u, u_cur, cb_cur, e, rc, r1) &&
-            !(can_dot && (r1 - rc) <= KTQI_MOE_DOT_ROWS)) {
-          const Planes w = planes_of(p, e);
-          moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, cb_cur, rc, r1, lds, q.q.m, q.rot != 0,
-                                                       q.inv_k, (int)u_cur, q.q.ksn, q.q.part, q.q.kctr, z_cur);
-        }
-        if (n_total <= (uint32_t)gridDim.x) break;
-        lds_barrier();
-        if (tid == 0) {
-          ((unsigned*)lds)[0] = (uint32_t)gridDim.x +
-              __hip_atomic_fetch_add(ticket_ptr, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        }
-        lds_barrier();
-        t_raw = (uint32_t)__builtin_amdgcn_readfirstlane((int)((unsigned*)lds)[0]);
-        lds_barrier();
-        if (t_raw >= n_total) break;
-      }
-      return;
-    }
-  }
-  const int u = by;
+  int u = by;
   const int ncb = p.y_cols / 128;
-  const int cb0 = bx * DNG;
+  int cb0 = bx * DNG;
+  int z_cur = bz;
   int e = 0, rc = 0, r1 = 0;
   if constexpr (DIRECT) {
     constexpr int NTH = 8 * MATS / NPW * WAVE32;
-    if (!can_dot && by == 0 && (!KS || bz == 0)) {
-      if constexpr (DNG == 1) {
-        ktqi_moe_zero_unowned<NTH>(p, cb0);
-      } else {
-#pragma unroll
-        for (int g = 0; g < DNG; ++g)
-          if (cb0 + g < ncb) ktqi_moe_zero_unowned<NTH>(p, cb0 + g);
+    bool rk_done = false;
+    if constexpr (MATS == 1 && DNG == 1) {
+      if (p.n_class < 0 && p.rk.cb_step > 0) {
+        const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
+        const uint32_t n_tiles = (uint32_t)__builtin_amdgcn_readfirstlane(u_ptr[1]);
+        const uint32_t ksn_u = KS ? (uint32_t)q.q.ksn : 1u;
+        const uint32_t n_total = n_tiles * ksn_u;
+        const uint32_t t_raw = (uint32_t)bx;
+        if (t_raw >= n_total) return;
+        const uint32_t t = KS ? (t_raw / ksn_u) : t_raw;
+        z_cur = KS ? (int)(t_raw - t * ksn_u) : 0;
+        uint32_t u_cur = 0u;
+        if (!ktqi_moe_rk_tile_unpack(q, t, 1u, u_cur, cb0, e, rc, r1)) return;
+        u = (int)u_cur;
+        rk_done = true;
       }
     }
-    if (ktqi_moe_use_dec_utable(q)) {
-      if (!ktqi_moe_read_dec_unit(q.units, (uint32_t)u, e, rc, r1)) return;
-    } else {
-      if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, u, lds, e, rc, r1)) return;
+    if (!rk_done) {
+      if (!can_dot && by == 0 && (!KS || bz == 0)) {
+        if constexpr (DNG == 1) {
+          ktqi_moe_zero_unowned<NTH>(p, cb0);
+        } else {
+#pragma unroll
+          for (int g = 0; g < DNG; ++g)
+            if (cb0 + g < ncb) ktqi_moe_zero_unowned<NTH>(p, cb0 + g);
+        }
+      }
+      if (ktqi_moe_use_dec_utable(q)) {
+        if (!ktqi_moe_read_dec_unit(q.units, (uint32_t)u, e, rc, r1)) return;
+      } else {
+        if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, u, lds, e, rc, r1)) return;
+      }
     }
   } else {
     const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
@@ -1855,12 +1840,12 @@ static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, floa
   const Planes w = planes_of(p, e);
   if constexpr (DNG == 1) {
     moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, cb0, rc, r1, lds, q.q.m, q.rot != 0,
-                                                 q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr, bz);
+                                                 q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr, z_cur);
   } else {
     for (int g = 0; g < DNG; ++g) {
       if (cb0 + g >= ncb) break;
       moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, cb0 + g, rc, r1, lds, q.q.m, q.rot != 0,
-                                                   q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr, bz);
+                                                   q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr, z_cur);
       if (g + 1 < DNG && cb0 + g + 1 < ncb) lds_barrier();
     }
   }
@@ -2788,53 +2773,36 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
 template <class R, int NPW, int MATS, int TT, bool DIRECT, bool RELU2 = false, bool KS = false>
 static __device__ __forceinline__ void ktqi_moe_dot_body(const KtqiMoe& q, float* lds, int bx, int by, int bz) {
   const Ktqr4dGemm& p = q.q.g;
-  if constexpr (DIRECT && MATS == 1) {
-    if (p.n_class < 0 && p.rk.cb_step > 0) {
-      const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
-      const uint32_t n_tiles = (uint32_t)__builtin_amdgcn_readfirstlane(u_ptr[1]);
-      const uint32_t ksn_u = KS ? (uint32_t)q.q.ksn : 1u;
-      const uint32_t n_total = n_tiles * ksn_u;
-      uint32_t t_raw = (uint32_t)bx;
-      if (t_raw >= n_total) return;
-      /* Use u_ptr[3] (disjoint from gemm_body's u_ptr[2]) so two-pass DOT mode keeps both counters zeroed. */
-      unsigned* const ticket_ptr = (unsigned*)ktqi_uniform_ptr(q.units + 3);
-      const int tid = (int)threadIdx.x;
-      for (;;) {
-        const uint32_t t = KS ? (t_raw / ksn_u) : t_raw;
-        const int z_cur = KS ? (int)(t_raw - t * ksn_u) : 0;
-        uint32_t u_cur = 0u;
-        int cb_cur = 0, e = 0, rc = 0, r1 = 0;
-        if (ktqi_moe_rk_tile_unpack(q, t, 1u, u_cur, cb_cur, e, rc, r1)) {
-          const int nrows = r1 - rc;
-          if (nrows > 0 && nrows <= TT) {
-            const Planes w = planes_of(p, e);
-            moe_dot_pass<R, NPW, MATS, TT, RELU2, KS>(p, w, cb_cur, rc, r1, q.xr_stride, lds, q.q.m, (int)u_cur,
-                                                      q.q.ksn, q.q.part, q.q.kctr, q.h_a8 != 0, z_cur);
-          }
-        }
-        if (n_total <= (uint32_t)gridDim.x) break;
-        lds_barrier();
-        if (tid == 0) {
-          ((unsigned*)lds)[0] = (uint32_t)gridDim.x +
-              __hip_atomic_fetch_add(ticket_ptr, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        }
-        lds_barrier();
-        t_raw = (uint32_t)__builtin_amdgcn_readfirstlane((int)((unsigned*)lds)[0]);
-        lds_barrier();
-        if (t_raw >= n_total) break;
-      }
-      return;
-    }
-  }
-  const int u = by;
+  int u = by;
+  int cb0 = bx;
+  int z_cur = bz;
   int e = 0, rc = 0, r1 = 0;
   if constexpr (DIRECT) {
     constexpr int NTH = 8 * MATS / NPW * WAVE32;
-    if (by == 0 && (!KS || bz == 0)) ktqi_moe_zero_unowned<NTH>(p, bx);
-    if (ktqi_moe_use_dec_utable(q)) {
-      if (!ktqi_moe_read_dec_unit(q.units, (uint32_t)u, e, rc, r1)) return;
-    } else {
-      if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, u, lds, e, rc, r1)) return;
+    bool rk_done = false;
+    if constexpr (MATS == 1) {
+      if (p.n_class < 0 && p.rk.cb_step > 0) {
+        const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
+        const uint32_t n_tiles = (uint32_t)__builtin_amdgcn_readfirstlane(u_ptr[1]);
+        const uint32_t ksn_u = KS ? (uint32_t)q.q.ksn : 1u;
+        const uint32_t n_total = n_tiles * ksn_u;
+        const uint32_t t_raw = (uint32_t)bx;
+        if (t_raw >= n_total) return;
+        const uint32_t t = KS ? (t_raw / ksn_u) : t_raw;
+        z_cur = KS ? (int)(t_raw - t * ksn_u) : 0;
+        uint32_t u_cur = 0u;
+        if (!ktqi_moe_rk_tile_unpack(q, t, 1u, u_cur, cb0, e, rc, r1)) return;
+        u = (int)u_cur;
+        rk_done = true;
+      }
+    }
+    if (!rk_done) {
+      if (by == 0 && (!KS || bz == 0)) ktqi_moe_zero_unowned<NTH>(p, bx);
+      if (ktqi_moe_use_dec_utable(q)) {
+        if (!ktqi_moe_read_dec_unit(q.units, (uint32_t)u, e, rc, r1)) return;
+      } else {
+        if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, u, lds, e, rc, r1)) return;
+      }
     }
   } else {
     const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
@@ -2847,8 +2815,8 @@ static __device__ __forceinline__ void ktqi_moe_dot_body(const KtqiMoe& q, float
   const int nrows = r1 - rc;
   if (nrows <= 0 || nrows > TT) return;
   const Planes w = planes_of(p, e);
-  moe_dot_pass<R, NPW, MATS, TT, RELU2, KS>(p, w, bx, rc, r1, q.xr_stride, lds, q.q.m, u, q.q.ksn,
-                                            q.q.part, q.q.kctr, q.h_a8 != 0, bz);
+  moe_dot_pass<R, NPW, MATS, TT, RELU2, KS>(p, w, cb0, rc, r1, q.xr_stride, lds, q.q.m, u, q.q.ksn,
+                                            q.q.part, q.q.kctr, q.h_a8 != 0, z_cur);
 }
 
 template <class R, int NPW, int MATS, int TT, bool DIRECT, bool RELU2 = false, bool KS = false, class CH = R4dUnchained>
@@ -2883,70 +2851,48 @@ static __device__ __forceinline__ void ktqi_moe_i8_body(const KtqiMoe& q, float*
   }
   const Ktqr4dGemm& p = q.q.g;
   const bool can_dot = q.moe_mode == KTQI_MOE_MODE_AUTO || q.moe_mode == KTQI_MOE_MODE_DOT;
-  if constexpr (MATS == 1 && DNG == 1) {
-    if (p.n_class < 0 && p.rk.cb_step > 0) {
-      const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
-      const uint32_t n_tiles = (uint32_t)__builtin_amdgcn_readfirstlane(u_ptr[1]);
-      uint32_t t = (uint32_t)bx;
-      if (t >= n_tiles) return;
-      unsigned* const ticket_ptr = (unsigned*)ktqi_uniform_ptr(q.units + 2);
-      const int tid = (int)threadIdx.x;
-      for (;;) {
-        uint32_t u_cur = 0u;
-        int cb_cur = 0, e = 0, rc = 0, r1 = 0;
-        if (ktqi_moe_rk_tile_unpack(q, t, (uint32_t)CBG, u_cur, cb_cur, e, rc, r1)) {
-          const int nrows = r1 - rc;
-          if (nrows > 0 && !(can_dot && nrows <= KTQI_MOE_DOT_ROWS)) {
-            const Planes w = planes_of(p, e);
-            moe_i8_pass<R, NPW, MATS, MT, RELU2, (MT > 1), ACC_OUT, CBG, SSUH>(
-                p, w, cb_cur, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode, q.inv_k,
-                ktqi_moe_ew(&q), ktqi_moe_ew_pitch(&q), ktqi_moe_ew_f32(&q), ktqi_moe_acc_i32(&q),
-                ktqi_moe_ovf(&q), ktqi_moe_M_tok(&q));
-          }
-        }
-        if (n_tiles <= (uint32_t)gridDim.x) break;
-        lds_barrier();
-        if (tid == 0) {
-          ((unsigned*)lds)[0] = (uint32_t)gridDim.x +
-              __hip_atomic_fetch_add(ticket_ptr, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        }
-        lds_barrier();
-        t = (uint32_t)__builtin_amdgcn_readfirstlane((int)((unsigned*)lds)[0]);
-        lds_barrier();
-        if (t >= n_tiles) break;
-      }
-      return;
-    }
-  }
   const int ncb = p.y_cols / 128;
   uint32_t u = (uint32_t)by;
   int cb0 = bx * (DNG * CBG);
   int e = 0, rc = 0, r1 = 0;
-  if constexpr (DIRECT) {
-    constexpr int NTH = 8 * MATS * CBG / NPW * WAVE32;
-    if constexpr (!ACC_OUT) {
-      if (!can_dot && by == 0) {
-        if constexpr (DNG == 1) {
-          ktqi_moe_zero_unowned<NTH>(p, cb0);
-        } else {
+  bool rk_done = false;
+  if constexpr (MATS == 1 && DNG == 1) {
+    if (p.n_class < 0 && p.rk.cb_step > 0) {
+      const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
+      const uint32_t n_tiles = (uint32_t)__builtin_amdgcn_readfirstlane(u_ptr[1]);
+      const uint32_t t = (uint32_t)bx;
+      if (t >= n_tiles) return;
+      if (!ktqi_moe_rk_tile_unpack(q, t, (uint32_t)CBG, u, cb0, e, rc, r1)) return;
+      rk_done = true;
+    }
+  }
+  if (!rk_done) {
+    if constexpr (DIRECT) {
+      constexpr int NTH = 8 * MATS * CBG / NPW * WAVE32;
+      if constexpr (!ACC_OUT) {
+        if (!can_dot && by == 0) {
+          if constexpr (DNG == 1) {
+            ktqi_moe_zero_unowned<NTH>(p, cb0);
+          } else {
 #pragma unroll
-          for (int g = 0; g < DNG; ++g)
-            if (cb0 + g < ncb) ktqi_moe_zero_unowned<NTH>(p, cb0 + g);
+            for (int g = 0; g < DNG; ++g)
+              if (cb0 + g < ncb) ktqi_moe_zero_unowned<NTH>(p, cb0 + g);
+          }
         }
       }
-    }
-    if (ktqi_moe_use_dec_utable(q)) {
-      if (!ktqi_moe_read_dec_unit(q.units, u, e, rc, r1)) return;
+      if (ktqi_moe_use_dec_utable(q)) {
+        if (!ktqi_moe_read_dec_unit(q.units, u, e, rc, r1)) return;
+      } else {
+        if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, (int)u, lds, e, rc, r1)) return;
+      }
     } else {
-      if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, (int)u, lds, e, rc, r1)) return;
+      const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
+      if (u >= (uint32_t)__builtin_amdgcn_readfirstlane(u_ptr[0])) return;
+      const gi32 un = u_ptr + KTQI_MOE_UNIT_HEAD + 4u * u;
+      e = __builtin_amdgcn_readfirstlane(un[0]);
+      rc = __builtin_amdgcn_readfirstlane(un[1]);
+      r1 = __builtin_amdgcn_readfirstlane(un[2]);
     }
-  } else {
-    const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
-    if (u >= (uint32_t)__builtin_amdgcn_readfirstlane(u_ptr[0])) return;
-    const gi32 un = u_ptr + KTQI_MOE_UNIT_HEAD + 4u * u;
-    e = __builtin_amdgcn_readfirstlane(un[0]);
-    rc = __builtin_amdgcn_readfirstlane(un[1]);
-    r1 = __builtin_amdgcn_readfirstlane(un[2]);
   }
   const int nrows = r1 - rc;
   if (nrows <= 0 || (can_dot && nrows <= KTQI_MOE_DOT_ROWS)) return;
@@ -2987,70 +2933,48 @@ template <class R, int NPW, int MATS, bool RELU2 = false, bool KS = false>
 static __device__ __forceinline__ void ktqi_moe_auto_body(const KtqiMoe& q, float* lds, int bx, int by, int bz) {
   const Ktqr4dGemm& p = q.q.g;
   constexpr bool FUSE_UP_ROT = (MATS == 1 && RELU2);
+  int u = by;
+  int cb0 = bx;
+  int z_cur = bz;
+  int e = 0, rc = 0, r1 = 0;
+  bool rk_done = false;
   if constexpr (MATS == 1) {
     if (p.n_class < 0 && p.rk.cb_step > 0) {
       const gi32 u_ptr = (gi32)ktqi_uniform_ptr(q.units);
       const uint32_t n_tiles = (uint32_t)__builtin_amdgcn_readfirstlane(u_ptr[1]);
       const uint32_t ksn_u = KS ? (uint32_t)q.q.ksn : 1u;
       const uint32_t n_total = n_tiles * ksn_u;
-      uint32_t t_raw = (uint32_t)bx;
+      const uint32_t t_raw = (uint32_t)bx;
       if (t_raw >= n_total) return;
-      unsigned* const ticket_ptr = (unsigned*)ktqi_uniform_ptr(q.units + 2);
-      const int tid = (int)threadIdx.x;
-      for (;;) {
-        const uint32_t t = KS ? (t_raw / ksn_u) : t_raw;
-        const int z_cur = KS ? (int)(t_raw - t * ksn_u) : 0;
-        uint32_t u_cur = 0u;
-        int cb_cur = 0, e = 0, rc = 0, r1 = 0;
-        if (ktqi_moe_rk_tile_unpack(q, t, 1u, u_cur, cb_cur, e, rc, r1)) {
-          const int nrows = r1 - rc;
-          if (nrows > 0) {
-            const Planes w = planes_of(p, e);
-            if (nrows <= KTQI_MOE_DOT_ROWS) {
-              moe_dot_pass<R, NPW, MATS, KTQI_MOE_DOT_ROWS, RELU2, KS, FUSE_UP_ROT>(
-                  p, w, cb_cur, rc, r1, q.xr_stride, lds, q.q.m, (int)u_cur, q.q.ksn, q.q.part, q.q.kctr,
-                  q.h_a8 != 0, z_cur, q.inv_k);
-            } else if (!KS || z_cur == 0) {
-              moe_i8_pass<R, NPW, MATS, 1, RELU2, false, false, 1, false, FUSE_UP_ROT>(
-                  p, w, cb_cur, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode, q.inv_k);
-            }
-          }
-        }
-        if (n_total <= (uint32_t)gridDim.x) break;
-        lds_barrier();
-        if (tid == 0) {
-          ((unsigned*)lds)[0] = (uint32_t)gridDim.x +
-              __hip_atomic_fetch_add(ticket_ptr, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        }
-        lds_barrier();
-        t_raw = (uint32_t)__builtin_amdgcn_readfirstlane((int)((unsigned*)lds)[0]);
-        lds_barrier();
-        if (t_raw >= n_total) break;
-      }
-      return;
+      const uint32_t t = KS ? (t_raw / ksn_u) : t_raw;
+      z_cur = KS ? (int)(t_raw - t * ksn_u) : 0;
+      uint32_t u_cur = 0u;
+      if (!ktqi_moe_rk_tile_unpack(q, t, 1u, u_cur, cb0, e, rc, r1)) return;
+      u = (int)u_cur;
+      rk_done = true;
     }
   }
-  const int u = by;
-  constexpr int NTH = 8 * MATS / NPW * WAVE32;
-  if (by == 0 && (!KS || bz == 0)) ktqi_moe_zero_unowned<NTH>(p, bx);
-  int e = 0, rc = 0, r1 = 0;
-  if (ktqi_moe_use_dec_utable(q)) {
-    if (!ktqi_moe_read_dec_unit(q.units, (uint32_t)u, e, rc, r1)) return;
-  } else {
-    if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, u, lds, e, rc, r1)) return;
+  if (!rk_done) {
+    constexpr int NTH = 8 * MATS / NPW * WAVE32;
+    if (by == 0 && (!KS || bz == 0)) ktqi_moe_zero_unowned<NTH>(p, bx);
+    if (ktqi_moe_use_dec_utable(q)) {
+      if (!ktqi_moe_read_dec_unit(q.units, (uint32_t)u, e, rc, r1)) return;
+    } else {
+      if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, u, lds, e, rc, r1)) return;
+    }
   }
   const int nrows = r1 - rc;
   if (nrows <= 0) return;
   const Planes w = planes_of(p, e);
   if (nrows <= KTQI_MOE_DOT_ROWS) {
     moe_dot_pass<R, NPW, MATS, KTQI_MOE_DOT_ROWS, RELU2, KS, FUSE_UP_ROT>(
-        p, w, bx, rc, r1, q.xr_stride, lds, q.q.m, u, q.q.ksn, q.q.part, q.q.kctr, q.h_a8 != 0, bz, q.inv_k);
+        p, w, cb0, rc, r1, q.xr_stride, lds, q.q.m, u, q.q.ksn, q.q.part, q.q.kctr, q.h_a8 != 0, z_cur, q.inv_k);
   } else {
     if constexpr (KS) {
-      if (bz != 0) return;
+      if (z_cur != 0) return;
     }
     moe_i8_pass<R, NPW, MATS, 1, RELU2, false, false, 1, false, FUSE_UP_ROT>(
-        p, w, bx, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode, q.inv_k);
+        p, w, cb0, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode, q.inv_k);
   }
 }
 
@@ -3355,10 +3279,8 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     const uint64_t max_b = lds_b > 32768u ? 64ull : 128ull;
     return blks <= max_b && blks * (uint64_t)wv <= 384ull;
   };
-  const uint32_t rk_cap = decode ? 256u : 192u;
   auto rk_grid = [&](uint64_t max_tiles, uint32_t wv) -> dim3 {
-    const uint64_t capped = max_tiles > (uint64_t)rk_cap ? (uint64_t)rk_cap : max_tiles;
-    uint32_t n_wg = (capped > 0ull && capped <= 0x7FFFFFFFull) ? (uint32_t)capped : 1u;
+    uint32_t n_wg = (max_tiles > 0ull && max_tiles <= 0x7FFFFFFFull) ? (uint32_t)max_tiles : 1u;
     n_wg = ktqi_cliff_rows(n_wg, 1u, wv);
     return dim3(n_wg, 1u, 1u);
   };
