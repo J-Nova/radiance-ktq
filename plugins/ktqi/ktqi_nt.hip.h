@@ -1447,7 +1447,7 @@ static inline unsigned* ktqi_kctr_for(void* stream, const void* key) {
 #endif
 
 template <class R, class CH, bool PL>
-static const void* nt_fn_pl(int npw, int mt, bool ks, bool dot, bool pre) {
+static const void* nt_fn_pl(int npw, int mt, bool ks, bool dot, bool pre, bool alds1 = false) {
   if (mt == 8 && npw == 1 && !dot && KTQR4D_NT_MT == 4 && KTQR4D_NT_RG == 1) {
     return ks ? (const void*)ktqi_gemm_nt_kernel<R, 1, 8, true, 1, true, false, CH, PL>
               : (const void*)ktqi_gemm_nt_kernel<R, 1, 8, true, 1, false, false, CH, PL>;
@@ -1472,6 +1472,9 @@ static const void* nt_fn_pl(int npw, int mt, bool ks, bool dot, bool pre) {
     if (dot)
       return ks ? (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, true, true, CH, PL>
                 : (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, false, true, CH, PL>;
+    if (alds1)
+      return ks ? (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, true, false, CH, PL, true>
+                : (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, false, false, CH, PL, true>;
     return ks ? (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, true, false, CH, PL>
               : (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, false, false, CH, PL>;
   }
