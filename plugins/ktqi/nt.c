@@ -116,7 +116,8 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
  *   KTQI_DEC_MIN_BLOCKS    (2..16, default 6): min K blocks/slice for wide decode N/128 >= 16
  *   KTQI_KS_OVERRIDE       (1..32, default 0): force global K-split slices (1 disables K-split)
  *   KTQI_T2_CHUNK_MB       (16..192, default 192): T2 decoded weight chunk bytes (lower e.g. 32 saves 160 MiB VRAM for KV)
- *   KTQI_T2_GROUP          (0..128, default 0=auto -> 8): T2 M-block swizzle group size
+ *   KTQI_T2_GROUP          (0..128, default 0=auto): T2 M-block swizzle group size (auto targets <= 512 rows and <= 24 MiB activations)
+ *   KTQI_T2_BM             (64|128|auto, default auto): T2 M-tile height (auto selects 128 for T >= 512)
  *   KTQI_F16_BM128         (0..1, default 0): opt-in BM=128 (NPW=1, MT=8) F16 nt_pass for T = 65..128
  * The test pin KTQI_PIN_KSPLIT takes precedence over env overrides and forces n slices (1: off). The partial sums take
  * ksn T N f32 past the GSCR region. */
@@ -135,7 +136,16 @@ static int g_ks_dec_min_blocks = KTQI_KS_DEC_BLOCKS;
 static int g_ks_override = 0;
 static int64_t g_t2_chunk_bytes = KTQI_T2_CHUNK_DEFAULT_MB << 20;
 static int g_t2_group = 0;
+static int g_t2_bm = 0;
 static int g_f16_bm128 = 0;
+
+static int ks_parse_t2_bm(void) {
+    const char* s = getenv("KTQI_T2_BM");
+    if (!s || !*s || strcmp(s, "auto") == 0) return 0;
+    if (strcmp(s, "64") == 0) return 64;
+    if (strcmp(s, "128") == 0) return 128;
+    return 0;
+}
 
 static int ks_parse_env_int(const char* name, int lo, int hi, int def) {
     const char* s = getenv(name);
@@ -174,6 +184,7 @@ static void ks_env_load(void) {
     __atomic_store_n(&g_t2_group,
                      (int)ks_parse_env_clamped("KTQI_T2_GROUP", 0, 128, 0),
                      __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t2_bm, ks_parse_t2_bm(), __ATOMIC_RELAXED);
     __atomic_store_n(&g_f16_bm128,
                      ks_parse_env_int("KTQI_F16_BM128", 0, 1, 0),
                      __ATOMIC_RELAXED);
@@ -194,13 +205,33 @@ int64_t ktqi_t2_chunk_bytes(void) {
     return __atomic_load_n(&g_t2_chunk_bytes, __ATOMIC_RELAXED);
 }
 
-int ktqi_t2_group_for(int nmb, int K) {
-    (void)K;
+int ktqi_t2_group_for(int nmb, int K, int bm) {
     if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
     if (nmb <= 1) return 1;
     const int ov = __atomic_load_n(&g_t2_group, __ATOMIC_RELAXED);
-    const int g = ov > 0 ? ov : 8;
+    int g;
+    if (ov > 0) {
+        g = ov;
+    } else {
+        const int eff_bm = bm > 0 ? bm : 64;
+        const int by_rows = 512 / eff_bm > 0 ? 512 / eff_bm : 1;
+        const int64_t row_bytes = (int64_t)eff_bm * (K > 0 ? (int64_t)K : 1LL) * 2LL;
+        const int by_cache = K > 0 ? (int)((24LL << 20) / row_bytes) : by_rows;
+        const int cap = by_cache > 0 ? by_cache : 1;
+        g = by_rows < cap ? by_rows : cap;
+    }
     return g < nmb ? g : nmb;
+}
+
+int ktqi_t2_bm_for(int64_t T, int N, int K) {
+    (void)N;
+    (void)K;
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    const int64_t pin = ktqi_pins[KTQI_PIN_T2_BM];
+    if (pin == 64 || pin == 128) return (int)pin;
+    const int ov = __atomic_load_n(&g_t2_bm, __ATOMIC_RELAXED);
+    if (ov == 64 || ov == 128) return ov;
+    return T >= 512 ? 128 : 64;
 }
 
 int ktqi_f16_bm128_on(void) {

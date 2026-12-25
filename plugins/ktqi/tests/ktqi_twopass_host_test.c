@@ -3072,15 +3072,17 @@ static void test_narrow_ks_and_nt_prep(void) {
         const char* p_ov  = getenv("KTQI_KS_OVERRIDE");
         const char* p_t2c = getenv("KTQI_T2_CHUNK_MB");
         const char* p_t2g = getenv("KTQI_T2_GROUP");
+        const char* p_t2b = getenv("KTQI_T2_BM");
         const char* p_bm  = getenv("KTQI_F16_BM128");
-        char sv_nar[64] = "", sv_dec[64] = "", sv_ov[64] = "", sv_t2c[64] = "", sv_t2g[64] = "", sv_bm[64] = "";
+        char sv_nar[64] = "", sv_dec[64] = "", sv_ov[64] = "", sv_t2c[64] = "", sv_t2g[64] = "", sv_t2b[64] = "", sv_bm[64] = "";
         const int h_nar = p_nar != NULL, h_dec = p_dec != NULL, h_ov = p_ov != NULL;
-        const int h_t2c = p_t2c != NULL, h_t2g = p_t2g != NULL, h_bm = p_bm != NULL;
+        const int h_t2c = p_t2c != NULL, h_t2g = p_t2g != NULL, h_t2b = p_t2b != NULL, h_bm = p_bm != NULL;
         if (h_nar) snprintf(sv_nar, sizeof sv_nar, "%s", p_nar);
         if (h_dec) snprintf(sv_dec, sizeof sv_dec, "%s", p_dec);
         if (h_ov)  snprintf(sv_ov, sizeof sv_ov, "%s", p_ov);
         if (h_t2c) snprintf(sv_t2c, sizeof sv_t2c, "%s", p_t2c);
         if (h_t2g) snprintf(sv_t2g, sizeof sv_t2g, "%s", p_t2g);
+        if (h_t2b) snprintf(sv_t2b, sizeof sv_t2b, "%s", p_t2b);
         if (h_bm)  snprintf(sv_bm, sizeof sv_bm, "%s", p_bm);
 
         unsetenv("KTQI_NARROW_MIN_BLOCKS");
@@ -3088,6 +3090,7 @@ static void test_narrow_ks_and_nt_prep(void) {
         unsetenv("KTQI_KS_OVERRIDE");
         unsetenv("KTQI_T2_CHUNK_MB");
         unsetenv("KTQI_T2_GROUP");
+        unsetenv("KTQI_T2_BM");
         unsetenv("KTQI_F16_BM128");
         ktqi_ks_env_reload_for_test();
 
@@ -3177,22 +3180,59 @@ static void test_narrow_ks_and_nt_prep(void) {
         }
         unsetenv("KTQI_T2_CHUNK_MB");
 
-        /* KTQI_T2_GROUP auto default (8) and explicit clamping [0, 128]. */
+        /* KTQI_T2_GROUP auto (MALL-aware for bm=64 and bm=128) and explicit clamping [0, 128]. */
         unsetenv("KTQI_T2_GROUP");
         ktqi_ks_env_reload_for_test();
-        check(ktqi_t2_group_for(32, 6656) == 8, "V: auto T2_GROUP nmb=32 K=6656 -> 8");
-        check(ktqi_t2_group_for(64, 6656) == 8, "V: auto T2_GROUP nmb=64 K=6656 -> 8");
-        check(ktqi_t2_group_for(4, 6656) == 4, "V: auto T2_GROUP nmb=4 -> 4 (clamped to nmb)");
+        check(ktqi_t2_group_for(32, 6656, 64) == 8, "V: auto T2_GROUP bm=64 nmb=32 K=6656 -> 8");
+        check(ktqi_t2_group_for(64, 6656, 64) == 8, "V: auto T2_GROUP bm=64 nmb=64 K=6656 -> 8");
+        check(ktqi_t2_group_for(4, 6656, 64) == 4, "V: auto T2_GROUP bm=64 nmb=4 -> 4 (clamped to nmb)");
+        check(ktqi_t2_group_for(32, 6656, 128) == 4, "V: auto T2_GROUP bm=128 nmb=32 K=6656 -> 4");
+        check(ktqi_t2_group_for(32, 18432, 128) == 4, "V: auto T2_GROUP bm=128 nmb=32 K=18432 -> 4");
+        check(ktqi_t2_group_for(32, 36864, 128) == 2, "V: auto T2_GROUP bm=128 nmb=32 K=36864 -> 2 (24 MiB cap)");
+        check(ktqi_t2_group_for(2, 6656, 128) == 2, "V: auto T2_GROUP bm=128 nmb=2 -> 2 (clamped to nmb)");
         setenv("KTQI_T2_GROUP", "16", 1);
         ktqi_ks_env_reload_for_test();
-        check(ktqi_t2_group_for(32, 6656) == 16, "V: KTQI_T2_GROUP=16 overrides auto");
+        check(ktqi_t2_group_for(32, 6656, 64) == 16, "V: KTQI_T2_GROUP=16 overrides auto bm=64");
+        check(ktqi_t2_group_for(32, 6656, 128) == 16, "V: KTQI_T2_GROUP=16 overrides auto bm=128");
         setenv("KTQI_T2_GROUP", "200", 1);
         ktqi_ks_env_reload_for_test();
-        check(ktqi_t2_group_for(32, 6656) == 32, "V: KTQI_T2_GROUP=200 clamps to nmb");
+        check(ktqi_t2_group_for(32, 6656, 128) == 32, "V: KTQI_T2_GROUP=200 clamps to nmb");
         setenv("KTQI_T2_GROUP", "bad", 1);
         ktqi_ks_env_reload_for_test();
-        check(ktqi_t2_group_for(32, 6656) == 8, "V: KTQI_T2_GROUP=bad falls back to auto 8");
+        check(ktqi_t2_group_for(32, 6656, 64) == 8, "V: KTQI_T2_GROUP=bad falls back to auto 8 (bm=64)");
+        check(ktqi_t2_group_for(32, 6656, 128) == 4, "V: KTQI_T2_GROUP=bad falls back to auto 4 (bm=128)");
         unsetenv("KTQI_T2_GROUP");
+
+        /* KTQI_T2_BM (64|128|auto) and KTQI_PIN_T2_BM dispatch selection. */
+        unsetenv("KTQI_T2_BM");
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_bm_for(256, 4096, 6656) == 64, "V: auto T2_BM T=256 -> 64");
+        check(ktqi_t2_bm_for(511, 4096, 6656) == 64, "V: auto T2_BM T=511 -> 64");
+        check(ktqi_t2_bm_for(512, 4096, 6656) == 128, "V: auto T2_BM T=512 -> 128");
+        check(ktqi_t2_bm_for(2048, 6656, 18432) == 128, "V: auto T2_BM T=2048 -> 128");
+        setenv("KTQI_T2_BM", "64", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_bm_for(2048, 4096, 6656) == 64, "V: KTQI_T2_BM=64 forces 64 at T=2048");
+        setenv("KTQI_T2_BM", "128", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_bm_for(256, 4096, 6656) == 128, "V: KTQI_T2_BM=128 forces 128 at T=256");
+        setenv("KTQI_T2_BM", "auto", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_bm_for(256, 4096, 6656) == 64 && ktqi_t2_bm_for(512, 4096, 6656) == 128,
+              "V: KTQI_T2_BM=auto restores crossover");
+        setenv("KTQI_T2_BM", "bad", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_bm_for(512, 4096, 6656) == 128, "V: KTQI_T2_BM=bad falls back to auto");
+        ktqi_test_pin(KTQI_PIN_T2_BM, 64);
+        setenv("KTQI_T2_BM", "128", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_bm_for(512, 4096, 6656) == 64, "V: KTQI_PIN_T2_BM=64 overrides env");
+        ktqi_test_pin(KTQI_PIN_T2_BM, 128);
+        setenv("KTQI_T2_BM", "64", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_bm_for(512, 4096, 6656) == 128, "V: KTQI_PIN_T2_BM=128 overrides env");
+        ktqi_test_pin(KTQI_PIN_T2_BM, 0);
+        unsetenv("KTQI_T2_BM");
 
         /* KTQI_F16_BM128 toggle (0/1, default 0). */
         unsetenv("KTQI_F16_BM128");
@@ -3251,6 +3291,7 @@ static void test_narrow_ks_and_nt_prep(void) {
         if (h_ov)  setenv("KTQI_KS_OVERRIDE", sv_ov, 1); else unsetenv("KTQI_KS_OVERRIDE");
         if (h_t2c) setenv("KTQI_T2_CHUNK_MB", sv_t2c, 1); else unsetenv("KTQI_T2_CHUNK_MB");
         if (h_t2g) setenv("KTQI_T2_GROUP", sv_t2g, 1); else unsetenv("KTQI_T2_GROUP");
+        if (h_t2b) setenv("KTQI_T2_BM", sv_t2b, 1); else unsetenv("KTQI_T2_BM");
         if (h_bm)  setenv("KTQI_F16_BM128", sv_bm, 1); else unsetenv("KTQI_F16_BM128");
         ktqi_ks_env_reload_for_test();
     }
