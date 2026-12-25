@@ -5405,7 +5405,7 @@ void test_pr1_v2130_parity_s8_head_trellis_vram_dflash2() {
             c_dv.draft_coupling = 1;
             c_dv.kv_dtype = RAD_F8E4M3;
             assert(nemochonk_ktq::declare(&b_dv, &fx.meta, &c_dv) == RAD_OK);
-            const auto& mdv = *nemochonk_ktq::models[0];
+            const auto& mdv = *nemochonk_ktq::models[r];
             assert(mdv.draft_vocab.size() == 32);
             assert(mdv.mtp.q2 && mdv.mtp.sl_head != 0 && mdv.mtp.sl_ids != 0 &&
                    mdv.mtp.sl_logits != 0);
@@ -5430,11 +5430,13 @@ void test_pr1_v2130_parity_s8_head_trellis_vram_dflash2() {
             c_v1.max_spec = 0;
             c_v1.kv_dtype = RAD_F8E4M3;
             assert(nemochonk_ktq::declare(&b_vis, &fx.meta, &c_v1) == RAD_OK);
-            nemochonk_ktq::models[0]->vision.on = true;
+            nemochonk_ktq::models[1]->vision.on = true;
             RadBatch enc_b{};
             enc_b.enc = 1;
             enc_b.n_tok = 4;
             RadCtx rc{ &b_vis, &enc_b };
+            rc.rank = 1;
+            rc.world = 2;
             nemochonk_ktq::step(&rc, &enc_b);
             assert(rc.step_fail.empty() && rc.issues.empty());
         }
@@ -5665,7 +5667,7 @@ void test_pr1_v2130_parity_s8_head_trellis_vram_dflash2() {
         RadBuilder b{};
         Flash422bMetaFixture::fill_encs(b, true);
         RadEncoding ktq_head{};
-        assert(ktqi_encoding_make(64, KTQI_CB_MAD, 0, 131072, 5632, &ktq_head) == RAD_OK);
+        assert(ktqi_encoding_make(64, KTQI_CB_MAD, 0, 262144, 5632, &ktq_head) == RAD_OK);
         for (auto& kv : b.encs)
             if (kv.first == "output.weight") kv.second = ktq_head;
         fx.kvs.push_back({ "mtp.draft_vocab_parts", "8" });
@@ -5684,10 +5686,10 @@ void test_pr1_v2130_parity_s8_head_trellis_vram_dflash2() {
         ctx.max_spec = 3;
         ctx.kv_dtype = RAD_F8E4M3;
         assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
-        const auto& m = *nemochonk_ktq::models[0];
+        const auto& m = *nemochonk_ktq::models[1];
         assert(m.wt_head.is_ktqi && !m.wt_head.replicated && !m.head_padded);
-        assert(m.head_vocab == 131072 / 4 && m.op_logits_span == 0 && m.op_logits_gather == 0);
-        assert(b.op_of(m.head_op)->op == "ktqi_dense" && op_param_i(*b.op_of(m.head_op), "N") == 32768);
+        assert(m.head_vocab == 262144 / 4 && m.op_logits_span == 0 && m.op_logits_gather == 0);
+        assert(b.op_of(m.head_op)->op == "ktqi_dense" && op_param_i(*b.op_of(m.head_op), "N") == 65536);
         assert(m.mtp.q2 && m.mtp.op_ktqi_rerank != 0 && m.mtp.dhead.op_drerank == 0);
         assert(b.op_of(m.mtp.op_ktqi_rerank)->op == "ktqi_rerank");
 
@@ -5705,7 +5707,7 @@ void test_pr1_v2130_parity_s8_head_trellis_vram_dflash2() {
         b_nomtp.encs = b.encs;
         ctx.max_spec = 0;
         assert(nemochonk_ktq::declare(&b_nomtp, &fx.meta, &ctx) == RAD_OK);
-        const auto& m0 = *nemochonk_ktq::models[0];
+        const auto& m0 = *nemochonk_ktq::models[1];
         const auto* bfh0 = find_buf(b_nomtp, m0.final_hidden);
         assert(bfh0 != nullptr && bfh0->d.kind == RAD_BUF_TRANSIENT);
     }
