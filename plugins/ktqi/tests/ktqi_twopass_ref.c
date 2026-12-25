@@ -5,6 +5,7 @@
 /* ktqi_twopass_ref.c -- the two-pass prefill planes' C reference (ktqi_twopass_ref.h). Build with -ffp-contract=off. */
 #include "ktqi_twopass_ref.h"
 #include "ktqi_a8.h"
+#include "ktqi_fp8.h"
 #include "ktq_decode.h"
 
 #include <math.h>
@@ -208,6 +209,127 @@ void ktqi_ref_a8_gemm_dev_cb(const int8_t* aq, const float* sa, const int8_t* w8
                     memcpy((char*)y + (m * y_pitch + n_) * 2, &h, 2);
                 }
             }
+        }
+    free(wr);
+}
+
+uint8_t ktqi_ref_fp8_e4m3_encode(float v) {
+    uint8_t sgn;
+    float av, best_d = 1e30f;
+    uint8_t best = 0;
+    int c;
+    if (isnan(v)) return 0x7fu;
+    sgn = signbit(v) ? 0x80u : 0u;
+    av = fabsf(v);
+    if (av > 448.0f) av = 448.0f;
+    for (c = 0; c < 127; ++c) {
+        const float cv = ktqi_ref_fp8_e4m3_decode((uint8_t)c);
+        const float d = fabsf(av - cv);
+        if (d < best_d || (d == best_d && ((c & 1) == 0))) {
+            best_d = d;
+            best = (uint8_t)c;
+        }
+    }
+    return (uint8_t)(sgn | best);
+}
+
+float ktqi_ref_fp8_e4m3_decode(uint8_t b) {
+    const float sgn = (b & 0x80u) ? -1.0f : 1.0f;
+    const int exp = (b >> 3) & 0xf, man = b & 0x7;
+    if (exp == 0) return sgn * ldexpf((float)man / 8.0f, -6);
+    if (exp == 15 && man == 7) return NAN;
+    return sgn * ldexpf(1.0f + (float)man / 8.0f, exp - 7);
+}
+
+int ktqi_ref_fp8_wdec(const KtqiView* v, int64_t c0, int64_t nc, uint8_t* wq, float* ws) {
+    uint16_t val[256];
+    int tr[256], tc[256], p;
+    int64_t tn, tk, kb, row;
+    float* tmp;
+    if (!chunk_ok(v, c0, nc) || v->cols % 128 != 0 || !wq || !ws) return -1;
+    tmp = (float*)malloc((size_t)(nc * v->cols) * sizeof(float));
+    if (!tmp) return -1;
+    for (p = 0; p < 256; ++p) ktq_pos_to_tile(p, &tr[p], &tc[p]);
+    for (tn = c0 / 16; tn < (c0 + nc) / 16; ++tn)
+        for (tk = 0; tk < v->cols / 16; ++tk) {
+            tile_values(v, tn, tk, val);
+            for (p = 0; p < 256; ++p) {
+                const int64_t n = 16 * tn + tc[p] - c0, k = 16 * tk + tr[p];
+                tmp[n * v->cols + k] = ktq_half_to_float(val[p]);
+            }
+        }
+    for (row = 0; row < nc; ++row)
+        for (kb = 0; kb < v->cols / 128; ++kb) {
+            float amax = 0.0f, inv, sc;
+            int64_t k;
+            for (k = kb * 128; k < (kb + 1) * 128; ++k) amax = fmaxf(amax, fabsf(tmp[row * v->cols + k]));
+            inv = ktqi_fp8_inv(amax);
+            sc = ktqi_fp8_scale(amax);
+            ws[ktqi_fp8_ws_off(row, kb, nc)] = sc;
+            for (k = kb * 128; k < (kb + 1) * 128; ++k)
+                wq[ktqi_fp8plane_off(row, k, v->cols)] = ktqi_ref_fp8_e4m3_encode(tmp[row * v->cols + k] * inv);
+        }
+    free(tmp);
+    return 0;
+}
+
+void ktqi_ref_fp8_actq(const uint16_t* x, int64_t x_pitch, int x_bf16, const uint16_t* suh, const uint16_t* suh1,
+                       int mats, int64_t M, int64_t K, int64_t group, uint8_t* aq, float* sa) {
+    const int64_t nkb = K / 128, nbg = group / 128;
+    uint16_t* rot = (uint16_t*)malloc((size_t)K * sizeof *rot);
+    int mat;
+    int64_t r, g, b, k;
+    for (mat = 0; mat < mats; ++mat)
+        for (r = 0; r < M; ++r) {
+            const uint16_t* su = mat ? suh1 : suh;
+            for (b = 0; b < nkb; ++b) ktqi_ref_rotate128(x + r * x_pitch + b * 128, x_bf16, su + b * 128, rot + b * 128);
+            for (g = 0; g < K / group; ++g) {
+                float amax = 0.0f, inv, sc;
+                for (k = g * group; k < (g + 1) * group; ++k) amax = fmaxf(amax, fabsf(ktq_half_to_float(rot[k])));
+                inv = ktqi_fp8_inv(amax);
+                sc = ktqi_fp8_scale(amax);
+                for (k = g * group; k < (g + 1) * group; ++k)
+                    aq[((int64_t)mat * M + r) * K + k] = ktqi_ref_fp8_e4m3_encode(ktq_half_to_float(rot[k]) * inv);
+                for (b = g * nbg; b < (g + 1) * nbg; ++b) sa[((int64_t)mat * M + r) * nkb + b] = sc;
+            }
+        }
+    free(rot);
+}
+
+void ktqi_ref_fp8_gemm(const uint8_t* aq, const float* sa, const uint8_t* wq, const float* ws,
+                       const uint16_t* svh, int mats, int64_t M, int64_t N, int64_t K, double* out) {
+    const int64_t nkb = K / 128;
+    float* wr = (float*)malloc((size_t)(N * K) * sizeof(float));
+    double z[128];
+    int64_t n, k, m, nb, kb;
+    for (n = 0; n < N; ++n)
+        for (k = 0; k < K; ++k) wr[n * K + k] = ktqi_ref_fp8_e4m3_decode(wq[ktqi_fp8plane_off(n, k, K)]);
+    for (m = 0; m < M; ++m)
+        for (nb = 0; nb < N / 128; ++nb) {
+            const int mat = mats == 2 && nb * 128 >= N / 2;
+            const uint8_t* a = aq + ((int64_t)mat * M + m) * K;
+            const float* s = sa + ((int64_t)mat * M + m) * nkb;
+            int i, b;
+            for (i = 0; i < 128; ++i) {
+                const float* w = wr + (nb * 128 + i) * K;
+                double acc = 0.0;
+                for (kb = 0; kb < nkb; ++kb) {
+                    double dot = 0.0;
+                    for (k = kb * 128; k < kb * 128 + 128; ++k)
+                        dot += (double)ktqi_ref_fp8_e4m3_decode(a[k]) * (double)w[k];
+                    acc += (double)s[kb] * (double)ws[ktqi_fp8_ws_off(nb * 128 + i, kb, N)] * dot;
+                }
+                z[i] = acc;
+            }
+            for (b = 1; b < 128; b <<= 1)
+                for (i = 0; i < 128; ++i)
+                    if (!(i & b)) {
+                        const double lo = z[i], hi = z[i | b];
+                        z[i] = lo + hi;
+                        z[i | b] = lo - hi;
+                    }
+            for (i = 0; i < 128; ++i)
+                out[m * N + nb * 128 + i] = z[i] / sqrt(128.0) * (double)ktq_half_to_float(svh[nb * 128 + i]);
         }
     free(wr);
 }

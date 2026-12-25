@@ -151,7 +151,7 @@ inline int ktq_act_of(const char* name, char* out) {
     }
     if (!v) return RAD_OK;
     if (ktq_act_parse(v, &a) != 0) {
-        std::fprintf(stderr, "radiance: %s: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>)\n",
+        std::fprintf(stderr, "radiance: %s: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>, fp8t, fp8g<N>)\n",
                      ktq_log_tag(), key, v);
         return RAD_E_FORMAT;
     }

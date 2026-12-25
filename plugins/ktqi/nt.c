@@ -25,6 +25,8 @@
 #include "ktqi_dev.h"
 #include "ktqi_a8.h"
 #include "ktqi_a8_dev.h"
+#include "ktqi_fp8.h"
+#include "ktqi_fp8_dev.h"
 #include "ktqi_pin.h"
 #include "rad_types.h"
 #include <stdlib.h>
@@ -45,9 +47,12 @@ static int64_t flat_width(const RadTensor* t) {
     return t->stride[0] >= w ? w : -1;
 }
 
+static int act_is_fp8(int kind) {
+    return kind == KTQ_ACT_FP8T || kind == KTQ_ACT_FP8G;
+}
+
 /* The geometry and the operands: the checks (K, N in 128s, N in 256s with suh.1, f16 / bf16 a, bf16 / f16 / f32
- * y, the alignments) plus the rate, the codebook and the act mode: f16; an A8 mode on mad (the int8 plane is
- * their grid) whose group divides K. */
+ * y, the alignments) plus the rate, the codebook and the act mode: f16; an A8 or FP8 mode on mad whose group divides K. */
 static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTensor** y, const RadTensor** tr,
                 const RadTensor** ts, const RadTensor** ts1, const RadTensor** tv) {
     if (a->n_t < KTQI_N_OPD_MIN) return RAD_E_INVAL;   /* aq (version 3) may be absent from an older launch */
@@ -64,7 +69,10 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
     if (ktqi_span_parse(a->p, a->n_p, g->N, &row0, &rec) != RAD_OK) return RAD_E_SHAPE;
     if (g->act.kind != KTQ_ACT_F16) {
         if (g->cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
-        if (!ktqi_a8_group(g->act.kind, g->act.group, g->K)) return RAD_E_SHAPE;
+        const int64_t grp = act_is_fp8(g->act.kind)
+                                ? ktqi_fp8_group(g->act.kind, g->act.group, g->K)
+                                : ktqi_a8_group(g->act.kind, g->act.group, g->K);
+        if (!grp) return RAD_E_SHAPE;
     }
     if (*ts1 && g->N % 256) return RAD_E_SHAPE;
     if ((*x)->dtype != RAD_BF16 && (*x)->dtype != RAD_F16) return RAD_E_DTYPE;
@@ -77,12 +85,12 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
     if (!rad_ptr_aligned((*x)->data, 8) || ((*x)->stride[0] * 2) % 8) return RAD_E_ALIGN;
     if (!rad_ptr_aligned((*y)->data, 16) || rad_dtype_bytes((*y)->dtype, (*y)->stride[0]) % 16) return RAD_E_ALIGN;
     /* The record, as the layout hook stored it. KTQI_DT_TILES_R16 (rows in R16 order) is the f16
-     * row's; a mad R16 weight also takes a8g128 (the byte-sum GEMV's epilogue stores R16 rows; the
-     * A8 tile does not, so its launches past 8 rows take the f16 path). */
+     * row's; a mad R16 weight also takes a8g128 or fp8* below the two-pass threshold. */
     const int mad_a8g128 = g->cb == KTQI_CB_MAD && g->act.kind == KTQ_ACT_A8G &&
                            g->act.group == 128;
+    const int mad_fp8 = g->cb == KTQI_CB_MAD && act_is_fp8(g->act.kind);
     if ((*tr)->dtype == KTQI_DT_TILES_R16 &&
-        ((g->act.kind != KTQ_ACT_F16 && !mad_a8g128) || *ts1 || g->N % 128))
+        ((g->act.kind != KTQ_ACT_F16 && !mad_a8g128 && !mad_fp8) || *ts1 || g->N % 128))
         return RAD_E_UNSUPPORTED;
     if (((*tr)->dtype != KTQI_DT_TILES && (*tr)->dtype != KTQI_DT_TILES_R16) ||
         (*tr)->rank != 2 || (*tr)->shape[0] != rec / 16 ||
@@ -695,6 +703,65 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     return rc;
 }
 
+/* The FP8 two-pass prefill threshold and chunk: shares the A8 test pins for threshold/chunk overrides. */
+static int64_t fp8_min_rows(void) {
+    const int64_t p = ktqi_pins[KTQI_PIN_A8_MIN_ROWS];
+    return p > 0 ? p : KTQI_FP8_MIN_ROWS;
+}
+static int64_t fp8_chunk_bytes(void) {
+    const int64_t p = ktqi_pins[KTQI_PIN_A8_CHUNK_MB];
+    return p > 0 ? p << 20 : KTQI_FP8_CHUNK_BYTES;
+}
+
+static int fp8_launch(const RadArgs* a, RadStream s) {
+    const RadTensor *x, *y, *tr, *ts, *ts1, *tv;
+    KtqiGeom g;
+    int rc = geom(a, &g, &x, &y, &tr, &ts, &ts1, &tv);
+    if (rc != RAD_OK) return rc;
+    int64_t row0, rec;
+    ktqi_span_parse(a->p, a->n_p, g.N, &row0, &rec);
+    if (rec != g.N || row0 != 0) return RAD_E_SHAPE;
+    const int64_t T = x->shape[0], group = ktqi_fp8_group(g.act.kind, g.act.group, g.K);
+    KtqiFp8Plan pl;
+    if (ktqi_fp8_plan(T, g.N, g.K, ts1 != 0, group, fp8_chunk_bytes(), fp8_min_rows(), &pl) != 0) return RAD_E_SHAPE;
+    if (!a->scratch || a->scratch_bytes < pl.total) return RAD_E_SCRATCH;
+    if (!rad_ptr_aligned(a->scratch, KTQI_FP8_ALIGN)) return RAD_E_ALIGN;
+    if (!rad_ptr_aligned(tv->data, 16)) return RAD_E_ALIGN;
+    KtqiFp8Args q;
+    memset(&q, 0, sizeof q);
+    q.x = x->data;
+    q.codes = tr->data;
+    q.suh = ts->data;
+    q.suh1 = ts1 ? ts1->data : 0;
+    q.svh = tv->data;
+    q.y = y->data;
+    q.aq = (uint8_t*)((char*)a->scratch + pl.aq_off);
+    q.sa = (float*)((char*)a->scratch + pl.sa_off);
+    q.wq = (uint8_t*)((char*)a->scratch + pl.w_off);
+    q.ws = (float*)((char*)a->scratch + pl.ws_off);
+    q.x_pitch = x->stride[0];
+    q.y_pitch = y->stride[0];
+    q.M = (int32_t)T;
+    q.N = (int32_t)g.N;
+    q.K = (int32_t)g.K;
+    q.m = g.m;
+    q.group = (int32_t)group;
+    q.mats = pl.mats;
+    q.x_bf16 = x->dtype == RAD_BF16;
+    q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
+    q.cb = g.cb;
+    rc = ktqi_fp8_actq(&q, s);
+    for (int64_t c0 = 0; rc == RAD_OK && c0 < g.N; c0 += pl.chunk) {
+        q.c0 = (int32_t)c0;
+        q.nc = (int32_t)(g.N - c0 < pl.chunk ? g.N - c0 : pl.chunk);
+        rc = ktqi_fp8_gemmd(&q, s);
+        if (rc != RAD_E_UNSUPPORTED) continue;
+        rc = ktqi_fp8_wdec(&q, s);
+        if (rc == RAD_OK) rc = ktqi_fp8_gemm(&q, s);
+    }
+    return rc;
+}
+
 /* The launch's act is a8g128. */
 static int act_a8g128(const RadArgs* a) {
     const char* ac = rad_param_gets(a->p, a->n_p, "act", 0);
@@ -839,7 +906,11 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         return ktqi_launch_mad_gemv(&q, KTQI_MAD_NPW, s);
     }
     if (kind != KTQ_ACT_F16) {
-        if (q.g.T >= a8_min_rows() && !q.r16 && !q.cnt) return a8_launch(a, s);
+        if (act_is_fp8(kind)) {
+            if (q.g.T >= fp8_min_rows() && !q.r16 && !q.cnt) return fp8_launch(a, s);
+        } else {
+            if (q.g.T >= a8_min_rows() && !q.r16 && !q.cnt) return a8_launch(a, s);
+        }
         if (q.r16 && a->scratch_bytes < region_bytes(q.g.T, q.g.cls[0].cols)) {
             /* R16 weights have no A8 tile store, so launches at or above a8_min_rows() take nt_pass.
              * Slice the rows to fit the scratch arena without inflating trunk scratch budgets. */
@@ -906,11 +977,18 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
     KtqiGeom g;
     if (ktqi_geom_parse(a->p, a->n_p, &g) != RAD_OK) return -1;
     if (g.act.kind != KTQ_ACT_F16) {
-        KtqiA8Plan pl;
         /* the hook sees no operands (rad_builder.cpp: a scratch hook depends only on geometry), so whether suh.1 is
          * there is unknown: a shape that could be stacked (N % 256) is sized for both halves' activation planes */
         const int stacked = g.N % 256 == 0;
         if (g.cb != KTQI_CB_MAD) return -1;
+        if (act_is_fp8(g.act.kind)) {
+            KtqiFp8Plan pl;
+            if (ktqi_fp8_plan(g.M, g.N, g.K, stacked, ktqi_fp8_group(g.act.kind, g.act.group, g.K),
+                              fp8_chunk_bytes(), fp8_min_rows(), &pl) != 0)
+                return -1;
+            return ks_scratch(&g, pl.total);
+        }
+        KtqiA8Plan pl;
         if (ktqi_a8_plan(g.M, g.N, g.K, stacked, ktqi_a8_group(g.act.kind, g.act.group, g.K), a8_chunk_bytes(),
                           a8_min_rows(), &pl) != 0)
             return -1;

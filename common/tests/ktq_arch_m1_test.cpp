@@ -1798,6 +1798,9 @@ static void test_ktq_dual_read_compat() {
             "exl3.act.blk.0.attn_v.weight",
             "exl3.act.blk.0.attn_bad.weight",
             "ktq.act.blk.0.attn_bad2.weight",
+            "ktq.act.blk.0.attn_fp8g.weight",
+            "ktq.act.blk.0.attn_fp8t.weight",
+            "ktq.act.blk.0.attn_fp8bad.weight",
         };
         const char* vals[] = {
             "a8g128",
@@ -1806,6 +1809,9 @@ static void test_ktq_dual_read_compat() {
             "a8g128",
             "bogus_mode",
             "a8g0128",
+            "fp8g128",
+            "fp8t",
+            "fp8g100",
         };
         RadModelMeta meta{};
         meta.n_kv = (int)(sizeof keys / sizeof keys[0]);
@@ -1819,8 +1825,30 @@ static void test_ktq_dual_read_compat() {
         assert(ktq_act_of("blk.0.attn_q.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
         assert(ktq_act_of("blk.0.attn_k.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
         assert(ktq_act_of("blk.0.attn_v.weight", act) == RAD_OK && std::strcmp(act, "a8t") == 0);
+        assert(ktq_act_of("blk.0.attn_fp8g.weight", act) == RAD_OK && std::strcmp(act, "fp8g128") == 0);
+        assert(ktq_act_of("blk.0.attn_fp8t.weight", act) == RAD_OK && std::strcmp(act, "fp8t") == 0);
         assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.0.attn_bad.weight", act); }) == RAD_E_FORMAT);
         assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.0.attn_bad2.weight", act); }) == RAD_E_FORMAT);
+        assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.0.attn_fp8bad.weight", act); }) == RAD_E_FORMAT);
+
+        /* fp8g128 dense weight -> routes to ktqi_dense without ktqi_actq */
+        {
+            RadEncoding e_fp8{};
+            assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 256, &e_fp8) == RAD_OK);
+            RadBuilder bf{};
+            bf.encs.push_back({ "blk.0.attn_fp8g.weight", e_fp8 });
+            const rad_buf x = decl_b(&bf, "x", RAD_BF16, { 512, 256 });
+            const rad_buf y = decl_b(&bf, "y", RAD_BF16, { 512, 256 });
+            KtqDenseWeight wtf{};
+            assert(decl_ktq_weight(&bf, "blk.0.attn_fp8g.weight", 256, 256, RAD_SHARD_NONE, grp_layer(0), 0, nullptr, &wtf) == RAD_OK);
+            assert(wtf.is_ktq && wtf.is_ktqi && std::strcmp(wtf.act, "fp8g128") == 0);
+            assert(!ktq_aq_weight(wtf));
+            const rad_op op = decl_ktq_proj(&bf, 512, 256, 256, "bf16", wtf, x, y);
+            assert(op != 0);
+            const RecOp* ro = rad_fake::find_op(bf, KTQI_OP_NT);
+            assert(ro && rad_fake::pstr(ro, "act") == "fp8g128" && rad_fake::pstr(ro, "rate") == "3");
+            assert(rad_fake::find_op(bf, KTQI_OP_ACTQ) == nullptr);
+        }
 
         /* Legacy exl3i dense weight + legacy exl3.act.* key -> declares ktqi_dense with act="a8g128" */
         RadEncoding e_leg{};

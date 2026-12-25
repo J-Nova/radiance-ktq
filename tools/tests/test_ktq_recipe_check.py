@@ -2241,12 +2241,23 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertNotEqual(res_split.returncode, 0)
             self.assertIn("shared-input activation mismatch on blk.0 attn", res_split.stderr)
 
+            # Valid FP8 activation modes MUST pass validation.
+            for good_kv in ("ktq.act.*=fp8g128", "ktq.act.*=fp8t"):
+                res_fp8 = _run_cli(
+                    "--validate-only", "--arch", "museglimmer",
+                    "--act-set", good_kv, str(base_recipe),
+                )
+                self.assertEqual(res_fp8.returncode, 0, f"expected acceptance for --act-set {good_kv}: {res_fp8.stderr}")
+
             # Malformed activation modes, embedded wildcards, and unknown stems MUST be refused.
             for bad_kv in (
                 "ktq.act.*=a8g0128",
                 "ktq.act.*=a8g64",
                 "ktq.act.*=A8G128",
                 "ktq.act.*=int8",
+                "ktq.act.*=fp8g0128",
+                "ktq.act.*=fp8g100",
+                "ktq.act.*=FP8T",
                 "ktq.act.blk.*.ffn_down.weight=f16",
                 "ktq.act.blk.0.ffn_dwon.weight=f16",
                 "bad.prefix.blk.0.ffn_down.weight=f16",

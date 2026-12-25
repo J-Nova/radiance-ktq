@@ -33,6 +33,7 @@
 #include "ktqi_moe.h"
 #include "ktqi_dev.h"
 #include "ktqi_a8_dev.h"
+#include "ktqi_fp8_dev.h"
 #include "rad_abi_layout.h"
 
 #include <dirent.h>
@@ -73,7 +74,7 @@ static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
 static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
     RAD_CIN("codebook", "mad cub"),
-    RAD_CIN("act", "f16"),      /* the f16 WMMA row; the int8 / int4 activation modes are other rows' */
+    RAD_CIN("act", "f16 fp8t fp8g128 fp8g256 fp8g512 fp8g1024"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -283,11 +284,19 @@ static const RadKernelInfo k_rows[] = {
     {
         .name = "ktqi_gemm_nt", .op = KTQI_OP_NT, .family = "gemm",
         .computes = "KTQ dense linear: the dense GEMM's arithmetic (a x suh / suh.1 rotated, trellis decode in "
-                    "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill) with the "
+                    "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill for f16; "
+                    "two-pass RDNA 4 FP8 E4M3 prefill from 129 rows for fp8t / fp8g<N>) with the "
                     "decode at any rate m / 16 (integer K Plan<BITS>, fractional and sub-1 the plan table) in "
+<<<<<<< HEAD
                     "codebook mad (K0.125 .. K8) or cub (K4.5 .. K8)",
         .shape = "any M; K % 128, N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps (cub 4.5 .. 8)",
         .dtypes = "ktqi (rate=, codebook= mad | cub); a f16 or bf16; y bf16, f16 or f32",
+=======
+                    "IQR's computed code mad (on the int8 grid)",
+        .shape = "any M (FP8 from 129 rows); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps",
+        .dtypes = "ktqi (rate=, codebook= mad); act f16 | fp8t | fp8g128 | fp8g256 | fp8g512 | fp8g1024; a f16 or bf16; "
+                  "y bf16, f16 or f32",
+>>>>>>> 832cfb6 (perf(ktqi): add RDNA 4 FP8 E4M3 two-pass prefill path)
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_nt, .n_constraints = N_NT,
         .launch = ktqi_nt_launch, .scratch = ktqi_nt_scratch,
@@ -713,6 +722,7 @@ const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_coun
 void rad_plugin_freed(const void* base, int64_t bytes) {
     ktqi_nt_freed(base, bytes);
     ktqi_a8_freed(base, bytes);
+    ktqi_fp8_freed(base, bytes);
     ktqi_moe_ssuh_freed(base, bytes);
     ktqi_wcache_freed(base, bytes);
 }

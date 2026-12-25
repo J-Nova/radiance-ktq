@@ -29,6 +29,7 @@
 #include <hip/hip_runtime.h>
 #include "ktqi.h"
 #include "ktqi_a8.h"
+#include "ktqi_fp8.h"
 #include "ktqi_pin.h"
 #include "ktqi_decode.h"
 #include "ktq_decode.h"
@@ -1044,6 +1045,189 @@ static void test_mad() {
     }
 }
 
+static double cosine_sim(const std::vector<char>& y, uint32_t dt, const std::vector<double>& ref) {
+    double dot = 0.0, sy = 0.0, sr = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double v = out_val(y, dt, i);
+        dot += v * ref[i];
+        sy += v * v;
+        sr += ref[i] * ref[i];
+    }
+    return (sy > 0.0 && sr > 0.0) ? dot / std::sqrt(sy * sr) : 0.0;
+}
+
+static KtqiFp8Plan fp8_plan_of(int64_t T, const Weight& w, int64_t group) {
+    const int64_t cm = PINS[KTQI_PIN_A8_CHUNK_MB];
+    KtqiFp8Plan p{};
+    ktqi_fp8_plan(T, w.N, w.K, w.stacked, group, cm > 0 ? cm << 20 : KTQI_FP8_CHUNK_BYTES,
+                  a8_min_rows(), &p);
+    return p;
+}
+
+struct Fp8Case {
+    int m = 48, N = 256, K = 256, Md = 2048;
+    bool stacked = false;
+    const char* act = "fp8g128";
+    int64_t group = 128;
+    Run r{512, RAD_BF16, RAD_BF16, 0, false};
+    bool planes = false;
+    bool exact = true;
+};
+
+static bool fp8_case(const Fp8Case& c, const std::string& tag, double* worst_rel_x = nullptr, double* worst_cos = nullptr) {
+    Weight w = make_weight(c.m, KTQI_CB_MAD, c.N, c.K, c.stacked);
+    Params pa(c.Md, c.N, c.K, rate_s(c.m).c_str(), "mad", c.act);
+    Dev d;
+    if (!expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + ": hooks")) return false;
+    Xin x;
+    make_x(c.r, c.K, &x);
+    Out o = launch(RF, pa, w, d, c.r, x, c.planes);
+    if (!expect(o.rc == RAD_OK, tag + ": launch returned " + std::to_string(o.rc))) return false;
+    const int M = c.r.M;
+    const KtqiFp8Plan p = fp8_plan_of(M, w, c.group);
+    bool ok = true;
+    if (M >= a8_min_rows()) {
+        const int mats = c.stacked ? 2 : 1;
+        std::vector<uint16_t> xr = x_rows(x, M, c.K);
+        std::vector<uint8_t> aq((size_t)mats * M * c.K);
+        std::vector<float> sa((size_t)mats * M * (c.K / 128));
+        ktqi_ref_fp8_actq(xr.data(), c.K, c.r.xdt == RAD_BF16, w.suh.data(), w.suh1.data(), mats, M, c.K, c.group,
+                          aq.data(), sa.data());
+        std::vector<uint8_t> wq((size_t)c.N * c.K);
+        std::vector<float> ws((size_t)c.N * (c.K / 128));
+        KtqiView v = w.view();
+        ktqi_ref_fp8_wdec(&v, 0, c.N, wq.data(), ws.data());
+        if (c.planes) {
+            const char* s = o.scratch.data();
+            ok &= expect(!std::memcmp(s + p.sa_off, sa.data(), sa.size() * 4), tag + ": fp8 sa scales differ");
+            size_t aq_diff = 0;
+            for (size_t i = 0; i < aq.size(); ++i)
+                if ((uint8_t)s[p.aq_off + i] != aq[i]) ++aq_diff;
+            ok &= expect(aq_diff == 0, tag + ": fp8 aq differs in " + std::to_string(aq_diff) + " bytes");
+            if (p.chunk >= c.N) {
+                ok &= expect(!std::memcmp(s + p.ws_off, ws.data(), ws.size() * 4), tag + ": fp8 ws scales differ");
+                size_t wq_diff = 0;
+                for (size_t i = 0; i < wq.size(); ++i)
+                    if ((uint8_t)s[p.w_off + i] != wq[i]) ++wq_diff;
+                ok &= expect(wq_diff == 0, tag + ": fp8 wq differs in " + std::to_string(wq_diff) + " bytes");
+            } else {
+                const int64_t c0 = (c.N - 1) / p.chunk * p.chunk, nc = c.N - c0;
+                std::vector<uint8_t> last_w((size_t)(nc * c.K));
+                std::vector<float> last_ws((size_t)(nc * (c.K / 128)));
+                ktqi_ref_fp8_wdec(&v, c0, nc, last_w.data(), last_ws.data());
+                ok &= expect(!std::memcmp(s + p.ws_off, last_ws.data(), last_ws.size() * 4), tag + ": last chunk ws differs");
+                size_t wq_diff = 0;
+                for (size_t i = 0; i < last_w.size(); ++i)
+                    if ((uint8_t)s[p.w_off + i] != last_w[i]) ++wq_diff;
+                ok &= expect(wq_diff == 0, tag + ": last chunk wq differs in " + std::to_string(wq_diff) + " bytes");
+            }
+        }
+        std::vector<double> ref((size_t)M * c.N);
+        ktqi_ref_fp8_gemm(aq.data(), sa.data(), wq.data(), ws.data(), w.svh.data(), mats, M, c.N, c.K, ref.data());
+        const Cmp q = compare(o.y, c.r.ydt, ref, 6e-3);
+        const double cos_q = cosine_sim(o.y, c.r.ydt, ref);
+        const double lim = c.r.ydt == RAD_BF16 ? 4e-3 : 1.5e-3;
+        char sb[220];
+        std::snprintf(sb, sizeof sb, "%s: vs fp8 operands rel rms %.3g (lim %.3g), cos %.6f%s",
+                      tag.c_str(), q.rel, lim, cos_q, q.finite ? "" : ", NOT FINITE");
+        ok &= expect(q.finite && q.rel < lim && cos_q > 0.99998, sb);
+    }
+    if (c.exact) {
+        const std::vector<double> ref = exact_ref(w, x, M);
+        const Cmp e = compare(o.y, c.r.ydt, ref, 0.20);
+        const double cos_x = cosine_sim(o.y, c.r.ydt, ref);
+        if (worst_rel_x) *worst_rel_x = std::max(*worst_rel_x, e.rel);
+        if (worst_cos) *worst_cos = std::min(*worst_cos, cos_x);
+        char sb[220];
+        std::snprintf(sb, sizeof sb, "%s: vs x . W^T rel rms %.4f, cos %.6f%s",
+                      tag.c_str(), e.rel, cos_x, e.finite ? "" : ", NOT FINITE");
+        ok &= expect(e.finite && e.rel < 0.05 && cos_x > 0.9985, sb);
+    }
+    return ok;
+}
+
+static void test_fp8() {
+    int n = 0, bad = 0;
+    double worst_rel_x = 0.0, worst_cos = 1.0;
+    auto go = [&](const Fp8Case& c, const std::string& tag) {
+        ++n;
+        bad += !fp8_case(c, tag, &worst_rel_x, &worst_cos);
+    };
+    // Exact bit-for-bit fallback below 129 rows (M = 1, 17, 128) for fp8g128 and fp8t
+    for (const char* act : { "fp8g128", "fp8t" }) {
+        for (int M : { 1, 17, KTQI_FP8_MIN_ROWS - 1 }) {
+            Weight w = make_weight(48, KTQI_CB_MAD, 256, 512, true);
+            Params p8(2048, 256, 512, "3", "mad", act), pf(2048, 256, 512, "3", "mad", "f16");
+            Dev d8, df;
+            store_weight(RF, w, p8, &d8);
+            store_weight(RF, w, pf, &df);
+            const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+            Xin x;
+            make_x(r, 512, &x);
+            test_pin(KTQI_PIN_T2_OFF, 1);
+            Out o8 = launch(RF, p8, w, d8, r, x, false), of = launch(RF, pf, w, df, r, x, false);
+            test_pin(KTQI_PIN_T2_OFF, 0);
+            ++n;
+            bad += !expect(o8.rc == RAD_OK && of.rc == RAD_OK && o8.y == of.y,
+                           std::string("F ") + act + " M " + std::to_string(M) + ": exact f16 fallback parity");
+        }
+    }
+    // Prefill shapes & odd row tails: M = 129, 300, 1024, 2048, stacked suh1, f16/bf16/f32
+    const int Ms[] = { 129, 300, 1024, 2048 };
+    const uint32_t ydts[] = { RAD_BF16, RAD_F16, RAD_F32 };
+    int idx = 0;
+    for (int M : Ms) {
+        if (QUICK && M > 1024) continue;
+        Fp8Case c;
+        c.m = idx % 2 ? 48 : 40; c.N = 512; c.K = 512; c.Md = 2048;
+        c.stacked = idx % 2 == 1;
+        c.r = Run{M, idx % 2 ? RAD_BF16 : RAD_F16, ydts[idx % 3], idx % 2 ? 64 : 0, false};
+        c.planes = true;
+        c.exact = M <= 1024;
+        go(c, "F fp8g128 M " + std::to_string(M) + (c.stacked ? " stacked" : "") + " " + dtn(c.r.ydt));
+        ++idx;
+    }
+    // fp8t and fp8g256 / fp8g512 groups
+    for (auto g : std::initializer_list<std::pair<const char*, int64_t>>{
+             { "fp8t", 1024 }, { "fp8g256", 256 }, { "fp8g512", 512 } }) {
+        Fp8Case c;
+        c.m = 64; c.N = 256; c.K = 1024; c.act = g.first; c.group = g.second;
+        c.r = Run{512, RAD_BF16, RAD_BF16, 0, false}; c.planes = true; c.exact = true;
+        go(c, std::string("F ") + g.first + " K 1024");
+    }
+    // Rates (int + frac + K7) + fused vs unfused parity
+    for (int m : { 2, 32, 48, 64, 80, 112 }) {
+        Fp8Case c;
+        c.m = m; c.N = 512; c.K = 512; c.stacked = true;
+        c.r = Run{256, RAD_BF16, RAD_BF16, 0, false}; c.planes = true; c.exact = false;
+        go(c, "F rate K" + rate_s(m) + " fused");
+        test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
+        go(c, "F rate K" + rate_s(m) + " unfused");
+        test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+    }
+    // Multi-chunk with 1 MiB chunk pin
+    test_pin(KTQI_PIN_A8_CHUNK_MB, 1);
+    {
+        Fp8Case c;
+        c.m = 48; c.N = 2560; c.K = 1024; c.stacked = true;
+        c.r = Run{300, RAD_F16, RAD_BF16, 0, false}; c.planes = true; c.exact = false;
+        go(c, "F multi-chunk stacked");
+    }
+    test_pin(KTQI_PIN_A8_CHUNK_MB, 0);
+    // Refusals
+    {
+        KtqiGeom g{};
+        { Params p(1, 256, 256, "2.5", "mad", "fp8g0128"); ++n; bad += !expect(ktqi_geom_parse(p.p.data(), 6, &g) == RAD_E_DTYPE, "F refuse fp8g0128"); }
+        { Params p(1, 256, 256, "2.5", "mad", "FP8T"); ++n; bad += !expect(ktqi_geom_parse(p.p.data(), 6, &g) == RAD_E_DTYPE, "F refuse FP8T"); }
+        { Params p(1, 256, 256, "2.5", "mad", "fp8g100"); ++n; bad += !expect(ktqi_geom_parse(p.p.data(), 6, &g) == RAD_E_DTYPE, "F refuse fp8g100"); }
+        { Params p(2048, 256, 1536, "2.5", "mad", "fp8g1024"); RadArgs a{}; a.p = p.p.data(); a.n_p = 6;
+          ++n; bad += !expect(RF->scratch(&a) < 0, "F refuse fp8g1024 K=1536"); }
+    }
+    std::printf("F FP8 two-pass prefill: %d cases, %d failed (worst rel rms vs x.W^T %.4f, worst cos_sim %.6f)\n",
+                n, bad, worst_rel_x, worst_cos);
+    std::fflush(stdout);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_twopass KTQI.so [--quick] [--mad] [--nofuse]\n"); return 2; }
     bool mad_only = false, nofuse = false;
@@ -1063,6 +1247,7 @@ int main(int argc, char** argv) {
         test_t2_planes();
         test_matrix();
         test_refusals();
+        test_fp8();
     }
     test_mad();
     if (!CHECKED) { std::printf("TWOPASS GPU TEST FAIL (0 checks)\n"); return 1; }

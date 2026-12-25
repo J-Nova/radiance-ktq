@@ -32,6 +32,8 @@
 #include "ktqi_rerank_dev.h"
 #include "ktqi_a8.h"
 #include "ktqi_a8_dev.h"
+#include "ktqi_fp8.h"
+#include "ktqi_fp8_dev.h"
 #include "ktqi_pin.h"
 #include "ktqi_decode.h"
 #include "ktq_decode.h"
@@ -58,11 +60,24 @@ static uint16_t f2h(float f) { return ktq_half_from_double((double)f); }
 static float h2f(uint16_t h) { return ktq_half_to_float(h); }
 
 /* ---------------------------------------------------------------- the device launchers, stubbed */
+<<<<<<< HEAD
 static int n_nt[4], n_nt_cub, n_actq, n_wdec, n_gemm, n_mad, n_prep;
+=======
+static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad, n_prep;
+static int n_fp8_actq, n_fp8_wdec, n_fp8_gemm, n_fp8_gemmd;
+>>>>>>> 832cfb6 (perf(ktqi): add RDNA 4 FP8 E4M3 two-pass prefill path)
 static KtqiGemm last_nt, last_mad;
 static KtqiA8Args last_actq, wdec_log[64], gemm_log[64];
+static KtqiFp8Args last_fp8_actq, fp8_wdec_log[64], fp8_gemm_log[64];
 static KtqiPrepArgs last_prep;
+<<<<<<< HEAD
 static void reset_calls(void) { n_nt[3] = n_nt_cub = n_actq = n_wdec = n_gemm = n_mad = n_prep = 0; }
+=======
+static void reset_calls(void) {
+    n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = n_prep = 0;
+    n_fp8_actq = n_fp8_wdec = n_fp8_gemm = n_fp8_gemmd = 0;
+}
+>>>>>>> 832cfb6 (perf(ktqi): add RDNA 4 FP8 E4M3 two-pass prefill path)
 int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; memcpy(&last_nt, a, sizeof last_nt); return RAD_OK; }
 int ktqi_launch_nt_cub(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt_cub; memcpy(&last_nt, a, sizeof last_nt); return RAD_OK; }
 int ktqi_launch_mad_gemv(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; memcpy(&last_mad, a, sizeof last_mad); return RAD_OK; }
@@ -100,8 +115,18 @@ static KtqiAqArgs last_aq;
 int ktqi_aq_actq(const KtqiAqArgs* a, void* s) { (void)s; ++n_aq; memcpy(&last_aq, a, sizeof last_aq); return RAD_OK; }
 /* FUSE: one launch on the device; here its two passes' records (the dispatch checks count both) */
 int ktqi_a8_gemmd(const KtqiA8Args* a, void* s) { int rc = ktqi_a8_wdec8(a, s); return rc == RAD_OK ? ktqi_a8_gemm(a, s) : rc; }
+int ktqi_fp8_actq(const KtqiFp8Args* a, void* s) { (void)s; ++n_fp8_actq; memcpy(&last_fp8_actq, a, sizeof last_fp8_actq); return RAD_OK; }
+int ktqi_fp8_wdec(const KtqiFp8Args* a, void* s) { (void)s; if (n_fp8_wdec < 64) memcpy(&fp8_wdec_log[n_fp8_wdec], a, sizeof fp8_wdec_log[n_fp8_wdec]); ++n_fp8_wdec; return RAD_OK; }
+int ktqi_fp8_gemm(const KtqiFp8Args* a, void* s) { (void)s; if (n_fp8_gemm < 64) memcpy(&fp8_gemm_log[n_fp8_gemm], a, sizeof fp8_gemm_log[n_fp8_gemm]); ++n_fp8_gemm; return RAD_OK; }
+int ktqi_fp8_gemmd(const KtqiFp8Args* a, void* s) {
+    if (ktqi_pins[KTQI_PIN_A8_FUSE_OFF]) return RAD_E_UNSUPPORTED;
+    ++n_fp8_gemmd;
+    int rc = ktqi_fp8_wdec(a, s);
+    return rc == RAD_OK ? ktqi_fp8_gemm(a, s) : rc;
+}
 void ktqi_nt_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
 void ktqi_a8_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
+void ktqi_fp8_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
 void ktqi_moe_ssuh_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
 
 /* Standalone OOT build has no access to upstream Radiance's private libr4d/r4d_fp8_frag.h;
@@ -713,8 +738,14 @@ static int row_takes(const RadKernelInfo* r, const char* cb, const char* act) {
 static void test_refusals(void) {
     const RadKernelInfo* rf = row_named("ktqi_gemm_nt");
     const RadKernelInfo* ra = row_named("ktqi_gemm_nt_a8");
-    static const char* const bad_act[] = { "a8g0128", "A8T", "a8g64", "a8g100", "a8", "a8g", "a8t ", "a8g128x", "f32", "" };
-    static const char* const good_act[] = { "f16", "a8t", "a8g128", "a8g256", "a8g512", "a8g1024" };
+    static const char* const bad_act[] = {
+        "a8g0128", "A8T", "a8g64", "a8g100", "a8", "a8g", "a8t ", "a8g128x", "f32", "",
+        "fp8g0128", "FP8T", "fp8g64", "fp8g100", "fp8", "fp8g", "fp8t ", "fp8g128x"
+    };
+    static const char* const good_act[] = {
+        "f16", "a8t", "a8g128", "a8g256", "a8g512", "a8g1024",
+        "fp8t", "fp8g128", "fp8g256", "fp8g512", "fp8g1024"
+    };
     const int n0 = CHECKS;
     Ops o;
     int i, rc;
@@ -726,13 +757,34 @@ static void test_refusals(void) {
         check(ktq_act_parse(bad_act[i], &am) != 0, msg);
     }
     for (i = 0; i < (int)(sizeof good_act / sizeof good_act[0]); ++i) {
-        const int f = !strcmp(good_act[i], "f16");
+        const int is_nt = !strcmp(good_act[i], "f16") || !strncmp(good_act[i], "fp8", 3);
         char msg[96];
-        snprintf(msg, sizeof msg, "H: act %s: taken by %s (mad)", good_act[i], f ? "the f16 row" : "the A8 row");
-        check(ktq_act_parse(good_act[i], &am) == 0 && row_takes(rf, "mad", good_act[i]) == f && row_takes(ra, "mad", good_act[i]) == !f, msg);
+        snprintf(msg, sizeof msg, "H: act %s: taken by %s (mad)", good_act[i], is_nt ? "the nt row" : "the A8 row");
+        check(ktq_act_parse(good_act[i], &am) == 0 && row_takes(rf, "mad", good_act[i]) == is_nt && row_takes(ra, "mad", good_act[i]) == !is_nt, msg);
     }
     check(!row_takes(rf, "mad", "a8g2048") && !row_takes(ra, "mad", "a8g2048"), "H: a8g2048 (parses) has no row");
+<<<<<<< HEAD
     /* a codebook other than mad/cub: no dense or A8 row takes it; cub takes f16 only (never A8) */
+=======
+    check(!row_takes(rf, "mad", "fp8g2048") && !row_takes(ra, "mad", "fp8g2048"), "H: fp8g2048 (parses) has no row");
+    /* fp8 refusals on ktqi_gemm_nt: non-mad codebook, group not dividing K, rows past scratch */
+    {
+        RadArgs a;
+        memset(&a, 0, sizeof a);
+        a.p = params(2048, 5120, 5120, "4", "other", "fp8g128");
+        a.n_p = 6;
+        check(rf->scratch(&a) < 0, "H: FP8 on a codebook other than mad refused by the scratch hook");
+        a.p = params(2048, 5120, 1536, "4", "mad", "fp8g1024");
+        check(rf->scratch(&a) < 0, "H: fp8g1024 with K 1536 refused by the scratch hook");
+    }
+    rc = run(rf, 2048, 600, 5120, 1536, "4", 64, "mad", "fp8g1024", 0, RAD_BF16, 64 << 20, &o);
+    check(rc == RAD_E_SHAPE && n_fp8_actq == 0, "H: fp8g1024 with K 1536 refused at launch");
+    free_ops(&o);
+    rc = run(rf, 1024, 4096, 5120, 5120, "4", 64, "mad", "fp8g128", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_E_SCRATCH && n_fp8_actq + n_nt[3] == 0, "H: fp8g128 rows past the scratch refused");
+    free_ops(&o);
+    /* a codebook other than mad: no dense or A8 row takes it */
+>>>>>>> 832cfb6 (perf(ktqi): add RDNA 4 FP8 E4M3 two-pass prefill path)
     check(!row_takes(rf, "other", "f16") && !row_takes(ra, "other", "a8g128") && !row_takes(ra, "other", "a8t") &&
           row_takes(rf, "mad", "f16") && row_takes(rf, "cub", "f16") && !row_takes(ra, "cub", "a8g128") &&
           !row_takes(ra, "cub", "f16"),
@@ -4566,6 +4618,7 @@ static void test_replay_stability_across_model_unload(void) {
     printf("X replay stability across model unload: %d checks\n", CHECKS - n0);
 }
 
+<<<<<<< HEAD
 /* Y: PR-3 host dispatch checks: EP K-split at M=4, compact ragged decode scratch, BM128 mult=40,
  * WS4 E=512 up rw=96 auto-select window [65, 105], and 1-WG decode unit scratch. */
 static void test_pr3_ragged_ssuh_ws4_dispatch(void) {
@@ -4848,6 +4901,95 @@ static void test_pr3_ragged_ssuh_ws4_dispatch(void) {
     printf("Y PR-3 ragged/SSUH/WS4 dispatch: %d checks\n", CHECKS - n0);
 }
 
+static void test_fp8_host(void) {
+    const int n0 = CHECKS;
+    const RadKernelInfo* rf = row_named("ktqi_gemm_nt");
+    KtqiFp8Plan pl;
+    KtqAct act_m;
+    char buf[KTQ_ACT_STR];
+    Ops o;
+    int rc;
+
+    check(ktq_act_parse("fp8t", &act_m) == 0 && act_m.kind == KTQ_ACT_FP8T && act_m.group == 0, "FP8: parse fp8t");
+    check(strcmp(ktq_act_str(&act_m, buf), "fp8t") == 0, "FP8: str fp8t");
+    check(ktq_act_parse("fp8g128", &act_m) == 0 && act_m.kind == KTQ_ACT_FP8G && act_m.group == 128, "FP8: parse fp8g128");
+    check(strcmp(ktq_act_str(&act_m, buf), "fp8g128") == 0, "FP8: str fp8g128");
+    check(ktq_act_parse("fp8g100", &act_m) != 0 && ktq_act_parse("fp8g0128", &act_m) != 0 && ktq_act_parse("FP8G128", &act_m) != 0,
+          "FP8: reject invalid fp8g spellings");
+
+    check(ktqi_fp8_plan(128, 512, 512, 1, 128, KTQI_FP8_CHUNK_BYTES, KTQI_FP8_MIN_ROWS, &pl) == 0 && pl.fp8_bytes == 0 &&
+          pl.total == pl.f16_bytes, "FP8: plan M=128 sizes f16 region only");
+    check(ktqi_fp8_plan(512, 34816, 5120, 1, 128, KTQI_FP8_CHUNK_BYTES, KTQI_FP8_MIN_ROWS, &pl) == 0 &&
+          pl.chunk == 34816 && pl.aq_off == 0 && pl.sa_off >= pl.aq_bytes &&
+          pl.w_off >= pl.sa_off + pl.sa_bytes && pl.ws_off >= pl.w_off + pl.w_bytes &&
+          pl.fp8_bytes == pl.ws_off + pl.ws_bytes && pl.total >= pl.fp8_bytes,
+          "FP8: plan M=512 gate_up aligned and disjoint");
+
+    /* Dispatch: M=128 takes nt_pass (exact f16), M=129 takes FP8 two-pass (fused and unfused), multi-chunk. */
+    if (rf) {
+        rc = run(rf, 2048, 128, 512, 512, "4", 64, "mad", "fp8g128", 1, RAD_BF16, -1, &o);
+        check(rc == RAD_OK && n_nt[3] == 1 && n_fp8_actq == 0 && last_nt.g.raw == 0,
+              "FP8: M=128 routes to exact f16 nt_pass");
+        free_ops(&o);
+
+        rc = run(rf, 2048, 129, 512, 512, "4", 64, "mad", "fp8g128", 1, RAD_BF16, -1, &o);
+        check(rc == RAD_OK && n_nt[3] == 0 && n_fp8_actq == 1 && n_fp8_gemmd == 1 && n_fp8_wdec == 1 &&
+              n_fp8_gemm == 1 && last_fp8_actq.mats == 2 && last_fp8_actq.group == 128,
+              "FP8: M=129 routes to fused FP8 two-pass prefill");
+        free_ops(&o);
+
+        ktqi_test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
+        rc = run(rf, 2048, 256, 512, 512, "3", 48, "mad", "fp8t", 0, RAD_F16, -1, &o);
+        ktqi_test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+        check(rc == RAD_OK && n_fp8_actq == 1 && n_fp8_gemmd == 0 && n_fp8_wdec == 1 && n_fp8_gemm == 1 &&
+              last_fp8_actq.mats == 1 && last_fp8_actq.group == 512,
+              "FP8: fp8t M=256 unfused dispatches wdec + gemm");
+        free_ops(&o);
+
+        ktqi_test_pin(KTQI_PIN_A8_CHUNK_MB, 1);
+        rc = run(rf, 1024, 256, 2560, 1024, "3", 48, "mad", "fp8g128", 1, RAD_BF16, -1, &o);
+        ktqi_test_pin(KTQI_PIN_A8_CHUNK_MB, 0);
+        check(rc == RAD_OK && n_fp8_wdec == 3 && n_fp8_gemm == 3 &&
+              fp8_gemm_log[0].c0 == 0 && fp8_gemm_log[1].nc == 896 && fp8_gemm_log[2].c0 == 1792,
+              "FP8: multi-chunk launch splits columns by 1 MiB chunk");
+        free_ops(&o);
+    }
+
+    /* Reference math check: E4M3 encode/decode + ktqi_ref_fp8_gemm vs double x . W^T. */
+    {
+        Wt w = make_w(48, KTQI_CB_MAD, 256, 512, 1);
+        KtqiView v = view_of(&w);
+        const int64_t M = 16, N = 256, K = 512;
+        uint16_t* x = (uint16_t*)malloc((size_t)(M * K) * 2);
+        uint8_t* aq = (uint8_t*)malloc((size_t)(2 * M * K));
+        float* sa = (float*)malloc((size_t)(2 * M * (K / 128)) * 4);
+        uint8_t* wq = (uint8_t*)malloc((size_t)(N * K));
+        float* ws = (float*)malloc((size_t)(N * (K / 128)) * 4);
+        float* what = (float*)malloc((size_t)(N * K) * 4);
+        double* out_fp8 = (double*)malloc((size_t)(M * N) * sizeof(double));
+        double* out_ref = (double*)malloc((size_t)(M * N) * sizeof(double));
+        int64_t i, m_i, n_i, k_i;
+        double se = 0.0, sr = 0.0;
+        for (i = 0; i < M * K; ++i) x[i] = f2h(rndn());
+        ktqi_ref_fp8_actq(x, K, 0, w.suh, w.suh1, 2, M, K, 128, aq, sa);
+        check(ktqi_ref_fp8_wdec(&v, 0, N, wq, ws) == 0, "FP8: ref wdec");
+        ktqi_ref_fp8_gemm(aq, sa, wq, ws, w.svh, 2, M, N, K, out_fp8);
+        ktqi_decode_rows(&v, 0, N, what);
+        for (m_i = 0; m_i < M; ++m_i)
+            for (n_i = 0; n_i < N; ++n_i) {
+                double s = 0.0;
+                for (k_i = 0; k_i < K; ++k_i) s += (double)h2f(x[m_i * K + k_i]) * (double)what[n_i * K + k_i];
+                out_ref[m_i * N + n_i] = s;
+                se += (out_fp8[m_i * N + n_i] - s) * (out_fp8[m_i * N + n_i] - s);
+                sr += s * s;
+            }
+        check(sqrt(se / sr) < 0.045, "FP8: reference GEMM rel rms < 0.045 vs exact x . W^T");
+        free(x); free(aq); free(sa); free(wq); free(ws); free(what); free(out_fp8); free(out_ref);
+        free_w(&w);
+    }
+    printf("Y FP8 host plan/dispatch/ref: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -4871,6 +5013,7 @@ int main(void) {
     test_nano_p0_1_ha8_prefill_only_and_w4096();
     test_replay_stability_across_model_unload();
     test_pr3_ragged_ssuh_ws4_dispatch();
+    test_fp8_host();
     if (CHECKS == 0) { printf("KTQI TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("KTQI TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);
