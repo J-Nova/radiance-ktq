@@ -38,6 +38,18 @@ __device__ __forceinline__ const uint8_t* entry(const void* const* base, const i
     return st ? (const uint8_t*)base[t] + (long)i * st : uni((const uint8_t*)__hip_atomic_load((const uint64_t*)base[t] + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
 }
 
+/* All of the launch's geometry asked for at once, a word a 64-byte line, before anything else waits for memory. The compiler reads a field of `m` where it is first used, and those places wait for one
+ * another (offsets, division, rows' strides, tables): without this the lines come one after the other, each a trip of its own; with it the later reads find them in the scalar cache. No code but the loads. */
+__device__ __forceinline__ void read_ahead(const int32_t* off, const HephMeta& m) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    static_assert(sizeof(HephMeta) > 5 * 64 && sizeof(HephMeta) <= 6 * 64, "a word a line; off and experts lie on the first and the last");
+    const char* const p = (const char*)&m;
+    asm volatile("" : : "s"(off), "s"(m.experts), "s"(*(const uint32_t*)(p + 64)), "s"(*(const uint32_t*)(p + 128)), "s"(*(const uint32_t*)(p + 192)), "s"(*(const uint32_t*)(p + 256)), "s"(*(const uint32_t*)(p + 320)));
+#else
+    (void)off; (void)m;
+#endif
+}
+
 /* ---- the record */
 template <int R4> struct Block { uint32_t v[Rate<R4>::W]; };
 template <int R4> __device__ __forceinline__ void load_block(const uint8_t* p, Block<R4>& r, int odd) {
@@ -92,7 +104,7 @@ __device__ __forceinline__ uint32_t fp8_4(float a, float b, float c, float d, fl
 
 /* ---- the live experts of a step and the division of the work */
 constexpr int kExperts = 512;
-struct Live { int16_t exp[kExperts], r0[kExperts], r1[kExperts]; uint16_t cnt[16]; };
+struct Live { int16_t exp[kExperts], r0[kExperts], r1[kExperts]; uint16_t cnt[16]; int first, end; };
 struct Offs { hu2 o[2]; };
 /* asked for before other work, so that they are there when live_list needs them */
 __device__ __forceinline__ Offs load_offsets(const int32_t* off, int experts) {
@@ -102,17 +114,22 @@ __device__ __forceinline__ Offs load_offsets(const int32_t* off, int experts) {
     each<2>([&](auto K) { constexpr int k = decltype(K)::value; r.o[k] = hu2{ 0, 0 }; if (tid + 256 * k < experts) r.o[k] = *(HEPH_G(a4))(off + tid + 256 * k); });
     return r;
 }
-/* the experts with rows and their first / end rows, in order; one round for up to 512. Returns how many. */
-__device__ __forceinline__ int live_list(const Offs& r, Live& l) {
+/* the experts with rows and their first / end rows, in order; one round for up to 512. Returns how many. l.first, l.end: the offsets of expert 0 and past the last one, from the lanes that hold them. */
+__device__ __forceinline__ int live_list(const Offs& r, Live& l, int experts) {
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     uint32_t mask[2];
     each<2>([&](auto K) { constexpr int k = decltype(K)::value; mask[k] = (uint32_t)__ballot((int)r.o[k][1] > (int)r.o[k][0]); if (lane == 0) l.cnt[8 * k + wave] = (uint16_t)__builtin_popcount(mask[k]); });
+    if (tid == 0) l.first = (int)r.o[0][0];
+    each<2>([&](auto K) { constexpr int k = decltype(K)::value; if (tid + 256 * k == experts - 1) l.end = (int)r.o[k][1]; });
     lds_barrier();
-    int n = 0, at[2] = { 0, 0 };
-    each<16>([&](auto I) { constexpr int i = decltype(I)::value; if (i == wave) at[0] = n; if (i == wave + 8) at[1] = n; n += l.cnt[i]; });
+    /* the counts' running sum over lanes 0 .. 15, a count a lane (lanes 16 .. 31 the same again) */
+    int sum = l.cnt[lane & 15];
+    each<4>([&](auto I) { sum += __builtin_amdgcn_update_dpp(0, sum, 0x110 + (1 << decltype(I)::value) /* row_shr 1, 2, 4, 8 */, 0xF, 0xF, true); });
+    const int n = __builtin_amdgcn_readlane(sum, 15), uw = uni(wave);
+    const int at[2] = { __builtin_amdgcn_readlane(sum, uw) - __builtin_popcount(mask[0]), __builtin_amdgcn_readlane(sum, uw + 8) - __builtin_popcount(mask[1]) };
     each<2>([&](auto K) { constexpr int k = decltype(K)::value; if ((int)r.o[k][1] > (int)r.o[k][0]) { const int d = at[k] + __builtin_popcount(mask[k] & ((1u << lane) - 1u)); l.exp[d] = (int16_t)(tid + 256 * k); l.r0[d] = (int16_t)r.o[k][0]; l.r1[d] = (int16_t)r.o[k][1]; } });
     lds_barrier();
-    return uni(n);
+    return n;
 }
 /* how many i in [0, n) have f(i), true up to some i and false from there */
 template <class F> __device__ __forceinline__ int count_while(int n, F&& f) {
@@ -120,6 +137,11 @@ template <class F> __device__ __forceinline__ int count_while(int n, F&& f) {
     if (c == 0) return 0;
     const int q = 16 * (c - 1) + lane;
     return uni(16 * (c - 1) + __builtin_popcount((uint32_t)__ballot(lane < 16 && q < n && f(q < n ? q : 0))));
+}
+/* num / den for 0 <= num, 0 < den and a quotient below 2^16: the float product is less than 2^-19 (relative) short and never above, so the integer is right or one too small */
+__device__ __forceinline__ int quotient(int num, int den) {
+    const int q = (int)((float)num * (__builtin_amdgcn_rcpf((float)den) * 0x1.ffffep-1f));
+    return q + ((q + 1) * den <= num);
 }
 /* Work = (live expert, unit of its columns). A unit of an expert with r rows costs cost[run] + rcost r; the rows before an expert are its first row, so the running cost needs no sum. The waves get equal shares. */
 struct At { int i, u; };
@@ -136,10 +158,20 @@ template <int B> struct Split {
         return (c + m.rcost * ((int)l.r0[i] - off0)) * units;
     }
     __device__ __forceinline__ int run(int i) const { int b = 0; for (int k = 1; k < B; ++k) b += i >= start[k]; return b; }
-    __device__ __forceinline__ At at(const Live& l, const HephMeta& m, int w, int W) const {
-        if (w >= W || n == 0) return { n, 0 };
-        const int t = (total / W) * w + (total % W) * w / W, i = count_while(n, [&](int k) { return before(l, m, k) <= t; }) - 1;
-        return { i, uni((t - uni(before(l, m, i))) / (m.cost[B == 1 ? 0 : run(i)] + m.rcost * uni((int)l.r1[i] - (int)l.r0[i]))) };
+    /* wave w's share of W: from A to Z, cut points total / W apart and the first total % W shares one longer. Both ends in one search: every 16th expert against both, then lanes 0 .. 15 look for A, 16 .. 31 for Z;
+     * the lane that holds an end's expert has its cost and rows too. The last wave's Z is (n - 1, units). */
+    __device__ __forceinline__ void cut(const Live& l, const HephMeta& m, int w, int W, At& A, At& Z) const {
+        A = Z = { 0, 0 };
+        if (n == 0) return;
+        const int lane = (int)threadIdx.x & 31, q = (int)((unsigned)total / (unsigned)W), r = total - q * W, ta = q * w + min(w, r), tz = q * (w + 1) + min(w + 1, r);
+        const int p = 16 * lane, bp = before(l, m, p < n ? p : 0);
+        const int ia = 16 * (__builtin_popcount((uint32_t)__ballot(p < n && bp <= ta)) - 1), iz = 16 * (__builtin_popcount((uint32_t)__ballot(p < n && bp <= tz)) - 1);
+        const int i = (lane < 16 ? ia : iz) + (lane & 15), k = i < n ? i : 0, b = before(l, m, k), rk = (int)l.r1[k] - (int)l.r0[k];
+        const uint32_t le = (uint32_t)__ballot(i < n && b <= (lane < 16 ? ta : tz));
+        const int la = __builtin_popcount(le & 0xffffu) - 1, lz = __builtin_popcount(le >> 16) - 1;
+        A.i = ia + la; Z.i = iz + lz;
+        A.u = quotient(ta - __builtin_amdgcn_readlane(b, la), m.cost[B == 1 ? 0 : run(A.i)] + m.rcost * __builtin_amdgcn_readlane(rk, la));
+        Z.u = quotient(tz - __builtin_amdgcn_readlane(b, 16 + lz), m.cost[B == 1 ? 0 : run(Z.i)] + m.rcost * __builtin_amdgcn_readlane(rk, 16 + lz));
     }
 };
 template <int RM, class F> __device__ __forceinline__ void with_rows(int n, F&& f) {

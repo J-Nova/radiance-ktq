@@ -11,7 +11,7 @@
 
 namespace {
 
-/* ---- up: x [M, 768] bf16, quantised a group of 32 at a time into LDS; weights [N, 768]; clamped relu^2; E4M3 out under a scale a 32 columns.
+/* ---- up: x [M, 768] bf16; a wave quantises the rows of its own part, a group of 32 at a time, into its own corner of LDS, beside the trip of the part's first weights; weights [N, 768]; clamped relu^2; E4M3 out under a scale a 32 columns.
  * A wave takes 32 columns at a time, 8 of them in flight: 4 lanes a column, lane s on blocks s, s + 4 and s + 8 of its row. A block's registers get their next load right after use. */
 template <int R4> struct UpSet { Block<R4> r[3]; uint32_t e[2]; };
 
@@ -19,33 +19,28 @@ template <int MAXM, class RATES, class CH>
 __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_up_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, uint8_t* __restrict__ q_out,
                                                                   float* __restrict__ s_out, HephMeta m) {
     if constexpr (CH::on) r4d_chain_wait();
+    read_ahead(off, m);
     constexpr int RM = 4, GROUPS = HEPH_UP_K / 32, SETS = 3;
-    __shared__ __align__(16) uint32_t s_a[MAXM][HEPH_UP_K / 4];
-    __shared__ __align__(8) float s_as[MAXM][GROUPS];
+    __shared__ __align__(16) uint32_t s_a[8][RM][HEPH_UP_K / 4];      /* [wave]: no wave reads another's, so no barrier */
+    __shared__ __align__(8) float s_as[8][RM][GROUPS];
+    constexpr int kGone = 255, SLOTS = MAXM * 32 / 256, TOKS = MAXM <= 32 ? MAXM * 32 : 1984;      /* top_k <= 32. All LDS stays within 32 KB: 4 workgroups a WGP, and the compiler keeps to 192 registers */
+    __shared__ uint8_t s_tok[TOKS];      /* a slot's row of x, kGone without an expert */
     __shared__ Live s_l;
     const int tid = (int)threadIdx.x, lane = tid & 31, sub8 = tid & 7;
     const Offs offs = load_offsets(off, m.experts);
-    /* activations: 8 threads a group, 4 groups a turn; bytes in the order of heph_circuit.h */
-    const int total_g = m.M * GROUPS;
-    const uint32_t psel = (sub8 & 1) ? 0x07050301u : 0x02000604u;
-    for (int g0 = tid >> 3; g0 < total_g; g0 += 128) {
-        hu2 xu[4];
-        each<4>([&](auto U) { constexpr int u = decltype(U)::value; const int gi = min(g0 + 32 * u, total_g - 1), row = gi / GROUPS; xu[u] = *(HEPH_G(hu2))(x + (long)row * m.ar + (gi - row * GROUPS) * 32 + sub8 * 4); });
-        each<4>([&](auto U) {
-            constexpr int u = decltype(U)::value;
-            const int gi = min(g0 + 32 * u, total_g - 1), row = gi / GROUPS, g = gi - row * GROUPS;
-            const float v0 = bf16_to_f32((uint16_t)xu[u][0]), v1 = bf16_to_f32((uint16_t)(xu[u][0] >> 16)), v2 = bf16_to_f32((uint16_t)xu[u][1]), v3 = bf16_to_f32((uint16_t)(xu[u][1] >> 16));
-            const float mx = r4d_xor_max<8>(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)))), sc = mx > 0.0f ? ue8m0_ceil(mx * (1.0f / 448.0f)) : 1.0f;
-            if (sub8 == 0) s_as[row][g] = sc;
-            const uint32_t pk = fp8_4(v0, v1, v2, v3, ue8m0_inv(sc)), ot = r4d_xor_lane_u32<1>(pk);
-            s_a[row][8 * g + sub8] = __builtin_amdgcn_perm(pk, ot, psel);
-        });
-    }
-    const int live = live_list(offs, s_l), first = uni(vload(off)), end = uni(vload(off + m.experts)), units = m.N >> 5;
+    /* the slots beside the offsets: a part then knows its rows of x before it asks for weights. live_list's barriers come after the stores. */
+    int sl[SLOTS];
+    each<SLOTS>([&](auto K) { constexpr int k = decltype(K)::value; sl[k] = 0; if (tid + 256 * k < m.T) sl[k] = vload(&sorted[tid + 256 * k]); });
+    const float per = __builtin_amdgcn_rcpf((float)m.topk);      /* (s + 1/2) / top_k is 1/64 or more from an integer: the product rounds down to s / top_k */
+    auto row_of = [&](int s) { return s < 0 ? kGone : (int)(((float)s + 0.5f) * per); };
+    each<SLOTS>([&](auto K) { constexpr int k = decltype(K)::value; if (tid + 256 * k < min(m.T, TOKS)) s_tok[tid + 256 * k] = (uint8_t)row_of(sl[k]); });
+    const uint32_t psel = (sub8 & 1) ? 0x07050301u : 0x02000604u;      /* activation bytes in the order of heph_circuit.h */
+    const int live = live_list(offs, s_l, m.experts), first = uni(s_l.first), end = uni(s_l.end), units = m.N >> 5;
     const int wave = uni((int)blockIdx.x * 8 + (tid >> 5)), waves = (int)gridDim.x * 8;
     const Split<RATES::B> split(s_l, m, live, first, end, units);
-    const At A = split.at(s_l, m, wave, waves), Z = split.at(s_l, m, wave + 1, waves);
-    const int sub4 = lane & 3, col8 = lane >> 2, outcol = 8 * sub4 + col8;
+    At A, Z;
+    split.cut(s_l, m, wave, waves, A, Z);
+    const int sub4 = lane & 3, col8 = lane >> 2, outcol = 8 * sub4 + col8, wv8 = tid >> 5;
     for (int i = A.i, u0 = A.u; i < Z.i || (i == Z.i && u0 < Z.u); ++i, u0 = 0) {
         const int u1 = i == Z.i ? Z.u : units, e = uni((int)s_l.exp[i]), ra = uni((int)s_l.r0[i]), rb = uni((int)s_l.r1[i]), bk = RATES::B == 1 ? 0 : split.run(i), wrow = m.wrow[bk], n_cg = (u1 - u0) * 4;
         const uint8_t* const wbase = entry(m.w, m.wstep, m.at, e) + (long)(u0 * 32) * wrow;
@@ -61,12 +56,36 @@ __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_up_kernel(const uint16_
             };
             for (int rs = ra; rs < rb; rs += RM) with_rows<RM>(min(RM, rb - rs), [&](auto NRR) {
                 constexpr int NR = decltype(NRR)::value;
+                /* the part's rows of x go out ahead of its first weights: loads come back in order, so x is there first and is quantised during the weights' trip */
+                constexpr int PASSES = GROUPS / 4;
+                const uint32_t* ap[NR]; const float* sp[NR]; float keep[NR]; bool gone[NR]; hu2 xu[NR * PASSES];
+                each<NR>([&](auto I) {
+                    constexpr int r = decltype(I)::value;
+                    int tok;
+                    if (TOKS == MAXM * 32 || rs + r < TOKS) tok = uni((int)s_tok[rs + r]); else tok = uni(row_of(vload(&sorted[rs + r])));      /* the last slots of 63 and 64 rows at top_k 32 */
+                    gone[r] = tok == kGone; ap[r] = &s_a[wv8][r][16 * sub4]; sp[r] = &s_as[wv8][r][2 * sub4]; keep[r] = 0.0f;
+                    const uint16_t* const xr = x + (long)(tok == kGone ? 0 : tok) * m.ar;
+                    each<PASSES>([&](auto P) { constexpr int p = decltype(P)::value; xu[r * PASSES + p] = *(HEPH_G(hu2))(xr + (uint32_t)(lane * 4) + 128 * p); });
+                });
+                lds_fence();      /* keeps that order */
                 UpSet<R4> S;
                 each<SETS>([&](auto T) { fetch(S, 0, decltype(T)::value); });
                 fetch_exps(S, 0);
-                const uint32_t* ap[NR]; const float* sp[NR]; float keep[NR]; int slot[NR]; bool gone[NR];
-                each<NR>([&](auto I) { constexpr int r = decltype(I)::value; slot[r] = vload(&sorted[rs + r]); });
-                each<NR>([&](auto I) { constexpr int r = decltype(I)::value; const int s = uni(slot[r]), tok = max(s, 0) / m.topk; gone[r] = s < 0; ap[r] = &s_a[tok][16 * sub4]; sp[r] = &s_as[tok][2 * sub4]; keep[r] = 0.0f; });
+                /* 8 lanes a group, 4 groups a pass; the registers move up instead of the loops being unrolled: code size */
+#pragma clang loop unroll(disable)
+                for (int r = 0; r < NR; ++r) {
+#pragma clang loop unroll(disable)
+                    for (int p = 0; p < PASSES; ++p) {
+                        const int g = 4 * p + (lane >> 3);
+                        const float v0 = bf16_to_f32((uint16_t)xu[0][0]), v1 = bf16_to_f32((uint16_t)(xu[0][0] >> 16)), v2 = bf16_to_f32((uint16_t)xu[0][1]), v3 = bf16_to_f32((uint16_t)(xu[0][1] >> 16));
+                        const float mx = r4d_xor_max<8>(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)))), sc = mx > 0.0f ? ue8m0_ceil(mx * (1.0f / 448.0f)) : 1.0f;
+                        if (sub8 == 0) s_as[wv8][r][g] = sc;
+                        const uint32_t pk = fp8_4(v0, v1, v2, v3, ue8m0_inv(sc)), ot = r4d_xor_lane_u32<1>(pk);
+                        s_a[wv8][r][8 * g + sub8] = __builtin_amdgcn_perm(pk, ot, psel);
+                        each<PASSES - 1>([&](auto P) { constexpr int k = decltype(P)::value; xu[k] = xu[k + 1]; });
+                    }
+                    each<(NR - 1) * PASSES>([&](auto P) { constexpr int k = decltype(P)::value; xu[k] = xu[k + PASSES]; });
+                }
                 for (int cg = 0; cg < n_cg; ++cg) {
                     float acc[NR];
                     each<NR>([&](auto I) { acc[decltype(I)::value] = 0.0f; });
@@ -132,12 +151,14 @@ template <int BL, class RATES, class CH>
 __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_down_kernel(const uint8_t* __restrict__ aq, const float* __restrict__ as, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
                                                                     uint16_t* __restrict__ y, HephMeta m) {
     if constexpr (CH::on) r4d_chain_wait();
+    read_ahead(off, m);
     constexpr int RM = BL == 1 ? 4 : 2, PR = HEPH_DOWN_RING;
     __shared__ Live s_l;
-    const int tid = (int)threadIdx.x, lane = tid & 31, live = live_list(load_offsets(off, m.experts), s_l), first = uni(vload(off)), end = uni(vload(off + m.experts)), units = m.N / PR;
+    const int tid = (int)threadIdx.x, lane = tid & 31, live = live_list(load_offsets(off, m.experts), s_l, m.experts), first = uni(s_l.first), end = uni(s_l.end), units = m.N / PR;
     const int wave = uni((int)blockIdx.x * 8 + (tid >> 5)), waves = (int)gridDim.x * 8;
     const Split<RATES::B> split(s_l, m, live, first, end, units);
-    const At A = split.at(s_l, m, wave, waves), Z = split.at(s_l, m, wave + 1, waves);
+    At A, Z;
+    split.cut(s_l, m, wave, waves, A, Z);
     for (int i = A.i, u0 = A.u; i < Z.i || (i == Z.i && u0 < Z.u); ++i, u0 = 0) {
         const int u1 = i == Z.i ? Z.u : units, e = uni((int)s_l.exp[i]), ra = uni((int)s_l.r0[i]), rb = uni((int)s_l.r1[i]), bk = RATES::B == 1 ? 0 : split.run(i), wrow = m.wrow[bk], col0 = PR * u0, cols = PR * (u1 - u0);
         const uint8_t* const wbase = entry(m.w, m.wstep, m.at, e) + (long)col0 * wrow;
@@ -244,7 +265,7 @@ int groups(int most, bool* chain) {
 
 int heph_launch_up(const uint16_t* x, const int32_t* sorted, const int32_t* offset, uint8_t* q, float* s, const HephMeta& m, bool chain, void* stream) {
     const hipStream_t st = (hipStream_t)stream;
-    const unsigned gw = (unsigned)groups(m.M <= 32 ? 96 : 64, &chain);      /* LDS: 31 KB, 58 KB */
+    const unsigned gw = (unsigned)groups(96, &chain);      /* LDS: within 32 KB at every M */
 #define HEPH_UP(MM, CH, ...) R4D_EMIT(st, (heph_up_kernel<MM, Rates<__VA_ARGS__>, CH>), dim3(gw), dim3(256), 0, x, sorted, offset, q, s, m)
 #define X(...) if (serves<Rates<__VA_ARGS__>>(m)) { if (m.M <= 32) return chain ? HEPH_UP(32, r4dchain, __VA_ARGS__) : HEPH_UP(32, R4dUnchained, __VA_ARGS__); return chain ? HEPH_UP(64, r4dchain, __VA_ARGS__) : HEPH_UP(64, R4dUnchained, __VA_ARGS__); }
     HEPH_UP_SETS(X)
