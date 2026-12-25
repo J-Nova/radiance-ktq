@@ -24,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 SCHEMA_VERSION = 1
 DEFAULT_NAME = "radiance-ktq"
-DEFAULT_REPO_URL = "https://codeberg.org/keptn42/radiance-ktq"
+DEFAULT_REPO_URL = "https://git.radiance.stilldeadco.de/ktquant/radiance-ktq"
 DEFAULT_LICENSE = "Apache-2.0"
 DEFAULT_REQUIRES_CORE = "stock"
 DEFAULT_CHANNEL = "stable"

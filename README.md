@@ -2,13 +2,13 @@
 
 Out-of-tree **KTQ** (**Knapsack Trellis Quant**, `mad` codebook in 1/8-bit steps) plugins for unmodified stock [Radiance](https://codeberg.org/StillDeadcode/radiance) on AMD RDNA 4 (`gfx12`) GPUs.
 `main` targets stock Radiance **`v2.13.0`** (**Plugin ABI 53**) with zero core patches, BF16 multimodal towers, speculative decoding, and unbounded GPU kernel chaining (legacy EXL3-V3 `.rad` containers load unchanged).
-See [Releases](https://codeberg.org/keptn42/radiance-ktq/releases) for prebuilt `gfx1201` tarballs matching each Radiance version.
+See [Releases](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/releases) for prebuilt `gfx1201` tarballs matching each Radiance version.
 
 ## Quick Start
 
 ### Option A: Prebuilt Release Tarball (`gfx1201`)
 
-Download `radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz` from [Releases](https://codeberg.org/keptn42/radiance-ktq/releases), unpack it, and prepend it to `RADIANCE_HOME`:
+Download `radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz` from [Releases](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/releases), unpack it, and prepend it to `RADIANCE_HOME`:
 
 ```bash
 mkdir -p ./oot-plugins

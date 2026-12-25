@@ -3,13 +3,13 @@
 *   **Author:** keptn42
 *   **Status:** Proposed
 *   **Date:** 2026-12-11
-*   **Repositories:** `codeberg.org/keptn42/radup` (primary Go CLI); `codeberg.org/keptn42/radiance-ktq` (OOT plugin manifest generator and legacy `rad-pm` retirement)
+*   **Repositories:** `codeberg.org/keptn42/radup` (primary Go CLI); `git.radiance.stilldeadco.de/ktquant/radiance-ktq` (OOT plugin manifest generator and legacy `rad-pm` retirement)
 
 --------------------------------------------------------------------------------
 
 ## Overview
 
-`radup` is a Linux-only static Go CLI that manages fresh-install and multi-profile deployments of [Radiance](https://codeberg.org/StillDeadcode/radiance) (an LLM inference server for AMD and CPU/GPU backends) together with ABI-checked out-of-tree (OOT) plugins such as [radiance-ktq](https://codeberg.org/keptn42/radiance-ktq) (Knapsack Trellis Quant, KTQ, quantization and architecture plugins).
+`radup` is a Linux-only static Go CLI that manages fresh-install and multi-profile deployments of [Radiance](https://codeberg.org/StillDeadcode/radiance) (an LLM inference server for AMD and CPU/GPU backends) together with ABI-checked out-of-tree (OOT) plugins such as [radiance-ktq](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq) (Knapsack Trellis Quant, KTQ, quantization and architecture plugins).
 
 `radup` lives in its own lightweight repository (`codeberg.org/keptn42/radup`) and replaces the transitional `tools/rad-pm/` overlay CLI in `radiance-ktq` after v1 passes all gates so users maintain a single tool. Version 1 targets **Podman (`>= 4.4`) Quadlets and Linux `systemd`** in both user scope (default) and `--system` scope. Docker `.service` units, host-compiled SDK overlays (`host-sdk`), custom non-curated Core flavors, built-in notification engines, and remote signed registry sync (including Post-Quantum signing) are deferred to Tier 2 (`## Future Improvements`).
 
@@ -230,7 +230,7 @@ During dry preflight, `radup` parses `radiance.yaml` with `go.yaml.in/yaml/v3` a
 
 #### Plugin Manifest Contract (`plugin-manifest.json`, `schema_version: 1`)
 
-This contract reuses the live `schema_version: 1` schema produced by `tools/generate_plugin_manifest.py` in `codeberg.org/keptn42/radiance-ktq`, adding only two optional fields (`channel` at top level, default `"stable"`; `core_image` per asset, omitted when empty). Every OOT forge release attaches a release asset named `plugin-manifest.json`. `provides` lists stem names without `.so` suffixes; `download_url` is optional (when omitted, `radup` resolves the asset URL by matching `filename` against the forge release's `browser_download_url`).
+This contract reuses the live `schema_version: 1` schema produced by `tools/generate_plugin_manifest.py` in `git.radiance.stilldeadco.de/ktquant/radiance-ktq`, adding only two optional fields (`channel` at top level, default `"stable"`; `core_image` per asset, omitted when empty). Every OOT forge release attaches a release asset named `plugin-manifest.json`. `provides` lists stem names without `.so` suffixes; `download_url` is optional (when omitted, `radup` resolves the asset URL by matching `filename` against the forge release's `browser_download_url`).
 
 ```json
 {
@@ -238,7 +238,7 @@ This contract reuses the live `schema_version: 1` schema produced by `tools/gene
   "name": "radiance-ktq",
   "version": "ktq-2.9.0-r0.6.7",
   "channel": "stable",
-  "repository": "https://codeberg.org/keptn42/radiance-ktq",
+  "repository": "https://git.radiance.stilldeadco.de/ktquant/radiance-ktq",
   "license": "Apache-2.0",
   "radiance_version": "2.9.0",
   "radiance_abi": 50,
@@ -588,11 +588,11 @@ Operators who want periodic checks deploy the documented 2-file `systemd` templa
 
 ## Detailed Implementation Plan
 
-Implement v1 in **five sequential phases** across two repositories (`codeberg.org/keptn42/radiance-ktq` and `codeberg.org/keptn42/radup`). Every file created or modified is enumerated explicitly below. All unit test fixtures (sysfs trees, malicious tarballs, mock HTTP/OCI responses) are generated programmatically inside the unit test files using `t.TempDir()`.
+Implement v1 in **five sequential phases** across two repositories (`git.radiance.stilldeadco.de/ktquant/radiance-ktq` and `codeberg.org/keptn42/radup`). Every file created or modified is enumerated explicitly below. All unit test fixtures (sysfs trees, malicious tarballs, mock HTTP/OCI responses) are generated programmatically inside the unit test files using `t.TempDir()`.
 
 ### Phase 1: `radiance-ktq` Manifest Schema Extensions
 
-**Repository:** `codeberg.org/keptn42/radiance-ktq`
+**Repository:** `git.radiance.stilldeadco.de/ktquant/radiance-ktq`
 
 1. **`tools/generate_plugin_manifest.py`, `tools/package_release.sh`, and `tools/tests/test_plugin_manifest.py` (Modify):**
    *   Add optional `--channel` (`stable|prerelease`, default `"stable"`, serialized at top-level `channel`) and `--core-image` (optional per-asset string serialized as `core_image`, omitted when empty) to `tools/generate_plugin_manifest.py`; update its module docstring to reference `radup`.
@@ -699,7 +699,7 @@ Implement v1 in **five sequential phases** across two repositories (`codeberg.or
     *   `docs/examples/radup-check.service` and `docs/examples/radup-check.timer`: Documented 6-hour `systemd` check timer with `Type=oneshot` and `SuccessExitStatus=0 10 11`.
     *   `README.md`: Pure-ASCII operator guide covering fresh install, multi-profile setup, `--system` mode, SELinux and `RLIMIT_MEMLOCK` notes, and `systemd` check timer wiring.
 
-**Repository B:** `codeberg.org/keptn42/radiance-ktq` (executed ONLY after `radup` Phase 5 checkpoints pass)
+**Repository B:** `git.radiance.stilldeadco.de/ktquant/radiance-ktq` (executed ONLY after `radup` Phase 5 checkpoints pass)
 
 17. **`tools/rad-pm/` (Remove via `git rm -r tools/rad-pm`):**
     *   Remove the superseded transitional `tools/rad-pm/` directory from `radiance-ktq` so only `codeberg.org/keptn42/radup` exists.

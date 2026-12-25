@@ -310,7 +310,7 @@ class TestRiskAndDraftReleaseTools(unittest.TestCase):
                 "sha256": "a" * 64,
             },
         )
-        self.assertIn("https://codeberg.org/keptn42/radiance-ktq/src/branch/main/CONTRIBUTORS.md", body)
+        self.assertIn("https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/src/branch/main/CONTRIBUTORS.md", body)
         self.assertIn("## Release Assets", body)
         self.assertIn("27,935,173", body)
         self.assertTrue(all(ord(c) < 128 for c in body))
