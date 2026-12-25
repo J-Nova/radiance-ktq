@@ -101,6 +101,7 @@ int     ktqi_nt_relayout(const RadParam* p, int n_p, int operand, const RadEncod
 int     ktqi_nt_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
                             const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes);
 int     ktqi_rerank_launch(const RadArgs* a, RadStream s);                 /* ktqi_rerank (rerank.c) */
+int64_t ktqi_rerank_scratch(const RadArgs* a);
 int     ktqi_rerank_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 void    ktqi_rows_to_tiles(const uint32_t* rec, int64_t rows, int64_t cols, int m, uint32_t* out);
 void    ktqi_tiles_to_rows(const uint32_t* tiles, int64_t rows, int64_t cols, int m, uint32_t* out);

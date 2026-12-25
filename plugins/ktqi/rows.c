@@ -339,7 +339,7 @@ static const RadKernelInfo k_rows[] = {
         .dtypes = "ktqi (rate=, codebook= mad); x bf16 or f16; idx i32; val, pairs f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_rr, .n_constraints = N_RR,
-        .launch = ktqi_rerank_launch, .opd_shape = ktqi_rerank_shape,
+        .launch = ktqi_rerank_launch, .scratch = ktqi_rerank_scratch, .opd_shape = ktqi_rerank_shape,
         .layout = ktqi_nt_layout, .relayout = ktqi_nt_relayout, .unrelayout = ktqi_nt_unrelayout,
     },
     {

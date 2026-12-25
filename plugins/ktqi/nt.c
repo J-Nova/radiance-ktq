@@ -118,7 +118,8 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
  *   KTQI_T2_CHUNK_MB       (16..192, default 192): T2 decoded weight chunk bytes (lower e.g. 32 saves 160 MiB VRAM for KV)
  *   KTQI_T2_GROUP          (0..128, default 0=auto): T2 M-block swizzle group size (auto targets <= 512 rows and <= 24 MiB activations)
  *   KTQI_T2_BM             (64|128|auto, default auto): T2 M-tile height (auto selects 128 for T >= 512)
- *   KTQI_F16_BM128         (0..1, default 0): opt-in BM=128 (NPW=1, MT=8) F16 nt_pass for T = 65..128
+ *   KTQI_F16_BM128         (0..1, default 1): BM=128 (NPW=1, MT=8) F16 nt_pass for T = 65..128 on ksn<=1 or K<=3072
+ *   KTQI_ALDS_MIN_ROWS     (2..17, default 9): min rows for coalesced ALDS staging on MT=1 PREP (17 disables MT=1 ALDS)
  * The test pin KTQI_PIN_KSPLIT takes precedence over env overrides and forces n slices (1: off). The partial sums take
  * ksn T N f32 past the GSCR region. */
 #define KTQI_KS_WG 512
@@ -129,6 +130,7 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
 #define KTQI_KS_NARROW_BLOCKS 2
 #define KTQI_KS_NARROW_MAX_CBS 2
 #define KTQI_T2_CHUNK_DEFAULT_MB 192LL
+#define KTQI_ALDS_DEFAULT_MIN_ROWS 9
 
 static int g_ks_env_ready = 0;
 static int g_ks_narrow_min_blocks = KTQI_KS_NARROW_BLOCKS;
@@ -137,7 +139,8 @@ static int g_ks_override = 0;
 static int64_t g_t2_chunk_bytes = KTQI_T2_CHUNK_DEFAULT_MB << 20;
 static int g_t2_group = 0;
 static int g_t2_bm = 0;
-static int g_f16_bm128 = 0;
+static int g_f16_bm128 = 1;
+static int g_alds_min_rows = KTQI_ALDS_DEFAULT_MIN_ROWS;
 
 static int ks_parse_t2_bm(void) {
     const char* s = getenv("KTQI_T2_BM");
@@ -186,7 +189,10 @@ static void ks_env_load(void) {
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_t2_bm, ks_parse_t2_bm(), __ATOMIC_RELAXED);
     __atomic_store_n(&g_f16_bm128,
-                     ks_parse_env_int("KTQI_F16_BM128", 0, 1, 0),
+                     ks_parse_env_int("KTQI_F16_BM128", 0, 1, 1),
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_alds_min_rows,
+                     ks_parse_env_int("KTQI_ALDS_MIN_ROWS", 2, 17, KTQI_ALDS_DEFAULT_MIN_ROWS),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_env_ready, 1, __ATOMIC_RELEASE);
 }
@@ -237,6 +243,11 @@ int ktqi_t2_bm_for(int64_t T, int N, int K) {
 int ktqi_f16_bm128_on(void) {
     if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
     return __atomic_load_n(&g_f16_bm128, __ATOMIC_RELAXED);
+}
+
+int ktqi_alds_min_rows(void) {
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    return __atomic_load_n(&g_alds_min_rows, __ATOMIC_RELAXED);
 }
 
 static int ks_slices(int64_t T, int64_t N, int64_t K) {

@@ -1141,6 +1141,14 @@ void test_attn_kernels(void* dl) {
         { "muse_attn_paged_gate_tree_h128_gqa8_i8",     8, 1, 1, 17,  81,   0, 1, 1, 1, 1, 2 },
         { "muse_attn_qrow_tree_h128_gqa16_bf16",       16, 1, 1, 17,  81,  64, 1, 0, 0, 1, 2 },
         { "muse_attn_qrow_tree_h128_gqa8_bf16",         8, 1, 1, 17,  81,  64, 1, 0, 0, 1, 2 },
+        /* DFlash-2 bidirectional (causal=0) block-diffusion drafter attention (gqa=16/8/4, scalar + WMMA). */
+        { "muse_attn_paged_h128_gqa16_bidir_bf16",     16, 1, 2, 16, 128,  64, 0, 0, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa16_bidir_i8",       16, 2, 1, 16, 128,   0, 0, 1, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa8_bidir_bf16",       8, 1, 2, 16, 128,  64, 0, 0, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa8_bidir_i8",         8, 2, 1, 16, 128,   0, 0, 1, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa4_bidir_bf16",       4, 4, 1, 16, 128,  64, 0, 0, 0, 0, 0 },
+        { "muse_attn_paged_h128_gqa4_bidir_bf16",       4, 4, 4, 16, 192,  64, 0, 0, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa4_bidir_i8",         4, 4, 2, 16, 256,   0, 0, 1, 0, 0, 2 },
     };
     constexpr int hd = 128, bs = 16;
 
@@ -2280,6 +2288,6 @@ int main(int argc, char** argv) {
     if (run_bench) bench_gqa8_wmma(dl);
 
     dlclose(dl);
-    std::printf("PASS libr4d_museglimmer_gpu_test (all 49 kernels verified)\n");
+    std::printf("PASS libr4d_museglimmer_gpu_test (all 55 kernels verified)\n");
     return 0;
 }

@@ -463,8 +463,8 @@ __device__ __forceinline__ void muse_ar4_link_wake(const MuseArPeers4& peers, un
                            __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-template <typename PRE>
-__device__ __forceinline__ void muse_ar4_handshake(const MuseArPeers4& peers,
+template <typename PRE, typename PEERS>
+__device__ __forceinline__ void muse_ar4_handshake(const PEERS& peers,
                                                    unsigned int* my_flags, unsigned int b,
                                                    int my_rank, unsigned int sq,
                                                    const PRE& prefetch) {
@@ -525,17 +525,10 @@ struct MuseArTailCfg {
 
 using MuseArTailLds = MuseArTailCfg;
 
-template <typename T>
-__device__ __forceinline__ T muse_u64_to_uniform_ptr(uint64_t v) {
-    const uint32_t lo = __builtin_amdgcn_readfirstlane((uint32_t)v);
-    const uint32_t hi = __builtin_amdgcn_readfirstlane((uint32_t)(v >> 32));
-    return reinterpret_cast<T>((uintptr_t)((uint64_t)lo | ((uint64_t)hi << 32)));
-}
-
-#define MUSE_TAIL_U32(t, f)    (__builtin_amdgcn_readfirstlane((uint32_t)((t)->f)))
-#define MUSE_TAIL_I32(t, f)    ((int)__builtin_amdgcn_readfirstlane((uint32_t)((t)->f)))
-#define MUSE_TAIL_F32(t, f)    (__uint_as_float(__builtin_amdgcn_readfirstlane((uint32_t)((t)->f))))
-#define MUSE_TAIL_PTR(T, t, f) (muse_u64_to_uniform_ptr<T>((uint64_t)((t)->f)))
+#define MUSE_TAIL_U32(t, f)    ((uint32_t)const_cast<const volatile MuseArTailLds*>(t)->f)
+#define MUSE_TAIL_I32(t, f)    ((int)__builtin_amdgcn_readfirstlane((uint32_t)const_cast<const volatile MuseArTailLds*>(t)->f))
+#define MUSE_TAIL_F32(t, f)    (__uint_as_float((uint32_t)const_cast<const volatile MuseArTailLds*>(t)->f))
+#define MUSE_TAIL_PTR(T, t, f) (reinterpret_cast<T>((uintptr_t)const_cast<const volatile MuseArTailLds*>(t)->f))
 
 template <bool WITH_PRE, bool ROT>
 __device__ __forceinline__ void muse_ar_store_tail(
@@ -781,8 +774,6 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
     long long* gate, unsigned int* gate_ctr) {
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
-
     extern __shared__ unsigned char s_dyn[];
     __shared__ unsigned int s_seq, s_slot;
     __shared__ long long    s_gate_word;
@@ -972,6 +963,16 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_exact_kernel(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
     long long* gate, unsigned int* gate_ctr) {
+#if defined(__HIP__) && defined(__GFX12__) && !defined(R4D_CHAIN_SURVEY_NO_SCALAR)
+    if constexpr (CH::on) {
+        r4d_chain_flush_scalar();
+        unsigned r4d_z_ = 0u;
+        asm volatile("" : "+s"(r4d_z_));
+        if (__builtin_expect(r4d_z_ != 0u, 0)) return;
+    }
+#endif
+    if (!stage && threadIdx.x == 0u)
+        __hip_atomic_store(&peer_flags[3u * nbw], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     if constexpr (CH::on) r4d_chain_wait();
     muse_ar_sandwich_exact_body<WITH_PRE, VEC8, ROT>(
         x, br, w_post, w_pre, h_out, rot, M, n, x_ld, br_ld, h_ld,
@@ -994,8 +995,6 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
     long long* gate, unsigned int* gate_ctr) {
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
-
     extern __shared__ unsigned char s_dyn[];
     __shared__ unsigned int s_seq, s_slot;
     __shared__ long long    s_gate_word;
@@ -1340,6 +1339,16 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_wht6_kernel(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
     long long* gate, unsigned int* gate_ctr) {
+#if defined(__HIP__) && defined(__GFX12__) && !defined(R4D_CHAIN_SURVEY_NO_SCALAR)
+    if constexpr (CH::on) {
+        r4d_chain_flush_scalar();
+        unsigned r4d_z_ = 0u;
+        asm volatile("" : "+s"(r4d_z_));
+        if (__builtin_expect(r4d_z_ != 0u, 0)) return;
+    }
+#endif
+    if (!stage && threadIdx.x == 0u)
+        __hip_atomic_store(&peer_flags[3u * nbw], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     if constexpr (CH::on) r4d_chain_wait();
     muse_ar_sandwich_wht6_body<WITH_PRE, VEC8, ROT>(
         x, br, w_post, w_pre, h_out, rot, M, n, x_ld, br_ld, h_ld,
@@ -1361,13 +1370,21 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
     MuseArPeers4 peers, int4* my_base, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int my_rank, int is_host,
     long long* gate, unsigned int* gate_ctr) {
-    if (!is_host) muse_ar4_link_wake(peers, nbw);
-
     extern __shared__ unsigned char s_dyn[];
     __shared__ unsigned int s_seq, s_slot;
     __shared__ long long    s_gate_word;
     __shared__ float        s_lds[kArWaves];
     __shared__ MuseArTailCfg s_tail;
+    struct Peers4Lds {
+        int4*           scratch[3];
+        unsigned int*   flags[3];
+        int             rank[3];
+        const uint16_t* br;
+        int4*           my_base;
+        unsigned int*   my_flags;
+        uint32_t        br_ld;
+    };
+    __shared__ Peers4Lds s_p4;
 
     uint16_t* const s_xn = (ROT && n <= 16384u) ? reinterpret_cast<uint16_t*>(s_dyn) : nullptr;
     const uint32_t b       = blockIdx.x;
@@ -1379,7 +1396,19 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
     const uint32_t slice_w = wpr >> 2;  /* n % 64 == 0 => wpr % 8 == 0 => exact 4-way split */
     const uint32_t my_rows = (M - 1u - b) / nb + 1u;
     const long long link_w = r4d_ar_link_word(gate, tid);
-    if (tid == 0u) s_gate_word = link_w;
+    if (tid == 0u) {
+        s_gate_word = link_w;
+#pragma unroll
+        for (int p = 0; p < 3; ++p) {
+            s_p4.scratch[p] = peers.scratch[p];
+            s_p4.flags[p]   = peers.flags[p];
+            s_p4.rank[p]    = peers.rank[p];
+        }
+        s_p4.br       = br;
+        s_p4.my_base  = my_base;
+        s_p4.my_flags = my_flags;
+        s_p4.br_ld    = br_ld;
+    }
     muse_ar_store_tail<WITH_PRE, ROT>(
         &s_tail, tid, x, x_ld, w_post, w_pre, h_out, h_ld, rot,
         post_eps, pre_eps, wadd, wp_f32, wg_f32, gate, gate_ctr);
@@ -1389,13 +1418,15 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
     const size_t slot_base = (size_t)s_slot * 4u * (size_t)slot_stride16;
 
     for (uint32_t it = 0u; it < my_rows; ++it) {
+        const volatile Peers4Lds& lp = *const_cast<const volatile Peers4Lds*>(&s_p4);
+        unsigned int* const l_my_flags = lp.my_flags;
         const uint32_t row = b + it * nb;
-        const uint16_t* const brr = br + (size_t)row * br_ld;
+        const uint16_t* const brr = lp.br + (size_t)row * (uint32_t)lp.br_ld;
         const int4* const br4     = reinterpret_cast<const int4*>(brr);
 
         const size_t peer_row_off = slot_base + (size_t)my_rank * (size_t)slot_stride16 +
                                     (size_t)row * (size_t)wpr;
-        int4* const my_slot_row   = my_base + slot_base + (size_t)row * (size_t)wpr;
+        int4* const my_slot_row   = lp.my_base + slot_base + (size_t)row * (size_t)wpr;
 
         if constexpr (VEC8) {
             uint4 v_br[kArMaxVec];
@@ -1411,10 +1442,10 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                         const int4 v = br4[q];
                         v_br[k] = muse_i4_to_u4(v);
 #pragma unroll
-                        for (int p = 0; p < 3; ++p) peers.scratch[p][peer_row_off + q] = v;
+                        for (int p = 0; p < 3; ++p) lp.scratch[p][peer_row_off + q] = v;
                     }
                 }
-                muse_ar4_handshake(peers, my_flags, b, my_rank, sq, [&]() {
+                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq, [&]() {
                     const uint4* const x4 = reinterpret_cast<const uint4*>(
                         MUSE_TAIL_PTR(uint16_t*, &s_tail, x) + (size_t)row * MUSE_TAIL_U32(&s_tail, x_ld));
 #pragma unroll
@@ -1453,11 +1484,11 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                             : ((q >= slice_w) ? 1u : 0u);
                         if (owner != (uint32_t)my_rank) {
                             const uint32_t p = (owner > (uint32_t)my_rank) ? (owner - 1u) : owner;
-                            peers.scratch[p][peer_row_off + q] = v;
+                            lp.scratch[p][peer_row_off + q] = v;
                         }
                     }
                 }
-                muse_ar4_handshake(peers, my_flags, b, my_rank, sq1, []() {});
+                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq1, []() {});
 
 #pragma unroll
                 for (uint32_t k = 0; k < kArMaxVec; ++k) {
@@ -1472,11 +1503,11 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                             v_br[k] = folded;
                             const int4 fv = muse_u4_to_i4(folded);
 #pragma unroll
-                            for (int p = 0; p < 3; ++p) peers.scratch[p][peer_row_off + q] = fv;
+                            for (int p = 0; p < 3; ++p) lp.scratch[p][peer_row_off + q] = fv;
                         }
                     }
                 }
-                muse_ar4_handshake(peers, my_flags, b, my_rank, sq2, [&]() {
+                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq2, [&]() {
                     const uint4* const x4 = reinterpret_cast<const uint4*>(
                         MUSE_TAIL_PTR(uint16_t*, &s_tail, x) + (size_t)row * MUSE_TAIL_U32(&s_tail, x_ld));
 #pragma unroll
@@ -1514,9 +1545,9 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                 for (uint32_t q = tid; q < wpr; q += kArThr) {
                     const int4 v = br4[q];
 #pragma unroll
-                    for (int p = 0; p < 3; ++p) peers.scratch[p][peer_row_off + q] = v;
+                    for (int p = 0; p < 3; ++p) lp.scratch[p][peer_row_off + q] = v;
                 }
-                muse_ar4_handshake(peers, my_flags, b, my_rank, sq, []() {});
+                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq, []() {});
                 if (it + 1u == my_rows) {
                     r4d_ar_link_landed(MUSE_TAIL_PTR(long long*, &s_tail, gate), (tid == 0u) ? s_gate_word : 0LL,
                                        MUSE_TAIL_PTR(unsigned int*, &s_tail, gate_ctr), nb, tid);
@@ -1602,10 +1633,10 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                         : ((q >= slice_w) ? 1u : 0u);
                     if (owner != (uint32_t)my_rank) {
                         const uint32_t p = (owner > (uint32_t)my_rank) ? (owner - 1u) : owner;
-                        peers.scratch[p][peer_row_off + q] = br4[q];
+                        lp.scratch[p][peer_row_off + q] = br4[q];
                     }
                 }
-                muse_ar4_handshake(peers, my_flags, b, my_rank, sq1, []() {});
+                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq1, []() {});
 
                 const uint32_t my_q0 = (uint32_t)my_rank * slice_w;
                 const uint32_t my_q1 = my_q0 + slice_w;
@@ -1615,9 +1646,9 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                     const int4 fv = muse_u4_to_i4(folded);
                     my_slot_row[(size_t)my_rank * (size_t)slot_stride16 + q] = fv;
 #pragma unroll
-                    for (int p = 0; p < 3; ++p) peers.scratch[p][peer_row_off + q] = fv;
+                    for (int p = 0; p < 3; ++p) lp.scratch[p][peer_row_off + q] = fv;
                 }
-                muse_ar4_handshake(peers, my_flags, b, my_rank, sq2, []() {});
+                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq2, []() {});
                 if (it + 1u == my_rows) {
                     r4d_ar_link_landed(MUSE_TAIL_PTR(long long*, &s_tail, gate), (tid == 0u) ? s_gate_word : 0LL,
                                        MUSE_TAIL_PTR(unsigned int*, &s_tail, gate_ctr), nb, tid);
@@ -1706,6 +1737,20 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_4rank_kernel(
     MuseArPeers4 peers, int4* my_base, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int my_rank, int is_host,
     long long* gate, unsigned int* gate_ctr) {
+#if defined(__HIP__) && defined(__GFX12__) && !defined(R4D_CHAIN_SURVEY_NO_SCALAR)
+    if constexpr (CH::on) {
+        r4d_chain_flush_scalar();
+        unsigned r4d_z_ = 0u;
+        asm volatile("" : "+s"(r4d_z_));
+        if (__builtin_expect(r4d_z_ != 0u, 0)) return;
+    }
+#endif
+    if (!is_host && threadIdx.x == 0u) {
+#pragma unroll
+        for (int p = 0; p < 3; ++p)
+            __hip_atomic_store(&peers.flags[p][4u * nbw], 1u, __ATOMIC_RELAXED,
+                               __HIP_MEMORY_SCOPE_SYSTEM);
+    }
     if constexpr (CH::on) r4d_chain_wait();
     muse_ar_sandwich_4rank_body<WITH_PRE, VEC8, TWO_SHOT, ROT>(
         x, br, w_post, w_pre, h_out, rot, M, n, x_ld, br_ld, h_ld,
