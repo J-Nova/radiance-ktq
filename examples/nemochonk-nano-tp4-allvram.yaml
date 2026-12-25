@@ -1,0 +1,68 @@
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h382 / h406) on 4x RDNA 4 32 GiB
+# All-VRAM TP4 Max-Speed Full 1M Context Profile (1,048,576 context, batch=4096, tp-wire=wht6,
+# expert-split=width, FP8 KV + FP8 MTP KV, coupled adaptive MTP 1..4, Vision in RAM).
+#
+# Run with:
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/nemochonk-nano-tp4-allvram.yaml
+#
+# Notes:
+#   - `server.kernels:` is omitted so Radiance auto-loads `libr4d_nemochonk` and `ktqi` ahead of
+#     stock `libr4d` under `RADIANCE_HOME`.
+#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.8+.
+#   - `expert-split: width` shards routed experts by intermediate width across all 4 ranks (all-VRAM).
+#   - With 128 GiB total VRAM across 4 cards, full 1M context and VRAM-resident embeddings fit with
+#     ample multi-session KV headroom.
+#   - Use `tp-wire: exact` if you want lossless TP4 collectives instead of 6-bit WHT (`wht6`).
+#   - Non-P2P rigs (no direct PCIe peer access): set `p2p: off` (host-mailbox AR twins select automatically).
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+
+memory:
+  gpu-headroom-mib: 128
+
+models:
+  nemochonk-nano-95b-tp4-allvram:
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h382.rad
+    tp: 4
+    p2p: on
+    tp-wire: wht6
+    placement: all_vram
+    host-pool-mib: 0
+    kv-cache-dtype: fp8
+    state-cache-dtype: f32
+    embedding-placement: vram
+    vision-tower-placement: ram
+    draft-expert-placement: auto
+    num-speculative-tokens: 3
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-max: 4
+    draft-depth-min: 1
+    draft-depth-stop: 0.30
+    draft-depth-load: on
+    draft-suffix: on
+    draft-suffix-max: 5
+    draft-hybrid: off
+    prefill-span: 8
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-slots: 32
+    checkpoint-dtype: bf16
+    max-model-len: 1048576
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005
+    reasoning-effort: high
+    plugin-options:
+      nemochonk_ktq:
+        expert-split: width
+        mtp-kv-fp8: true
+      ktqi:
+        moe-h-a8: on
