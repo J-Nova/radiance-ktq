@@ -8161,8 +8161,11 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
                         flash_check_q8(goq0, gos0, base_snap.oq, base_snap.os, md_vs, ms_vs);
                         const double evo = rel_l2_bf(go0, base_snap.o);
                         const double evs = rel_l2_f(gst0, base_snap.st);
-                        vs_match = (gcs0 == base_snap.cs && evo < 1e-4 && evs < 1e-5 &&
-                                    md_vs <= 1 && ms_vs < 1e-4f);
+                        /* 1 BF16 ULP (~7.8e-3) spread across FWHT128 (/ sqrt(128)) shifts a 128-group
+                         * amax scale by up to ~6.9e-4; bound cross-mode (VS=1 THR=512 vs VS=4/8 THR=128)
+                         * parity to 1 BF16 ULP (evo < 5e-4, md_vs <= 1, ms_vs < 1.5e-3f). */
+                        vs_match = (gcs0 == base_snap.cs && evo < 5e-4 && evs < 1e-5 &&
+                                    md_vs <= 1 && ms_vs < 1.5e-3f);
                     }
                     check(floored > 0 && unfloored > 0 && ch_eq && cs_eq && vs_match &&
                           eo < 6e-3 && es < 2e-3 && md_q <= 3 && ms_r < 5e-3f,
