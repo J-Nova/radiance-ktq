@@ -472,6 +472,34 @@ extern "C" int r4d_shape_nemo_sdsa_dense_prep(const RadParam* p, int n_p, int op
     return pick(out, operand, l, 15);
 }
 
+extern "C" int r4d_shape_nemo_sdsa_sparse_prep(const RadParam* p, int n_p, int operand,
+                                               RadOpdDesc* out) {
+    const int64_t M     = pi(p, n_p, "M", 1);
+    const int64_t hd    = pi(p, n_p, "head_dim", 256);
+    const int64_t idx_n = pi(p, n_p, "idx_n", 128);
+    const int64_t idx_k = pi(p, n_p, "idx_k", 3072);
+    const int64_t heads = pi(p, n_p, "heads", 4);
+    const int64_t bs    = pi(p, n_p, "block_size", 16);
+    if (M < 1 || M > 64 || hd != 256 || idx_n != 128 || idx_k < 512 || (idx_k % 512) != 0 ||
+        heads < 1 || heads > 32 || bs < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t pages = 64;
+    const RadOpdDesc l[11] = {
+        opd((uint32_t)RAD_BF16, M, 2 * hd),
+        opd_idx(M, 0, pages * bs),
+        opd((uint32_t)RAD_U8, pages, 1, bs, 528),
+        opd((uint32_t)RAD_BF16, M, idx_k),
+        opd((uint32_t)RAD_BF16, idx_n + heads, idx_k),
+        opd((uint32_t)RAD_F32,  idx_n),
+        opd((uint32_t)RAD_F32,  idx_n),
+        opd_idx(M, 0, pages * bs),
+        opd((uint32_t)RAD_U8, pages, 1, bs, 132),
+        opd((uint32_t)RAD_BF16, M, idx_n + heads),
+        opd((uint32_t)RAD_F32,  M, heads),
+    };
+    return pick(out, operand, l, 11);
+}
+
 extern "C" int r4d_shape_nemo_moe_mxfp4_up_relu2_fp8(const RadParam* p, int n_p, int operand,
                                                      RadOpdDesc* out) {
     const int64_t M  = pi(p, n_p, "M", 1);

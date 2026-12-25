@@ -31,6 +31,7 @@ int r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs*, RadStream) { return RAD
 int r4d_rad_nemo_sdsa_dense_prep_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
 void r4d_rad_nemo_sdsa_dense_prep_fini(void*) {}
 int r4d_rad_nemo_sdsa_dense_prep(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_sdsa_sparse_prep(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }

@@ -617,6 +617,30 @@ static const RadOperandSpec oSdsaDensePrep[] = {
     { "length",  RAD_OPD_OUT,    0 },
 };
 
+static const RadParamSpec pSdsaSparsePrep[] = {
+    P_INT("M"),
+    P_INT("head_dim"),
+    P_INT("idx_n"),
+    P_INT("idx_k"),
+    P_INT("heads"),
+    P_INT("block_size"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oSdsaSparsePrep[] = {
+    { "kv_in",   RAD_OPD_IN,     0 },
+    { "core_sm", RAD_OPD_IN,     0 },
+    { "core_kv", RAD_OPD_INOUT,  0 },
+    { "x",       RAD_OPD_IN,     0 },
+    { "wkw",     RAD_OPD_WEIGHT, 0 },
+    { "kn_w",    RAD_OPD_WEIGHT, 0 },
+    { "kn_b",    RAD_OPD_WEIGHT, 1 },
+    { "idx_sm",  RAD_OPD_IN,     0 },
+    { "idx_kv",  RAD_OPD_INOUT,  0 },
+    { "kw_tmp",  RAD_OPD_OUT,    0 },
+    { "gate",    RAD_OPD_OUT,    1 },
+};
+
 static const RadParamSpec pArWresWriteReadMoeGather[] = {
     P_INT("world_size"),
     P_INT("M"),
@@ -815,6 +839,8 @@ static const RadOpSchema kSchemas[] = {
            "TP2 P2P all-reduce + wide-residual write + WideReadout + final RMSNorm"),
     SCHEMA("sdsa_dense_prep", pSdsaDensePrep, oSdsaDensePrep,
            "Fused SDSA dense-bypass kv_store_fp8ds + idx_wkw[0..127] + k_norm/store + dense_slots"),
+    SCHEMA("sdsa_sparse_prep", pSdsaSparsePrep, oSdsaSparsePrep,
+           "Fused SDSA sparse-context kv_store_fp8ds + idx_wkw[0..128+heads-1] + k_norm/store + optional gate cast"),
     SCHEMA("ar_wres_write_read_moe_gather_norm_had_quant_i8g",
            pArWresWriteReadMoeGather, oArWresWriteReadMoeGather,
            "Packed 3840-elem TP2 AR(u[3072] + MoE gather[768]) + wres_write + 1-port read/i8g + latent RMSNorm/i8g"),
@@ -1149,6 +1175,15 @@ static const RadConstraint cSdsaDensePrep[] = {
     C_GE("topk", 1),
     C_GE("block_size", 1),
     C_GE("seqs", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cSdsaSparsePrep[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("head_dim", 256),
+    C_EQ("idx_n", 128),
+    C_GE("idx_k", 512), C_DIV("idx_k", 512),
+    C_GE("heads", 1), C_LE("heads", 32),
+    C_GE("block_size", 1),
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cRmsNormHq128[] = {
@@ -2246,6 +2281,16 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_sdsa_dense_prep_init, r4d_rad_nemo_sdsa_dense_prep_fini,
       r4d_rad_nemo_sdsa_dense_prep, nullptr,
       nullptr, nullptr, r4d_shape_nemo_sdsa_dense_prep, nullptr, nullptr, 0 },
+    /* 47b */
+    { "nemo_sdsa_sparse_prep", "sdsa_sparse_prep", "attn",
+      "Chained 3-in-1 SDSA sparse-context prep (kv_store_fp8ds + idx_wkw + k_store + gate)",
+      "M 1..64, head_dim=256, idx_n=128, idx_k % 512 == 0, heads 1..32, bf16",
+      "Replaces kv_store_fp8ds + idx_wkw + sdsa_idx_k_store_gate with 1 chained launch for ctx > 2048",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cSdsaSparsePrep), NOTUNE,
+      r4d_rad_nemo_sdsa_dense_prep_init, r4d_rad_nemo_sdsa_dense_prep_fini,
+      r4d_rad_nemo_sdsa_sparse_prep, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_sdsa_sparse_prep, nullptr, nullptr, 0 },
     /* 48 */
     { "nemo_rmsnorm_had_quant_i8g128_n3072", "rmsnorm_had_quant_i8g", "norm",
       "Chained single-pass 12-wave RMSNorm(n=3072) + FWHT128 + int8 g=128 (M <= 64)",
