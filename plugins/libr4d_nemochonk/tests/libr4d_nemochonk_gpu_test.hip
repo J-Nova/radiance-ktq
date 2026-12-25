@@ -9651,7 +9651,7 @@ void test_nano_gemm_and_relu2(int n_k, const RadKernelInfo* (*ka)(int)) {
         if (k768) {
             const int N = 768;
             for (int grp : {128, 256}) {
-                if (grp == 256 && iq_disabled) continue;
+                if (grp == 256 && !iq_enabled) continue;
                 const int nkb = K / grp;
                 const size_t w_bytes   = (size_t)N * K;
                 const size_t ws_elems  = (size_t)N * nkb;
