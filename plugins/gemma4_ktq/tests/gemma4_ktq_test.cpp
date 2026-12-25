@@ -197,11 +197,17 @@ void test_container_declares_ktqi_ops() {
         const V3Weight* w = nullptr;
         for (const auto& v : g_v3) if (rec.name == v.name + ".record") w = &v;
         assert(w);
-        const bool is_o_or_dn = w->name.find(".attn_o.") != std::string::npos ||
-                                w->name.find(".ffn_down.") != std::string::npos;
+        const bool is_o  = w->name.find(".attn_o.") != std::string::npos;
+        const bool is_dn = w->name.find(".ffn_down.") != std::string::npos;
         const long long aq_planes = param_i(op, "aq_planes");
-        if (is_o_or_dn) assert(aq_planes == LLONG_MIN || aq_planes == 0);
+#ifdef KTQI_AQ_HAS_FORM_F16
+        if (is_o)       assert(aq_planes == LLONG_MIN || aq_planes == 0);
+        else if (is_dn) assert(aq_planes == 1);
         else            assert(aq_planes == 2 || aq_planes == 3);
+#else
+        if (is_o || is_dn) assert(aq_planes == LLONG_MIN || aq_planes == 0);
+        else               assert(aq_planes == 2 || aq_planes == 3);
+#endif
         long long N = 0, K = 0;
         for (const auto& p : op.p) { if (p.key == "N") N = p.ival; if (p.key == "K") K = p.ival; }
         assert(N == w->rows && K == w->cols && N % 128 == 0 && K % 128 == 0);
@@ -334,9 +340,14 @@ void test_overlap_slices_write_the_bf16_row() {
     int slices = 0, without = 0;
     for (const auto& i : c.issues) {
         const RecOp* o = b.op_of(i.op);
-        if (!o || o->op != "rmsnorm_quant_i8" || i.n < 0 || i.n >= T) continue;
-        ++slices;
-        if (i.opd.size() < 6 || i.opd[5].kind != RAD_OPK_BUF || i.opd[5].handle == 0) ++without;
+        if (!o || i.n < 0 || i.n >= T) continue;
+        if (o->op == "rmsnorm_quant_i8") {
+            ++slices;
+            if (i.opd.size() < 6 || i.opd[5].kind != RAD_OPK_BUF || i.opd[5].handle == 0) ++without;
+        } else if (o->op == "g4_sandwich_rmsnorm") {
+            ++slices;
+            if (i.opd.size() < 4 || i.opd[3].kind != RAD_OPK_BUF || i.opd[3].handle == 0) ++without;
+        }
     }
     printf("  junction slices %d, without the bf16 row %d\n", slices, without);
     assert(slices > 0);
@@ -452,7 +463,7 @@ void test_step_issues_the_ktq_ops() {
         gemma4_ktq::step(&c, &batch);
         int junc = 0, add = 0, scale = 0;
         for (const std::string& o : issued_ops(b, c)) {
-            junc  += o == "rmsnorm_quant_i8";
+            junc  += (o == "rmsnorm_quant_i8" || o == "g4_sandwich_rmsnorm");
             add   += o == "add";
             scale += o == "scale";
         }
@@ -2076,7 +2087,7 @@ void test_aq_sites_in_dense_and_moe() {
             for (const std::string& o : issued_ops(b, c)) {
                 n_aq += o == KTQI_OP_ACTQ;
                 n_gelu += o == "gelu_mul";
-                n_rq += o == "rmsnorm_quant_i8";
+                n_rq += (o == "rmsnorm_quant_i8" || o == "g4_sandwich_rmsnorm");
                 n_prep += o == "ktqi_nt_prep";
             }
             if (T == 1)      assert(n_aq == 36 && n_gelu == 0 && n_rq == 1 && n_prep == 0);
@@ -2131,7 +2142,13 @@ void test_aq_sites_in_dense_and_moe() {
             RadBuildCtx cm = build_ctx();
             cm.max_tok = 512;
             assert(gemma4_ktq::declare(&bm, &mmeta, &cm) == RAD_OK);
+            assert(!gemma4_ktq::g_model[0].layers[0].attn.aq_qkv.any());
+#ifdef KTQI_AQ_HAS_FORM_F16
+            /* Pure f16 ffn_down still declares form="f16" gelu_mul AQ across 12 layers. */
+            assert(count_op(bm, KTQI_OP_ACTQ) == 12);
+#else
             assert(count_op(bm, KTQI_OP_ACTQ) == 0);
+#endif
         }
     }
 
@@ -2949,7 +2966,7 @@ void test_fast_wins_tp2_wht6_tp4_h512_qrow_and_j_last() {
         int n_qrow = 0, n_junc = 0, n_final_norm = 0, n_scale = 0;
         for (const std::string& o : issued_ops(b, c)) {
             n_qrow       += (o == "attn_paged_qrow");
-            n_junc       += (o == "rmsnorm_quant_i8");
+            n_junc       += (o == "rmsnorm_quant_i8" || o == "g4_sandwich_rmsnorm");
             n_final_norm += (o == "rmsnorm");
             n_scale      += (o == "scale");
         }
@@ -2977,7 +2994,7 @@ void test_fast_wins_tp2_wht6_tp4_h512_qrow_and_j_last() {
         int ar1 = 0, arsw1 = 0, jq1 = 0;
         for (const std::string& o : issued_ops(b, c1)) {
             ar1   += (o == "all_reduce");
-            arsw1 += (o == "ar_sandwich_rmsnorm");
+            arsw1 += (o == "ar_sandwich_rmsnorm" || o == "g4_ar_sandwich_rmsnorm_rot");
             jq1   += (o == "rmsnorm_quant_i8");
         }
         assert(ar1 == 1 && arsw1 == 24 && jq1 == 0);
@@ -2992,8 +3009,8 @@ void test_fast_wins_tp2_wht6_tp4_h512_qrow_and_j_last() {
         int ar16 = 0, arsw16 = 0, jq16 = 0;
         for (const std::string& o : issued_ops(b, c16)) {
             ar16   += (o == "all_reduce");
-            arsw16 += (o == "ar_sandwich_rmsnorm");
-            jq16   += (o == "rmsnorm_quant_i8");
+            arsw16 += (o == "ar_sandwich_rmsnorm" || o == "g4_ar_sandwich_rmsnorm_rot");
+            jq16   += (o == "rmsnorm_quant_i8" || o == "g4_sandwich_rmsnorm");
         }
         assert(ar16 == 25 && arsw16 == 0 && jq16 == 24);
     }
@@ -3014,7 +3031,7 @@ void test_fast_wins_tp2_wht6_tp4_h512_qrow_and_j_last() {
         int ar4 = 0, arsw4 = 0;
         for (const std::string& o : issued_ops(b, c4)) {
             ar4   += (o == "all_reduce");
-            arsw4 += (o == "ar_sandwich_rmsnorm");
+            arsw4 += (o == "ar_sandwich_rmsnorm" || o == "g4_ar_sandwich_rmsnorm_rot");
         }
         assert(ar4 == 1 && arsw4 == 24);
 
@@ -3028,7 +3045,7 @@ void test_fast_wins_tp2_wht6_tp4_h512_qrow_and_j_last() {
         int ar32 = 0, arsw32 = 0;
         for (const std::string& o : issued_ops(b, c32)) {
             ar32   += (o == "all_reduce");
-            arsw32 += (o == "ar_sandwich_rmsnorm");
+            arsw32 += (o == "ar_sandwich_rmsnorm" || o == "g4_ar_sandwich_rmsnorm_rot");
         }
         assert(ar32 == 25 && arsw32 == 0);
     }
@@ -3102,8 +3119,8 @@ void test_issue_202_draft_head_off_zero_tok_and_head_junctions() {
 
         int h_junc = 0, h_ar_sw = 0, h_ar = 0, h_add = 0, h_scale = 0, h_qrow = 0, h_qnr = 0, h_rope = 0;
         for (const std::string& o : issued_ops(b, cr)) {
-            h_junc  += (o == "rmsnorm_quant_i8");
-            h_ar_sw += (o == "ar_sandwich_rmsnorm");
+            h_junc  += (o == "rmsnorm_quant_i8" || o == "g4_sandwich_rmsnorm");
+            h_ar_sw += (o == "ar_sandwich_rmsnorm" || o == "g4_ar_sandwich_rmsnorm_rot");
             h_ar    += (o == "all_reduce");
             h_add   += (o == "add");
             h_scale += (o == "scale");
@@ -3179,6 +3196,7 @@ void test_issue_199_fva3_and_int8_verify() {
                 n_kv     += (o->op == "kv_store");
                 n_qrow   += (o->op == "attn_paged_qrow");
                 n_jlast  += (is.op == gemma4_ktq::g_model[0].j_last.op ||
+                             is.op == gemma4_ktq::g_model[0].j_last.op_sw_bf16 ||
                              is.op == gemma4_ktq::g_model[0].j_last.op_ar ||
                              is.op == gemma4_ktq::g_model[0].j_last.op_ar_sw);
             }
@@ -3205,6 +3223,7 @@ void test_issue_199_fva3_and_int8_verify() {
                 if (is.op == gemma4_ktq::g_model[0].op_gather) ++n_gather;
                 if (is.op == gemma4_ktq::g_model[0].op_fv_ch) ++n_fv_ch;
                 if (is.op == gemma4_ktq::g_model[0].j_last.op ||
+                    is.op == gemma4_ktq::g_model[0].j_last.op_sw_bf16 ||
                     is.op == gemma4_ktq::g_model[0].j_last.op_ar ||
                     is.op == gemma4_ktq::g_model[0].j_last.op_ar_sw) {
                     assert(is.n == 3);
@@ -3213,7 +3232,9 @@ void test_issue_199_fva3_and_int8_verify() {
                 if (past_ca) {
                     const RecOp* o = b.op_of(is.op);
                     if (o && (o->op == "ktqi_dense" || o->op == "rmsnorm_quant_i8" ||
+                              o->op == "g4_sandwich_rmsnorm" ||
                               o->op == "ar_rmsnorm_quant_i8" || o->op == "ar_sandwich_rmsnorm" ||
+                              o->op == "g4_ar_sandwich_rmsnorm_rot" ||
                               o->op == "logits_gemm")) {
                         if (is.n != 3) ++tail_wrong_rows;
                     }
@@ -3309,7 +3330,7 @@ void test_issue_201_sandwich_aq() {
         assert(c1.step_fail.empty() && report_lint(lint_step(b, { &c1 })) == 0);
         int n_ar_sw = 0, n_rq = 0, n_aq = 0;
         for (const std::string& o : issued_ops(b, c1)) {
-            n_ar_sw += o == "ar_sandwich_rmsnorm";
+            n_ar_sw += (o == "ar_sandwich_rmsnorm" || o == "g4_ar_sandwich_rmsnorm_rot");
             n_rq    += o == "rmsnorm_quant_i8";
             n_aq    += o == KTQI_OP_ACTQ;
         }
@@ -3325,7 +3346,7 @@ void test_issue_201_sandwich_aq() {
         for (const auto& is : c64.issues) {
             const RecOp* o = b.op_of(is.op);
             if (!o) continue;
-            n_ar_sw += o->op == "ar_sandwich_rmsnorm";
+            n_ar_sw += (o->op == "ar_sandwich_rmsnorm" || o->op == "g4_ar_sandwich_rmsnorm_rot");
             n_rq    += o->op == "rmsnorm_quant_i8";
             n_sw    += (o->op == KTQI_OP_ACTQ && param_i(*o, "post") == 1);
         }
@@ -3394,7 +3415,7 @@ void test_issue_254_moe_aq_sandwich_dng_overlap() {
                 n_dn   += o->op == KTQI_OP_MOE_DN;
                 n_sw   += (o->op == KTQI_OP_ACTQ && param_i(*o, "post") == 1);
                 n_ja   += o->op == "norm_add_norm";
-                n_arsw += o->op == "ar_sandwich_rmsnorm";
+                n_arsw += (o->op == "ar_sandwich_rmsnorm" || o->op == "g4_ar_sandwich_rmsnorm_rot");
                 n_fin  += (is.op == gm.op_final);
                 if (o->op == "join_add_scale") {
                     if (is.opd.size() == 9) ++n_jf9;
@@ -3530,9 +3551,9 @@ void test_issue_254_moe_aq_sandwich_dng_overlap() {
                     const RecOp* o = b.op_of(is.op);
                     if (!o) continue;
                     n_sw    += (o->op == KTQI_OP_ACTQ && param_i(*o, "post") == 1);
-                    n_arsw  += o->op == "ar_sandwich_rmsnorm";
-                    n_rq    += o->op == "rmsnorm_quant_i8";
-                    n_jlast += (is.op == gm.j_last.op);
+                    n_arsw  += (o->op == "ar_sandwich_rmsnorm" || o->op == "g4_ar_sandwich_rmsnorm_rot");
+                    n_rq    += (o->op == "rmsnorm_quant_i8" || o->op == "g4_sandwich_rmsnorm");
+                    n_jlast += (is.op == gm.j_last.op || is.op == gm.j_last.op_sw_bf16);
                     n_scale += o->op == "scale";
                     n_add   += o->op == "add";
                     n_fin   += (is.op == gm.op_final);
@@ -3749,8 +3770,16 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
             assert(count_op(boff, "ktqi_nt_prep") == 0);
             for (const auto& op : boff.ops) {
                 if (op.op == "ktqi_dense") {
+                    const auto& rec = boff.weights[op.w[0] - 1];
+                    const bool is_dn = rec.name.find(".ffn_down.") != std::string::npos;
                     const long long p = param_i(op, "aq_planes");
+#ifdef KTQI_AQ_HAS_FORM_F16
+                    if (is_dn) assert(p == 1);
+                    else       assert(p == LLONG_MIN || p == 0);
+#else
+                    (void)is_dn;
                     assert(p == LLONG_MIN || p == 0);
+#endif
                 }
             }
             RadBatch bt = decode_batch();
@@ -3813,7 +3842,7 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
         int ar14 = 0, sw14 = 0;
         for (const std::string& o : issued_ops(b, c14)) {
             ar14 += (o == "all_reduce");
-            sw14 += (o == "ar_sandwich_rmsnorm");
+            sw14 += (o == "ar_sandwich_rmsnorm" || o == "g4_ar_sandwich_rmsnorm_rot");
         }
         assert(ar14 == 1 && sw14 == 24);
     }
