@@ -82,6 +82,7 @@ struct GdpSyncInst {
     int safe_max_wgs_128 = 0;
     int safe_max_wgs_h10 = 0;
     int safe_max_wgs_h5 = 0;
+    int safe_max_wgs_vs = 0;
 };
 
 struct NemoGdpFusedArgs {
@@ -122,6 +123,8 @@ struct NemoGdpFusedArgs {
     float decay_lb;
     int has_decay_lb;
     int oq_g256;
+    int vs_coop;
+    int vs_T;
 };
 static_assert(sizeof(NemoGdpFusedArgs) < RAD_CHAIN_KARG_OFF,
               "NemoGdpFusedArgs overlaps chain record");
@@ -156,6 +159,11 @@ static int gdp_fused22_vsplit_pref() {
         if (v == 1) return 1;
     }
     return 1; /* default ON */
+}
+
+static bool gdp_vs_coop_enabled() {
+    const char* e = std::getenv("RADIANCE_NEMO_GDP_VS_COOP");
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 static int gdp_dec_wgs_pref() {
@@ -2725,12 +2733,39 @@ struct alignas(16) NemoAnchorVsSmem {
     } u;
 };
 
+/* Cooperative split-V scratch layout packed behind vs_u (all offsets 16 B aligned):
+ *   [0 .. TH*64)                           float    vs_u[T][H][64]
+ *   [off_ab .. off_ab + TH*40)             float    ab_part[T][H][5][8]
+ *   [off_kq .. off_kq + TH*320)            uint16_t kq_g[T][H][5][128]
+ *   [off_r .. off_r + align4(TH*5))        float    r_g[T][H][5]
+ *   [off_hist .. off_hist + NH*960)        uint16_t qk_hist_g[N*H][3][5][128] */
+constexpr int kVsCoopMaxV = kMaxN + 1;
+
+__host__ __device__ __forceinline__ long long gdp_vs_coop_off_ab(long long th) {
+    return th * 64LL;
+}
+__host__ __device__ __forceinline__ long long gdp_vs_coop_off_kq(long long th) {
+    return th * (64LL + (long long)kVsCoopMaxV * 8LL);
+}
+__host__ __device__ __forceinline__ long long gdp_vs_coop_off_r(long long th) {
+    return th * (64LL + (long long)kVsCoopMaxV * (8LL + 64LL));
+}
+__host__ __device__ __forceinline__ long long gdp_vs_coop_off_hist(long long th) {
+    return gdp_vs_coop_off_r(th) + ((th * (long long)kVsCoopMaxV + 3LL) & ~3LL);
+}
+__host__ __device__ __forceinline__ long long gdp_vs_coop_total_floats(long long th, long long nh) {
+    return gdp_vs_coop_off_hist(th) + nh * (3LL * (long long)kVsCoopMaxV * 64LL);
+}
+
 /* Split-V (VS in {4, 8}) fused-22 GDP decode/verify kernel (THR = 128, 4 waves/WG):
- *   - Grid = (VS, H, N): 48 WGs (VS=4) or 96 WGs (VS=8) on Nano TP2 (H=12, N=1), 24/48 on TP4.
+ *   - Grid = (VS, H, N): 80 WGs (VS=8) on Flash TP4 (H=10, N=1), 96 WGs on Nano TP2 (H=12, N=1).
  *   - Each WG owns V_SLICE = 64 / VS rows of S (16 or 8 floats/thread -> 0 spills, 4 WGs/CU).
- *   - Barrier-free atomic arrival on head_ctr (VS WGs/head) commits cstate[q/k], state[fac] shared
- *     fields, and exact V=64 RMSNorm + gain -> o (0-ULP parity with VS=1), then atomic arrival on
- *     pair_ctr (2 heads for g=128 or 4 heads for g=256) runs FWHT128 + symmetric int8 quant. */
+ *   - When co-resident (vs_coop == 1), shards FUSE_AB (K_in / VS per WG) and q/k conv1d (1 channel
+ *     per WG) across vs_id using a per-head L2 barrier on head_ctr[3 * head_idx + (VS == 8)],
+ *     eliminating 4x/8x redundant ab_w and q/k conv1d traffic.
+ *   - Barrier-free atomic arrival on head_ctr[3 * head_idx + 2] commits cstate[q/k], state[fac]
+ *     shared fields, and exact V=64 RMSNorm + gain -> o, then atomic arrival on pair_ctr
+ *     (2 heads for g=128 or 4 heads for g=256) runs FWHT128 + symmetric int8 quant. */
 template <int VS, int HN>
 __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_in) {
     (void)g_in;
@@ -2805,6 +2840,7 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_i
         if (na > max_rec) na = max_rec;
         const bool do_replay = k0->anchor && warm && na > 0;
         const int rc0 = do_replay ? (na < kRepChunk ? na : kRepChunk) : 0;
+        const bool coop = (k0->vs_coop != 0);
 
         /* 1. Load only our V_SLICE rows of state[anc] into 16 (VS=4) or 8 (VS=8) VGPRs. */
         float S[kCols];
@@ -2819,166 +2855,6 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_i
                 S[4 * m + 1] = x.y;
                 S[4 * m + 2] = x.z;
                 S[4 * m + 3] = x.w;
-            }
-        }
-
-        /* Super-Phase 1a: FUSE_AB wave-dot pass for tokens [0, min(len, kAbBatch)). */
-        {
-            const NemoGdpFusedKarg k1 = nemo_gdp_karg();
-            const int ab0 = len < kAbBatch ? len : kAbBatch;
-            const uint16_t* wa  = k1->ab_w + (long)h * k1->ab_wp;
-            const uint16_t* wb0 = k1->ab_w + (long)(k1->H + h * n) * k1->ab_wp;
-            if (ab0 == 1) {
-                const uint16_t* x_row = k1->in_x + (long)b0 * k1->in_xp;
-                if (k1->ab_aligned && w * 32 * 8 >= k1->K_in) {
-                    if (lane == 0) {
-#pragma unroll
-                        for (int r = 0; r <= kMaxNLoc; ++r)
-                            if (HN > 0 || r <= n) sm.ab_tmp[0][r][w] = 0.f;
-                    }
-                } else {
-                    float acc1[1 + kMaxNLoc];
-#pragma unroll
-                    for (int r = 0; r <= kMaxNLoc; ++r) acc1[r] = 0.f;
-                    if (k1->ab_aligned) {
-                        for (int k = tid * 8; k < k1->K_in; k += THR * 8) {
-                            const r4d_u32x4 xv = *(const r4d_u32x4*)(x_row + k);
-                            r4d_u32x4 wv[1 + kMaxNLoc];
-                            wv[0] = *(const r4d_u32x4*)(wa + k);
-#pragma unroll
-                            for (int j = 0; j < kMaxNLoc; ++j)
-                                wv[1 + j] = (HN > 0 || j < n)
-                                                ? *(const r4d_u32x4*)(wb0 + (long)j * k1->ab_wp + k)
-                                                : r4d_u32x4{ 0u, 0u, 0u, 0u };
-                            const float xf0 = bf16w_lo(xv[0]), xf1 = bf16w_hi(xv[0]);
-                            const float xf2 = bf16w_lo(xv[1]), xf3 = bf16w_hi(xv[1]);
-                            const float xf4 = bf16w_lo(xv[2]), xf5 = bf16w_hi(xv[2]);
-                            const float xf6 = bf16w_lo(xv[3]), xf7 = bf16w_hi(xv[3]);
-#pragma unroll
-                            for (int r = 0; r <= kMaxNLoc; ++r) {
-                                if (HN > 0 || r <= n) {
-                                    float p0 = __builtin_fmaf(xf0, bf16w_lo(wv[r][0]), acc1[r]);
-                                    float p1 = xf1 * bf16w_hi(wv[r][0]);
-                                    p0 = __builtin_fmaf(xf2, bf16w_lo(wv[r][1]), p0);
-                                    p1 = __builtin_fmaf(xf3, bf16w_hi(wv[r][1]), p1);
-                                    p0 = __builtin_fmaf(xf4, bf16w_lo(wv[r][2]), p0);
-                                    p1 = __builtin_fmaf(xf5, bf16w_hi(wv[r][2]), p1);
-                                    p0 = __builtin_fmaf(xf6, bf16w_lo(wv[r][3]), p0);
-                                    p1 = __builtin_fmaf(xf7, bf16w_hi(wv[r][3]), p1);
-                                    acc1[r] = p0 + p1;
-                                }
-                            }
-                        }
-                    } else {
-                        for (int k = tid; k < k1->K_in; k += THR) {
-                            const float xv = bf16w_lo(ldg_u16(x_row + k));
-                            acc1[0] = __builtin_fmaf(xv, bf16w_lo(ldg_u16(wa + k)), acc1[0]);
-#pragma unroll
-                            for (int j = 0; j < kMaxNLoc; ++j)
-                                if (HN > 0 || j < n)
-                                    acc1[1 + j] = __builtin_fmaf(
-                                        xv, bf16w_lo(ldg_u16(wb0 + (long)j * k1->ab_wp + k)),
-                                        acc1[1 + j]);
-                        }
-                    }
-#pragma unroll
-                    for (int r = 0; r <= kMaxNLoc; ++r) {
-                        if (HN > 0 || r <= n) {
-                            const float ws = r4d_wave_sum(acc1[r]);
-                            if (lane == 0) sm.ab_tmp[0][r][w] = ws;
-                        }
-                    }
-                }
-            } else {
-                const uint16_t* x_base = k1->in_x + (long)b0 * k1->in_xp;
-                if (k1->ab_aligned && w * 32 * 8 >= k1->K_in) {
-                    if (lane == 0) {
-#pragma unroll
-                        for (int c = 0; c < kAbBatch; ++c)
-                            if (c < ab0) {
-#pragma unroll
-                                for (int r = 0; r <= kMaxNLoc; ++r)
-                                    if (HN > 0 || r <= n) sm.ab_tmp[c][r][w] = 0.f;
-                            }
-                    }
-                } else {
-                    float acc[kAbBatch][1 + kMaxNLoc];
-#pragma unroll
-                    for (int c = 0; c < kAbBatch; ++c)
-#pragma unroll
-                        for (int r = 0; r <= kMaxNLoc; ++r) acc[c][r] = 0.f;
-                    if (k1->ab_aligned) {
-                        for (int k = tid * 8; k < k1->K_in; k += THR * 8) {
-                            r4d_u32x4 xv[kAbBatch];
-#pragma unroll
-                            for (int c = 0; c < kAbBatch; ++c)
-                                xv[c] = c < ab0 ? *(const r4d_u32x4*)(x_base + (long)c * k1->in_xp + k)
-                                                : r4d_u32x4{ 0u, 0u, 0u, 0u };
-                            r4d_u32x4 wv[1 + kMaxNLoc];
-                            wv[0] = *(const r4d_u32x4*)(wa + k);
-#pragma unroll
-                            for (int j = 0; j < kMaxNLoc; ++j)
-                                wv[1 + j] = (HN > 0 || j < n)
-                                                ? *(const r4d_u32x4*)(wb0 + (long)j * k1->ab_wp + k)
-                                                : r4d_u32x4{ 0u, 0u, 0u, 0u };
-#pragma unroll
-                            for (int c = 0; c < kAbBatch; ++c) {
-                                if (c < ab0) {
-                                    const float xf0 = bf16w_lo(xv[c][0]), xf1 = bf16w_hi(xv[c][0]);
-                                    const float xf2 = bf16w_lo(xv[c][1]), xf3 = bf16w_hi(xv[c][1]);
-                                    const float xf4 = bf16w_lo(xv[c][2]), xf5 = bf16w_hi(xv[c][2]);
-                                    const float xf6 = bf16w_lo(xv[c][3]), xf7 = bf16w_hi(xv[c][3]);
-#pragma unroll
-                                    for (int r = 0; r <= kMaxNLoc; ++r) {
-                                        if (HN > 0 || r <= n) {
-                                            float p0 = __builtin_fmaf(xf0, bf16w_lo(wv[r][0]), acc[c][r]);
-                                            float p1 = xf1 * bf16w_hi(wv[r][0]);
-                                            p0 = __builtin_fmaf(xf2, bf16w_lo(wv[r][1]), p0);
-                                            p1 = __builtin_fmaf(xf3, bf16w_hi(wv[r][1]), p1);
-                                            p0 = __builtin_fmaf(xf4, bf16w_lo(wv[r][2]), p0);
-                                            p1 = __builtin_fmaf(xf5, bf16w_hi(wv[r][2]), p1);
-                                            p0 = __builtin_fmaf(xf6, bf16w_lo(wv[r][3]), p0);
-                                            p1 = __builtin_fmaf(xf7, bf16w_hi(wv[r][3]), p1);
-                                            acc[c][r] = p0 + p1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        for (int k = tid; k < k1->K_in; k += THR) {
-                            float xv[kAbBatch];
-#pragma unroll
-                            for (int c = 0; c < kAbBatch; ++c)
-                                xv[c] = c < ab0 ? bf16w_lo(ldg_u16(x_base + (long)c * k1->in_xp + k)) : 0.f;
-                            const float w0 = bf16w_lo(ldg_u16(wa + k));
-#pragma unroll
-                            for (int c = 0; c < kAbBatch; ++c)
-                                if (c < ab0) acc[c][0] = __builtin_fmaf(xv[c], w0, acc[c][0]);
-#pragma unroll
-                            for (int j = 0; j < kMaxNLoc; ++j) {
-                                if (HN > 0 || j < n) {
-                                    const float wj = bf16w_lo(ldg_u16(wb0 + (long)j * k1->ab_wp + k));
-#pragma unroll
-                                    for (int c = 0; c < kAbBatch; ++c)
-                                        if (c < ab0) acc[c][1 + j] = __builtin_fmaf(xv[c], wj, acc[c][1 + j]);
-                                }
-                            }
-                        }
-                    }
-#pragma unroll
-                    for (int c = 0; c < kAbBatch; ++c) {
-                        if (c < ab0) {
-#pragma unroll
-                            for (int r = 0; r <= kMaxNLoc; ++r) {
-                                if (HN > 0 || r <= n) {
-                                    const float ws = r4d_wave_sum(acc[c][r]);
-                                    if (lane == 0) sm.ab_tmp[c][r][w] = ws;
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -3007,10 +2883,99 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_i
             }
         };
 
-        /* Helper: stage token chunk [t0, t0 + ct) into sm.u.upd.
-         * Leaves cstate[q/k] read-only (deferred to last arriving WG of head); updates own V_SLICE
-         * channels of cstate[v] in place since they are strictly disjoint across vs_id. */
-        auto stage_upd = [&](int t0, int ct) __attribute__((always_inline)) {
+        /* Helper: replay staged records on our V_SLICE. */
+        auto run_rep = [&](int rc) __attribute__((always_inline)) {
+            for (int ci = 0; ci < rc; ++ci) {
+                const float alpha = sm.u.rep.alpha[ci];
+#pragma unroll
+                for (int d = 0; d < kCols; ++d) S[d] *= alpha;
+                if constexpr (HN > 0) {
+#pragma unroll
+                    for (int j = 0; j < HN; ++j)
+                        gdp_step_row_f32<kCols, kRowL>(S, sm.u.rep.kn[ci][j], part,
+                                                       sm.u.rep.vv[ci][j][e_loc], sm.u.rep.bt[ci][j]);
+                } else {
+                    for (int j = 0; j < n; ++j)
+                        gdp_step_row_f32<kCols, kRowL>(S, sm.u.rep.kn[ci][j], part,
+                                                       sm.u.rep.vv[ci][j][e_loc], sm.u.rep.bt[ci][j]);
+                }
+            }
+        };
+
+        /* Helper: stage own V_SLICE v conv1d for [t0, t0 + ct) and update cstate[v] in place. */
+        auto stage_v_upd = [&](int t0, int ct) __attribute__((always_inline)) {
+            if (tid < n * kRows) {
+                const NemoGdpFusedKarg kv = nemo_gdp_karg();
+                const bool has_acc = kv->acc != nullptr;
+                const int vj_idx = tid >> kRowsShift;
+                const int vl     = tid & (kRows - 1);
+                const int ve     = v0 + vl;
+                const int cv_ch  = kv->H * (1 + n) * kGkd + h * n * 64 + vj_idx * 64 + ve;
+                const uint2 vw_c = *(const uint2*)(kv->cw + (long)cv_ch * kv->cw_ld);
+                const float vw0 = bf16w_lo(vw_c.x), vw1 = bf16w_hi(vw_c.x);
+                const float vw2 = bf16w_lo(vw_c.y), vw3 = bf16w_hi(vw_c.y);
+                uint16_t* v_dst = kv->cstate + (long)cslot * kv->cs0 + (long)cv_ch * kv->cs1;
+                const uint16_t* v_src = kv->v + (long)(h * n + vj_idx) * 64 + ve;
+                uint32_t uh0 = 0u, uh1 = 0u, uh2 = 0u;
+                if (t0 == 0) {
+                    if (warm) {
+                        const uint16_t* vh = v_dst + (long)coff * kv->cs2;
+                        uh0 = ldg_u16(vh);
+                        uh1 = ldg_u16(vh + kv->cs2);
+                        uh2 = ldg_u16(vh + 2L * kv->cs2);
+                    }
+                } else {
+                    uh0 = ldg_u16(v_src + (long)(b0 + t0 - 3) * kv->vp);
+                    uh1 = ldg_u16(v_src + (long)(b0 + t0 - 2) * kv->vp);
+                    uh2 = ldg_u16(v_src + (long)(b0 + t0 - 1) * kv->vp);
+                }
+                uint32_t cur = ldg_u16(v_src + (long)(b0 + t0) * kv->vp);
+                if (t0 == 0 && has_acc) {
+                    v_dst[0]       = (uint16_t)uh1;
+                    v_dst[kv->cs2] = (uint16_t)uh2;
+                }
+                for (int ti = 0; ti < ct; ++ti) {
+                    const uint32_t nxt =
+                        (ti + 1 < ct) ? ldg_u16(v_src + (long)(b0 + t0 + ti + 1) * kv->vp) : 0u;
+                    const float acc = bf16w_lo(uh0) * vw0 + bf16w_lo(uh1) * vw1 +
+                                      bf16w_lo(uh2) * vw2 + bf16w_lo(cur) * vw3;
+                    sm.u.upd.vv[ti][vj_idx][vl] = bf_rne(gdp_siluf(acc));
+                    if (has_acc && (2 + t0 + ti) < kv->cslen)
+                        v_dst[(long)(2 + t0 + ti) * kv->cs2] = (uint16_t)cur;
+                    uh0 = uh1; uh1 = uh2; uh2 = cur; cur = nxt;
+                }
+                if (!has_acc && t0 + ct == len) {
+                    v_dst[0]            = (uint16_t)uh0;
+                    v_dst[kv->cs2]      = (uint16_t)uh1;
+                    v_dst[2L * kv->cs2] = (uint16_t)uh2;
+                }
+            }
+        };
+
+        /* Helper: load shared q/k conv1d outputs from L2 scratch into sm.u.upd (coop path). */
+        auto load_kq_upd = [&](int t0, int ct) __attribute__((always_inline)) {
+            const NemoGdpFusedKarg kl = nemo_gdp_karg();
+            const long long th = (long long)kl->vs_T * kl->H;
+            const uint16_t* kq_g = (const uint16_t*)(kl->vs_u + gdp_vs_coop_off_kq(th));
+            const float* r_g     = kl->vs_u + gdp_vs_coop_off_r(th);
+            const int total_kq   = ct * (n + 1);
+            for (int idx = w; idx < total_kq; idx += kWaves) {
+                const int ti = (HN > 0) ? (idx >> 2) : (idx / (n + 1));
+                const int vi = (HN > 0) ? (idx & 3)  : (idx - ti * (n + 1));
+                const long long base_idx = ((long long)(b0 + t0 + ti) * kl->H + h) * kVsCoopMaxV + vi;
+                *(uint2*)&sm.u.upd.kq[ti][vi][lane * 4] =
+                    *(const uint2*)(kq_g + base_idx * kGkd + lane * 4);
+            }
+            for (int idx = tid; idx < total_kq; idx += THR) {
+                const int ti = (HN > 0) ? (idx >> 2) : (idx / (n + 1));
+                const int vi = (HN > 0) ? (idx & 3)  : (idx - ti * (n + 1));
+                const long long base_idx = ((long long)(b0 + t0 + ti) * kl->H + h) * kVsCoopMaxV + vi;
+                sm.u.upd.r[ti][vi] = r_g[base_idx];
+            }
+        };
+
+        /* Helper: non-coop fallback stages q/k and v conv1d into sm.u.upd. */
+        auto stage_upd_full = [&](int t0, int ct) __attribute__((always_inline)) {
             for (int v_idx = w; v_idx <= n; v_idx += kWaves) {
                 const NemoGdpFusedKarg kq = nemo_gdp_karg();
                 const int q_dim = kq->H * kGkd;
@@ -3076,197 +3041,626 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_i
                     uh0 = uh1; uh1 = uh2; uh2 = cur; cur = nxt;
                 }
             }
-            if (tid < n * kRows) {
-                const NemoGdpFusedKarg kv = nemo_gdp_karg();
-                const bool has_acc = kv->acc != nullptr;
-                const int vj_idx = tid >> kRowsShift;
-                const int vl     = tid & (kRows - 1);
-                const int ve     = v0 + vl;
-                const int cv_ch  = kv->H * (1 + n) * kGkd + h * n * 64 + vj_idx * 64 + ve;
-                const uint2 vw_c = *(const uint2*)(kv->cw + (long)cv_ch * kv->cw_ld);
-                const float vw0 = bf16w_lo(vw_c.x), vw1 = bf16w_hi(vw_c.x);
-                const float vw2 = bf16w_lo(vw_c.y), vw3 = bf16w_hi(vw_c.y);
-                uint16_t* v_dst = kv->cstate + (long)cslot * kv->cs0 + (long)cv_ch * kv->cs1;
-                const uint16_t* v_src = kv->v + (long)(h * n + vj_idx) * 64 + ve;
-                uint32_t uh0 = 0u, uh1 = 0u, uh2 = 0u;
-                if (t0 == 0) {
-                    if (warm) {
-                        const uint16_t* vh = v_dst + (long)coff * kv->cs2;
-                        uh0 = ldg_u16(vh);
-                        uh1 = ldg_u16(vh + kv->cs2);
-                        uh2 = ldg_u16(vh + 2L * kv->cs2);
-                    }
-                } else {
-                    uh0 = ldg_u16(v_src + (long)(b0 + t0 - 3) * kv->vp);
-                    uh1 = ldg_u16(v_src + (long)(b0 + t0 - 2) * kv->vp);
-                    uh2 = ldg_u16(v_src + (long)(b0 + t0 - 1) * kv->vp);
-                }
-                uint32_t cur = ldg_u16(v_src + (long)(b0 + t0) * kv->vp);
-                if (t0 == 0 && has_acc) {
-                    v_dst[0]       = (uint16_t)uh1;
-                    v_dst[kv->cs2] = (uint16_t)uh2;
-                }
-                for (int ti = 0; ti < ct; ++ti) {
-                    const uint32_t nxt =
-                        (ti + 1 < ct) ? ldg_u16(v_src + (long)(b0 + t0 + ti + 1) * kv->vp) : 0u;
-                    const float acc = bf16w_lo(uh0) * vw0 + bf16w_lo(uh1) * vw1 +
-                                      bf16w_lo(uh2) * vw2 + bf16w_lo(cur) * vw3;
-                    sm.u.upd.vv[ti][vj_idx][vl] = bf_rne(gdp_siluf(acc));
-                    if (has_acc && (2 + t0 + ti) < kv->cslen)
-                        v_dst[(long)(2 + t0 + ti) * kv->cs2] = (uint16_t)cur;
-                    uh0 = uh1; uh1 = uh2; uh2 = cur; cur = nxt;
-                }
-                if (!has_acc && t0 + ct == len) {
-                    v_dst[0]            = (uint16_t)uh0;
-                    v_dst[kv->cs2]      = (uint16_t)uh1;
-                    v_dst[2L * kv->cs2] = (uint16_t)uh2;
-                }
-            }
+            stage_v_upd(t0, ct);
         };
 
-        /* Super-Phase 1b: overlap either first replay chunk (if do_replay) or first upd chunk. */
-        if (do_replay) stage_rep(0, rc0);
-        else           stage_upd(0, ct0);
-
-        lds_barrier();
-
-        /* Super-Phase 2a: finalize FUSE_AB batch 0 and any tokens past kAbBatch. */
-        {
-            const NemoGdpFusedKarg k1r = nemo_gdp_karg();
-            const float neg_ea = -expf(k1r->alog[h]), dtb = k1r->dtb[h];
-            const int ab0 = len < kAbBatch ? len : kAbBatch;
-            const int rc_c = tid >> 3, rc_r = tid & 7;
-            if (rc_c < ab0 && rc_r <= n) {
-                const float* p = sm.ab_tmp[rc_c][rc_r];
-                const float sum = (p[0] + p[1]) + (p[2] + p[3]);
-                const float ab_val = bfv(bf_rne(sum));
-                if (rc_r == 0) {
-                    float gd = neg_ea * softplus20(ab_val + dtb);
-                    if (k1r->has_decay_lb && gd < k1r->decay_lb) gd = k1r->decay_lb;
-                    sm.s_gdec[rc_c]  = gd;
-                    sm.s_alpha[rc_c] = gdp_expf(gd);
-                } else {
-                    sm.s_bt[rc_c][rc_r - 1] = gdp_sigmoidf(ab_val);
-                }
-            }
-            if (len > kAbBatch) {
-                const uint16_t* wa  = k1r->ab_w + (long)h * k1r->ab_wp;
-                const uint16_t* wb0 = k1r->ab_w + (long)(k1r->H + h * n) * k1r->ab_wp;
-                for (int ab_t = kAbBatch; ab_t < len; ++ab_t) {
-                    lds_barrier();
-                    const uint16_t* x_row = k1r->in_x + (long)(b0 + ab_t) * k1r->in_xp;
-                    float acc1[1 + kMaxNLoc];
+        if (coop) {
+            /* Coop Super-Phase 1a: Sharded FUSE_AB (K_in / VS per WG) -> ab_part in L2. */
+            {
+                const NemoGdpFusedKarg k1 = nemo_gdp_karg();
+                const long long th = (long long)k1->vs_T * k1->H;
+                float* ab_part = k1->vs_u + gdp_vs_coop_off_ab(th);
+                const int n8 = k1->K_in >> 3;
+                const int k_lo = ((vs_id * n8) / VS) << 3;
+                const int k_hi = (((vs_id + 1) * n8) / VS) << 3;
+                const uint16_t* wa  = k1->ab_w + (long)h * k1->ab_wp;
+                const uint16_t* wb0 = k1->ab_w + (long)(k1->H + h * n) * k1->ab_wp;
+                for (int ab_t0 = 0; ab_t0 < len; ab_t0 += kAbBatch) {
+                    if (ab_t0 > 0) lds_barrier();
+                    const int ab_c = (len - ab_t0) < kAbBatch ? (len - ab_t0) : kAbBatch;
+                    const uint16_t* x_base = k1->in_x + (long)(b0 + ab_t0) * k1->in_xp;
+                    if (ab_c == 1) {
+                        if (k1->ab_aligned && k_lo + w * 32 * 8 >= k_hi) {
+                            if (lane == 0) {
 #pragma unroll
-                    for (int r = 0; r <= kMaxNLoc; ++r) acc1[r] = 0.f;
-                    if (k1r->ab_aligned) {
-                        for (int k = tid * 8; k < k1r->K_in; k += THR * 8) {
-                            const r4d_u32x4 xv = *(const r4d_u32x4*)(x_row + k);
-                            r4d_u32x4 wv[1 + kMaxNLoc];
-                            wv[0] = *(const r4d_u32x4*)(wa + k);
+                                for (int r = 0; r <= kMaxNLoc; ++r)
+                                    if (HN > 0 || r <= n) sm.ab_tmp[0][r][w] = 0.f;
+                            }
+                        } else {
+                            float acc1[1 + kMaxNLoc];
 #pragma unroll
-                            for (int j = 0; j < kMaxNLoc; ++j)
-                                wv[1 + j] = (HN > 0 || j < n)
-                                                ? *(const r4d_u32x4*)(wb0 + (long)j * k1r->ab_wp + k)
-                                                : r4d_u32x4{ 0u, 0u, 0u, 0u };
-                            const float xf0 = bf16w_lo(xv[0]), xf1 = bf16w_hi(xv[0]);
-                            const float xf2 = bf16w_lo(xv[1]), xf3 = bf16w_hi(xv[1]);
-                            const float xf4 = bf16w_lo(xv[2]), xf5 = bf16w_hi(xv[2]);
-                            const float xf6 = bf16w_lo(xv[3]), xf7 = bf16w_hi(xv[3]);
+                            for (int r = 0; r <= kMaxNLoc; ++r) acc1[r] = 0.f;
+                            if (k1->ab_aligned) {
+                                for (int k = k_lo + tid * 8; k < k_hi; k += THR * 8) {
+                                    const r4d_u32x4 xv = *(const r4d_u32x4*)(x_base + k);
+                                    r4d_u32x4 wv[1 + kMaxNLoc];
+                                    wv[0] = *(const r4d_u32x4*)(wa + k);
+#pragma unroll
+                                    for (int j = 0; j < kMaxNLoc; ++j)
+                                        wv[1 + j] = (HN > 0 || j < n)
+                                                        ? *(const r4d_u32x4*)(wb0 + (long)j * k1->ab_wp + k)
+                                                        : r4d_u32x4{ 0u, 0u, 0u, 0u };
+                                    const float xf0 = bf16w_lo(xv[0]), xf1 = bf16w_hi(xv[0]);
+                                    const float xf2 = bf16w_lo(xv[1]), xf3 = bf16w_hi(xv[1]);
+                                    const float xf4 = bf16w_lo(xv[2]), xf5 = bf16w_hi(xv[2]);
+                                    const float xf6 = bf16w_lo(xv[3]), xf7 = bf16w_hi(xv[3]);
+#pragma unroll
+                                    for (int r = 0; r <= kMaxNLoc; ++r) {
+                                        if (HN > 0 || r <= n) {
+                                            float p0 = __builtin_fmaf(xf0, bf16w_lo(wv[r][0]), acc1[r]);
+                                            float p1 = xf1 * bf16w_hi(wv[r][0]);
+                                            p0 = __builtin_fmaf(xf2, bf16w_lo(wv[r][1]), p0);
+                                            p1 = __builtin_fmaf(xf3, bf16w_hi(wv[r][1]), p1);
+                                            p0 = __builtin_fmaf(xf4, bf16w_lo(wv[r][2]), p0);
+                                            p1 = __builtin_fmaf(xf5, bf16w_hi(wv[r][2]), p1);
+                                            p0 = __builtin_fmaf(xf6, bf16w_lo(wv[r][3]), p0);
+                                            p1 = __builtin_fmaf(xf7, bf16w_hi(wv[r][3]), p1);
+                                            acc1[r] = p0 + p1;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (int k = k_lo + tid; k < k_hi; k += THR) {
+                                    const float xv = bf16w_lo(ldg_u16(x_base + k));
+                                    acc1[0] = __builtin_fmaf(xv, bf16w_lo(ldg_u16(wa + k)), acc1[0]);
+#pragma unroll
+                                    for (int j = 0; j < kMaxNLoc; ++j)
+                                        if (HN > 0 || j < n)
+                                            acc1[1 + j] = __builtin_fmaf(
+                                                xv, bf16w_lo(ldg_u16(wb0 + (long)j * k1->ab_wp + k)),
+                                                acc1[1 + j]);
+                                }
+                            }
 #pragma unroll
                             for (int r = 0; r <= kMaxNLoc; ++r) {
                                 if (HN > 0 || r <= n) {
-                                    float p0 = __builtin_fmaf(xf0, bf16w_lo(wv[r][0]), acc1[r]);
-                                    float p1 = xf1 * bf16w_hi(wv[r][0]);
-                                    p0 = __builtin_fmaf(xf2, bf16w_lo(wv[r][1]), p0);
-                                    p1 = __builtin_fmaf(xf3, bf16w_hi(wv[r][1]), p1);
-                                    p0 = __builtin_fmaf(xf4, bf16w_lo(wv[r][2]), p0);
-                                    p1 = __builtin_fmaf(xf5, bf16w_hi(wv[r][2]), p1);
-                                    p0 = __builtin_fmaf(xf6, bf16w_lo(wv[r][3]), p0);
-                                    p1 = __builtin_fmaf(xf7, bf16w_hi(wv[r][3]), p1);
-                                    acc1[r] = p0 + p1;
+                                    const float ws = r4d_wave_sum(acc1[r]);
+                                    if (lane == 0) sm.ab_tmp[0][r][w] = ws;
                                 }
                             }
                         }
                     } else {
-                        for (int k = tid; k < k1r->K_in; k += THR) {
-                            const float xv = bf16w_lo(ldg_u16(x_row + k));
-                            acc1[0] = __builtin_fmaf(xv, bf16w_lo(ldg_u16(wa + k)), acc1[0]);
+                        if (k1->ab_aligned && k_lo + w * 32 * 8 >= k_hi) {
+                            if (lane == 0) {
 #pragma unroll
-                            for (int j = 0; j < kMaxNLoc; ++j)
-                                if (HN > 0 || j < n)
-                                    acc1[1 + j] = __builtin_fmaf(
-                                        xv, bf16w_lo(ldg_u16(wb0 + (long)j * k1r->ab_wp + k)),
-                                        acc1[1 + j]);
-                        }
-                    }
+                                for (int c = 0; c < kAbBatch; ++c)
+                                    if (c < ab_c) {
 #pragma unroll
-                    for (int r = 0; r <= kMaxNLoc; ++r) {
-                        if (HN > 0 || r <= n) {
-                            const float ws = r4d_wave_sum(acc1[r]);
-                            if (lane == 0) sm.ab_tmp[0][r][w] = ws;
+                                        for (int r = 0; r <= kMaxNLoc; ++r)
+                                            if (HN > 0 || r <= n) sm.ab_tmp[c][r][w] = 0.f;
+                                    }
+                            }
+                        } else {
+                            float acc[kAbBatch][1 + kMaxNLoc];
+#pragma unroll
+                            for (int c = 0; c < kAbBatch; ++c)
+#pragma unroll
+                                for (int r = 0; r <= kMaxNLoc; ++r) acc[c][r] = 0.f;
+                            if (k1->ab_aligned) {
+                                for (int k = k_lo + tid * 8; k < k_hi; k += THR * 8) {
+                                    r4d_u32x4 xv[kAbBatch];
+#pragma unroll
+                                    for (int c = 0; c < kAbBatch; ++c)
+                                        xv[c] = c < ab_c ? *(const r4d_u32x4*)(x_base + (long)c * k1->in_xp + k)
+                                                         : r4d_u32x4{ 0u, 0u, 0u, 0u };
+                                    r4d_u32x4 wv[1 + kMaxNLoc];
+                                    wv[0] = *(const r4d_u32x4*)(wa + k);
+#pragma unroll
+                                    for (int j = 0; j < kMaxNLoc; ++j)
+                                        wv[1 + j] = (HN > 0 || j < n)
+                                                        ? *(const r4d_u32x4*)(wb0 + (long)j * k1->ab_wp + k)
+                                                        : r4d_u32x4{ 0u, 0u, 0u, 0u };
+#pragma unroll
+                                    for (int c = 0; c < kAbBatch; ++c) {
+                                        if (c < ab_c) {
+                                            const float xf0 = bf16w_lo(xv[c][0]), xf1 = bf16w_hi(xv[c][0]);
+                                            const float xf2 = bf16w_lo(xv[c][1]), xf3 = bf16w_hi(xv[c][1]);
+                                            const float xf4 = bf16w_lo(xv[c][2]), xf5 = bf16w_hi(xv[c][2]);
+                                            const float xf6 = bf16w_lo(xv[c][3]), xf7 = bf16w_hi(xv[c][3]);
+#pragma unroll
+                                            for (int r = 0; r <= kMaxNLoc; ++r) {
+                                                if (HN > 0 || r <= n) {
+                                                    float p0 = __builtin_fmaf(xf0, bf16w_lo(wv[r][0]), acc[c][r]);
+                                                    float p1 = xf1 * bf16w_hi(wv[r][0]);
+                                                    p0 = __builtin_fmaf(xf2, bf16w_lo(wv[r][1]), p0);
+                                                    p1 = __builtin_fmaf(xf3, bf16w_hi(wv[r][1]), p1);
+                                                    p0 = __builtin_fmaf(xf4, bf16w_lo(wv[r][2]), p0);
+                                                    p1 = __builtin_fmaf(xf5, bf16w_hi(wv[r][2]), p1);
+                                                    p0 = __builtin_fmaf(xf6, bf16w_lo(wv[r][3]), p0);
+                                                    p1 = __builtin_fmaf(xf7, bf16w_hi(wv[r][3]), p1);
+                                                    acc[c][r] = p0 + p1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (int k = k_lo + tid; k < k_hi; k += THR) {
+                                    float xv[kAbBatch];
+#pragma unroll
+                                    for (int c = 0; c < kAbBatch; ++c)
+                                        xv[c] = c < ab_c ? bf16w_lo(ldg_u16(x_base + (long)c * k1->in_xp + k)) : 0.f;
+                                    const float w0 = bf16w_lo(ldg_u16(wa + k));
+#pragma unroll
+                                    for (int c = 0; c < kAbBatch; ++c)
+                                        if (c < ab_c) acc[c][0] = __builtin_fmaf(xv[c], w0, acc[c][0]);
+#pragma unroll
+                                    for (int j = 0; j < kMaxNLoc; ++j) {
+                                        if (HN > 0 || j < n) {
+                                            const float wj = bf16w_lo(ldg_u16(wb0 + (long)j * k1->ab_wp + k));
+#pragma unroll
+                                            for (int c = 0; c < kAbBatch; ++c)
+                                                if (c < ab_c) acc[c][1 + j] = __builtin_fmaf(xv[c], wj, acc[c][1 + j]);
+                                        }
+                                    }
+                                }
+                            }
+#pragma unroll
+                            for (int c = 0; c < kAbBatch; ++c) {
+                                if (c < ab_c) {
+#pragma unroll
+                                    for (int r = 0; r <= kMaxNLoc; ++r) {
+                                        if (HN > 0 || r <= n) {
+                                            const float ws = r4d_wave_sum(acc[c][r]);
+                                            if (lane == 0) sm.ab_tmp[c][r][w] = ws;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     lds_barrier();
-                    if (tid <= n) {
-                        const float* p = sm.ab_tmp[0][tid];
+                    const int rc_c = tid >> 3, rc_r = tid & 7;
+                    if (rc_c < ab_c && rc_r <= n) {
+                        const float* p = sm.ab_tmp[rc_c][rc_r];
                         const float sum = (p[0] + p[1]) + (p[2] + p[3]);
-                        const float ab_val = bfv(bf_rne(sum));
-                        if (tid == 0) {
-                            float gd = neg_ea * softplus20(ab_val + dtb);
-                            if (k1r->has_decay_lb && gd < k1r->decay_lb) gd = k1r->decay_lb;
-                            sm.s_gdec[ab_t]  = gd;
-                            sm.s_alpha[ab_t] = gdp_expf(gd);
+                        const long long ab_idx =
+                            (((long long)(b0 + ab_t0 + rc_c) * k1->H + h) * kVsCoopMaxV + rc_r) * 8LL +
+                            vs_id;
+                        ab_part[ab_idx] = sum;
+                    }
+                }
+            }
+
+            /* Coop Super-Phase 1b: Sharded q/k conv1d (1 channel per WG for n <= 3) -> L2 scratch. */
+            {
+                const NemoGdpFusedKarg kq = nemo_gdp_karg();
+                const long long th = (long long)kq->vs_T * kq->H;
+                uint16_t* kq_g   = (uint16_t*)(kq->vs_u + gdp_vs_coop_off_kq(th));
+                float* r_g       = kq->vs_u + gdp_vs_coop_off_r(th);
+                uint16_t* hist_g = (uint16_t*)(kq->vs_u + gdp_vs_coop_off_hist(th));
+                const int head_idx = s * kq->H + h;
+                const int q_dim = kq->H * kGkd;
+                const int d0 = lane * 4;
+                const int cs1 = kq->cs1, cs2 = kq->cs2;
+                for (int v_idx = vs_id + w * VS; v_idx <= n; v_idx += VS * kWaves) {
+                    const int qk_ch0 = (v_idx < n ? (q_dim + (h * n + v_idx) * kGkd) : (h * kGkd)) + d0;
+                    const uint2 cw0 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 0) * kq->cw_ld);
+                    const uint2 cw1 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 1) * kq->cw_ld);
+                    const uint2 cw2 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 2) * kq->cw_ld);
+                    const uint2 cw3 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 3) * kq->cw_ld);
+                    const uint16_t* cs0 = kq->cstate + (long)cslot * kq->cs0 + (long)qk_ch0 * cs1;
+                    const int qk_pitch = (v_idx < n) ? kq->kp : kq->qp;
+                    const uint16_t* qk_src =
+                        (v_idx < n ? kq->k + (long)(h * n + v_idx) * kGkd : kq->q + (long)h * kGkd) + d0;
+
+                    uint2 uh0 = make_uint2(0u, 0u), uh1 = make_uint2(0u, 0u), uh2 = make_uint2(0u, 0u);
+                    if (warm) {
+                        const long co0 = (long)coff * cs2;
+                        const long co1 = co0 + cs2, co2 = co0 + 2L * cs2;
+                        const uint16_t* d_0 = cs0;
+                        const uint16_t* d_1 = cs0 + cs1;
+                        const uint16_t* d_2 = cs0 + 2L * cs1;
+                        const uint16_t* d_3 = cs0 + 3L * cs1;
+                        uh0 = make_uint2(ldg_u16(d_0 + co0) | (ldg_u16(d_1 + co0) << 16),
+                                         ldg_u16(d_2 + co0) | (ldg_u16(d_3 + co0) << 16));
+                        uh1 = make_uint2(ldg_u16(d_0 + co1) | (ldg_u16(d_1 + co1) << 16),
+                                         ldg_u16(d_2 + co1) | (ldg_u16(d_3 + co1) << 16));
+                        uh2 = make_uint2(ldg_u16(d_0 + co2) | (ldg_u16(d_1 + co2) << 16),
+                                         ldg_u16(d_2 + co2) | (ldg_u16(d_3 + co2) << 16));
+                    }
+                    const long long hb0 = ((long long)head_idx * 3LL + 0LL) * kVsCoopMaxV + v_idx;
+                    const long long hb1 = ((long long)head_idx * 3LL + 1LL) * kVsCoopMaxV + v_idx;
+                    const long long hb2 = ((long long)head_idx * 3LL + 2LL) * kVsCoopMaxV + v_idx;
+                    *(uint2*)(hist_g + hb0 * kGkd + d0) = uh0;
+                    *(uint2*)(hist_g + hb1 * kGkd + d0) = uh1;
+                    *(uint2*)(hist_g + hb2 * kGkd + d0) = uh2;
+
+                    uint2 cur = *(const uint2*)(qk_src + (long)b0 * qk_pitch);
+                    for (int ti = 0; ti < len; ++ti) {
+                        const uint2 nxt =
+                            (ti + 1 < len) ? *(const uint2*)(qk_src + (long)(b0 + ti + 1) * qk_pitch)
+                                           : make_uint2(0u, 0u);
+                        const float a0 = bf16w_lo(uh0.x) * bf16w_lo(cw0.x) + bf16w_lo(uh1.x) * bf16w_hi(cw0.x) +
+                                         bf16w_lo(uh2.x) * bf16w_lo(cw0.y) + bf16w_lo(cur.x) * bf16w_hi(cw0.y);
+                        const float a1 = bf16w_hi(uh0.x) * bf16w_lo(cw1.x) + bf16w_hi(uh1.x) * bf16w_hi(cw1.x) +
+                                         bf16w_hi(uh2.x) * bf16w_lo(cw1.y) + bf16w_hi(cur.x) * bf16w_hi(cw1.y);
+                        const float a2 = bf16w_lo(uh0.y) * bf16w_lo(cw2.x) + bf16w_lo(uh1.y) * bf16w_hi(cw2.x) +
+                                         bf16w_lo(uh2.y) * bf16w_lo(cw2.y) + bf16w_lo(cur.y) * bf16w_hi(cw2.y);
+                        const float a3 = bf16w_hi(uh0.y) * bf16w_lo(cw3.x) + bf16w_hi(uh1.y) * bf16w_hi(cw3.x) +
+                                         bf16w_hi(uh2.y) * bf16w_lo(cw3.y) + bf16w_hi(cur.y) * bf16w_hi(cw3.y);
+                        const uint16_t ob0 = bf_rne(gdp_siluf(a0));
+                        const uint16_t ob1 = bf_rne(gdp_siluf(a1));
+                        const uint16_t ob2 = bf_rne(gdp_siluf(a2));
+                        const uint16_t ob3 = bf_rne(gdp_siluf(a3));
+                        const long long out_idx = ((long long)(b0 + ti) * kq->H + h) * kVsCoopMaxV + v_idx;
+                        *(uint2*)(kq_g + out_idx * kGkd + d0) = make_uint2(
+                            (uint32_t)ob0 | ((uint32_t)ob1 << 16), (uint32_t)ob2 | ((uint32_t)ob3 << 16));
+                        const float f0 = bfv(ob0), f1 = bfv(ob1), f2 = bfv(ob2), f3 = bfv(ob3);
+                        const float ss = r4d_wave_sum((f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3));
+                        if (lane == 0)
+                            r_g[out_idx] = (v_idx < n ? 1.0f : kq->scale) * rsqrtf(ss + kq->eps);
+                        uh0 = uh1; uh1 = uh2; uh2 = cur; cur = nxt;
+                    }
+                }
+            }
+
+            /* Overlap anchor replay (or first v conv1d) with L2 stores before Barrier 1. */
+            if (do_replay) {
+                stage_rep(0, rc0);
+                lds_barrier();
+                run_rep(rc0);
+                for (int i0 = kRepChunk; i0 < na; i0 += kRepChunk) {
+                    const int rc = (na - i0) < kRepChunk ? (na - i0) : kRepChunk;
+                    lds_barrier();
+                    stage_rep(i0, rc);
+                    lds_barrier();
+                    run_rep(rc);
+                }
+            } else {
+                stage_v_upd(0, ct0);
+            }
+            {
+                const NemoGdpFusedKarg k2c = nemo_gdp_karg();
+                if (k2c->anchor && (!warm || na > 0)) {
+                    float* arow = k2c->state + (long)anc * k2c->ss0 + (long)h * k2c->ss1 + (long)e * kGkd;
+#pragma unroll
+                    for (int m = 0; m < kF4; ++m)
+                        *(float4*)(arow + 4 * (part + kRowL * m)) =
+                            make_float4(S[4 * m + 0], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
+                }
+            }
+
+            /* Barrier 1: per-head co-resident L2 barrier across the VS WGs (slot 0=VS4, 1=VS8). */
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#ifdef __HIP_DEVICE_COMPILE__
+            asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#endif
+            lds_barrier();
+            if (tid == 0) {
+                const NemoGdpFusedKarg kb = nemo_gdp_karg();
+                const int head_idx = s * kb->H + h;
+                unsigned int* const cp = &kb->head_ctr[3 * head_idx + ((VS == 8) ? 1 : 0)];
+                const unsigned int prev = __hip_atomic_fetch_add(
+                    cp, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                const unsigned int target = (prev / (unsigned)VS + 1u) * (unsigned)VS;
+                while ((int)(__hip_atomic_load(cp, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+            lds_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+            /* Coop Super-Phase 2: reduce ab_part across VS shards and load chunk 0 kq/r from L2. */
+            {
+                const NemoGdpFusedKarg k2a = nemo_gdp_karg();
+                const long long th = (long long)k2a->vs_T * k2a->H;
+                const float* ab_part = k2a->vs_u + gdp_vs_coop_off_ab(th);
+                const float neg_ea = -expf(k2a->alog[h]), dtb = k2a->dtb[h];
+                const int ab_total = len * (n + 1);
+                for (int idx = tid; idx < ab_total; idx += THR) {
+                    const int ti = (HN > 0) ? (idx >> 2) : (idx / (n + 1));
+                    const int r  = (HN > 0) ? (idx & 3)  : (idx - ti * (n + 1));
+                    const float* p = ab_part +
+                        (((long long)(b0 + ti) * k2a->H + h) * kVsCoopMaxV + r) * 8LL;
+                    float sum;
+                    if constexpr (VS == 4) {
+                        sum = (p[0] + p[1]) + (p[2] + p[3]);
+                    } else {
+                        sum = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+                    }
+                    const float ab_val = bfv(bf_rne(sum));
+                    if (r == 0) {
+                        float gd = neg_ea * softplus20(ab_val + dtb);
+                        if (k2a->has_decay_lb && gd < k2a->decay_lb) gd = k2a->decay_lb;
+                        sm.s_gdec[ti]  = gd;
+                        sm.s_alpha[ti] = gdp_expf(gd);
+                    } else {
+                        sm.s_bt[ti][r - 1] = gdp_sigmoidf(ab_val);
+                    }
+                }
+            }
+            load_kq_upd(0, ct0);
+            if (do_replay) stage_v_upd(0, ct0);
+            lds_barrier();
+        } else {
+            /* Fallback Super-Phase 1a: unsharded FUSE_AB when grid exceeds co-resident capacity. */
+            {
+                const NemoGdpFusedKarg k1 = nemo_gdp_karg();
+                const int ab0 = len < kAbBatch ? len : kAbBatch;
+                const uint16_t* wa  = k1->ab_w + (long)h * k1->ab_wp;
+                const uint16_t* wb0 = k1->ab_w + (long)(k1->H + h * n) * k1->ab_wp;
+                if (ab0 == 1) {
+                    const uint16_t* x_row = k1->in_x + (long)b0 * k1->in_xp;
+                    if (k1->ab_aligned && w * 32 * 8 >= k1->K_in) {
+                        if (lane == 0) {
+#pragma unroll
+                            for (int r = 0; r <= kMaxNLoc; ++r)
+                                if (HN > 0 || r <= n) sm.ab_tmp[0][r][w] = 0.f;
+                        }
+                    } else {
+                        float acc1[1 + kMaxNLoc];
+#pragma unroll
+                        for (int r = 0; r <= kMaxNLoc; ++r) acc1[r] = 0.f;
+                        if (k1->ab_aligned) {
+                            for (int k = tid * 8; k < k1->K_in; k += THR * 8) {
+                                const r4d_u32x4 xv = *(const r4d_u32x4*)(x_row + k);
+                                r4d_u32x4 wv[1 + kMaxNLoc];
+                                wv[0] = *(const r4d_u32x4*)(wa + k);
+#pragma unroll
+                                for (int j = 0; j < kMaxNLoc; ++j)
+                                    wv[1 + j] = (HN > 0 || j < n)
+                                                    ? *(const r4d_u32x4*)(wb0 + (long)j * k1->ab_wp + k)
+                                                    : r4d_u32x4{ 0u, 0u, 0u, 0u };
+                                const float xf0 = bf16w_lo(xv[0]), xf1 = bf16w_hi(xv[0]);
+                                const float xf2 = bf16w_lo(xv[1]), xf3 = bf16w_hi(xv[1]);
+                                const float xf4 = bf16w_lo(xv[2]), xf5 = bf16w_hi(xv[2]);
+                                const float xf6 = bf16w_lo(xv[3]), xf7 = bf16w_hi(xv[3]);
+#pragma unroll
+                                for (int r = 0; r <= kMaxNLoc; ++r) {
+                                    if (HN > 0 || r <= n) {
+                                        float p0 = __builtin_fmaf(xf0, bf16w_lo(wv[r][0]), acc1[r]);
+                                        float p1 = xf1 * bf16w_hi(wv[r][0]);
+                                        p0 = __builtin_fmaf(xf2, bf16w_lo(wv[r][1]), p0);
+                                        p1 = __builtin_fmaf(xf3, bf16w_hi(wv[r][1]), p1);
+                                        p0 = __builtin_fmaf(xf4, bf16w_lo(wv[r][2]), p0);
+                                        p1 = __builtin_fmaf(xf5, bf16w_hi(wv[r][2]), p1);
+                                        p0 = __builtin_fmaf(xf6, bf16w_lo(wv[r][3]), p0);
+                                        p1 = __builtin_fmaf(xf7, bf16w_hi(wv[r][3]), p1);
+                                        acc1[r] = p0 + p1;
+                                    }
+                                }
+                            }
                         } else {
-                            sm.s_bt[ab_t][tid - 1] = gdp_sigmoidf(ab_val);
+                            for (int k = tid; k < k1->K_in; k += THR) {
+                                const float xv = bf16w_lo(ldg_u16(x_row + k));
+                                acc1[0] = __builtin_fmaf(xv, bf16w_lo(ldg_u16(wa + k)), acc1[0]);
+#pragma unroll
+                                for (int j = 0; j < kMaxNLoc; ++j)
+                                    if (HN > 0 || j < n)
+                                        acc1[1 + j] = __builtin_fmaf(
+                                            xv, bf16w_lo(ldg_u16(wb0 + (long)j * k1->ab_wp + k)),
+                                            acc1[1 + j]);
+                            }
+                        }
+#pragma unroll
+                        for (int r = 0; r <= kMaxNLoc; ++r) {
+                            if (HN > 0 || r <= n) {
+                                const float ws = r4d_wave_sum(acc1[r]);
+                                if (lane == 0) sm.ab_tmp[0][r][w] = ws;
+                            }
+                        }
+                    }
+                } else {
+                    const uint16_t* x_base = k1->in_x + (long)b0 * k1->in_xp;
+                    if (k1->ab_aligned && w * 32 * 8 >= k1->K_in) {
+                        if (lane == 0) {
+#pragma unroll
+                            for (int c = 0; c < kAbBatch; ++c)
+                                if (c < ab0) {
+#pragma unroll
+                                    for (int r = 0; r <= kMaxNLoc; ++r)
+                                        if (HN > 0 || r <= n) sm.ab_tmp[c][r][w] = 0.f;
+                                }
+                        }
+                    } else {
+                        float acc[kAbBatch][1 + kMaxNLoc];
+#pragma unroll
+                        for (int c = 0; c < kAbBatch; ++c)
+#pragma unroll
+                            for (int r = 0; r <= kMaxNLoc; ++r) acc[c][r] = 0.f;
+                        if (k1->ab_aligned) {
+                            for (int k = tid * 8; k < k1->K_in; k += THR * 8) {
+                                r4d_u32x4 xv[kAbBatch];
+#pragma unroll
+                                for (int c = 0; c < kAbBatch; ++c)
+                                    xv[c] = c < ab0 ? *(const r4d_u32x4*)(x_base + (long)c * k1->in_xp + k)
+                                                    : r4d_u32x4{ 0u, 0u, 0u, 0u };
+                                r4d_u32x4 wv[1 + kMaxNLoc];
+                                wv[0] = *(const r4d_u32x4*)(wa + k);
+#pragma unroll
+                                for (int j = 0; j < kMaxNLoc; ++j)
+                                    wv[1 + j] = (HN > 0 || j < n)
+                                                    ? *(const r4d_u32x4*)(wb0 + (long)j * k1->ab_wp + k)
+                                                    : r4d_u32x4{ 0u, 0u, 0u, 0u };
+#pragma unroll
+                                for (int c = 0; c < kAbBatch; ++c) {
+                                    if (c < ab0) {
+                                        const float xf0 = bf16w_lo(xv[c][0]), xf1 = bf16w_hi(xv[c][0]);
+                                        const float xf2 = bf16w_lo(xv[c][1]), xf3 = bf16w_hi(xv[c][1]);
+                                        const float xf4 = bf16w_lo(xv[c][2]), xf5 = bf16w_hi(xv[c][2]);
+                                        const float xf6 = bf16w_lo(xv[c][3]), xf7 = bf16w_hi(xv[c][3]);
+#pragma unroll
+                                        for (int r = 0; r <= kMaxNLoc; ++r) {
+                                            if (HN > 0 || r <= n) {
+                                                float p0 = __builtin_fmaf(xf0, bf16w_lo(wv[r][0]), acc[c][r]);
+                                                float p1 = xf1 * bf16w_hi(wv[r][0]);
+                                                p0 = __builtin_fmaf(xf2, bf16w_lo(wv[r][1]), p0);
+                                                p1 = __builtin_fmaf(xf3, bf16w_hi(wv[r][1]), p1);
+                                                p0 = __builtin_fmaf(xf4, bf16w_lo(wv[r][2]), p0);
+                                                p1 = __builtin_fmaf(xf5, bf16w_hi(wv[r][2]), p1);
+                                                p0 = __builtin_fmaf(xf6, bf16w_lo(wv[r][3]), p0);
+                                                p1 = __builtin_fmaf(xf7, bf16w_hi(wv[r][3]), p1);
+                                                acc[c][r] = p0 + p1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int k = tid; k < k1->K_in; k += THR) {
+                                float xv[kAbBatch];
+#pragma unroll
+                                for (int c = 0; c < kAbBatch; ++c)
+                                    xv[c] = c < ab0 ? bf16w_lo(ldg_u16(x_base + (long)c * k1->in_xp + k)) : 0.f;
+                                const float w0 = bf16w_lo(ldg_u16(wa + k));
+#pragma unroll
+                                for (int c = 0; c < kAbBatch; ++c)
+                                    if (c < ab0) acc[c][0] = __builtin_fmaf(xv[c], w0, acc[c][0]);
+#pragma unroll
+                                for (int j = 0; j < kMaxNLoc; ++j) {
+                                    if (HN > 0 || j < n) {
+                                        const float wj = bf16w_lo(ldg_u16(wb0 + (long)j * k1->ab_wp + k));
+#pragma unroll
+                                        for (int c = 0; c < kAbBatch; ++c)
+                                            if (c < ab0) acc[c][1 + j] = __builtin_fmaf(xv[c], wj, acc[c][1 + j]);
+                                    }
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int c = 0; c < kAbBatch; ++c) {
+                            if (c < ab0) {
+#pragma unroll
+                                for (int r = 0; r <= kMaxNLoc; ++r) {
+                                    if (HN > 0 || r <= n) {
+                                        const float ws = r4d_wave_sum(acc[c][r]);
+                                        if (lane == 0) sm.ab_tmp[c][r][w] = ws;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
 
-        /* Super-Phase 2b: Replay accepted anchor records on our V_SLICE and commit state[anc]. */
-        auto run_rep = [&](int rc) __attribute__((always_inline)) {
-            for (int ci = 0; ci < rc; ++ci) {
-                const float alpha = sm.u.rep.alpha[ci];
+            /* Fallback Super-Phase 1b: overlap either first replay chunk or first upd chunk. */
+            if (do_replay) stage_rep(0, rc0);
+            else           stage_upd_full(0, ct0);
+
+            lds_barrier();
+
+            /* Fallback Super-Phase 2a: finalize FUSE_AB batch 0 and any tokens past kAbBatch. */
+            {
+                const NemoGdpFusedKarg k1r = nemo_gdp_karg();
+                const float neg_ea = -expf(k1r->alog[h]), dtb = k1r->dtb[h];
+                const int ab0 = len < kAbBatch ? len : kAbBatch;
+                const int rc_c = tid >> 3, rc_r = tid & 7;
+                if (rc_c < ab0 && rc_r <= n) {
+                    const float* p = sm.ab_tmp[rc_c][rc_r];
+                    const float sum = (p[0] + p[1]) + (p[2] + p[3]);
+                    const float ab_val = bfv(bf_rne(sum));
+                    if (rc_r == 0) {
+                        float gd = neg_ea * softplus20(ab_val + dtb);
+                        if (k1r->has_decay_lb && gd < k1r->decay_lb) gd = k1r->decay_lb;
+                        sm.s_gdec[rc_c]  = gd;
+                        sm.s_alpha[rc_c] = gdp_expf(gd);
+                    } else {
+                        sm.s_bt[rc_c][rc_r - 1] = gdp_sigmoidf(ab_val);
+                    }
+                }
+                if (len > kAbBatch) {
+                    const uint16_t* wa  = k1r->ab_w + (long)h * k1r->ab_wp;
+                    const uint16_t* wb0 = k1r->ab_w + (long)(k1r->H + h * n) * k1r->ab_wp;
+                    for (int ab_t = kAbBatch; ab_t < len; ++ab_t) {
+                        lds_barrier();
+                        const uint16_t* x_row = k1r->in_x + (long)(b0 + ab_t) * k1r->in_xp;
+                        float acc1[1 + kMaxNLoc];
 #pragma unroll
-                for (int d = 0; d < kCols; ++d) S[d] *= alpha;
-                if constexpr (HN > 0) {
+                        for (int r = 0; r <= kMaxNLoc; ++r) acc1[r] = 0.f;
+                        if (k1r->ab_aligned) {
+                            for (int k = tid * 8; k < k1r->K_in; k += THR * 8) {
+                                const r4d_u32x4 xv = *(const r4d_u32x4*)(x_row + k);
+                                r4d_u32x4 wv[1 + kMaxNLoc];
+                                wv[0] = *(const r4d_u32x4*)(wa + k);
 #pragma unroll
-                    for (int j = 0; j < HN; ++j)
-                        gdp_step_row_f32<kCols, kRowL>(S, sm.u.rep.kn[ci][j], part,
-                                                       sm.u.rep.vv[ci][j][e_loc], sm.u.rep.bt[ci][j]);
-                } else {
-                    for (int j = 0; j < n; ++j)
-                        gdp_step_row_f32<kCols, kRowL>(S, sm.u.rep.kn[ci][j], part,
-                                                       sm.u.rep.vv[ci][j][e_loc], sm.u.rep.bt[ci][j]);
+                                for (int j = 0; j < kMaxNLoc; ++j)
+                                    wv[1 + j] = (HN > 0 || j < n)
+                                                    ? *(const r4d_u32x4*)(wb0 + (long)j * k1r->ab_wp + k)
+                                                    : r4d_u32x4{ 0u, 0u, 0u, 0u };
+                                const float xf0 = bf16w_lo(xv[0]), xf1 = bf16w_hi(xv[0]);
+                                const float xf2 = bf16w_lo(xv[1]), xf3 = bf16w_hi(xv[1]);
+                                const float xf4 = bf16w_lo(xv[2]), xf5 = bf16w_hi(xv[2]);
+                                const float xf6 = bf16w_lo(xv[3]), xf7 = bf16w_hi(xv[3]);
+#pragma unroll
+                                for (int r = 0; r <= kMaxNLoc; ++r) {
+                                    if (HN > 0 || r <= n) {
+                                        float p0 = __builtin_fmaf(xf0, bf16w_lo(wv[r][0]), acc1[r]);
+                                        float p1 = xf1 * bf16w_hi(wv[r][0]);
+                                        p0 = __builtin_fmaf(xf2, bf16w_lo(wv[r][1]), p0);
+                                        p1 = __builtin_fmaf(xf3, bf16w_hi(wv[r][1]), p1);
+                                        p0 = __builtin_fmaf(xf4, bf16w_lo(wv[r][2]), p0);
+                                        p1 = __builtin_fmaf(xf5, bf16w_hi(wv[r][2]), p1);
+                                        p0 = __builtin_fmaf(xf6, bf16w_lo(wv[r][3]), p0);
+                                        p1 = __builtin_fmaf(xf7, bf16w_hi(wv[r][3]), p1);
+                                        acc1[r] = p0 + p1;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int k = tid; k < k1r->K_in; k += THR) {
+                                const float xv = bf16w_lo(ldg_u16(x_row + k));
+                                acc1[0] = __builtin_fmaf(xv, bf16w_lo(ldg_u16(wa + k)), acc1[0]);
+#pragma unroll
+                                for (int j = 0; j < kMaxNLoc; ++j)
+                                    if (HN > 0 || j < n)
+                                        acc1[1 + j] = __builtin_fmaf(
+                                            xv, bf16w_lo(ldg_u16(wb0 + (long)j * k1r->ab_wp + k)),
+                                            acc1[1 + j]);
+                            }
+                        }
+#pragma unroll
+                        for (int r = 0; r <= kMaxNLoc; ++r) {
+                            if (HN > 0 || r <= n) {
+                                const float ws = r4d_wave_sum(acc1[r]);
+                                if (lane == 0) sm.ab_tmp[0][r][w] = ws;
+                            }
+                        }
+                        lds_barrier();
+                        if (tid <= n) {
+                            const float* p = sm.ab_tmp[0][tid];
+                            const float sum = (p[0] + p[1]) + (p[2] + p[3]);
+                            const float ab_val = bfv(bf_rne(sum));
+                            if (tid == 0) {
+                                float gd = neg_ea * softplus20(ab_val + dtb);
+                                if (k1r->has_decay_lb && gd < k1r->decay_lb) gd = k1r->decay_lb;
+                                sm.s_gdec[ab_t]  = gd;
+                                sm.s_alpha[ab_t] = gdp_expf(gd);
+                            } else {
+                                sm.s_bt[ab_t][tid - 1] = gdp_sigmoidf(ab_val);
+                            }
+                        }
+                    }
                 }
             }
-        };
-        if (do_replay) {
-            run_rep(rc0);
-            for (int i0 = kRepChunk; i0 < na; i0 += kRepChunk) {
-                const int rc = (na - i0) < kRepChunk ? (na - i0) : kRepChunk;
-                lds_barrier();
-                stage_rep(i0, rc);
-                lds_barrier();
-                run_rep(rc);
-            }
-        }
-        {
-            const NemoGdpFusedKarg k2c = nemo_gdp_karg();
-            if (k2c->anchor && (!warm || na > 0)) {
-                float* arow = k2c->state + (long)anc * k2c->ss0 + (long)h * k2c->ss1 + (long)e * kGkd;
-#pragma unroll
-                for (int m = 0; m < kF4; ++m)
-                    *(float4*)(arow + 4 * (part + kRowL * m)) =
-                        make_float4(S[4 * m + 0], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
-            }
-        }
 
-        lds_barrier();
-        if (do_replay) {
-            stage_upd(0, ct0);
+            /* Fallback Super-Phase 2b: Replay accepted anchor records and commit state[anc]. */
+            if (do_replay) {
+                run_rep(rc0);
+                for (int i0 = kRepChunk; i0 < na; i0 += kRepChunk) {
+                    const int rc = (na - i0) < kRepChunk ? (na - i0) : kRepChunk;
+                    lds_barrier();
+                    stage_rep(i0, rc);
+                    lds_barrier();
+                    run_rep(rc);
+                }
+            }
+            {
+                const NemoGdpFusedKarg k2c = nemo_gdp_karg();
+                if (k2c->anchor && (!warm || na > 0)) {
+                    float* arow = k2c->state + (long)anc * k2c->ss0 + (long)h * k2c->ss1 + (long)e * kGkd;
+#pragma unroll
+                    for (int m = 0; m < kF4; ++m)
+                        *(float4*)(arow + 4 * (part + kRowL * m)) =
+                            make_float4(S[4 * m + 0], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
+                }
+            }
+
             lds_barrier();
+            if (do_replay) {
+                stage_upd_full(0, ct0);
+                lds_barrier();
+            }
         }
 
         /* Super-Phase 3: Own V_SLICE factor vv write + recurrence + gated u_gate -> vs_u. */
@@ -3274,7 +3668,12 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_i
             const int ct = (len - t0) < kChunk ? (len - t0) : kChunk;
             if (t0 > 0) {
                 lds_barrier();
-                stage_upd(t0, ct);
+                if (coop) {
+                    load_kq_upd(t0, ct);
+                    stage_v_upd(t0, ct);
+                } else {
+                    stage_upd_full(t0, ct);
+                }
                 lds_barrier();
             }
 
@@ -3371,10 +3770,10 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_i
     const int head_idx = s * k4->H + h;
     if (tid == 0) {
         const unsigned prev = __hip_atomic_fetch_add(
-            &k4->head_ctr[head_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            &k4->head_ctr[3 * head_idx + 2], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
         const int last = (prev + 1u == (unsigned)VS) ? 1 : 0;
         if (last)
-            __hip_atomic_store(&k4->head_ctr[head_idx], 0u, __ATOMIC_RELAXED,
+            __hip_atomic_store(&k4->head_ctr[3 * head_idx + 2], 0u, __ATOMIC_RELAXED,
                                __HIP_MEMORY_SCOPE_AGENT);
         sm.s_flag = last;
     }
@@ -3384,6 +3783,10 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_i
         if (!dead) {
             const int n = (HN > 0) ? HN : k4->n;
             const bool has_acc = k4->acc != nullptr;
+            const bool coop4 = (k4->vs_coop != 0);
+            const long long th4 = (long long)k4->vs_T * k4->H;
+            const uint16_t* hist_g4 =
+                coop4 ? (const uint16_t*)(k4->vs_u + gdp_vs_coop_off_hist(th4)) : nullptr;
             const int q_dim = k4->H * kGkd;
             const int d0 = lane * 4;
             const int cs1 = k4->cs1, cs2 = k4->cs2;
@@ -3395,9 +3798,16 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_i
                 const int qk_pitch = (v_idx < n) ? k4->kp : k4->qp;
                 const uint16_t* qk_src =
                     (v_idx < n ? k4->k + (long)(h * n + v_idx) * kGkd : k4->q + (long)h * kGkd) + d0;
+                auto load_hist = [&](int tap) -> uint2 {
+                    if (coop4) {
+                        const long long hb = ((long long)head_idx * 3LL + tap) * kVsCoopMaxV + v_idx;
+                        return *(const uint2*)(hist_g4 + hb * kGkd + d0);
+                    }
+                    return *(const uint2*)&sm.qk_hist[tap][v_idx][d0];
+                };
                 if (has_acc) {
-                    const uint2 uh1 = *(const uint2*)&sm.qk_hist[1][v_idx][d0];
-                    const uint2 uh2 = *(const uint2*)&sm.qk_hist[2][v_idx][d0];
+                    const uint2 uh1 = load_hist(1);
+                    const uint2 uh2 = load_hist(2);
                     cs0[0]               = (uint16_t)(uh1.x & 0xffffu);
                     cs0[cs2]             = (uint16_t)(uh2.x & 0xffffu);
                     cs0[cs1]             = (uint16_t)(uh1.x >> 16);
@@ -3417,7 +3827,7 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_i
                     }
                 } else {
                     auto tap_at = [&](int idx) -> uint2 {
-                        if (idx < 3) return *(const uint2*)&sm.qk_hist[idx][v_idx][d0];
+                        if (idx < 3) return load_hist(idx);
                         return *(const uint2*)(qk_src + (long)(b0 + idx - 3) * qk_pitch);
                     };
                     const uint2 f0 = tap_at(len + 0);
@@ -3456,6 +3866,17 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_vs_body(NemoGdpFusedArgs g_i
                         const int ti = gdp_divn<HN>(idx, n), j = idx - ti * n;
                         float* kb = fb + (long)ti * R + 1 + (long)j * (kGkd + 64 + 1);
                         kb[kd] = bfv(sm.u.upd.kq[ti][j][kd]) * sm.u.upd.r[ti][j];
+                    }
+                } else if (coop4) {
+                    const uint16_t* kq_g4 = (const uint16_t*)(k4->vs_u + gdp_vs_coop_off_kq(th4));
+                    const float* r_g4     = k4->vs_u + gdp_vs_coop_off_r(th4);
+                    for (int idx = 0; idx < total_k; ++idx) {
+                        const int ti = gdp_divn<HN>(idx, n), j = idx - ti * n;
+                        const long long base_idx = ((long long)(b0 + ti) * k4->H + h) * kVsCoopMaxV + j;
+                        const float rj = __hip_atomic_load(&r_g4[base_idx], __ATOMIC_RELAXED,
+                                                           __HIP_MEMORY_SCOPE_AGENT);
+                        float* kb = fb + (long)ti * R + 1 + (long)j * (kGkd + 64 + 1);
+                        kb[kd] = bfv(kq_g4[base_idx * kGkd + kd]) * rj;
                     }
                 } else {
                     for (int v_idx = w; v_idx < n; v_idx += kWaves) {
@@ -3703,6 +4124,64 @@ float* nemo_gdp_vs_u(GdpSyncInst* inst, long long nfloats, hipStream_t stream) {
     return np;
 }
 
+int query_safe_max_wgs_vs() {
+    int dev = 0, num_cus = 0;
+    if (hipGetDevice(&dev) != hipSuccess ||
+        hipDeviceGetAttribute(&num_cus, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
+        num_cus <= 0) {
+        return 0;
+    }
+    int b83_c = 0, b83_u = 0, b43_c = 0, b43_u = 0;
+    int b80_c = 0, b80_u = 0, b40_c = 0, b40_u = 0;
+    if (r4d_gfx12_occupancy_max_blocks(
+            &b83_c, nemo_gdp_anchor_v64_vs_kernel<8, 3, r4dchain>, 128, 0) != hipSuccess ||
+        r4d_gfx12_occupancy_max_blocks(
+            &b83_u, nemo_gdp_anchor_v64_vs_kernel<8, 3, R4dUnchained>, 128, 0) != hipSuccess ||
+        r4d_gfx12_occupancy_max_blocks(
+            &b43_c, nemo_gdp_anchor_v64_vs_kernel<4, 3, r4dchain>, 128, 0) != hipSuccess ||
+        r4d_gfx12_occupancy_max_blocks(
+            &b43_u, nemo_gdp_anchor_v64_vs_kernel<4, 3, R4dUnchained>, 128, 0) != hipSuccess ||
+        r4d_gfx12_occupancy_max_blocks(
+            &b80_c, nemo_gdp_anchor_v64_vs_kernel<8, 0, r4dchain>, 128, 0) != hipSuccess ||
+        r4d_gfx12_occupancy_max_blocks(
+            &b80_u, nemo_gdp_anchor_v64_vs_kernel<8, 0, R4dUnchained>, 128, 0) != hipSuccess ||
+        r4d_gfx12_occupancy_max_blocks(
+            &b40_c, nemo_gdp_anchor_v64_vs_kernel<4, 0, r4dchain>, 128, 0) != hipSuccess ||
+        r4d_gfx12_occupancy_max_blocks(
+            &b40_u, nemo_gdp_anchor_v64_vs_kernel<4, 0, R4dUnchained>, 128, 0) != hipSuccess) {
+        return 0;
+    }
+    int m = b83_c;
+    if (b83_u < m) m = b83_u;
+    if (b43_c < m) m = b43_c;
+    if (b43_u < m) m = b43_u;
+    if (b80_c < m) m = b80_c;
+    if (b80_u < m) m = b80_u;
+    if (b40_c < m) m = b40_c;
+    if (b40_u < m) m = b40_u;
+    return m > 0 ? num_cus * m : 0;
+}
+
+struct FallbackVsSafeEntry {
+    int dev;
+    int safe_wgs;
+};
+std::mutex g_fb_vs_safe_mu;
+std::vector<FallbackVsSafeEntry> g_fb_vs_safe;
+
+int nemo_gdp_safe_max_wgs_vs(GdpSyncInst* inst) {
+    if (inst) return inst->safe_max_wgs_vs;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return 0;
+    std::lock_guard<std::mutex> lk(g_fb_vs_safe_mu);
+    for (const auto& e : g_fb_vs_safe) {
+        if (e.dev == dev) return e.safe_wgs;
+    }
+    const int sw = query_safe_max_wgs_vs();
+    g_fb_vs_safe.push_back({ dev, sw });
+    return sw;
+}
+
 bool fits_i32(long long x) { return x >= 0 && x <= 0x7fffffffLL; }
 bool al_n(const void* p, unsigned bytes) { return (((uintptr_t)p) & (bytes - 1u)) == 0u; }
 
@@ -3745,6 +4224,7 @@ extern "C" int r4d_rad_nemo_gdp_update_init(const RadParam* /*p*/, int /*n_p*/,
     inst->safe_max_wgs_128 = 0;
     inst->safe_max_wgs_h10 = 0;
     inst->safe_max_wgs_h5 = 0;
+    inst->safe_max_wgs_vs = query_safe_max_wgs_vs();
     int dev = 0, num_cus = 0, b_ch = 0, b_un = 0;
     if (hipGetDevice(&dev) == hipSuccess &&
         hipDeviceGetAttribute(&num_cus, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
@@ -4079,23 +4559,27 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
             if (vsp == 4 || vsp == 8) {
                 if (T <= 48) vs = vsp;
             } else if (vsp == 1 && T <= 48) {
-                if (nh_tot <= 8 && (nh_tot * 8 <= 64)) {
-                    /* Nano TP4 (H=6, N=1 -> 48 WGs) and Flash TP8 (H=5, N=1 -> 40 WGs). */
+                if (nh_tot <= 16 && (nh_tot * 8 <= 128)) {
+                    /* Flash TP4 (H=10, N=1 -> 80 WGs, 0 idle CUs), Nano TP2 (H=12, N=1 -> 96 WGs),
+                     * Nano TP4 (H=6, N=1..2 -> 48..96 WGs), and Flash TP8 (H=5, N=1..3 -> 40..120 WGs). */
                     vs = 8;
-                } else if (nh_tot <= 16 && (nh_tot * 4 <= 64)) {
-                    /* Nano TP2 (H=12, N=1 -> 48 WGs), Flash TP4 (H=10, N=1 -> 40 WGs),
-                     * Nano TP4 (H=6, N=2 -> 48 WGs), and Flash TP8 (H=5, N=2 -> 40 WGs). */
+                } else if (nh_tot <= 32 && (nh_tot * 4 <= 128)) {
                     vs = 4;
                 }
             }
         }
         (void)M_eff;
         if (vs > 1) {
-            if (nh_tot >= (1LL << 31)) return R4D_NO(RAD_E_SHAPE);
-            fg.head_ctr = nemo_gdp_head_ctr(inst, (int)nh_tot, stream);
-            fg.vs_u     = nemo_gdp_vs_u(inst, T * H * 64LL, stream);
-            if (!fg.head_ctr || !fg.vs_u) return R4D_NO(RAD_E_DEVICE);
+            if (3LL * nh_tot >= (1LL << 31)) return R4D_NO(RAD_E_SHAPE);
             const long long vs_wgs = (long long)vs * nh_tot;
+            const int safe_vs_wgs = nemo_gdp_safe_max_wgs_vs(inst);
+            fg.vs_coop = (gdp_vs_coop_enabled() && safe_vs_wgs > 0 && vs_wgs <= safe_vs_wgs) ? 1 : 0;
+            fg.vs_T    = (int)T;
+            const long long vsu_floats =
+                fg.vs_coop ? gdp_vs_coop_total_floats(T * H, nh_tot) : (T * H * 64LL);
+            fg.head_ctr = nemo_gdp_head_ctr(inst, (int)(3LL * nh_tot), stream);
+            fg.vs_u     = nemo_gdp_vs_u(inst, vsu_floats, stream);
+            if (!fg.head_ctr || !fg.vs_u) return R4D_NO(RAD_E_DEVICE);
             const bool use_ch = ch_req && (ch_unb || vs_wgs * 4 <= 384);
             const dim3 vgrid((unsigned)vs, (unsigned)H, (unsigned)N);
             auto emit_vs = [&](auto vs_c, auto hn_c) -> int {
