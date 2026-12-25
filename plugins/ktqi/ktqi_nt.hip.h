@@ -1278,16 +1278,15 @@ __global__ void __launch_bounds__(256) ktqi_wdec_kernel(KtqiGemm q) {
 }
 
 #ifdef KTQI_NT_SHARED_IMPL
-template <int CB>   // as ktqi_nt_prep_kernel: one instance in the shared TU
-__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6)))
-ktqi_gemm_t2_kernel(KtqiGemm q, int t2_group) {
+template <int MT>
+static __device__ __forceinline__ void ktqi_gemm_t2_body(KtqiGemm q, int t2_group, float* lds) {
   const Ktqr4dDenseGemm& p = q.g;
-  extern __shared__ float lds[];
   const Planes w = planes_of(p, 0);
-  constexpr int MT = T2_MT, NPW = T2_NPW, WN = T2_WN, KC = T2_KC, BM = T2_BM, BN = T2_BN, NTH = 256;
-  constexpr int RT = BM / 16, ASLAB = RT * KC * WAVE32 * 8;   // halfs, [RT][KC][32] v8h (4 KiB per buffer)
-  constexpr int NLA = BM * KC * 2 / NTH;                      // 1 v4u load/thread
+  constexpr int NPW = T2_NPW, WN = T2_WN, KC = T2_KC, BM = 16 * MT * T2_WM, BN = T2_BN, NTH = 256;
+  constexpr int RT = BM / 16, ASLAB = RT * KC * WAVE32 * 8;   // halfs, [RT][KC][32] v8h (4 KiB/buf at BM=64, 8 KiB/buf at BM=128)
+  constexpr int NLA = BM * KC * 2 / NTH;                      // 1 (BM=64) or 2 (BM=128) v4u loads/thread
   static_assert(BM * KC * 2 % NTH == 0, "every thread loads the same number of activation chunks");
+  static_assert(2 * ASLAB * (int)sizeof(_Float16) <= 32768, "activation double buffer fits inside 32 KiB dynamic LDS");
   const int M = p.T, n0 = p.n_expert, NC = p.top_k, ntc = NC / 16;
   const int nmb = (M + BM - 1) / BM, nnb = NC / BN, lin = (int)blockIdx.x;
   if (lin >= nmb * nnb) return;   // cliff-padded grid tail exits before touching memory
@@ -1361,6 +1360,7 @@ ktqi_gemm_t2_kernel(KtqiGemm q, int t2_group) {
     lds_barrier();
   }
   // Epilogue: each 128-column block of the workgroup (waves wn 0..1 and 2..3) rotated per row group (4 * 8 KiB = 32 KiB).
+  // MT passes recycle the 32 KiB dynamic LDS via epilogue_block's barrier while keeping exact per-16-row WMMA order.
   const int nl = lane & 15;
 #pragma unroll
   for (int t = 0; t < MT; t++) {
@@ -1368,6 +1368,20 @@ ktqi_gemm_t2_kernel(KtqiGemm q, int t2_group) {
     epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC>(p, w, acc[t], wn % 2, 0, lane, col0 / 128 + wn / 2, row, row < M, true,
                                                          lds + (wm * 2 + wn / 2) * 2048, nullptr, q.r16);
   }
+}
+
+template <int CB>   // as ktqi_nt_prep_kernel: one instance in the shared TU
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6)))
+ktqi_gemm_t2_kernel(KtqiGemm q, int t2_group) {
+  extern __shared__ float lds[];
+  ktqi_gemm_t2_body<T2_MT>(q, t2_group, lds);
+}
+
+template <int CB>   // BM = 128, BN = 256 (MT = 4, 64 FLOP/byte on decoded p.raw)
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6)))
+ktqi_gemm_t2_bm128_kernel(KtqiGemm q, int t2_group) {
+  extern __shared__ float lds[];
+  ktqi_gemm_t2_body<4>(q, t2_group, lds);
 }
 #endif
 template <class R>
@@ -1405,17 +1419,19 @@ extern "C" int ktqi_nt_prep_go(const Ktqr4dDenseGemm* p, unsigned blocks, int ch
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-extern "C" int ktqi_t2_gemm_go(const KtqiGemm* q, unsigned grid, int t2_group, void* stream) {
+extern "C" int ktqi_t2_gemm_go(const KtqiGemm* q, unsigned grid, int t2_group, int bm, void* stream) {
   KtqiGemm arg;
   std::memcpy(&arg, q, sizeof arg);
   void* qargs[] = {&arg, &t2_group};
-  return hipLaunchKernel((const void*)ktqi_gemm_t2_kernel<KTQI_DEV_CB_MAD>, dim3(grid), dim3(256), qargs, (size_t)32768,
+  const void* fn = bm == 128 ? (const void*)ktqi_gemm_t2_bm128_kernel<KTQI_DEV_CB_MAD>
+                             : (const void*)ktqi_gemm_t2_kernel<KTQI_DEV_CB_MAD>;
+  return hipLaunchKernel(fn, dim3(grid), dim3(256), qargs, (size_t)32768,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 #else
 extern "C" unsigned* ktqi_kctr_for_shared(void* stream, const void* key);
 extern "C" int ktqi_nt_prep_go(const Ktqr4dDenseGemm* p, unsigned blocks, int chain, void* stream);
-extern "C" int ktqi_t2_gemm_go(const KtqiGemm* q, unsigned grid, int t2_group, void* stream);
+extern "C" int ktqi_t2_gemm_go(const KtqiGemm* q, unsigned grid, int t2_group, int bm, void* stream);
 #endif
 static inline unsigned* ktqi_kctr_for(void* stream, const void* key) {
   return ktqi_kctr_for_shared(stream, key);
@@ -1610,8 +1626,9 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
     int nc = (int)(t2_chunk / ((long long)K * 2)) / T2_BN * T2_BN;
     if (nc < T2_BN) nc = T2_BN;
     p.raw = a->raw;
-    const unsigned nmb = (unsigned)((a->T + T2_BM - 1) / T2_BM);
-    const int t2_grp = ktqi_t2_group_for((int)nmb, K);
+    const int t2_bm = ktqi_t2_bm_for(a->T, a->y_cols, K);
+    const unsigned nmb = (unsigned)((a->T + t2_bm - 1) / t2_bm);
+    const int t2_grp = ktqi_t2_group_for((int)nmb, K, t2_bm);
     for (int c0 = 0; c0 < a->y_cols; c0 += nc) {
       const int ncols = min(nc, a->y_cols - c0);
       p.n_expert = c0;
@@ -1622,7 +1639,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
         return RAD_E_DEVICE;
       const unsigned nnb = (unsigned)(ncols / T2_BN);
       const unsigned grid = ktqi_cliff_rows(nmb * nnb, 1u, 8u);
-      if (ktqi_t2_gemm_go(&q, grid, t2_grp, stream) != RAD_OK)
+      if (ktqi_t2_gemm_go(&q, grid, t2_grp, t2_bm, stream) != RAD_OK)
         return RAD_E_DEVICE;
     }
     return RAD_OK;

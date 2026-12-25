@@ -451,13 +451,17 @@ static void test_t2_planes() {
             }
             ++n; bad += !ok;
         }
-    // B2: T2 BM=64/BN=256 register-streamed wfetch + MALL-aware t2_group: N=256 (TP1 attn_k/v),
-    // N=512 stacked (same/distinct suh1), N=6656 wide o_proj, exact 2048-wave cliff (M=2048, N=2048),
-    // and KTQI_T2_CHUNK_MB + KTQI_T2_GROUP parity.
+    // B2: T2 BM=64 and BM=128 (BN=256) register-streamed wfetch + MALL-aware t2_group:
+    // N=256 (TP1 attn_k/v), N=512 stacked (same/distinct suh1), N=6656 wide o_proj,
+    // exact 2048-wave cliff (M=2048, N=2048), non-128 row tails (M=513, 600, 1000),
+    // bit-exact 0.0 diff between BM=64 and BM=128, plus KTQI_T2_CHUNK_MB / KTQI_T2_GROUP / KTQI_T2_BM parity.
     {
         struct T2Case { const char* name; int M, N, K, m; bool stacked, same_suh; };
         const T2Case t2c[] = {
             { "N256_K6656",      512,  256, 6656, 48, false, false },
+            { "M513_tail",       513,  256,  512, 48, false, false },
+            { "M600_stk_tail",   600,  512,  512, 64, true,  false },
+            { "M1000_stk_tail", 1000,  512, 2048, 40, true,  true  },
             { "N512_stk_diff",   512,  512, 6656, 64, true,  false },
             { "N512_stk_same",   512,  512, 6656, 64, true,  true  },
             { "N6656_K2048",    1024, 6656, 2048, 40, false, false },
@@ -474,22 +478,35 @@ static void test_t2_planes() {
             Xin x;
             make_x(r, tc.K, &x);
             test_pin(KTQI_PIN_T2_OFF, 0);
+            test_pin(KTQI_PIN_T2_BM, 0);
             Out o_t2 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_BM, 64);
+            Out o_64 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_BM, 128);
+            Out o_128 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_BM, 0);
             test_pin(KTQI_PIN_T2_OFF, 1);
             Out o_nt = launch(RF, pa, w, d, r, x, false);
             test_pin(KTQI_PIN_T2_OFF, 0);
-            bool ok = expect(o_t2.rc == RAD_OK && o_nt.rc == RAD_OK, tag + ": launch");
+            bool ok = expect(o_t2.rc == RAD_OK && o_64.rc == RAD_OK && o_128.rc == RAD_OK && o_nt.rc == RAD_OK,
+                             tag + ": launch");
             if (ok) {
-                double mx = 0.0, mr = 0.0;
+                double max_64_128 = 0.0;
                 const size_t cnt = (size_t)tc.M * tc.N;
+                for (size_t i = 0; i < cnt; ++i)
+                    max_64_128 = std::max(max_64_128, std::fabs((double)out_val(o_128.y, RAD_BF16, i) -
+                                                                (double)out_val(o_64.y, RAD_BF16, i)));
+                ok &= expect(o_128.y == o_64.y && max_64_128 == 0.0 && o_t2.y == o_128.y,
+                             tag + ": BM=128 vs BM=64 bit-exact parity");
+                double mx = 0.0, mr = 0.0;
                 for (size_t i = 0; i < cnt; ++i) {
-                    const double a = out_val(o_t2.y, RAD_BF16, i), b = out_val(o_nt.y, RAD_BF16, i);
+                    const double a = out_val(o_128.y, RAD_BF16, i), b = out_val(o_nt.y, RAD_BF16, i);
                     if (!std::isfinite(a) || !std::isfinite(b)) { mx = 1e30; break; }
                     mx = std::max(mx, std::fabs(a - b));
                     mr = std::max(mr, std::fabs(b));
                 }
                 char sb[160];
-                std::snprintf(sb, sizeof sb, "%s: T2 vs nt_pass max |d| %.3g / %.3g (rel %.3g)", tag.c_str(), mx, mr,
+                std::snprintf(sb, sizeof sb, "%s: T2 BM128 vs nt_pass max |d| %.3g / %.3g (rel %.3g)", tag.c_str(), mx, mr,
                               mr > 0.0 ? mx / mr : 0.0);
                 ok &= expect(mr > 0.0 && mx <= mr / 128.0, sb);
             }
@@ -511,6 +528,9 @@ static void test_t2_planes() {
                 const char* prev_g = std::getenv("KTQI_T2_GROUP");
                 std::string saved_g = prev_g ? prev_g : "";
                 const bool had_g = prev_g != nullptr;
+                setenv("KTQI_T2_GROUP", "4", 1);
+                ENV_RELOAD();
+                Out og4 = launch(RF, pa, w, d, r, x, false);
                 setenv("KTQI_T2_GROUP", "8", 1);
                 ENV_RELOAD();
                 Out og8 = launch(RF, pa, w, d, r, x, false);
@@ -520,13 +540,28 @@ static void test_t2_planes() {
                 if (had_g) setenv("KTQI_T2_GROUP", saved_g.c_str(), 1);
                 else unsetenv("KTQI_T2_GROUP");
                 ENV_RELOAD();
-                ok &= expect(og8.rc == RAD_OK && og16.rc == RAD_OK && og8.y == o_t2.y && og16.y == o_t2.y,
-                             tag + ": KTQI_T2_GROUP 8/16/auto byte-identical");
+                ok &= expect(og4.rc == RAD_OK && og8.rc == RAD_OK && og16.rc == RAD_OK &&
+                             og4.y == o_t2.y && og8.y == o_t2.y && og16.y == o_t2.y,
+                             tag + ": KTQI_T2_GROUP 4/8/16/auto byte-identical");
+                const char* prev_b = std::getenv("KTQI_T2_BM");
+                std::string saved_b = prev_b ? prev_b : "";
+                const bool had_b = prev_b != nullptr;
+                setenv("KTQI_T2_BM", "64", 1);
+                ENV_RELOAD();
+                Out ob64 = launch(RF, pa, w, d, r, x, false);
+                setenv("KTQI_T2_BM", "128", 1);
+                ENV_RELOAD();
+                Out ob128 = launch(RF, pa, w, d, r, x, false);
+                if (had_b) setenv("KTQI_T2_BM", saved_b.c_str(), 1);
+                else unsetenv("KTQI_T2_BM");
+                ENV_RELOAD();
+                ok &= expect(ob64.rc == RAD_OK && ob128.rc == RAD_OK && ob64.y == o_t2.y && ob128.y == o_t2.y,
+                             tag + ": KTQI_T2_BM 64/128/auto byte-identical");
             }
             ++n; bad += !ok;
         }
     }
-    std::printf("B T2 planes & BM64/BN256: %d cases: %d failed\n", n, bad);
+    std::printf("B T2 planes & BM64/BM128/BN256: %d cases: %d failed\n", n, bad);
 }
 
 // ============================================================================= C: the selftest matrix
