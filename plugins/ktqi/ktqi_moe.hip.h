@@ -201,8 +201,80 @@ static __device__ __forceinline__ void ktqi_moe_ssuh_sigs(
          ((uint64_t)(uint32_t)(C0.cols >> 7) & 0xFFFFu);
 }
 
+static void ktqi_moe_ssuh_sigs_host(
+    const KtqiMoe& q, uint32_t gen, uint64_t& sig0, uint64_t& sig1, uint64_t& sig2) {
+  const Ktqr4dGemm& p = q.q.g;
+  const int ne = p.n_expert;
+  const int nc_raw = p.n_class;
+  if (nc_raw < 0) {
+    const Ktqr4dRk& R = p.rk;
+    const int nc = R.n_chunks;
+    sig0 = 0x524B535355480001ull;
+    sig1 = ((uint64_t)(uint32_t)nc << 32) | (uint64_t)(uint32_t)R.chunk_exp;
+    for (int ci = 0; ci < 8; ++ci) {
+      if (ci < nc) {
+        const uint64_t mix = (uint64_t)(ci + 1) * 0x9E3779B97F4A7C15ull;
+        const uint64_t up = (uint64_t)(uintptr_t)R.up_blob[ci];
+        sig0 ^= up * mix;
+        sig1 ^= (up >> 7) * mix;
+      }
+    }
+    sig2 = ((uint64_t)gen << 32) |
+           (((uint64_t)(uint32_t)ne & 0xFFFFu) << 16) |
+           ((uint64_t)(uint32_t)(R.fixed_dim >> 7) & 0xFFFFu);
+    return;
+  }
+  const Ktqr4dCls& C0 = p.cls[0];
+  sig0 = (uint64_t)(uintptr_t)C0.suh ^ ((uint64_t)C0.suh_s0 << 48);
+  sig1 = (uint64_t)(uintptr_t)C0.suh1 ^ ((uint64_t)C0.suh1_s0 << 48) ^ ((uint64_t)(unsigned)q.gate_up << 47);
+  for (int c = 1; c < 4; ++c) {
+    if (c < nc_raw) {
+      const Ktqr4dCls& C = p.cls[c];
+      const uint64_t mix = (uint64_t)(c + 1) * 0x9E3779B97F4A7C15ull;
+      sig0 ^= ((uint64_t)(uintptr_t)C.suh ^ (uint64_t)C.suh_s0) * mix;
+      sig1 ^= ((uint64_t)(uintptr_t)C.suh1 ^ (uint64_t)C.suh1_s0) * mix;
+    }
+  }
+  sig2 = ((uint64_t)gen << 32) |
+         (((uint64_t)(uint32_t)ne & 0xFFFFu) << 16) |
+         ((uint64_t)(uint32_t)(C0.cols >> 7) & 0xFFFFu);
+}
+
+/* Lock-free host seqlock lookup of the GPU-probed SSUH verdict for dev_slot:
+ * returns 0 (cold/updating -> dual-launch), 1 (per-expert suh -> single non-SSUH launch),
+ * or 2 (shared suh -> single SSUH launch). Never synchronizes the stream. */
+extern "C" int ktqi_moe_ssuh_host_verdict_shared(const KtqiMoe* q, const unsigned* dev_slot) {
+  if (!q || !dev_slot) return 0;
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return 0;
+  unsigned* const db = g_moe_ssuh_dev_base[dev].load(std::memory_order_acquire);
+  unsigned* const hcpu = g_moe_ssuh_host_cpu[dev].load(std::memory_order_acquire);
+  if (!db || !hcpu) return 0;
+  const ptrdiff_t elem_off = dev_slot - db;
+  if (elem_off < 0 || elem_off >= (ptrdiff_t)(KTQI_MOE_SSUH_SLOTS * 8) || (elem_off & 7) != 0) return 0;
+  const uint32_t cur_gen = __atomic_load_n(&hcpu[KTQI_MOE_SSUH_GEN_IDX], __ATOMIC_ACQUIRE);
+  if (cur_gen == 0u) return 0;
+  uint64_t sig0 = 0, sig1 = 0, sig2 = 0;
+  ktqi_moe_ssuh_sigs_host(*q, cur_gen, sig0, sig1, sig2);
+  const unsigned* const hslot = hcpu + elem_off;
+  const unsigned s1 = __atomic_load_n(&hslot[7], __ATOMIC_ACQUIRE);
+  if (s1 == 0u || (s1 & 1u) != 0u) return 0;
+  const uint64_t r0 = (uint64_t)__atomic_load_n(&hslot[0], __ATOMIC_RELAXED) |
+                      ((uint64_t)__atomic_load_n(&hslot[1], __ATOMIC_RELAXED) << 32);
+  const uint64_t r1 = (uint64_t)__atomic_load_n(&hslot[2], __ATOMIC_RELAXED) |
+                      ((uint64_t)__atomic_load_n(&hslot[3], __ATOMIC_RELAXED) << 32);
+  const uint64_t r2 = (uint64_t)__atomic_load_n(&hslot[4], __ATOMIC_RELAXED) |
+                      ((uint64_t)__atomic_load_n(&hslot[5], __ATOMIC_RELAXED) << 32);
+  const unsigned rst = __atomic_load_n(&hslot[6], __ATOMIC_RELAXED);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  const unsigned s2 = __atomic_load_n(&hslot[7], __ATOMIC_ACQUIRE);
+  if (s1 != s2 || r0 != sig0 || r1 != sig1 || r2 != sig2) return 0;
+  return (rst == 1u || rst == 2u) ? (int)rst : 0;
+}
+
 #else
 extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key);
+extern "C" int ktqi_moe_ssuh_host_verdict_shared(const KtqiMoe* q, const unsigned* dev_slot);
 #endif
 
 /* Agent-scope coherent read of the cached shared-suh state (2 = all experts and suh1 bitwise equal). */
@@ -715,6 +787,24 @@ static __device__ __forceinline__ void ktqi_moe_units_body(const KtqiMoe& q) {
         st[2] = sig2;
         ssuh_fl[7] = 0u;
         __hip_atomic_store(&ssuh_fl[6], new_st, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        unsigned* const hbase = ktqi_moe_ssuh_host_base;
+        const ptrdiff_t elem_off = ssuh_fl - ktqi_moe_ssuh_state;
+        if (hbase && elem_off >= 0 && elem_off < (ptrdiff_t)(KTQI_MOE_SSUH_SLOTS * 8) && (elem_off & 7) == 0) {
+          unsigned* const hslot = hbase + elem_off;
+          const unsigned prev_seq = __hip_atomic_load(&hslot[7], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          const unsigned odd_seq = (prev_seq & ~1u) + 1u;
+          unsigned even_seq = odd_seq + 1u;
+          if (even_seq == 0u) even_seq = 2u;
+          __hip_atomic_store(&hslot[7], odd_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+          __hip_atomic_store(&hslot[0], (unsigned)sig0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          __hip_atomic_store(&hslot[1], (unsigned)(sig0 >> 32), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          __hip_atomic_store(&hslot[2], (unsigned)sig1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          __hip_atomic_store(&hslot[3], (unsigned)(sig1 >> 32), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          __hip_atomic_store(&hslot[4], (unsigned)sig2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          __hip_atomic_store(&hslot[5], (unsigned)(sig2 >> 32), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          __hip_atomic_store(&hslot[6], new_st, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          __hip_atomic_store(&hslot[7], even_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
       }
     }
   }
@@ -3144,6 +3234,22 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     const dim3 bm128_grid = rk_compact ? rk_grid((uint64_t)(uint32_t)q.max_units * gx1, bm128_waves)
                                        : dim3(gx1, pad_gy_w(gx1, bm128_waves), 1u);
     const dim3 grid1_i8 = rk_compact ? rk_grid((uint64_t)(uint32_t)q.max_units * gx1, waves) : grid1;
+    const int ssuh_verdict = ktqi_moe_ssuh_flag(&q)
+        ? ktqi_moe_ssuh_host_verdict_shared(&q, ktqi_moe_ssuh_flag(&q))
+        : 1;
+    auto launch_ssuh_select = [&](const void* fn_ssuh, const void* fn_plain, const dim3& gr,
+                                  const dim3& blk, size_t lds_b) -> int {
+      if (ssuh_verdict == 2) {
+        return hipLaunchKernel(fn_ssuh, gr, blk, args, lds_b, st) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+      }
+      if (ssuh_verdict == 1) {
+        return hipLaunchKernel(fn_plain, gr, blk, args, lds_b, st) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+      }
+      /* Cold first launch only: dual-launch while units_kernel populates the host-mapped seqlock. */
+      if (hipLaunchKernel(fn_ssuh, gr, blk, args, lds_b, st) != hipSuccess) return RAD_E_DEVICE;
+      if (hipLaunchKernel(fn_plain, gr, blk, args, lds_b, st) != hipSuccess) return RAD_E_DEVICE;
+      return RAD_OK;
+    };
     if (ktqi_moe_acc_gather(a)) {
       if (bm128) {
         if (hipLaunchKernel(moe_i8_acc_fn<R>(false, wide, false, true), bm128_grid, bm128_block, args, smem, st) != hipSuccess)
@@ -3169,18 +3275,9 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
       return RAD_OK;
     }
     if (up_mt6 || up_bm128) {
-      if (ktqi_moe_ssuh_flag(&q)) {
-        /* Always issue both SSUH and non-SSUH kernels deterministically so graph capture and replay
-         * see an identical launch sequence; the inactive kernel exits on entry in ktqi_moe_i8_body. */
-        if (hipLaunchKernel(moe_i8_up_npw1_fn<R>(up_bm128, true), bm128_grid, bm128_block, args, smem, st) != hipSuccess)
-          return RAD_E_DEVICE;
-        if (hipLaunchKernel(moe_i8_up_npw1_fn<R>(up_bm128, false), bm128_grid, bm128_block, args, smem, st) != hipSuccess)
-          return RAD_E_DEVICE;
-      } else {
-        if (hipLaunchKernel(moe_i8_up_npw1_fn<R>(up_bm128, false), bm128_grid, bm128_block, args, smem, st) != hipSuccess)
-          return RAD_E_DEVICE;
-      }
-      return RAD_OK;
+      return launch_ssuh_select(moe_i8_up_npw1_fn<R>(up_bm128, true),
+                                moe_i8_up_npw1_fn<R>(up_bm128, false),
+                                bm128_grid, bm128_block, smem);
     }
     if (use_cbg2) {
       const uint32_t gx2 = (uint32_t)(ncb / 2);
@@ -3188,16 +3285,9 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
                                     : dim3(gx2, pad_gy_w(gx2, 8u), 1u);
       const size_t smem2 = smem < 16384u ? 16384u : smem;
       if (up) {
-        if (ktqi_moe_ssuh_flag(&q)) {
-          if (hipLaunchKernel(moe_i8_up_ssuh_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
-            return RAD_E_DEVICE;
-          if (hipLaunchKernel(moe_i8_up_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
-            return RAD_E_DEVICE;
-        } else {
-          if (hipLaunchKernel(moe_i8_up_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
-            return RAD_E_DEVICE;
-        }
-        return RAD_OK;
+        return launch_ssuh_select(moe_i8_up_ssuh_cbg2_fn<R>(wide),
+                                  moe_i8_up_cbg2_fn<R>(wide),
+                                  grid2, dim3(8u * WAVE32), smem2);
       }
       if (hipLaunchKernel(moe_i8_dn_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
         return RAD_E_DEVICE;
@@ -3205,11 +3295,9 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     }
     if (ktqi_moe_ssuh_flag(&q) && !decode && (gate_up || up)) {
       const bool ch1 = chain_fits(grid1_i8, waves, smem);
-      if (hipLaunchKernel(moe_i8_ssuh_fn<R>(gate_up, ch1, wide), grid1_i8, block, args, smem, st) != hipSuccess)
-        return RAD_E_DEVICE;
-      if (hipLaunchKernel(moe_i8_fn<R>(gate_up, up, false, ch1, wide, 1), grid1_i8, block, args, smem, st) != hipSuccess)
-        return RAD_E_DEVICE;
-      return RAD_OK;
+      return launch_ssuh_select(moe_i8_ssuh_fn<R>(gate_up, ch1, wide),
+                                moe_i8_fn<R>(gate_up, up, false, ch1, wide, 1),
+                                grid1_i8, block, smem);
     }
     const dim3 gr_i8 = dng > 1 ? grid_dn : grid1_i8;
     const bool ch_i8 = chain_fits(gr_i8, waves, smem);
