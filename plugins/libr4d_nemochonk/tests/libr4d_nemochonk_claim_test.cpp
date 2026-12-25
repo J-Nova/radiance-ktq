@@ -64,8 +64,6 @@ void cleanup_dir(const std::string& dir, const char* node) {
 bool is_unchained_prefill_name(const char* name) {
     if (!name) return false;
     return std::strcmp(name, "nemo_gemm_nt_f32_bf16_wmma") == 0 ||
-           std::strcmp(name, "nemo_gemm_i8a8_prefill") == 0 ||
-           std::strcmp(name, "nemo_gemm_iq8r_prefill") == 0 ||
            std::strncmp(name, "nemo_mqa_attn_sparse_", 21) == 0 ||
            std::strcmp(name, "nemo_gdp_chunk_k128_c64_bf16") == 0 ||
            std::strcmp(name, "nemo_dsa_token_score_fp8_h4_fast") == 0 ||
@@ -155,7 +153,7 @@ void test_claims_iq8r(const std::string& so) {
         const auto kc2 = reinterpret_cast<int (*)()>(dlsym(h2, "rad_kernel_count"));
         const auto ka2 = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h2, "rad_kernel_at"));
         const auto ch2 = reinterpret_cast<int (*)(int)>(dlsym(h2, "rad_kernel_chain"));
-        if (!kc2 || !ka2 || !ch2 || kc2() != 287) _exit(11);
+        if (!kc2 || !ka2 || !ch2 || kc2() != 285) _exit(11);
         const int nk2 = kc2();
         const int i768 = select_kernel_idx(
             nk2, ka2, "gemm_nt_q",
@@ -191,7 +189,7 @@ void test_claims_iq8r(const std::string& so) {
         int st = 0;
         waitpid(pid, &st, 0);
         check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
-              "IQ8R=1 child check (287 kernels + kpar2_iq8r_n768/n512/p2/n1536 claims)");
+              "IQ8R=1 child check (285 kernels + kpar2_iq8r_n768/n512/p2/n1536 claims)");
     }
 }
 
@@ -224,7 +222,7 @@ void test_claims(const std::string& so) {
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
     check(sc_fn && sc_fn() == 48, "rad_kernel_schema_count == 48");
-    check(kc_fn && kc_fn() == 278, "rad_kernel_count == 278 (185 base + 93 host twins)");
+    check(kc_fn && kc_fn() == 276, "rad_kernel_count == 276 (183 base + 93 host twins)");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -275,7 +273,7 @@ void test_claims(const std::string& so) {
             }
         }
         check(n_chained == 204, "204 chained kernels");
-        check(n_unchained == 74, "74 unchained prefill kernels");
+        check(n_unchained == 72, "72 unchained prefill kernels");
         check(n_coll == 186, "186 collective kernels (93 P2P + 93 host twins)");
         check(n_coll_early == 132, "132 early-releasing collective kernels (rad_kernel_collective == 2)");
         check(n_coll_ov == 42, "42 overlap=1 concurrent collective kernels (21 P2P + 21 host)");
@@ -470,17 +468,6 @@ void test_claims(const std::string& so) {
                      { RAD_INT("M", 16), RAD_INT("N", 3072), RAD_INT("K", 3072),
                        RAD_INT("group", 128), RAD_STR("dtype", "i8a8h") },
                      1, "nemo_gemm_i8a8_kpar2_ext_p1", 0, 1, 2);
-        /* The trunk's prefill GEMMs, unchained; 64 rows stay with the stock narrow tile. */
-        for (int M : {65, 2048, 4096}) {
-            assert_claim("gemm_nt_q",
-                         { RAD_INT("M", M), RAD_INT("N", 3072), RAD_INT("K", 384),
-                           RAD_INT("group", 128), RAD_STR("dtype", "i8a8h") },
-                         1, "nemo_gemm_i8a8_prefill", 0, 1, 0);
-            assert_claim("gemm_nt_q",
-                         { RAD_INT("M", M), RAD_INT("N", 9216), RAD_INT("K", 3072),
-                           RAD_INT("group", 256), RAD_STR("dtype", "i8a8h") },
-                         1, "nemo_gemm_iq8r_prefill", 0, 1, 0);
-        }
         for (int grp : {128, 256}) {
             assert_claim("gemm_nt_q_relu2_had_i8g",
                          { RAD_INT("M", 16), RAD_INT("N", 1024), RAD_INT("K", 3072),
@@ -624,7 +611,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (48 schemas, 278 kernels [185+93 host], 287 IQ8R, ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (48 schemas, 276 kernels [183+93 host], 285 IQ8R, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

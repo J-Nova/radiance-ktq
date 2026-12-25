@@ -1515,15 +1515,6 @@ static const RadConstraint cGemmRelu2K5632N5632[] = {
     C_GE("M", 1), C_LE("M", 16), C_EQ("N", 5632), C_EQ("K", 5632),
     C_GE("group", 128), C_LE("group", 256), C_DIV("group", 128), C_IN("dtype", "i8a8h"),
 };
-/* radiance's int8 prefill tile, copied (r4d_gemm_i8a8_prefill_nemo.hip): Nano's trunk at one, two and four ranks. */
-static const RadConstraint cGemmPrefillI8[] = {
-    C_GE("M", 65), C_GE("N", 512), C_LE("N", 18432), C_DIV("N", 128), C_GE("K", 384), C_LE("K", 12288), C_DIV("K", 128),
-    C_EQ("group", 128), C_IN("dtype", "i8a8h"),
-};
-static const RadConstraint cGemmPrefillIq8r[] = {
-    C_GE("M", 65), C_GE("N", 512), C_LE("N", 18432), C_DIV("N", 128), C_GE("K", 1024), C_LE("K", 12288), C_DIV("K", 256),
-    C_EQ("group", 256), C_IN("dtype", "i8a8h"),
-};
 /* Flash-422B N-rank (world_size in {4, 8}) collective constraints (host twins auto-generated). */
 static const RadConstraint cArWresWriteNrank[] = {
     C_GE("world_size", 4), C_LE("world_size", 8), C_DIV("world_size", 4),
@@ -3028,24 +3019,6 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_gemm_i8a8_relu2_had_i8g, r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_scratch,
       r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
       r4d_shape_nemo_gemm_i8a8_relu2_had_i8g, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
-    { "nemo_gemm_i8a8_prefill", "gemm_nt_q", "gemm",
-      "radiance's int8 prefill GEMM (gemm_i8a8_tiled of v2.13.0): 128x128 tile, iu8 WMMA, one fold per 128 of K",
-      "M >= 65, N 512..18432 (% 128), K 384..12288 (% 128), group=128, dtype=i8a8h",
-      "stock's bytes over stock r4d.i8h.w.frag64 + r4d.i8.s.t16",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cGemmPrefillI8), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_prefill, nullptr,
-      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
-      nullptr, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
-    { "nemo_gemm_iq8r_prefill", "gemm_nt_q", "gemm",
-      "radiance's int8 prefill GEMM (gemm_iq8r_tiled of v2.13.0): 128x128 tile, iu8 WMMA, one fold per 256 of K",
-      "M >= 65, N 512..18432 (% 128), K 1024..12288 (% 256), group=256, dtype=i8a8h",
-      "stock's bytes over stock r4d.i8h.w.frag64 + r4d.iq8r.s.t16",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cGemmPrefillIq8r), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_prefill, nullptr,
-      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
-      nullptr, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
     /* Flash-422B N-rank (world_size in {4, 8}) P2P collectives (auto-twinned for non-P2P). */
     { "nemo_ar_wres_write_nrank_bf16", "ar_wres_write", "ar",
       "TP4/TP8 exact-wire P2P all-reduce of u (+ opt u2) + wide-residual write",
@@ -3746,7 +3719,6 @@ static bool env_opt_in(const char* name) {
 static bool is_unchained_prefill(const RadKernelInfo* k) {
     if (!k) return false;
     return k->launch == r4d_rad_nemo_gemm_nt_f32_wmma ||
-           k->launch == r4d_rad_nemo_gemm_i8a8_prefill ||
            k->launch == r4d_rad_nemo_mqa_sparse_pair_h256 ||
            k->launch == r4d_rad_nemo_gdp_chunk ||
            k->launch == r4d_rad_nemo_dsa_token_score_h4 ||
