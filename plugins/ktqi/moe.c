@@ -31,7 +31,7 @@ typedef struct {
     int mode;
     int form;     /* 0 = auto, 1 = decode, 2 = prefill */
     int i8_wide;
-    int bm128_mult; /* default 40 when i8_wide != 0; KTQI_MOE_BM128_MULT=0 disables */
+    int bm128_mult; /* default 64 when i8_wide != 0; KTQI_MOE_BM128_MULT=0 disables */
     int up_rw;      /* 0 = auto (96 for E>=256 and T/E in [65,105], else 64), or explicit 64|96|128 */
     int h_a8;     /* 1 = fuse compact a8g128 into I8 prefill h_rot=1 epilogue (default 1; 0 disables) */
     int shared_suh; /* 1 = auto-detect layer-shared suh fast path (default 1; KTQI_MOE_SHARED_SUH=0 disables) */
@@ -68,7 +68,7 @@ static void moe_env_load_now(KtqiMoeEnv* out) {
     const char* w = getenv("KTQI_MOE_I8_WIDE");
     out->i8_wide = !(w && w[0] == '0' && !w[1]);
 
-    /* KTQI_MOE_BM128_MULT=N (default 40 when i8_wide is enabled; 0 disables): use rw=128 (NPW=1, MT=8) I8 prefill
+    /* KTQI_MOE_BM128_MULT=N (default 64 when i8_wide is enabled; 0 disables): use rw=128 (NPW=1, MT=8) I8 prefill
      * tiles for down and down_gather when K >= 768 and T >= N * n_expert. */
     const char* bm = getenv("KTQI_MOE_BM128_MULT");
     if (bm && *bm) {
@@ -142,7 +142,7 @@ typedef struct {
     int shared_suh;
     int i8_wide_set;  /* 1 if option.moe-i8-wide-mult was delivered */
     int i8_wide_mult; /* default 16; 0 disables wide i8 tiles */
-    int bm128_mult;   /* from KTQI_MOE_BM128_MULT (default 40 when i8_wide; 0 disables) */
+    int bm128_mult;   /* from KTQI_MOE_BM128_MULT (default 64 when i8_wide; 0 disables) */
     int up_rw;        /* from KTQI_MOE_UP_RW (0 = auto, or explicit 64|96|128) */
     int ksn_set;      /* 1 if option.moe-ksn != "auto" */
     int ksn_val;
@@ -639,7 +639,7 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     const int64_t mats = gate_up ? 2 : 1;
     /* the int8 tile alone: wide rw=64 tiles when T >= moe-i8-wide-mult * n_expert (default 16;
      * 0 or KTQI_MOE_I8_WIDE=0 disables). For down (MATS=1, !up), switch to BM=128 (rw=128, NPW=1, MT=8)
-     * when min_cols >= 768, T >= bm128_mult * n_expert (default 40; KTQI_MOE_BM128_MULT=0 disables),
+     * when min_cols >= 768, T >= bm128_mult * n_expert (default 64; KTQI_MOE_BM128_MULT=0 disables),
      * and unchained. For up (MATS=1, RELU2), auto-select rw=96 (CBG=2 NPW=2 MT=6 when ncb is even, else
      * NPW=1 MT=6) when E >= 256 and T/E is in [65, 105]; explicit KTQI_MOE_UP_RW=64|96|128 overrides. */
     const int chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;

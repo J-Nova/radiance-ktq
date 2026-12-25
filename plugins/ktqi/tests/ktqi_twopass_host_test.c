@@ -4537,10 +4537,10 @@ static void test_pr3_ragged_ssuh_ws4_dispatch(void) {
         free(blob_u); free(blob_d); free(dummy_x); free(dummy_y); free(dummy_s); free(dummy_o); free(dummy_sc);
     }
 
-    /* 3. BM128 default threshold lowered from 64 to 40 rows per expert. */
-    check(KTQI_MOE_BM128_MULT_DEFAULT == 40, "Y: KTQI_MOE_BM128_MULT_DEFAULT is 40");
+    /* 3. BM128 default threshold remains 64 rows per expert (prevents M=2048 starvation at E=512). */
+    check(KTQI_MOE_BM128_MULT_DEFAULT == 64, "Y: KTQI_MOE_BM128_MULT_DEFAULT is 64");
     if (rdn) {
-        const int64_t E = 16, top_k = 4, N = 1536, K = 896, M_hi = 160, M_lo = 156;
+        const int64_t E = 16, top_k = 4, N = 1536, K = 896, M_hi = 256, M_lo = 252;
         const int m = 48;
         const int64_t rw_w = ktqi_row_words(K, m);
         const KtqiMoePos* at = ktqi_moe_positions(KTQI_MOE_DOWN);
@@ -4589,12 +4589,12 @@ static void test_pr3_ragged_ssuh_ws4_dispatch(void) {
         t[at->x].shape[0] = M_hi * top_k; t[at->y].shape[0] = M_hi * top_k; t[at->sorted].shape[0] = M_hi * top_k;
         n_moe = 0;
         check(rdn->launch(&ad, NULL) == RAD_OK && n_moe == 1 && last_moe.rw == ktqi_moe_rw_i8_bm128(),
-              "Y: down selects BM=128 at T=40*E");
+              "Y: down selects BM=128 at T=64*E");
 
         t[at->x].shape[0] = M_lo * top_k; t[at->y].shape[0] = M_lo * top_k; t[at->sorted].shape[0] = M_lo * top_k;
         n_moe = 0;
         check(rdn->launch(&ad, NULL) == RAD_OK && n_moe == 1 && last_moe.rw == ktqi_moe_rw_i8(0),
-              "Y: down keeps rw=64 below threshold at T=39*E");
+              "Y: down keeps rw=64 below threshold at T=63*E");
 
         free(d_x); free(d_y); free(d_s); free(d_o); free(d_r); free(d_su); free(d_sv); free(d_sc);
     }

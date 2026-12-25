@@ -89,7 +89,7 @@ static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert
 #define KTQI_MOE_I8_BM128_MT 8
 #endif
 #ifndef KTQI_MOE_BM128_MULT_DEFAULT
-#define KTQI_MOE_BM128_MULT_DEFAULT 40
+#define KTQI_MOE_BM128_MULT_DEFAULT 64
 #endif
 static inline int ktqi_moe_rw_i8(int gate_up) { return 16 * (gate_up ? KTQI_MOE_I8_GU_MT : KTQI_MOE_I8_MT); }
 static inline int ktqi_moe_rw_i8_up_mt6(void) { return 16 * KTQI_MOE_I8_UP_MT6; }

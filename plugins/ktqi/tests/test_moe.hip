@@ -4118,12 +4118,12 @@ static void test_flash422b_suite() {
             du_m.t[KTQI_UPRK_UP(0)] = mk_rk_t(d_up_mut0, mut0_sh);
             rc_ws |= run_up_ws(du_m, "96", "0", 1, &hm_no);
             rc_ws |= run_up_ws(du_m, "96", "1", 3, &hm_s);
-            // down_ragged persistent work-stealing at T=1280 == 40*E (BM=128) vs BM=64.
+            // down_ragged persistent work-stealing at T=1280 with KTQI_MOE_BM128_MULT=40 (BM=128) vs BM=64.
             HIPCHECK(hipMemcpy(d_h, h64_no.data(), h64_no.size() * 2, hipMemcpyHostToDevice));
             std::vector<uint16_t> y_bm128((size_t)(T * D)), y_bm64((size_t)(T * D));
             set_env_opt("KTQI_MOE_MODE", "i8");
             set_env_opt("KTQI_MOE_H_A8", "0");
-            set_env_opt("KTQI_MOE_BM128_MULT", nullptr);
+            set_env_opt("KTQI_MOE_BM128_MULT", "40");
             HIPCHECK(hipMemset(d_y, 0x5A, (size_t)(T * D) * 2));
             rc_ws |= launch(PI.dn_rk, dd);
             HIPCHECK(hipDeviceSynchronize());
