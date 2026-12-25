@@ -220,11 +220,12 @@ def render_notes(
     contributors = collect_contributor_details(repo, rev_range)
     groups = collect_commits(repo, rev_range)
 
+    pkg_ver = version.removeprefix("ktq-")
     lines = [
         f"# {version}",
         "",
         f"Target stock Radiance runtime: `{radiance_image}`.",
-        f"Release artifact: `radiance-ktq-{version}-{arch_tag}.tar.gz` (plus `.sha256`).",
+        f"Release artifact: `radiance-ktq-{pkg_ver}-{arch_tag}.tar.gz` (plus `.sha256`).",
         "",
     ]
     if prev_tag:

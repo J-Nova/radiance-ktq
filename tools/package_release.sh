@@ -51,7 +51,8 @@ done
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 
-PKG="radiance-ktq-${VER}-${ARCH}"
+VER_STEM="${VER#ktq-}"
+PKG="radiance-ktq-${VER_STEM}-${ARCH}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
