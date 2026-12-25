@@ -285,7 +285,7 @@ static inline int ktqi_geom_parse(const RadParam* p, int n_p, KtqiGeom* g) {
     if (!rt || !cb) return RAD_E_SCHEMA;
     g->m = ktqi_rate_parse(rt);
     g->cb = ktqi_codebook_from_name(cb);
-    if (g->m < 0 || g->cb < 0) return RAD_E_DTYPE;
+    if (g->m < 0 || g->cb < 0 || !ktqi_cb_rate_ok(g->cb, g->m)) return RAD_E_DTYPE;
     if (ktq_act_parse(ac ? ac : "f16", &g->act) != 0) return RAD_E_DTYPE;
     g->N = rad_param_geti(p, n_p, "N", 0);
     g->K = rad_param_geti(p, n_p, "K", 0);

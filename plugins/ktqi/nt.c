@@ -537,6 +537,12 @@ static void ks_attach(KtqiGemm* q, const RadArgs* a, int64_t T, int64_t N, int64
     }
 }
 
+static int launch_nt(const KtqiGemm* q, RadStream s) {
+    if (q->cb == KTQI_CB_MAD) return ktqi_launch_nt_mad(q, KTQI_NPW, s);
+    if (q->cb == KTQI_CB_CUB) return ktqi_launch_nt_cub(q, KTQI_NPW, s);
+    return RAD_E_UNSUPPORTED;
+}
+
 static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
     const RadTensor *x, *y, *tr, *ts, *ts1, *tv;
     KtqiGeom g;
@@ -771,7 +777,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
      * (decode, slab, and T2 prefill), and A8 modes in their f16 band below a8_min_rows when not in int8_verify. */
     const int i8v_band = int8_verify_on(a) && act_a8g128(a) && !q.r16 &&
                          q.g.T >= KTQI_AQ_I8V_MIN_ROWS && q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
-    const int aq_f16 = aq_on && aq->dtype == RAD_F16 && cb == KTQI_CB_MAD &&
+    const int aq_f16 = aq_on && aq->dtype == RAD_F16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
                        (kind == KTQ_ACT_F16 || (q.g.T < a8_min_rows() && !i8v_band));
     /* version 4: a mad a8g128 launch of 1 .. KTQI_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && !aq_f16 && cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
@@ -792,7 +798,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         q.g.xr_pitch = aq->stride[0];
         q.xr_ext = 1;
         nt_wcache_prepare(a, &q, kind, s);
-        return ktqi_launch_nt_mad(&q, KTQI_NPW, s);
+        return launch_nt(&q, s);
     }
     if (aq_i8) {   /* aq's planes as the A8 path reads them (a8_launch), into nt_pass_i8's row fields (ktqi_dev.h) */
         const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
@@ -859,7 +865,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
                 sq.chain = 0;
                 sq.kctr_key = q.g.y;
                 ks_attach(&sq, a, tc, N, K, region_bytes(tc, K));
-                const int src = ktqi_launch_nt_mad(&sq, KTQI_NPW, s);
+                const int src = launch_nt(&sq, s);
                 if (src != RAD_OK) return src;
             }
             return RAD_OK;
@@ -878,11 +884,8 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     if (!q.g.xr) return RAD_E_INVAL;
     q.i8 = kind == KTQ_ACT_A8G && act_a8g128(a) && int8_verify_on(a) && !q.r16 && q.g.T >= KTQI_AQ_I8V_MIN_ROWS &&
            q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
-    if (cb == KTQI_CB_MAD) {
-        nt_wcache_prepare(a, &q, kind, s);
-        return ktqi_launch_nt_mad(&q, KTQI_NPW, s);
-    }
-    return RAD_E_UNSUPPORTED;   /* mad is the one codebook (rows.c's constraint refuses the rest at selection) */
+    nt_wcache_prepare(a, &q, kind, s);
+    return launch_nt(&q, s);
 }
 
 /* Room for KS's partial sums past the region across every splittable band up to min(M, KTQI_KS_MAX_ROWS).

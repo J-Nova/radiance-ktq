@@ -409,6 +409,41 @@ void test_act_modes() {
         assert(qwen35_ktq::declare(&b, &m, &ctx) != RAD_OK);
         printf("  -> OK (a8g100 refused)\n");
     }
+    {
+        RadModelMeta mh = make_qwen35_meta(4);
+        const char* hkeys[] = { "ktq.act.*" };
+        const char* hvals[] = { "a8g128" };
+        mh.n_kv = 1; mh.kv_key = hkeys; mh.kv_val = hvals;
+        reg_all_ktqi(mh);
+        for (auto& w : V3_ALL) {
+            if (!std::strcmp(w.name, "blk.0.ssm_z.weight"))  { w.cb = KTQI_CB_CUB; w.m = 72; }
+            if (!std::strcmp(w.name, "blk.0.ffn_down.weight")) { w.cb = KTQI_CB_CUB; w.m = 80; }
+            if (!std::strcmp(w.name, "output.weight"))       { w.cb = KTQI_CB_CUB; w.m = 104; w.r16 = 1; }
+        }
+        V3_WEIGHTS = V3_ALL.data(); N_V3 = (int)V3_ALL.size();
+        RadBuilder b{};
+        assert(qwen35_ktq::declare(&b, &mh, &ctx) == RAD_OK);
+        bool saw_z = false, saw_dn = false, saw_head = false, saw_qkv = false;
+        for (const auto& op : b.ops) {
+            if (op.op != qwen35_ktq::kKtqiDenseOp || op.w.empty()) continue;
+            std::string act, cb;
+            for (const auto& p : op.p) {
+                if (p.key == "act") act = p.sval;
+                if (p.key == "codebook") cb = p.sval;
+            }
+            const std::string wn = b.weights[op.w[0] - 1].name;
+            if (wn == "blk.0.ssm_z.weight.record")    { assert(cb == "cub" && act == "f16"); saw_z = true; }
+            if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "f16"); saw_dn = true; }
+            if (wn == "output.weight.record")         { assert(cb == "cub" && act == "f16"); saw_head = true; }
+            if (wn == "blk.0.ssm_qkv.weight.record")  { assert(cb == "mad" && act == "a8g128"); saw_qkv = true; }
+        }
+        assert(saw_z && saw_dn && saw_head && saw_qkv);
+        const auto kd = kit(b, { 1 }, {});
+        const auto kp = kit(b, {}, { 32 });
+        const auto v = run_passes(b, qwen35_ktq::step, { kd.get(), kp.get() }, 0, 1);
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+        printf("  -> OK (qwen35_ktq hybrid cub+f16 / mad+a8g128 + R16 cub head)\n");
+    }
 }
 
 /* The trunk (and the head) as ktqi weights: each declares its record plane (u32 [rows/16, (cols/16) m/2], a stacked

@@ -140,12 +140,20 @@ __device__ __forceinline__ int tile_pos(int r, int c) {
   return 8 * lane + j;
 }
 
-// A state's value: mad's grid index q (the int8 grid; the step is applied after the sum).
+// A state's value: mad's grid index q or cub's unscaled w (the step/scale is applied after the sum).
 template <int CB>
 __device__ __forceinline__ float value_of(unsigned state) {
-  static_assert(CB == KTQI_CB_MAD, "the rerank row serves mad");
-  const unsigned h = ((state & 0xFFFFu) * KTQI_MAD_A + KTQI_MAD_B) & 0x3F3F3F3Fu;
-  return (float)((int)__builtin_amdgcn_sad_u8(h, 0u, 0u) - 126);
+  if constexpr (CB == KTQI_CB_CUB) {
+    const _Float16 v = (_Float16)(short)__builtin_amdgcn_udot4(
+        (state & 0xFFFFu) * KTQI_CUB_A, KTQI_CUB_DOT, (unsigned)-KTQI_CUB_OFF, false);
+    const _Float16 a = v * __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_S1);
+    const _Float16 a2 = a * a;
+    return (float)__builtin_elementwise_fma(a2, a, a);
+  } else {
+    static_assert(CB == KTQI_CB_MAD, "the rerank row serves mad or cub");
+    const unsigned h = ((state & 0xFFFFu) * KTQI_MAD_A + KTQI_MAD_B) & 0x3F3F3F3Fu;
+    return (float)((int)__builtin_amdgcn_sad_u8(h, 0u, 0u) - 126);
+  }
 }
 
 __device__ __forceinline__ bool rr_valid(int64_t g, const KtqiRerankCall& c) {
@@ -408,6 +416,7 @@ __device__ __forceinline__ void rr_cone_kloop(
   }
 }
 
+template <int CB>
 __device__ __forceinline__ void rr_fold_one_query(
     const KtqiRerankCall& c, float acc_q, uint16_t mi_q, uint16_t r_q, uint32_t s_q,
     float* part, int t, int lane, int wave, int i, int hf) {
@@ -415,7 +424,7 @@ __device__ __forceinline__ void rr_fold_one_query(
   if (hf) part[i] = acc_q;
   lds_barrier();
   if (!hf) {
-    float z = __fmul_rn(__fadd_rn(acc_q, part[i]), h2f(0x26EE));
+    float z = __fmul_rn(__fadd_rn(acc_q, part[i]), h2f(CB == KTQI_CB_CUB ? KTQI_CUB_S : 0x26EE));
 #pragma unroll
     for (int h = 1; h <= 16; h <<= 1) {
       const float peer = __shfl_down(z, h, 32);
@@ -509,14 +518,14 @@ __device__ __forceinline__ void rr_score_cone_body(const KtqiRerankCall& c, uint
                                strip_pair_base, nt, W, nsteps, hf, ct, elem4, acc);
   }
 
-  rr_fold_one_query(c, acc[0], s_task.mi[0], s_task.r_idx[0], s_task.s_row[0], part, t, lane, wave, i, hf);
-  if (nq > 1u) { lds_barrier(); rr_fold_one_query(c, acc[1], s_task.mi[1], s_task.r_idx[1], s_task.s_row[1], part, t, lane, wave, i, hf); }
-  if (nq > 2u) { lds_barrier(); rr_fold_one_query(c, acc[2], s_task.mi[2], s_task.r_idx[2], s_task.s_row[2], part, t, lane, wave, i, hf); }
-  if (nq > 3u) { lds_barrier(); rr_fold_one_query(c, acc[3], s_task.mi[3], s_task.r_idx[3], s_task.s_row[3], part, t, lane, wave, i, hf); }
-  if (nq > 4u) { lds_barrier(); rr_fold_one_query(c, acc[4], s_task.mi[4], s_task.r_idx[4], s_task.s_row[4], part, t, lane, wave, i, hf); }
-  if (nq > 5u) { lds_barrier(); rr_fold_one_query(c, acc[5], s_task.mi[5], s_task.r_idx[5], s_task.s_row[5], part, t, lane, wave, i, hf); }
-  if (nq > 6u) { lds_barrier(); rr_fold_one_query(c, acc[6], s_task.mi[6], s_task.r_idx[6], s_task.s_row[6], part, t, lane, wave, i, hf); }
-  if (nq > 7u) { lds_barrier(); rr_fold_one_query(c, acc[7], s_task.mi[7], s_task.r_idx[7], s_task.s_row[7], part, t, lane, wave, i, hf); }
+  rr_fold_one_query<CB>(c, acc[0], s_task.mi[0], s_task.r_idx[0], s_task.s_row[0], part, t, lane, wave, i, hf);
+  if (nq > 1u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[1], s_task.mi[1], s_task.r_idx[1], s_task.s_row[1], part, t, lane, wave, i, hf); }
+  if (nq > 2u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[2], s_task.mi[2], s_task.r_idx[2], s_task.s_row[2], part, t, lane, wave, i, hf); }
+  if (nq > 3u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[3], s_task.mi[3], s_task.r_idx[3], s_task.s_row[3], part, t, lane, wave, i, hf); }
+  if (nq > 4u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[4], s_task.mi[4], s_task.r_idx[4], s_task.s_row[4], part, t, lane, wave, i, hf); }
+  if (nq > 5u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[5], s_task.mi[5], s_task.r_idx[5], s_task.s_row[5], part, t, lane, wave, i, hf); }
+  if (nq > 6u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[6], s_task.mi[6], s_task.r_idx[6], s_task.s_row[6], part, t, lane, wave, i, hf); }
+  if (nq > 7u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[7], s_task.mi[7], s_task.r_idx[7], s_task.s_row[7], part, t, lane, wave, i, hf); }
 }
 
 template <int CB, bool SUB1, class CH = R4dUnchained>
@@ -692,7 +701,7 @@ __device__ __forceinline__ void rr_score_body(const KtqiRerankCall& c, uint32_t 
   if (hf) part[i] = acc;
   lds_barrier();
   if (!hf) {
-    float z = __fmul_rn(__fadd_rn(acc, part[i]), h2f(0x26EE));
+    float z = __fmul_rn(__fadd_rn(acc, part[i]), h2f(CB == KTQI_CB_CUB ? KTQI_CUB_S : 0x26EE));
 #pragma unroll
     for (int h = 1; h <= 16; h <<= 1) {
       const float peer = __shfl_down(z, h, 32);
@@ -866,11 +875,11 @@ extern "C" int ktqi_rerank_rotate_rows(const KtqiRerankCall* c, uint16_t* out, v
 }
 
 extern "C" int ktqi_launch_rerank(const KtqiRerankCall* c, void* stream) {
-  if (!c || c->M < 0 || c->R < 1 || c->R > KTQI_RERANK_MAX_R || c->K % 128 || c->N % 128 || !ktqi_rate_ok(c->m))
+  if (!c || c->M < 0 || c->R < 1 || c->R > KTQI_RERANK_MAX_R || c->K % 128 || c->N % 128 || !ktqi_cb_rate_ok(c->cb, c->m))
     return RAD_E_SHAPE;
   if (c->M == 0) return RAD_OK;
   if (c->M > 65535) return RAD_E_SHAPE;
-  if (c->cb != KTQI_CB_MAD) return RAD_E_INVAL;
+  if (c->cb != KTQI_CB_MAD && c->cb != KTQI_CB_CUB) return RAD_E_INVAL;
 
   const hipStream_t st = (hipStream_t)stream;
   const bool use_chain = c->chain != 0 && c->M <= KTQI_CHAIN_MAX_M;
@@ -904,16 +913,22 @@ extern "C" int ktqi_launch_rerank(const KtqiRerankCall* c, void* stream) {
     const int64_t max_tasks = mr < (n_cones + mr / KTQI_RR_CONE_Q) ? mr : (n_cones + mr / KTQI_RR_CONE_Q);
     unsigned cgx = (unsigned)(max_tasks > 0 ? max_tasks : 1);
     cgx = rr_cliff_rows(cgx, 1u, 8u);
-    const void* cone_fn = use_chain ? rr_pick_score_cone<KTQI_CB_MAD, r4dchain>(sub1)
-                                    : rr_pick_score_cone<KTQI_CB_MAD, R4dUnchained>(sub1);
+    const void* cone_fn = (c->cb == KTQI_CB_CUB)
+        ? (use_chain ? (const void*)rr_score_cone<KTQI_CB_CUB, false, r4dchain>
+                     : (const void*)rr_score_cone<KTQI_CB_CUB, false, R4dUnchained>)
+        : (use_chain ? rr_pick_score_cone<KTQI_CB_MAD, r4dchain>(sub1)
+                     : rr_pick_score_cone<KTQI_CB_MAD, R4dUnchained>(sub1));
     if (hipLaunchKernel(cone_fn, dim3(cgx), dim3(256), kargs, 0, st) != hipSuccess)
       return RAD_E_DEVICE;
   } else {
     const size_t xr_lds = ext_xr ? 0u : (size_t)((c->K * 2 + 15) / 16) * 16;
     const size_t lds = xr_lds + kWaveTileLdsBytes + kPartLdsBytes;
     if (lds > 65536) return RAD_E_SHAPE;
-    const void* score_fn = use_chain ? rr_pick_score<KTQI_CB_MAD, r4dchain>(ext_xr, sub1)
-                                     : rr_pick_score<KTQI_CB_MAD, R4dUnchained>(ext_xr, sub1);
+    const void* score_fn = (c->cb == KTQI_CB_CUB)
+        ? (use_chain ? rr_pick_score<KTQI_CB_CUB, r4dchain>(ext_xr, false)
+                     : rr_pick_score<KTQI_CB_CUB, R4dUnchained>(ext_xr, false))
+        : (use_chain ? rr_pick_score<KTQI_CB_MAD, r4dchain>(ext_xr, sub1)
+                     : rr_pick_score<KTQI_CB_MAD, R4dUnchained>(ext_xr, sub1));
     const unsigned sgx = rr_cliff_rows((unsigned)c->R, (unsigned)c->M, 8u);
     if (hipLaunchKernel(score_fn, dim3(sgx, (unsigned)c->M), dim3(256), kargs, lds, st) != hipSuccess)
       return RAD_E_DEVICE;

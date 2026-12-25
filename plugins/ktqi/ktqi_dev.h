@@ -74,9 +74,10 @@ typedef struct KtqiPrepArgs {
 
 int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* stream);
 
-/* Dense launch (codebook mad; ktqi_nt_mad_int.hip and ktqi_nt_mad_frac.hip). Returns RAD_OK or a
- * negative RAD_E_*; never allocates or synchronizes. npw: column tiles per wave (1, 2, 4). */
+/* Dense launch (codebook mad: ktqi_nt_mad_int.hip / ktqi_nt_mad_frac.hip; codebook cub: ktqi_nt_cub.hip).
+ * Returns RAD_OK or a negative RAD_E_*; never allocates or synchronizes. npw: column tiles per wave (1, 2, 4). */
 int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* stream);
+int ktqi_launch_nt_cub(const KtqiGemm* a, int npw, void* stream);
 
 /* The byte-sum GEMV (ktqi_mad.hip.h; mad, act a8g128, 1 .. 8 rows): the rows quantised into g.xr, per matrix (2 for a
  * stacked gate_up) and row ktqi_mad_row_bytes(K): xb int32 [K], sa f32 [K / 128], bias int32 [K / 128][2] (256-B

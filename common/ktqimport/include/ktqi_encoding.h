@@ -87,7 +87,7 @@ static inline int64_t ktqi_row_words(int64_t cols, int m) { return cols / 16 * (
 static inline int ktqi_encoding_make(int m, int cb, int stacked, int64_t rows, int64_t cols, RadEncoding* out) {
     char t[RAD_ENC_STR], r[16];
     const char* cbn = ktqi_codebook_name(cb);
-    if (!out || !cbn || !ktqi_rate_ok(m) || rows <= 0 || cols <= 0 || rows % 16 || cols % 16) return RAD_E_INVAL;
+    if (!out || !cbn || !ktqi_cb_rate_ok(cb, m) || rows <= 0 || cols <= 0 || rows % 16 || cols % 16) return RAD_E_INVAL;
     if (cols / 16 > INT64_MAX / (m / 2)) return RAD_E_INVAL;
     rad_enc_clear(out);
     rad_enc_copy_str(out->scheme, KTQI_SCHEME);

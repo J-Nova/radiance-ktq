@@ -253,9 +253,9 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   [[maybe_unused]] float dacc[NPW];                     /* DOT: this lane's column (n = lane % 16) over its k half */
 #pragma unroll
   for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
-  // DQ (mad, KTQI_DEC_Q): WMMAs take exact fp16 grid indices q and scale sums once by step after the K loop
-  // (ktqi_fin16q), skipping per-weight fp16 multiply across all nt_pass forms (decode, verify slab, and BM=128).
-  constexpr bool DQ = KTQI_DEC_Q && R::CBV == KTQI_DEV_CB_MAD;
+  // DQ (KTQI_DEC_Q): WMMAs take unscaled values (mad: grid q; cub: w = a^3 + a) and scale sums once by
+  // ktqi_dq_step<CB>() after the K loop, skipping per-weight fp16 multiply across all nt_pass forms.
+  constexpr bool DQ = KTQI_DEC_Q;
 
   // The K loop: the buffer form with KTQR4D_NT_PF stages; K = 4 takes three words a run, every other K four.
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =
@@ -497,7 +497,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
     }
   }
   if constexpr (DQ) {
-    const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)KTQI_I8_STEP);
+    const float step = ktqi_dq_step<R::CBV>();
 #pragma unroll
     for (int t = 0; t < MT; t++)
 #pragma unroll
@@ -1518,6 +1518,8 @@ static const void* nt_i8_fn_ch(int mt, bool ks, bool xl) {
 }
 template <class R>
 static const void* nt_i8_fn(int mt, bool ks, bool xl, bool chain) {
+  if constexpr (R::CBV == KTQI_DEV_CB_CUB) return nullptr;   // no int8 grid
+  else
   return chain ? nt_i8_fn_ch<R, r4dchain>(mt, ks, xl) : nt_i8_fn_ch<R, R4dUnchained>(mt, ks, xl);
 }
 

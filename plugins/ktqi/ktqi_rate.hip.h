@@ -32,8 +32,8 @@
 #include "ktqi_a8.h"
 #include "ktqi_decode.h"   // KTQI_MAD_A / _B
 
-// mad, the one codebook (common/ktqi_decode.h).
-enum { KTQI_DEV_CB_MAD = 0 };
+// Codebooks (common/ktqi_decode.h): mad (KTQI_DEV_CB_MAD) and cub (KTQI_DEV_CB_CUB).
+enum { KTQI_DEV_CB_MAD = 0, KTQI_DEV_CB_CUB = 1 };
 
 // mad (ktqi_decode.h): one 16-bit state's masked hash, ((s A + B) mod 2^32) & 0x3F3F3F3F, A = 0xD0474B < 2^24. Plain C:
 // every caller's s is a ubfe / mask of 16 bits, so LLVM proves s A fits the u24 multiply and selects v_mad_u32_u24 itself,
@@ -85,12 +85,38 @@ static __device__ __forceinline__ unsigned ktqi_pack8(unsigned lo, unsigned hi) 
   return __builtin_amdgcn_perm(hi, lo, 0x06040200u) ^ 0x80808080u;
 }
 
-// Four states -> their hashes (mad's one state at a time, masked).
+// cub (ktqi_decode.h): the hash is the 24-bit product alone; w = a^3 + a, a = fp16(dot4_u8(h,
+// CUB_DOT) - 8031) S1, four packed fp16 ops a pair past two dot4 and two conversions. w times KTQI_CUB_S is the value;
+// the forms with DQ scale their sums once instead.
+static __device__ __forceinline__ unsigned ktqi_cub_hash(unsigned s) { return (s & 0xFFFFu) * KTQI_CUB_A; }
+static __device__ __forceinline__ v2h ktqi_cub_w2(unsigned h0, unsigned h1) {
+  const v2h v = {(_Float16)(short)__builtin_amdgcn_udot4(h0, KTQI_CUB_DOT, (unsigned)-KTQI_CUB_OFF, false),
+                 (_Float16)(short)__builtin_amdgcn_udot4(h1, KTQI_CUB_DOT, (unsigned)-KTQI_CUB_OFF, false)};
+  const _Float16 s1 = __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_S1);
+  const v2h a = v * (v2h){s1, s1}, a2 = a * a;
+  return __builtin_elementwise_fma(a2, a, a);
+}
+template <>
+__device__ __forceinline__ unsigned ktqi_fin16x<KTQI_DEV_CB_CUB, true>(unsigned h0, unsigned h1) {
+  return __builtin_bit_cast(unsigned, ktqi_cub_w2(h0, h1));
+}
+template <>
+__device__ __forceinline__ unsigned ktqi_fin16x<KTQI_DEV_CB_CUB, false>(unsigned h0, unsigned h1) {
+  const _Float16 s = __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_S);
+  return __builtin_bit_cast(unsigned, ktqi_cub_w2(h0, h1) * (v2h){s, s});
+}
+// The factor a DQ form multiplies its f32 sums by.
+template <int CB>
+static __device__ __forceinline__ float ktqi_dq_step() {
+  return (float)__builtin_bit_cast(_Float16, (unsigned short)(CB == KTQI_DEV_CB_CUB ? KTQI_CUB_S : KTQI_I8_STEP));
+}
+
+// Four states -> their hashes (mad or cub, one state at a time).
 template <int CB>
 static __device__ __forceinline__ void ktqi_hash4(const unsigned (&st)[4], unsigned (&h)[4]) {
-  static_assert(CB == KTQI_DEV_CB_MAD, "the state hash is mad's");
+  static_assert(CB == KTQI_DEV_CB_MAD || CB == KTQI_DEV_CB_CUB, "the state hash is mad's or cub's");
 #pragma unroll
-  for (int i = 0; i < 4; i++) h[i] = ktqi_mad_hash(st[i]);
+  for (int i = 0; i < 4; i++) h[i] = CB == KTQI_DEV_CB_CUB ? ktqi_cub_hash(st[i]) : ktqi_mad_hash(st[i]);
 }
 
 // The run's state extraction up to the hashes (the same words and shifts as the lane plan), for the codebook: the run's
@@ -163,10 +189,10 @@ struct RateInt {
     }
     ktqi_hash_run<BITS, NW, CB>(w[r], shift[r], h);
   }
-  // Q: mad's unscaled indices (ktqi_fin16q; the decode form's DQ), else the codebook's fp16 values.
+  // Q: unscaled values (mad: grid index q; cub: w = a^3 + a) for DQ, else the codebook's fp16 values.
   template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
-    static_assert(!Q || CB == KTQI_DEV_CB_MAD, "DQ is mad's");
+    static_assert(!Q || CB == KTQI_DEV_CB_MAD || CB == KTQI_DEV_CB_CUB, "DQ is mad's or cub's");
     // element order of the fragment: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
     v4u xu;
 #pragma unroll
@@ -280,7 +306,7 @@ struct RateFrac {
   // where every offset is <= 15; an alignbit of {hi, lo} and a mask at KA 5..7), no packed pairs; the sub-1 rates (their
   // salts are packed pairs) through pairs().
   __device__ __forceinline__ void hashes(const unsigned (&w)[NW], int r, unsigned (&h)[4]) const {
-    if constexpr (CB == KTQI_DEV_CB_MAD && MODE != 1) {
+    if constexpr ((CB == KTQI_DEV_CB_MAD || CB == KTQI_DEV_CB_CUB) && MODE != 1) {
       const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);
       unsigned st[4];
       if constexpr (MODE == 2) {
@@ -333,7 +359,7 @@ struct RateFrac {
   // element order of the fragment: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
   template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
-    static_assert(!Q || CB == KTQI_DEV_CB_MAD, "DQ is mad's");
+    static_assert(!Q || CB == KTQI_DEV_CB_MAD || CB == KTQI_DEV_CB_CUB, "DQ is mad's or cub's");
     v4u xu;
 #pragma unroll
     for (int r = 0; r < 2; r++) {

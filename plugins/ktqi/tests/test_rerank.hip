@@ -282,7 +282,9 @@ int main(int argc, char** argv) {
     if (!RR || !RF || !schema) { std::fprintf(stderr, "no ktqi_rerank row / schema\n"); return 2; }
     const Case big[] = { { 248320, 5120, "4", "mad", 1, 0 }, { 248320, 5120, "4.125", "mad", 1, 0 } };
     const Case small[] = { { 4096, 5120, "2.5", "mad", 0, 0 }, { 2048, 1024, "7", "mad", 0, 1 }, { 4096, 2048, "2.5", "mad", 1, 0 },
-                           { 4096, 1024, "0.5", "mad", 1, 0 }, { 2048, 1024, "6.5", "mad", 1, 0 } };
+                           { 4096, 1024, "0.5", "mad", 1, 0 }, { 2048, 1024, "6.5", "mad", 1, 0 },
+                           { 2048, 1024, "4.5", "cub", 1, 0 }, { 2048, 1024, "5", "cub", 0, 1 },
+                           { 2048, 1024, "6.5", "cub", 1, 0 }, { 2048, 1024, "7", "cub", 1, 1 } };
     if (!small_only)
         for (const Case& c : big) run(c, quick ? std::vector<int>{ 7 } : std::vector<int>{ 1, 7, 16, 32 }, true);
     for (const Case& c : small) run(c, { 1, 7, 24 }, false);

@@ -58,12 +58,13 @@ static uint16_t f2h(float f) { return ktq_half_from_double((double)f); }
 static float h2f(uint16_t h) { return ktq_half_to_float(h); }
 
 /* ---------------------------------------------------------------- the device launchers, stubbed */
-static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad, n_prep;
+static int n_nt[4], n_nt_cub, n_actq, n_wdec, n_gemm, n_mad, n_prep;
 static KtqiGemm last_nt, last_mad;
 static KtqiA8Args last_actq, wdec_log[64], gemm_log[64];
 static KtqiPrepArgs last_prep;
-static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = n_prep = 0; }
+static void reset_calls(void) { n_nt[3] = n_nt_cub = n_actq = n_wdec = n_gemm = n_mad = n_prep = 0; }
 int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; memcpy(&last_nt, a, sizeof last_nt); return RAD_OK; }
+int ktqi_launch_nt_cub(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt_cub; memcpy(&last_nt, a, sizeof last_nt); return RAD_OK; }
 int ktqi_launch_mad_gemv(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; memcpy(&last_mad, a, sizeof last_mad); return RAD_OK; }
 int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* s) { (void)s; ++n_prep; memcpy(&last_prep, a, sizeof last_prep); return RAD_OK; }
 /* the routed-expert rows' (rows.c lists them; moe.c is compiled in) */
@@ -140,8 +141,23 @@ static void test_codebook(void) {
         if (q < -127 || q > 127 || ktqi_a8_wq(h2f(v)) != q || h2f(ktq_half_from_double((double)((float)q * ws))) != h2f(v)) ++bad;
     }
     check(bad == 0, "A: mad values on the int8 grid");
-    check(ktqi_codebook_value(0u, 1) == 0, "A: a codebook other than mad has no value");
-    printf("A codebook: 65536 mad states on the grid, %d off\n", bad);
+    {
+        int bad_cub = 0;
+        const double sc = (double)h2f(KTQI_CUB_S);
+        for (s = 0; s < 65536; ++s) {
+            const uint16_t vc = ktqi_codebook_value((uint32_t)s, KTQI_CB_CUB);
+            const uint16_t want = ktq_half_from_double((double)h2f(ktqi_cub_w((uint32_t)s)) * sc);
+            if (vc != want || ktqi_codebook_q((uint32_t)s, KTQI_CB_CUB) != 0) ++bad_cub;
+        }
+        check(bad_cub == 0, "A: cub values match ktqi_cub_w * KTQI_CUB_S across all 65536 states");
+    }
+    for (s = 2; s <= 128; s += 2) {
+        check(ktqi_cb_rate_ok(KTQI_CB_MAD, s) == 1 && ktqi_cb_rate_ok(KTQI_CB_CUB, s) == (s >= KTQI_CUB_M_MIN),
+              "A: ktqi_cb_rate_ok enforces cub K4.5..K8");
+    }
+    check(ktqi_codebook_value(0u, 2) == 0 && ktqi_codebook_value(0u, KTQI_CB_CUB) != 0,
+          "A: an unknown codebook has no value, cub has one");
+    printf("A codebook: 65536 mad states on the grid, %d off; cub 65536 states ok\n", bad);
 }
 
 /* decode element e of lane `lane` in a tile = the ring position (the fragment's order; ktqi_gpu_test's k_dec map) */
@@ -210,8 +226,9 @@ static void test_i8plane(void) {
 static void test_f16plane(void) {
     int m, cb, bad_ref = 0, bad_emu = 0, n_cases = 0;
     const int64_t N = 256, K = 128, c0 = 0, nc = 256;
-    for (cb = KTQI_CB_MAD; cb <= KTQI_CB_MAD; ++cb)   /* mad: the one codebook */
+    for (cb = KTQI_CB_MAD; cb <= KTQI_CB_CUB; ++cb)
         for (m = 2; m <= 128; m += 6, ++n_cases) {
+            if (!ktqi_cb_rate_ok(cb, m)) continue;
             Wt w = make_w(m, cb, N, K, 0);
             KtqiView v = view_of(&w);
             uint16_t* pl = (uint16_t*)malloc((size_t)(nc * K) * 2);
@@ -644,8 +661,30 @@ static void test_dispatch(void) {
         }
         ktqi_test_pin(KTQI_PIN_A8_CHUNK_MB, 0);
     }
+    /* cub codebook dispatch (m = 72..128, act f16 only -> ktqi_launch_nt_cub, both decode and T2) */
+    {
+        const struct { const char* rate; int m; int64_t T; int want_raw; } cub_cases[] = {
+            { "4.5",   72,  1,    0 },
+            { "5",     80,  16,   0 },
+            { "5.25",  84,  32,   0 },
+            { "5.375", 86,  600,  1 },
+            { "5.5",   88,  1,    0 },
+            { "6",     96,  32,   0 },
+            { "6.5",   104, 600,  1 },
+            { "7",     112, 16,   0 },
+            { "7.5",   120, 600,  1 },
+            { "8",     128, 2048, 1 },
+        };
+        for (int ci = 0; ci < (int)(sizeof cub_cases / sizeof cub_cases[0]); ++ci) {
+            rc = run(rf, 2048, cub_cases[ci].T, 512, 512, cub_cases[ci].rate, cub_cases[ci].m, "cub", "f16", 0, RAD_BF16, -1, &o);
+            check(rc == RAD_OK && n_nt_cub == 1 && n_nt[3] == 0 && last_nt.cb == KTQI_CB_CUB &&
+                  last_nt.m == cub_cases[ci].m && (last_nt.g.raw != 0) == cub_cases[ci].want_raw,
+                  "G: cub f16 dispatches to ktqi_launch_nt_cub");
+            free_ops(&o);
+        }
+    }
     printf("G dispatch: %d trunk launches (9 shapes x real rows 1 / 128 / 129 / 130 / 255 / 512 / 2048 / 4096, declared 4096), %d "
-           "wrong; a8t, a8g1024, multi-chunk, threshold knob, R16 slicing\n", n, bad);
+           "wrong; a8t, a8g1024, multi-chunk, threshold knob, R16 slicing, cub\n", n, bad);
 }
 
 /* the engine's constraint match, for the rows' lists (RAD_C_IN: the value one of the space-separated words) */
@@ -693,10 +732,18 @@ static void test_refusals(void) {
         check(ktq_act_parse(good_act[i], &am) == 0 && row_takes(rf, "mad", good_act[i]) == f && row_takes(ra, "mad", good_act[i]) == !f, msg);
     }
     check(!row_takes(rf, "mad", "a8g2048") && !row_takes(ra, "mad", "a8g2048"), "H: a8g2048 (parses) has no row");
-    /* a codebook other than mad: no dense or A8 row takes it */
+    /* a codebook other than mad/cub: no dense or A8 row takes it; cub takes f16 only (never A8) */
     check(!row_takes(rf, "other", "f16") && !row_takes(ra, "other", "a8g128") && !row_takes(ra, "other", "a8t") &&
-          row_takes(rf, "mad", "f16"),
-          "H: no dense / A8 row takes a codebook other than mad");
+          row_takes(rf, "mad", "f16") && row_takes(rf, "cub", "f16") && !row_takes(ra, "cub", "a8g128") &&
+          !row_takes(ra, "cub", "f16"),
+          "H: dense row takes mad/cub f16 only; A8 row takes mad only");
+    /* A8 on cub or an unknown codebook: refused by the scratch hook and at launch */
+    rc = run(ra, 2048, 2048, 5120, 5120, "6", 96, "cub", "a8g128", 0, RAD_BF16, 1 << 20, &o);
+    check(rc == RAD_E_UNSUPPORTED && n_actq + n_nt[3] + n_nt_cub == 0, "H: A8 on cub refused at launch");
+    free_ops(&o);
+    rc = run(rf, 2048, 1, 512, 512, "4.375", 70, "cub", "f16", 0, RAD_BF16, 1 << 20, &o);
+    check(rc == RAD_E_DTYPE && n_nt[3] + n_nt_cub == 0, "H: cub below K4.5 (m=70) refused at launch");
+    free_ops(&o);
     /* A8 on a codebook other than mad: refused by the scratch hook (declare) and at launch (the parse names no codebook) */
     rc = run(ra, 2048, 2048, 5120, 5120, "4", 64, "other", "a8g128", 0, RAD_BF16, 1 << 20, &o);
     check(rc == RAD_E_DTYPE && n_actq + n_nt[3] == 0, "H: A8 on a codebook other than mad refused at launch");
@@ -707,6 +754,10 @@ static void test_refusals(void) {
         a.p = params(2048, 5120, 5120, "4", "other", "a8g128");
         a.n_p = 6;
         check(ra->scratch(&a) < 0, "H: A8 on a codebook other than mad refused by the scratch hook");
+        a.p = params(2048, 5120, 5120, "6", "cub", "a8g128");
+        check(ra->scratch(&a) < 0, "H: A8 on cub refused by the scratch hook");
+        a.p = params(2048, 5120, 5120, "4.375", "cub", "f16");
+        check(rf->scratch(&a) < 0, "H: cub below K4.5 refused by the scratch hook");
         a.p = params(2048, 5120, 1536, "4", "mad", "a8g1024");
         check(ra->scratch(&a) < 0, "H: a8g1024 with K 1536 refused by the scratch hook");
     }
@@ -748,6 +799,17 @@ static void test_refusals(void) {
             check(ktqi_encoding_make_r16(64, KTQI_CB_MAD, 0, 248320, 5120, &e) == RAD_OK &&
                   !strcmp(e.transform, "mad/h128/k4/r16"), "H: an R16 encoding is made (transform .../r16)");
             check(ktqi_encoding_read_r16(&e, &mm, 0, 0, 0, 0, &r16) == RAD_OK && r16 == 1 && mm == 64, "H: an R16 encoding reads, r16 1");
+            check(ktqi_encoding_make(70, KTQI_CB_CUB, 0, 256, 256, &e) == RAD_E_INVAL, "H: cub below K4.5 encoding refused");
+            check(ktqi_encoding_make(72, KTQI_CB_CUB, 0, 256, 256, &e) == RAD_OK &&
+                  !strcmp(e.transform, "cub/h128/k4.5") && ktqi_encoding_read(&e, &mm, 0, 0, 0, 0) == RAD_OK && mm == 72,
+                  "H: cub K4.5 encoding makes and reads");
+            check(ktqi_encoding_make(96, KTQI_CB_CUB, 0, 256, 256, &e) == RAD_OK &&
+                  !strcmp(e.transform, "cub/h128/k6") && ktqi_encoding_read(&e, &mm, 0, 0, 0, 0) == RAD_OK && mm == 96,
+                  "H: cub K6 encoding makes and reads");
+            check(ktqi_encoding_make_r16(120, KTQI_CB_CUB, 0, 256, 256, &e) == RAD_OK &&
+                  !strcmp(e.transform, "cub/h128/k7.5/r16") &&
+                  ktqi_encoding_read_r16(&e, &mm, 0, 0, 0, 0, &r16) == RAD_OK && r16 == 1 && mm == 120,
+                  "H: cub K7.5 R16 encoding makes and reads");
             check(ktqi_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_OK, "H: ktqi_encoding_read takes an R16 encoding too");
             check(ktqi_encoding_make_r16(64, KTQI_CB_MAD, 0, 248320 - 16, 5120, &e) == RAD_E_INVAL, "H: R16 with rows not in 128s refused");
             check(ktqi_encoding_make_r16(64, KTQI_CB_MAD, 1, 34816, 5120, &e) == RAD_E_INVAL, "H: R16 stacked refused");

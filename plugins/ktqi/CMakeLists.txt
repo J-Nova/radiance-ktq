@@ -191,6 +191,7 @@ if(KTQ_OOT_HIP)
     HIP_SOURCES
       ktqi_nt_mad_int.hip
       ktqi_nt_mad_frac.hip
+      ktqi_nt_cub.hip
       ktqi_moe_mad_int.hip
       ktqi_moe_mad_frac.hip
       ktqi_a8_prep.hip

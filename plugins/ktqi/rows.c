@@ -72,7 +72,7 @@ static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
 
 static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CIN("act", "f16"),      /* the f16 WMMA row; the int8 / int4 activation modes are other rows' */
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -118,7 +118,7 @@ static const RadConstraint c_rr[] = {
     RAD_CGE("M", 1),
     RAD_CGE("R", 1),
     RAD_CLE("R", KTQI_RERANK_MAX_R),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -285,9 +285,9 @@ static const RadKernelInfo k_rows[] = {
         .computes = "KTQ dense linear: the dense GEMM's arithmetic (a x suh / suh.1 rotated, trellis decode in "
                     "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill) with the "
                     "decode at any rate m / 16 (integer K Plan<BITS>, fractional and sub-1 the plan table) in "
-                    "IQR's computed code mad (on the int8 grid)",
-        .shape = "any M; K % 128, N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps",
-        .dtypes = "ktqi (rate=, codebook= mad); a f16 or bf16; y bf16, f16 or f32",
+                    "codebook mad (K0.125 .. K8) or cub (K4.5 .. K8)",
+        .shape = "any M; K % 128, N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps (cub 4.5 .. 8)",
+        .dtypes = "ktqi (rate=, codebook= mad | cub); a f16 or bf16; y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_nt, .n_constraints = N_NT,
         .launch = ktqi_nt_launch, .scratch = ktqi_nt_scratch,

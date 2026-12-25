@@ -4140,6 +4140,42 @@ int main() {
         g_v3.clear();
         printf("  -> OK (gemma4_ktq per-tensor i8a8h + TP1/TP2 + refusals)\n");
     }
+    {
+        printf("[TEST] Selective hybrid cub (f16) + mad (a8g128) routing in gemma4_ktq...\n");
+        fill_container(0, 12, 48);
+        for (auto& w : g_v3) {
+            if (w.name == "blk.0.attn_k.weight")  { w.cb = KTQI_CB_CUB; w.m = 72; }
+            if (w.name == "blk.0.ffn_down.weight") { w.cb = KTQI_CB_CUB; w.m = 84; }
+        }
+        g_v3.push_back({ "output.weight", 104, KTQI_CB_CUB, 0, 262144, kEmbd, 1, 0 });
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        keys.push_back("ktq.act.*"); vals.push_back("a8g128");
+        RadModelMeta meta = make_meta(keys, vals);
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, world);
+            assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+            bool saw_cub_k = false, saw_cub_dn = false, saw_cub_head = false, saw_mad_q = false;
+            for (const auto& op : b.ops) {
+                if (op.op != "ktqi_dense" || op.w.empty()) continue;
+                const std::string wn = b.weights[op.w[0] - 1].name;
+                const std::string cb = param_s(op, "codebook");
+                const std::string act = param_s(op, "act");
+                if (wn == "blk.0.attn_k.weight.record")   { assert(cb == "cub" && act == "f16"); saw_cub_k = true; }
+                if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "f16"); saw_cub_dn = true; }
+                if (wn == "output.weight.record")         { assert(cb == "cub" && act == "f16"); saw_cub_head = true; }
+                if (wn == "blk.0.attn_q.weight.record")   { assert(cb == "mad" && act == "a8g128"); saw_mad_q = true; }
+            }
+            assert(saw_cub_k && saw_cub_dn && saw_cub_head && saw_mad_q);
+            RadBatch bd = decode_batch();
+            RadCtx cd; cd.b = &b; cd.rank = 0; cd.world = world; cd.batch = &bd;
+            gemma4_ktq::step(&cd, &bd);
+            assert(cd.step_fail.empty() && report_lint(lint_step(b, { &cd })) == 0);
+        }
+        g_v3.clear();
+        printf("  -> OK\n");
+    }
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
