@@ -24,9 +24,11 @@
 #include <arch/rad_draft_head.h>
 #include <arch/rad_linear.h>
 #include <rad_spechub.h>
+#include "rad_nemo_trellis.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,10 @@ struct Ml5Mtp {
         bool       coupled = false;  /* --draft-coupling on: shortlist + mtp_couple_propose planes */
         bool       shortcut_moe = true; /* true: Nano shortcut MoE; false: Flash sequential MoE */
         int64_t    draft_vocab_parts = 2; /* local-rerank vocab partition count (2 = TP1/2, 8 = TP4/8) */
+        const char* q2_opt = "on";   /* mtp-draft-head-q2 option: on | auto | off */
+        /* External frequency shortlist (--draft-vocab): source head name and this rank's ids. */
+        const char* head_src = nullptr;
+        std::vector<int32_t> vocab;
     };
     static bool n_ok(int64_t n) { return n == 3072 || n == 5632; }
     static bool world_ok(int world) { return world == 2 || world == 4 || world == 8; }
@@ -65,11 +71,14 @@ struct Ml5Mtp {
     DraftHeadQ2 dhead{};
     LinearQ eh_lin{};
     ActQ    eh_act{};
-    rad_buf hidden = 0, embedding = 0, concat = 0, eh_part = 0, x0 = 0, r1 = 0, tmp = 0;
+    rad_buf hidden_prev = 0, hidden = 0, embedding = 0, concat = 0, eh_part = 0, x0 = 0, r1 = 0, tmp = 0;
     rad_buf dq = 0, ds = 0, dsum = 0, dlog = 0;
     rad_buf didx = 0, dval = 0, dpairs = 0, dgath = 0;
     rad_buf couple_draws = 0, couple_state = 0;
     rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0, w_draft_ids = 0;
+    rad_weight sl_head = 0;
+    rad_buf    sl_logits = 0, sl_ids = 0;
+    mutable bool sl_uploaded = false;
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh_q = 0;
     rad_op op_eh_fused = 0, op_eh_ag = 0, op_join_fused = 0;
     rad_op op_eh_ar_fused = 0, op_join_ar_fused = 0, op_head_ar_fused = 0;
@@ -159,13 +168,16 @@ struct Ml5Mtp {
             (w.shortcut_moe && !w.route.x) || g.max_spec < 1)
             return RAD_E_INVAL;
         const int64_t T = g.max_tok;
-        hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
+        const int64_t H = g.max_logit_rows > 0 ? g.max_logit_rows : g.max_seqs;
+        hidden_prev = decl_b(b, nm.f("hidden_prev"), RAD_BF16, { T, E });
+        hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { H, E }, RAD_BUF_PERSIST);
         embedding = decl_b(b, nm.f("embedding"), RAD_BF16, { T, E });
         concat = decl_b(b, nm.f("concat"), RAD_BF16, { T, 2 * E });
         x0 = decl_b(b, nm.f("x0"), RAD_BF16, { T, E });
         r1 = decl_b(b, nm.f("r1"), RAD_BF16, { T, E });
         tmp = decl_b(b, nm.f("rows"), RAD_BF16, { T, E });
-        if (!hidden || !embedding || !concat || !x0 || !r1 || !tmp) return RAD_E_INVAL;
+        if (!hidden_prev || !hidden || !embedding || !concat || !x0 || !r1 || !tmp)
+            return RAD_E_INVAL;
         const auto grp = grp_layer(layer);
         auto gain = [&](const char* n, const char* src) {
             const char* name = nm.f("%s", n);
@@ -192,7 +204,7 @@ struct Ml5Mtp {
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
                                           RAD_STR("dtype", "bf16")),
                                RAD_NOWEIGHTS),
-                     { w.final_hidden }, { hidden });
+                     { w.final_hidden }, { hidden_prev });
         op_embed = rw(b, RAD_OP(b, "embed_lookup",
                                 RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", E),
                                            RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
@@ -212,7 +224,11 @@ struct Ml5Mtp {
             if (!op_embed_ar) return RAD_E_INVAL;
         }
         op_en = rmsnorm(b, en, embedding, concat);
-        op_hn = rmsnorm(b, hn, hidden, concat);
+        op_hn = rw(b, RAD_OP(b, "rmsnorm",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                        RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
+                             RAD_WEIGHTS(hn)),
+                   { hidden_prev, hidden }, { concat });
         if (!op_prev || !op_embed || !op_en || !op_hn) return RAD_E_INVAL;
 
         /* mtp_linear (eh_proj.weight) supports plain bf16 (legacy containers) and rotated int8
@@ -245,9 +261,9 @@ struct Ml5Mtp {
         eh_sharded = want_mtp_shard_eh() && g.world > 1 && (E % g.world) == 0 &&
                      ((E / g.world) % 16) == 0 && rad_op_declared(b, "all_gather") != 0;
         if (eh_sharded && eh_enc.n_planes > 0) {
-            if (rad_enc_is(&eh_enc, "trellis")) {
-                const RadEncPlane* tp = rad_enc_plane(&eh_enc, "trellis");
-                if (tp && tp->block[0] > 0 && (E / g.world) % tp->block[0] != 0) eh_sharded = false;
+            if (linear_is_trellis(eh_enc)) {
+                const int64_t ra = linear_w8h_row_align(eh_enc);
+                if ((E / g.world) % ra != 0) eh_sharded = false;
             } else if (!rad_enc_is(&eh_enc, "plain") && (E / g.world) % 128 != 0) {
                 /* Quantized i8/w4 prefill GEMMs require N to be a multiple of 128. */
                 eh_sharded = false;
@@ -255,6 +271,8 @@ struct Ml5Mtp {
         }
         eh_part = 0;
         op_eh_ag = 0;
+        RAD_ARCH_TRY(check_trellis_align(b, nm.f("eh_proj.weight"),
+                                         eh_sharded ? (E / g.world) : E, 2 * E));
         if (eh_sharded) {
             const int64_t eh_n = E / g.world;
             eh_part = decl_b(b, nm.f("eh_part"), RAD_BF16, { T, eh_n });
@@ -286,7 +304,7 @@ struct Ml5Mtp {
                                                    RAD_STR("dtype", "bf16")),
                                         RAD_WEIGHTS(en, hn));
             if (h && rad_op_resolved(b, h))
-                op_eh_fused = rw(b, h, { embedding, hidden }, { eh_act.q8, eh_act.s8 });
+                op_eh_fused = rw(b, h, { embedding, hidden_prev, hidden }, { eh_act.q8, eh_act.s8 });
         }
         if (want_mtp_fuse() && want_mtp_ar_fuse() && world_ok(g.world) && n_ok(E) &&
             eh_act.q8_fed && eh_act.q8_rot && !eh_lin.reads_x &&
@@ -302,7 +320,8 @@ struct Ml5Mtp {
                                                    RAD_INT("shard_rank", -1)),
                                         RAD_WEIGHTS(en, hn));
             if (h && rad_op_resolved(b, h)) {
-                op_eh_ar_fused = rw(b, h, { embedding, hidden }, { eh_act.q8, eh_act.s8 });
+                op_eh_ar_fused = rw(b, h, { embedding, hidden_prev, hidden },
+                                    { eh_act.q8, eh_act.s8 });
                 eh_ar_max_rows = cap;
             }
         }
@@ -427,34 +446,49 @@ struct Ml5Mtp {
      * hop), the logits (or 2-bit DraftHeadQ2 + optional exact logit_rerank when
      * mtp.draft_head.weight is present), and the drafter's declaration. */
     int declare_head(RadBuilder* b, bool reduce_rout = false, bool allow_ar_head = true) {
-        const int64_t T = g.max_tok;
+        const int64_t H = g.max_logit_rows > 0 ? g.max_logit_rows : g.max_seqs;
         op_add_norm = 0;
         op_final = 0;
         op_norm = 0;
         op_head_ar_fused = 0;
         if (rad_op_declared(b, "add_rmsnorm")) {
             const rad_op h = RAD_OP_OPT(b, "add_rmsnorm",
-                                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                        RAD_PARAMS(RAD_RANGE("M", 1, H), RAD_INT("n", E),
                                                    RAD_F64("eps", g.eps), RAD_F64("wadd", 0.0),
                                                    RAD_STR("dtype", "bf16")),
                                         RAD_WEIGHTS(norm));
             if (h && rad_op_resolved(b, h)) op_add_norm = rw(b, h, { r1, w.branch }, { r1, hidden });
         }
         if (!op_add_norm) {
-            op_final = add(b, T, w.branch, r1, tmp);
-            op_norm = rmsnorm(b, norm, tmp, hidden);
+            op_final = add(b, H, w.branch, r1, tmp);
+            op_norm = rw(b, RAD_OP(b, "rmsnorm",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, H), RAD_INT("n", E),
+                                              RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
+                                   RAD_WEIGHTS(norm)),
+                         { tmp }, { hidden });
             if (!op_final || !op_norm) return RAD_E_INVAL;
         }
 
-        /* Detect optional 2-bit MTP draft head (`mtp.draft_head.weight`, RAD_U2 + F16 scale +
-         * U8 zero per 128). Supports both full-vocab (n_vocab_all rows) and optional baked-in
-         * frequency shortlist (`mtp.draft_vocab.ids` I32 [N_short] + `mtp.draft_head.weight`
-         * [N_short, E]), remapped via `draft_ids_remap` before exact `logit_rerank_i8`. */
+        /* Support optional external frequency shortlist (--draft-vocab) and optional 2-bit MTP
+         * draft head (mtp.draft_head.weight, RAD_U2 + F16 scale + U8 zero per 128, gated by
+         * mtp-draft-head-q2=on|auto|off). */
         q2 = false;
         shortlist_rows = 0;
         w_draft_ids = 0;
         op_ids_remap = 0;
-        if (map_dh(b)) {
+        sl_head = 0;
+        sl_logits = 0;
+        sl_ids = 0;
+        sl_uploaded = false;
+        dhead.topk.ids = 0;
+        const bool sl = w.coupled && w.head_src && !w.vocab.empty();
+        const char* q2_opt = (w.q2_opt && *w.q2_opt) ? w.q2_opt : "on";
+        const bool v_sharded = (g.world > 1) && ((g.n_vocab_all % (16 * g.world)) == 0);
+        const bool q2_off = std::strcmp(q2_opt, "off") == 0 ||
+                            (std::strcmp(q2_opt, "auto") == 0 && g.world > 1 && !v_sharded);
+        if (sl) {
+            q2 = true;
+        } else if (!q2_off && map_dh(b)) {
             const char* dhn = nm.f("draft_head.weight");
             {
                 RadEncoding e{};
@@ -479,15 +513,13 @@ struct Ml5Mtp {
         }
 
         if (q2) {
-            const int64_t total_rows = shortlist_rows > 0 ? shortlist_rows : g.n_vocab_all;
-            const bool can_shard = (g.world > 1) && ((total_rows % (16 * g.world)) == 0);
+            const int64_t total_rows = sl ? ((int64_t)w.vocab.size() * (int64_t)g.world)
+                                          : (shortlist_rows > 0 ? shortlist_rows : g.n_vocab_all);
+            const bool can_shard = sl ? (g.world > 1)
+                                      : ((g.world > 1) && ((total_rows % (16 * g.world)) == 0));
             head_sharded = can_shard;
-            const int64_t hrows = head_sharded ? (total_rows / g.world) : total_rows;
-            const int64_t spad  = ((g.max_seqs + 15) / 16) * 16;
-            dq   = decl_b(b, nm.f("dq"),   RAD_I8,   { g.max_seqs, E });
-            ds   = decl_b(b, nm.f("ds"),   RAD_F32,  { g.max_seqs, 1 });
-            dsum = decl_b(b, nm.f("dsum"), RAD_F32,  { E / DraftHeadQ2::W2_GROUP, spad });
-            dlog = decl_b(b, nm.f("dlog"), RAD_BF16, { g.max_seqs, hrows });
+            const int64_t hrows = sl ? (int64_t)w.vocab.size()
+                                     : (head_sharded ? (total_rows / g.world) : total_rows);
             didx = decl_b(b, nm.f("didx"), RAD_I32,  { g.max_seqs, kCoupleR });
             dval = decl_b(b, nm.f("dval"), RAD_F32,  { g.max_seqs, kCoupleR });
             if (head_sharded) {
@@ -495,67 +527,96 @@ struct Ml5Mtp {
                 dgath  = decl_b(b, nm.f("dgath"),  RAD_F32,
                                 { g.max_seqs, (int64_t)g.world * kCoupleR, 2 });
             }
-            if (!dq || !ds || !dsum || !dlog || !didx || !dval ||
-                (head_sharded && (!dpairs || !dgath)))
-                return RAD_E_INVAL;
+            if (!didx || !dval || (head_sharded && (!dpairs || !dgath))) return RAD_E_INVAL;
 
-            RAD_ARCH_TRY(dhead.declare_weights(b, nm.f("draft_head.weight"),
-                                               nm.f("draft_head.scale"), hrows, E,
-                                               head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
-                                               grp_layer(layer), false, true));
-            /* Declare fused AR+add2+RMSNorm+quant_i8 after mtp_moe and before dhead.declare_gemm
-             * so liveness for w.sout, w.branch, dq, ds, dsum stays in exact execution order. */
-            op_head_ar_fused = 0;
-            if (allow_ar_head && want_mtp_fuse() && want_mtp_ar_fuse() && world_ok(g.world) &&
-                n_ok(E) && g.max_seqs <= 64 && w.sout && !dhead.head_i8 && !dhead.head_bf16 &&
-                rad_op_declared(b, "mtp_ar_add2_rmsnorm_quant_i8")) {
-                const rad_op hc = RAD_OP_OPT(b, "mtp_ar_add2_rmsnorm_quant_i8",
-                                             RAD_PARAMS(RAD_INT("world_size", g.world),
-                                                        RAD_RANGE("M", 1, g.max_seqs),
-                                                        RAD_INT("n", E),
-                                                        RAD_INT("group", DraftHeadQ2::W2_GROUP),
-                                                        RAD_F64("eps", g.eps),
-                                                        RAD_STR("dtype", "bf16"),
-                                                        RAD_INT("reduce_u2", reduce_rout ? 1 : 0)),
-                                             RAD_WEIGHTS(norm));
-                if (hc && rad_op_resolved(b, hc)) {
-                    op_head_ar_fused = rw(b, hc, { w.sout, w.branch, r1 }, { hidden, dq, ds, dsum });
+            if (sl) {
+                sl_head = decl_view(b, nm.f("draft_head.weight"), w.head_src, nullptr,
+                                    weight_codes_dtype(b, w.head_src, RAD_BF16), { hrows, E },
+                                    RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+                sl_logits = decl_b(b, nm.f("draft_logits"), RAD_F32, { g.max_seqs, hrows });
+                sl_ids = decl_b(b, nm.f("draft_vocab"), RAD_I32, { hrows }, RAD_BUF_PERSIST);
+                if (!sl_head || !sl_logits || !sl_ids) return RAD_E_INVAL;
+                RAD_ARCH_TRY(rad_weight_row_order(b, sl_head, w.vocab.data(), hrows));
+                dhead.topk.ids = sl_ids;
+                RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_seqs, hrows, hidden, 0, 0, 0,
+                                                sl_logits, sl_head));
+                RAD_ARCH_TRY(dhead.topk.declare_topk(b, g, g.max_seqs, hrows, kCoupleR, "f32",
+                                                     head_sharded, sl_logits, didx, dval, dpairs));
+            } else {
+                const int64_t spad  = ((g.max_seqs + 15) / 16) * 16;
+                dq   = decl_b(b, nm.f("dq"),   RAD_I8,   { g.max_seqs, E });
+                ds   = decl_b(b, nm.f("ds"),   RAD_F32,  { g.max_seqs, 1 });
+                dsum = decl_b(b, nm.f("dsum"), RAD_F32,  { E / DraftHeadQ2::W2_GROUP, spad });
+                dlog = decl_b(b, nm.f("dlog"), RAD_BF16, { g.max_seqs, hrows });
+                if (!dq || !ds || !dsum || !dlog) return RAD_E_INVAL;
+
+                RAD_ARCH_TRY(dhead.declare_weights(b, nm.f("draft_head.weight"),
+                                                   nm.f("draft_head.scale"), hrows, E,
+                                                   head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                                                   grp_layer(layer), false, true));
+                /* Declare fused AR+add2+RMSNorm+quant_i8 after mtp_moe and before dhead.declare_gemm
+                 * so liveness for w.sout, w.branch, dq, ds, dsum stays in exact execution order. */
+                op_head_ar_fused = 0;
+                if (allow_ar_head && want_mtp_fuse() && want_mtp_ar_fuse() && world_ok(g.world) &&
+                    n_ok(E) && g.max_seqs <= 64 && w.sout && !dhead.head_i8 && !dhead.head_bf16 &&
+                    rad_op_declared(b, "mtp_ar_add2_rmsnorm_quant_i8")) {
+                    const rad_op hc = RAD_OP_OPT(b, "mtp_ar_add2_rmsnorm_quant_i8",
+                                                 RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                            RAD_RANGE("M", 1, g.max_seqs),
+                                                            RAD_INT("n", E),
+                                                            RAD_INT("group", DraftHeadQ2::W2_GROUP),
+                                                            RAD_F64("eps", g.eps),
+                                                            RAD_STR("dtype", "bf16"),
+                                                            RAD_INT("reduce_u2", reduce_rout ? 1 : 0)),
+                                                 RAD_WEIGHTS(norm));
+                    if (hc && rad_op_resolved(b, hc)) {
+                        op_head_ar_fused = rw(b, hc, { w.sout, w.branch, r1 }, { hidden, dq, ds, dsum });
+                    }
                 }
-            }
-            RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_seqs, hrows, hidden, dq, ds, dsum, dlog));
-            Geom g_topk = g;
-            if (shortlist_rows > 0) g_topk.vocab_off = 0;
-            RAD_ARCH_TRY(dhead.topk.declare_topk(b, g_topk, g.max_seqs, hrows, kCoupleR, "bf16",
-                                                 head_sharded, dlog, didx, dval, dpairs));
-            if (shortlist_rows > 0) {
-                w_draft_ids = decl_w(b, nm.f("draft_vocab.ids"), RAD_I32, { hrows },
-                                     RAD_ACCESS_VOCAB,
-                                     head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
-                                     grp_layer(layer));
-                if (!w_draft_ids) return RAD_E_INVAL;
-                if (rad_op_declared(b, "draft_ids_remap")) {
-                    rad_op h = RAD_OP(b, "draft_ids_remap",
-                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
-                                                 RAD_INT("R", kCoupleR),
-                                                 RAD_INT("N", hrows)),
-                                      RAD_WEIGHTS(w_draft_ids));
-                    if (!h) return RAD_E_INVAL;
-                    if (head_sharded)
-                        op_ids_remap = rw(b, h, { didx, dval }, { didx, dpairs });
-                    else
-                        op_ids_remap = rw(b, h, { didx }, { didx });
-                    if (!op_ids_remap) return RAD_E_INVAL;
-                } else if (rad_op_declared(b, "logit_rerank")) {
-                    std::fprintf(stderr, "radiance: nemochonk_ktq: shortlisted MTP container "
-                                         "(%lld rows) requires libr4d_nemochonk (draft_ids_remap)\n",
-                                 (long long)shortlist_rows);
-                    return RAD_E_UNSUPPORTED;
+                RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_seqs, hrows, hidden, dq, ds, dsum, dlog));
+                Geom g_topk = g;
+                if (shortlist_rows > 0) g_topk.vocab_off = 0;
+                RAD_ARCH_TRY(dhead.topk.declare_topk(b, g_topk, g.max_seqs, hrows, kCoupleR, "bf16",
+                                                     head_sharded, dlog, didx, dval, dpairs));
+                if (shortlist_rows > 0) {
+                    w_draft_ids = decl_w(b, nm.f("draft_vocab.ids"), RAD_I32, { hrows },
+                                         RAD_ACCESS_VOCAB,
+                                         head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                                         grp_layer(layer));
+                    if (!w_draft_ids) return RAD_E_INVAL;
+                    if (rad_op_declared(b, "draft_ids_remap")) {
+                        rad_op h = RAD_OP(b, "draft_ids_remap",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                     RAD_INT("R", kCoupleR),
+                                                     RAD_INT("N", hrows)),
+                                          RAD_WEIGHTS(w_draft_ids));
+                        if (!h) return RAD_E_INVAL;
+                        if (head_sharded)
+                            op_ids_remap = rw(b, h, { didx, dval }, { didx, dpairs });
+                        else
+                            op_ids_remap = rw(b, h, { didx }, { didx });
+                        if (!op_ids_remap) return RAD_E_INVAL;
+                    } else if (rad_op_declared(b, "logit_rerank")) {
+                        std::fprintf(stderr, "radiance: nemochonk_ktq: shortlisted MTP container "
+                                             "(%lld rows) requires libr4d_nemochonk (draft_ids_remap)\n",
+                                     (long long)shortlist_rows);
+                        return RAD_E_UNSUPPORTED;
+                    }
                 }
             }
             const char* re_env = std::getenv("RADIANCE_MTP_RERANK");
-            const bool parts_ok = (shortlist_rows == 0) ||
-                                  (w.draft_vocab_parts >= g.world &&
-                                   (w.draft_vocab_parts % g.world) == 0);
+            const bool parts_ok = sl ? (g.world <= 1)
+                                     : ((shortlist_rows == 0) ||
+                                        (w.draft_vocab_parts >= g.world &&
+                                         (w.draft_vocab_parts % g.world) == 0));
+            if (!sl && shortlist_rows > 0 && !parts_ok && g.rank == 0) {
+                std::fprintf(stderr,
+                             "radiance: nemochonk_ktq: WARNING: mtp.draft_vocab_parts=%lld is "
+                             "incompatible with world_size=%d (requires >= world_size and "
+                             "divisible by world_size, e.g. 8 for TP4/TP8); exact shortlist "
+                             "rerank is disabled\n",
+                             (long long)w.draft_vocab_parts, g.world);
+            }
             const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]) && parts_ok;
             const bool head_dt_ok = (w.head_dtype == RAD_I8 || w.head_dtype == RAD_F8E4M3 ||
                                      w.head_dtype == RAD_BF16);
@@ -728,25 +789,44 @@ struct Ml5Mtp {
         return batch->draft_pass < 0 ? batch->n_draft_out : batch->n_tok;
     }
 
+    /* Upload the --draft-vocab id table once before the first draft pass. */
+    void upload_vocab(RadCtx* c) const {
+        if (!sl_ids || sl_uploaded) return;
+        void* dst = rad_buf_ptr(c, sl_ids);
+        if (!dst || rad_memcpy_async(dst, w.vocab.data(), (int64_t)(w.vocab.size() * 4),
+                                     rad_stream(c)) < 0) {
+            rad_step_fail(c, "nemochonk_ktq: the draft vocabulary table did not upload");
+            return;
+        }
+        sl_uploaded = true;
+    }
+
     void step_inputs(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok;
+        const int64_t H = g.max_logit_rows > 0 ? g.max_logit_rows : g.max_seqs;
+        if (batch->draft_pass > 1 && T > H) {
+            rad_step_fail(c, "nemochonk_ktq: MTP draft round exceeds max_logit_rows");
+            return;
+        }
         if (batch->draft_pass < 0 && batch->n_out > 0)
             RAD_ISSUE_N(c, op_prev, batch->n_out, RAD_B(w.final_hidden),
-                        praw(batch->out_ids, RAD_I32, batch->n_out), brows(hidden, batch->n_out));
+                        praw(batch->out_ids, RAD_I32, batch->n_out),
+                        brows(hidden_prev, batch->n_out));
+        const rad_buf h_in = (batch->draft_pass < 0) ? hidden_prev : hidden;
         RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w.token),
                     brows(embedding, T));
         images.step(c, batch, T, E);
         if (op_eh_ar_fused && T <= eh_ar_max_rows) {
-            RAD_ISSUE_N(c, op_eh_ar_fused, T, brows(embedding, T), brows(hidden, T),
+            RAD_ISSUE_N(c, op_eh_ar_fused, T, brows(embedding, T), brows(h_in, T),
                         RAD_W(en), RAD_W(hn), brows(eh_act.q8, T), brows(eh_act.s8, T));
         } else {
             if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
             if (op_eh_fused) {
-                RAD_ISSUE_N(c, op_eh_fused, T, brows(embedding, T), brows(hidden, T),
+                RAD_ISSUE_N(c, op_eh_fused, T, brows(embedding, T), brows(h_in, T),
                             RAD_W(en), RAD_W(hn), brows(eh_act.q8, T), brows(eh_act.s8, T));
             } else {
                 RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, E, T));
-                RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, E, E, T));
+                RAD_ISSUE_N(c, op_hn, T, brows(h_in, T), RAD_W(hn), bcol(concat, E, E, T));
                 if (op_eh_q)
                     RAD_ISSUE_N(c, op_eh_q, T, brows(concat, T), brows(eh_act.q8, T), brows(eh_act.s8, T));
             }
@@ -853,14 +933,17 @@ struct Ml5Mtp {
             return;
         }
         if (q2) {
-            if (op_head_ar_fused) {
+            const bool sl = sl_head != 0;
+            if (sl) {
+                dhead.step_logits(c, L, hidden, 0, 0, 0, sl_logits, sl_head);
+            } else if (op_head_ar_fused) {
                 RAD_ISSUE_N(c, dhead.op_dlogits, L, brows(dq, L), brows(ds, L),
                             RAD_W(dhead.w_dh), RAD_W(dhead.w_dhs), brows(dlog, L),
                             RAD_B(dsum), RAD_NONE);
             } else {
                 dhead.step_logits(c, L, hidden, dq, ds, dsum, dlog);
             }
-            dhead.topk.step_topk(c, L, dlog, didx, dval, dpairs);
+            dhead.topk.step_topk(c, L, sl ? sl_logits : dlog, didx, dval, dpairs);
             if (op_ids_remap) {
                 const RadOperand v_in  = head_sharded ? brows(dval, L)   : RAD_NONE;
                 const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;
