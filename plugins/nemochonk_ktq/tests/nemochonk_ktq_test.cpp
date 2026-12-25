@@ -3590,7 +3590,7 @@ void test_nano_tp4_collectives_and_tp2_wht6_ov() {
         assert(n_lat_gather_ar == 4); /* 3 trunk MoE + 1 MTP MoE */
         assert(n_ln_w0 == 4 && n_ln_w0_ov == 4);
         assert(n_ln_w6 == 4 && n_ln_w6_ov == 4);
-        assert(n_mtp_enorm == 1 && n_mtp_join == 1 && n_mtp_head == 1);
+        assert(n_mtp_enorm == 3 && n_mtp_join == 1 && n_mtp_head == 1);
 
         /* Step decode (T=4), verify (T=16), and prefill (T=1024) on Nano TP4. */
         RadCtx c4 = step_model(b, m, 4, 4);
