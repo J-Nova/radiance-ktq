@@ -54,6 +54,7 @@ static inline int64_t ktqi_moe_rk_unit_bytes(int64_t T, int64_t n_expert, int64_
 #endif
 #define KTQI_MOE_KS_MAX_WGS 512
 #define KTQI_MOE_KS_MAX_WGS_GU 256
+#define KTQI_MOE_KS_MAX_WGS_EP 1536
 #define KTQI_MOE_KS_PART_BYTES(mats, wgs) \
     ((((int64_t)(wgs) * (int64_t)(mats) * KTQI_MOE_DOT_ROWS * 128 * 4) + 255) / 256 * 256)
 #define KTQI_MOE_F16_KS_PART_BYTES(mats, wgs) \
