@@ -108,7 +108,7 @@ struct Sdsa {
     rad_buf    pos_pruned = 0, q_pruned = 0, kw_pruned = 0;
     rad_op op_kv_store = 0, op_qnorm = 0, op_qnorm_hq = 0, op_iqq = 0;
     rad_op op_knorm = 0, op_ikq = 0, op_idx_store = 0, op_idx_k_store = 0, op_dense_slots = 0;
-    rad_op op_dense_prep = 0;
+    rad_op op_dense_prep = 0, op_sparse_prep = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_attn_oq = 0, op_attn_pf = 0,
            op_attn_pf_oq = 0, op_q_exch = 0, op_attn_sh_oq = 0, op_o_exch = 0, op_ar = 0;
     int64_t attn_oq_max_rows = 0;
@@ -668,6 +668,29 @@ struct Sdsa {
                                { w.qkv, w.in.x }, { w.kw, w.slots, w.length });
             if (!op_dense_prep) return RAD_E_INVAL;
         }
+        /* Optional fused sparse-path prep for ctx > 2048 decode/verify (M <= 64): combines
+         * kv_store_fp8ds, idx_wkw, index key norm/store, and head-weight gate into one chained
+         * launch. Falls back cleanly to the separate ops when older libr4d_nemochonk lacks it. */
+        op_sparse_prep = 0;
+        if (want_sdsa_dense_prep() && cfg.fp8_kv &&
+            idx_wkw.bf16 && idx_wkw.w && E >= 512 && (E % 512) == 0 &&
+            rad_op_declared(b, "sdsa_sparse_prep")) {
+            const int64_t max_sp = T < 64 ? T : 64;
+            const rad_op hsp = RAD_OP_OPT(b, "sdsa_sparse_prep",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, max_sp),
+                                                     RAD_INT("head_dim", kHeadDim),
+                                                     RAD_INT("idx_n", kIdxDim),
+                                                     RAD_INT("heads", idx_heads),
+                                                     RAD_INT("idx_k", E),
+                                                     RAD_INT("block_size", kKvBlock),
+                                                     RAD_F64("eps", kIdxEps),
+                                                     RAD_STR("dtype", "bf16")),
+                                          RAD_WEIGHTS(idx_wkw.w, w_kn_w, w_kn_b));
+            if (hsp && rad_op_resolved(b, hsp)) {
+                op_sparse_prep = rw(b, hsp, { w.qkv, w.in.x }, { w.kw, w.gate });
+                if (!op_sparse_prep) return RAD_E_INVAL;
+            }
+        }
 
         /* 5. Score and select (sec.4.3-4.4): per-layer disjoint score planes (short <= 16K,
          * med <= 64K, long <= max_ctx) share one 256 MiB arena region with zero extra VRAM while
@@ -1016,6 +1039,7 @@ struct Sdsa {
                                   (ib->block_table_pitch * kKvBlock <= kTopk) &&
                                   (cb->block_table_pitch * kKvBlock <= kTopk);
         const bool use_dense_prep = dense_bypass && op_dense_prep && T <= 64;
+        const bool use_sparse_prep = !dense_bypass && op_sparse_prep && T <= 64;
         if (use_dense_prep) {
             RAD_ISSUE_N(ctx, op_dense_prep, T,
                         bcol(w.qkv, local_q, 2 * kHeadDim, T),
@@ -1028,9 +1052,11 @@ struct Sdsa {
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         brows(w.slots, T), brows(w.length, T));
         } else {
-            RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                        bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+            if (!use_sparse_prep) {
+                RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
+                            bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                            praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+            }
             if (dense_bypass) {
                 idx_wkw.step(ctx, w.in, w.kw, T);
                 if (op_idx_k_store) {
@@ -1076,19 +1102,30 @@ struct Sdsa {
                         brow_slice(w.iqq, row_begin * idx_heads, n_rows * idx_heads, kIdxDim),
                         brow_slice(w.iqs, row_begin * idx_heads, n_rows * idx_heads, 1));
 
-            /* 4. Indexer key into its cache, and the head weights (always all T rows). */
-            idx_wkw.step(ctx, w.in, w.kw, T);
-            if (op_idx_k_store) {
-                RAD_ISSUE_N(ctx, op_idx_k_store, T, brows(w.kw, T), RAD_W(w_kn_w), RAD_W(w_kn_b),
+            /* 4. Indexer key into its cache, and the head weights (always all T rows).
+             * On sparse decode/verify (T <= 64), fuse core KV store, idx_wkw, index key store, and
+             * head-weight gate into one chained op_sparse_prep launch after Step 3. */
+            if (use_sparse_prep) {
+                RAD_ISSUE_N(ctx, op_sparse_prep, T,
+                            bcol(w.qkv, local_q, 2 * kHeadDim, T),
+                            praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer),
+                            brows(w.in.x, T), RAD_W(idx_wkw.w), RAD_W(w_kn_w), RAD_W(w_kn_b),
                             praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
-                            brows(w.gate, T));
+                            brows(w.kw, T), brows(w.gate, T));
             } else {
-                RAD_ISSUE_N(ctx, op_knorm, T, bcol(w.kw, 0, kIdxDim, T), RAD_W(w_kn_w),
-                            RAD_W(w_kn_b), brows(w.ik, T));
-                RAD_ISSUE_N(ctx, op_ikq, T, brows(w.ik, T), brows(w.ikq, T), brows(w.iks, T));
-                RAD_ISSUE_N(ctx, op_idx_store, T, brows(w.ikq, T), brows(w.iks, T),
-                            praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer));
-                RAD_ISSUE_N(ctx, op_gate, T, bcol(w.kw, kIdxDim, idx_heads, T), brows(w.gate, T));
+                idx_wkw.step(ctx, w.in, w.kw, T);
+                if (op_idx_k_store) {
+                    RAD_ISSUE_N(ctx, op_idx_k_store, T, brows(w.kw, T), RAD_W(w_kn_w), RAD_W(w_kn_b),
+                                praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
+                                brows(w.gate, T));
+                } else {
+                    RAD_ISSUE_N(ctx, op_knorm, T, bcol(w.kw, 0, kIdxDim, T), RAD_W(w_kn_w),
+                                RAD_W(w_kn_b), brows(w.ik, T));
+                    RAD_ISSUE_N(ctx, op_ikq, T, brows(w.ik, T), brows(w.ikq, T), brows(w.iks, T));
+                    RAD_ISSUE_N(ctx, op_idx_store, T, brows(w.ikq, T), brows(w.iks, T),
+                                praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer));
+                    RAD_ISSUE_N(ctx, op_gate, T, bcol(w.kw, kIdxDim, idx_heads, T), brows(w.gate, T));
+                }
             }
 
             /* 5. Score and select, picking the narrowest score plane that fits live_cols.
