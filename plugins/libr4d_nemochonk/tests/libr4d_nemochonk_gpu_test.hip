@@ -8161,8 +8161,11 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
                         flash_check_q8(goq0, gos0, base_snap.oq, base_snap.os, md_vs, ms_vs);
                         const double evo = rel_l2_bf(go0, base_snap.o);
                         const double evs = rel_l2_f(gst0, base_snap.st);
-                        vs_match = (gcs0 == base_snap.cs && evo < 1e-4 && evs < 1e-5 &&
-                                    md_vs <= 1 && ms_vs < 1e-4f);
+                        /* 1 BF16 ULP (~7.8e-3) spread across FWHT128 (/ sqrt(128)) shifts a 128-group
+                         * amax scale by up to ~6.9e-4; bound cross-mode (VS=1 THR=512 vs VS=4/8 THR=128)
+                         * parity to 1 BF16 ULP (evo < 5e-4, md_vs <= 1, ms_vs < 1.5e-3f). */
+                        vs_match = (gcs0 == base_snap.cs && evo < 5e-4 && evs < 1e-5 &&
+                                    md_vs <= 1 && ms_vs < 1.5e-3f);
                     }
                     check(floored > 0 && unfloored > 0 && ch_eq && cs_eq && vs_match &&
                           eo < 6e-3 && es < 2e-3 && md_q <= 3 && ms_r < 5e-3f,
@@ -12020,6 +12023,110 @@ int main(int argc, char** argv) {
         find_kernel(n, ka, "nemo_gdp_update_rsplit_k128"),
         find_kernel(n, ka, "nemo_gdp_chunk_k128_c64_bf16"));
     test_gemm_i8a8_kpar2_iq8r_parity(n, ka);
+    {
+        std::printf("[TEST] nemo_gemm_i8a8_prefill (g=128 & IQ8R g=256, PWA=1 & PWA=2, 2-op BF16 fold)...\n");
+        struct PfCase { const char* row; int M, N, K, grp; };
+        const PfCase cases[] = {
+            { "nemo_gemm_i8a8_prefill_g128",   65,  512,  768, 128 }, /* PWA=1 small grid + tail M */
+            { "nemo_gemm_i8a8_prefill_g128",  260, 2048, 3072, 128 }, /* PWA=1 -> PWA=2 crossover + tail M */
+            { "nemo_gemm_i8a8_prefill_iq8r",   96, 1024, 3072, 256 }, /* IQ8R PWA=1 small grid */
+            { "nemo_gemm_i8a8_prefill_iq8r",  512, 3072, 3072, 256 }, /* IQ8R PWA=2 full 128x128 grid */
+        };
+        for (const PfCase& c : cases) {
+            const RadKernelInfo* k = find_kernel(n, ka, c.row);
+            check(k != nullptr, c.row);
+            if (!k) continue;
+            const int nkb = c.K / c.grp;
+            RadEncoding enc{};
+            rad_enc_clear(&enc);
+            rad_enc_copy_str(enc.scheme, "affine");
+            rad_enc_copy_str(enc.transform, "fwht128");
+            rad_enc_add_plane(&enc, "codes", RAD_I8, 1, 1);
+            if (c.grp == 256) {
+                rad_enc_add_plane(&enc, "scale", RAD_U8, 1, 256);
+                rad_enc_add_plane(&enc, "scale.1", RAD_BF16, 1, 0);
+            } else {
+                rad_enc_add_plane(&enc, "scale", RAD_BF16, 1, 128);
+            }
+            std::vector<int8_t> hw((size_t)c.N * c.K), ha((size_t)c.M * c.K);
+            std::vector<uint8_t> hs_u8((size_t)c.N * nkb);
+            std::vector<uint16_t> hs_bf((size_t)c.N * (c.grp == 256 ? 1 : nkb));
+            std::vector<float> ws_eff((size_t)c.N * nkb);
+            auto has = flash_rf32((size_t)c.M * nkb, 0.005f, 0.025f);
+            for (auto& v : hw) v = (int8_t)std::clamp((int)std::lrintf(rndf(-90.0f, 90.0f)), -127, 127);
+            for (auto& v : ha) v = (int8_t)std::clamp((int)std::lrintf(rndf(-90.0f, 90.0f)), -127, 127);
+            if (c.grp == 256) {
+                for (size_t i = 0; i < hs_u8.size(); ++i) hs_u8[i] = (uint8_t)(1 + (int)(i % 63));
+                for (size_t i = 0; i < hs_bf.size(); ++i) hs_bf[i] = f2bf(rndf(0.0002f, 0.0008f));
+                for (int r = 0; r < c.N; ++r)
+                    for (int g = 0; g < nkb; ++g)
+                        ws_eff[(size_t)r * nkb + g] = bf2f(f2bf((float)hs_u8[(size_t)r * nkb + g] * bf2f(hs_bf[r])));
+            } else {
+                for (size_t i = 0; i < hs_bf.size(); ++i) {
+                    hs_bf[i] = f2bf(rndf(0.002f, 0.015f));
+                    ws_eff[i] = bf2f(hs_bf[i]);
+                }
+            }
+            RadParam lp[] = { RAD_INT("N", c.N), RAD_INT("K", c.K), RAD_INT("group", c.grp), RAD_STR("dtype", "i8a8h") };
+            const int sel_w = 0, sel_s[2] = { 1, 2 };
+            RadTensor pl_w = mk_t(hw.data(), RAD_I8, {c.N, c.K});
+            RadTensor pl_s[2] = {
+                mk_t(c.grp == 256 ? (void*)hs_u8.data() : (void*)hs_bf.data(),
+                     c.grp == 256 ? RAD_U8 : RAD_BF16, {c.N, nkb}),
+                mk_t(hs_bf.data(), RAD_BF16, {c.N, 1}),
+            };
+            RadLayout lw{}, ls{};
+            check(k->layout(lp, 4, 2, &enc, &sel_w, &pl_w, 1, &lw) == RAD_OK, "prefill layout w");
+            check(k->layout(lp, 4, 3, &enc, sel_s, pl_s, c.grp == 256 ? 2 : 1, &ls) == RAD_OK, "prefill layout s");
+            std::vector<uint8_t> pw((size_t)lw.bytes);
+            std::vector<uint16_t> ps((size_t)(ls.bytes / 2));
+            check(k->relayout(lp, 4, 2, &enc, &sel_w, &pl_w, 1, pw.data(), lw.bytes) == RAD_OK, "prefill rel w");
+            check(k->relayout(lp, 4, 3, &enc, sel_s, pl_s, c.grp == 256 ? 2 : 1, ps.data(), ls.bytes) == RAD_OK, "prefill rel s");
+            DevBuf<uint8_t> dw(pw);
+            DevBuf<uint16_t> dws(ps), dy((size_t)c.M * c.N);
+            DevBuf<int8_t> da(ha);
+            DevBuf<float> das(has);
+            RadTensor ts[] = {
+                mk_t(da.ptr, RAD_I8, {c.M, c.K}), mk_t(das.ptr, RAD_F32, {c.M, nkb}),
+                mk_t(dw.ptr, RAD_I8, {c.N, c.K}), mk_t(dws.ptr, RAD_BF16, {c.N, nkb}),
+                mk_t(dy.ptr, RAD_BF16, {c.M, c.N}),
+            };
+            RadParam pr[] = {
+                RAD_INT("M", c.M), RAD_INT("N", c.N), RAD_INT("K", c.K),
+                RAD_INT("group", c.grp), RAD_STR("dtype", "i8a8h"),
+            };
+            RadArgs a{ ts, 5, pr, 5, nullptr, 0, nullptr };
+            check(k->launch(&a, nullptr) == RAD_OK, "prefill launch");
+            HIPCHECK(hipDeviceSynchronize());
+            auto gy = dy.to_host();
+            float max_rel = 0.0f;
+            const int m_chk[3] = { 0, c.M / 2, c.M - 1 };
+            const int r_offs[5] = { 0, 7, 15, 64, 127 };
+            for (int m : m_chk) {
+                for (int r0 = 0; r0 < c.N; r0 += 128) {
+                    for (int off : r_offs) {
+                        const int r = r0 + off;
+                        if (r >= c.N) continue;
+                        double acc64 = 0.0;
+                        for (int g = 0; g < nkb; ++g) {
+                            int32_t isum = 0;
+                            for (int j = 0; j < c.grp; ++j)
+                                isum += (int32_t)hw[(size_t)r * c.K + g * c.grp + j] *
+                                        (int32_t)ha[(size_t)m * c.K + g * c.grp + j];
+                            acc64 += (double)isum * (double)ws_eff[(size_t)r * nkb + g] *
+                                     (double)has[(size_t)m * nkb + g];
+                        }
+                        const float got = bf2f(gy[(size_t)m * c.N + r]);
+                        max_rel = std::max(max_rel, std::fabs(got - (float)acc64) /
+                                                    std::max(1.0f, std::fabs((float)acc64)));
+                    }
+                }
+            }
+            check(max_rel < 5e-3f, "prefill max_rel < 5e-3");
+            std::printf("  ok %-28s M=%4d N=%4d K=%4d g=%3d max_rel=%.2e\n",
+                        c.row, c.M, c.N, c.K, c.grp, max_rel);
+        }
+    }
     test_kpar2_bench(n, ka);
     test_nano_wave_n1_n2(n, ka);
     test_r2_pr4a(n, ka);

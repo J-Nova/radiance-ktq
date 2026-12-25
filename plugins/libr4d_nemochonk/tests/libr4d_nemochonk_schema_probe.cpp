@@ -54,6 +54,7 @@ int r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g(const RadArgs*, RadStream) 
 int r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_verify_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_gemm_i8a8_prefill(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
 void r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_fini(void*) {}
 int64_t r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs*) { return 0; }

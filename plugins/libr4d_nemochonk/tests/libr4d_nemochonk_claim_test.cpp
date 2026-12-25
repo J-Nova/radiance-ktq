@@ -71,6 +71,7 @@ bool is_unchained_prefill_name(const char* name) {
         return true;
     }
     return std::strcmp(name, "nemo_gemm_nt_f32_bf16_wmma") == 0 ||
+           std::strncmp(name, "nemo_gemm_i8a8_prefill_", 23) == 0 ||
            std::strncmp(name, "nemo_mqa_attn_sparse_", 21) == 0 ||
            std::strcmp(name, "nemo_gdp_chunk_k128_c64_bf16") == 0 ||
            std::strcmp(name, "nemo_dsa_token_score_fp8_h4_fast") == 0 ||
@@ -137,6 +138,7 @@ void unset_toggle_envs() {
     unsetenv("RADIANCE_NEMO_I8KPAR2_IQ8R");
     unsetenv("RADIANCE_NEMO_I8KPAR2");
     unsetenv("RADIANCE_NEMO_I8KPAR2_EXT");
+    unsetenv("RADIANCE_NEMO_I8PREFILL");
     unsetenv("RADIANCE_NEMO_KPAR2_KW");
     unsetenv("RADIANCE_NEMO_RELU2_I8G");
     unsetenv("RADIANCE_NEMO_MQA_PAIR_OQ");
@@ -158,7 +160,7 @@ void test_claims_iq8r_off(const std::string& so) {
         const auto kc2 = reinterpret_cast<int (*)()>(dlsym(h2, "rad_kernel_count"));
         const auto ka2 = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h2, "rad_kernel_at"));
         const auto ch2 = reinterpret_cast<int (*)(int)>(dlsym(h2, "rad_kernel_chain"));
-        if (!kc2 || !ka2 || !ch2 || kc2() != 277) _exit(11);
+        if (!kc2 || !ka2 || !ch2 || kc2() != 279) _exit(11);
         const int nk2 = kc2();
         const int i768 = select_kernel_idx(
             nk2, ka2, "gemm_nt_q",
@@ -178,7 +180,7 @@ void test_claims_iq8r_off(const std::string& so) {
         int st = 0;
         waitpid(pid, &st, 0);
         check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
-              "IQ8R=0 opt-out child check (277 kernels, no iq8r claims)");
+              "IQ8R=0 opt-out child check (279 kernels, no iq8r decode claims)");
     }
 }
 
@@ -211,7 +213,7 @@ void test_claims(const std::string& so) {
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
     check(sc_fn && sc_fn() == 49, "rad_kernel_schema_count == 49");
-    check(kc_fn && kc_fn() == 286, "rad_kernel_count == 286 (193 base + 93 host twins)");
+    check(kc_fn && kc_fn() == 288, "rad_kernel_count == 288 (195 base + 93 host twins)");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -262,7 +264,7 @@ void test_claims(const std::string& so) {
             }
         }
         check(n_chained == 234, "234 chained kernels (includes default-ON IQ8R, non-ov N-rank WHT6, sdsa_sparse_prep)");
-        check(n_unchained == 52, "52 unchained prefill/overlap kernels");
+        check(n_unchained == 54, "54 unchained prefill/overlap kernels");
         check(n_coll == 186, "186 collective kernels (93 P2P + 93 host twins)");
         check(n_coll_early == 132, "132 early-releasing collective kernels (rad_kernel_collective == 2)");
         check(n_coll_ov == 42, "42 overlap=1 concurrent collective kernels (21 P2P + 21 host)");

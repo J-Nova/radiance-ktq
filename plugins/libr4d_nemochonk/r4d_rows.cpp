@@ -1534,6 +1534,14 @@ static const RadConstraint cGemmKpar2Iq8rP4[] = {
     C_GE("M", 1), C_LE("M", 16), C_GE("N", 9344), C_LE("N", 12288), C_DIV("N", 128),
     C_GE("K", 1024), C_LE("K", 12288), C_DIV("K", 256), C_EQ("group", 256), C_IN("dtype", "i8a8h"),
 };
+static const RadConstraint cGemmPrefillI8A8NemoG128[] = {
+    C_GE("M", 65), C_GE("N", 128), C_DIV("N", 128), C_GE("K", 128), C_DIV("K", 128),
+    C_EQ("group", 128), C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmPrefillI8A8NemoIq8r[] = {
+    C_GE("M", 65), C_GE("N", 128), C_DIV("N", 128), C_GE("K", 256), C_DIV("K", 256),
+    C_EQ("group", 256), C_IN("dtype", "i8a8h"),
+};
 static const RadConstraint cGemmRelu2K5632N896[] = {
     C_GE("M", 1), C_LE("M", 16), C_EQ("N", 896), C_EQ("K", 5632),
     C_GE("group", 128), C_LE("group", 256), C_DIV("group", 128), C_IN("dtype", "i8a8h"),
@@ -3024,6 +3032,24 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_kpar2, nullptr,
       r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
       r4d_shape_nemo_gemm_i8a8_kpar2, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
+    { "nemo_gemm_i8a8_prefill_g128", "gemm_nt_q", "gemm",
+      "Zero-spill 128x128 / 128x64 iu8 WMMA prefill GEMM with 2-op BF16 bias-scale FMA fold (g=128)",
+      "M >= 65, N >= 128 (% 128), K >= 128 (% 128), group=128, dtype=i8a8h",
+      "Shares r4d.i8h.w.frag64 + r4d.i8.s.t16 weight layout with decode kpar2/m16",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cGemmPrefillI8A8NemoG128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_prefill, nullptr,
+      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
+      r4d_shape_nemo_gemm_i8a8_prefill, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
+    { "nemo_gemm_i8a8_prefill_iq8r", "gemm_nt_q", "gemm",
+      "Zero-spill 128x128 / 128x64 IQ8R (g=256) iu8 WMMA prefill GEMM with 2-op BF16 bias-scale FMA fold",
+      "M >= 65, N >= 128 (% 128), K >= 256 (% 256), group=256, dtype=i8a8h",
+      "Shares r4d.i8h.w.frag64 + r4d.iq8r.s.t16 weight layout with decode kpar2/m16",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cGemmPrefillI8A8NemoIq8r), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_prefill, nullptr,
+      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
+      r4d_shape_nemo_gemm_i8a8_prefill, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
     { "nemo_gemm_i8a8_relu2_had_i8g_n896_k5632", "gemm_nt_q_relu2_had_i8g", "gemm",
       "Chained 28x4 K-parallel int8 WMMA GEMM + clamped relu^2 + FWHT128 + i8 quant (N=896, K=5632)",
       "M 1..16, N=896, K=5632, group in {128,256}, out_group=128, dtype=i8a8h",
@@ -3776,6 +3802,7 @@ static bool is_unchained_prefill(const RadKernelInfo* k) {
         return is_overlap_collective(k);
     }
     return k->launch == r4d_rad_nemo_gemm_nt_f32_wmma ||
+           k->launch == r4d_rad_nemo_gemm_i8a8_prefill ||
            k->launch == r4d_rad_nemo_mqa_sparse_pair_h256 ||
            k->launch == r4d_rad_nemo_gdp_chunk ||
            k->launch == r4d_rad_nemo_dsa_token_score_h4 ||
@@ -3790,12 +3817,14 @@ static const std::vector<const RadKernelInfo*>& active_kernels() {
         const bool en_kpar2    = env_on("RADIANCE_NEMO_I8KPAR2");
         const bool en_ext      = env_on("RADIANCE_NEMO_I8KPAR2_EXT");
         const bool en_iq8r     = env_on("RADIANCE_NEMO_I8KPAR2_IQ8R");
+        const bool en_i8pf     = env_on("RADIANCE_NEMO_I8PREFILL");
         const bool en_relu2    = env_on("RADIANCE_NEMO_RELU2_I8G");
         const bool en_mqa_oq   = env_on("RADIANCE_NEMO_MQA_PAIR_OQ");
         const bool en_dsa_fast = env_on("RADIANCE_NEMO_DSA_SCORE_FAST");
         std::vector<const RadKernelInfo*> out;
         out.reserve((sizeof(kKernels) / sizeof(kKernels[0])) + host_twins().size());
         for (const RadKernelInfo& k : kKernels) {
+            if (!en_i8pf && k.launch == r4d_rad_nemo_gemm_i8a8_prefill) continue;
             if (k.launch == r4d_rad_nemo_gemm_i8a8_kpar2) {
                 if (!en_kpar2) continue;
                 if (!en_ext && std::strncmp(k.name, "nemo_gemm_i8a8_kpar2_ext_", 25) == 0) continue;

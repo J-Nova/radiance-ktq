@@ -856,6 +856,33 @@ extern "C" int r4d_shape_nemo_gemm_i8a8_kpar2(const RadParam* p, int n_p,
     return pick(out, operand, l, 7);
 }
 
+extern "C" int r4d_shape_nemo_gemm_i8a8_prefill(const RadParam* p, int n_p,
+                                                int operand, RadOpdDesc* out) {
+    const int64_t M    = pi(p, n_p, "M", 128);
+    const int64_t N    = pi(p, n_p, "N", 3072);
+    const int64_t K    = pi(p, n_p, "K", 3072);
+    const int64_t g    = pi(p, n_p, "group", 128);
+    const int64_t w_rb = pi(p, n_p, "w_rb", 0);
+    const int64_t pb1  = pi(p, n_p, "pb1", 0);
+    const int64_t pb2  = pi(p, n_p, "pb2", 0);
+    const char* dt     = ps(p, n_p, "dtype");
+    if (M < 65 || N < 128 || (N % 128) != 0 || (g != 128 && g != 256) ||
+        K < g || (K % g) != 0 || w_rb != 0 || pb1 > 0 || pb2 > 0)
+        return RAD_E_UNSUPPORTED;
+    if (dt && std::strcmp(dt, "i8a8h") != 0) return RAD_E_UNSUPPORTED;
+    const int64_t kb = K / g;
+    const RadOpdDesc l[7] = {
+        opd((uint32_t)RAD_I8, M, K),
+        opd_sigm((uint32_t)RAD_F32, M, kb),
+        opd((uint32_t)RAD_I8, N, K),
+        opd_sigm((uint32_t)RAD_BF16, N, kb),
+        opd((uint32_t)RAD_BF16, M, N),
+        opd_absent(),
+        opd_absent(),
+    };
+    return pick(out, operand, l, 7);
+}
+
 extern "C" int r4d_shape_nemo_gemm_i8a8_relu2_had_i8g(const RadParam* p, int n_p,
                                                       int operand, RadOpdDesc* out) {
     const int64_t M     = pi(p, n_p, "M", 1);
