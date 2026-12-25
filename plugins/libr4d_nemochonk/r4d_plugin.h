@@ -8,6 +8,7 @@
 #include "r4d_args.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 enum {
     /* Priority outranks stock libr4d R4D_PRIO_ONLY and attention rows when loaded. */
@@ -150,11 +151,17 @@ int  r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadParam* p, int n_p, int
 int  r4d_rad_nemo_verify_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_verify_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
+static inline int r4d_nemo_i8_chain_unbounded(void) {
+    const char* e = getenv("RADIANCE_CHAIN_UNBOUNDED");
+    return !(e && e[0] == '0' && !e[1]);
+}
+
 /* Chained paired K-parallel i8a8h (g=128) and IQ8R (g=256) decode GEMMs. */
 static inline int r4d_nemo_i8_kpar2_pick_ex(long long N, long long K, long long group,
                                             int allow_ext, int allow_iq8r, int blocks_pref,
                                             int* out_np, int* out_kw, int* out_grid) {
     if (group != 128 && group != 256) return 0;
+    const int unbounded = r4d_nemo_i8_chain_unbounded();
     const int pref = (blocks_pref == 64 || blocks_pref == 128)
         ? blocks_pref
         : ((N >= 2048) ? 128 : 64);
@@ -178,8 +185,8 @@ static inline int r4d_nemo_i8_kpar2_pick_ex(long long N, long long K, long long 
         if (K < kmin || K > 12288 || (K % group) != 0) return 0;
         const long long ngrp = K / group;
         const int grid = (int)(N / 16);
-        const int kw = (ngrp == 22) ? 2 : (((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3));
-        if (grid * kw > 384 || ngrp < (long long)kw) return 0;
+        const int kw = (ngrp == 22) ? 4 : (((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3));
+        if ((!unbounded && grid * kw > 384) || ngrp < (long long)kw) return 0;
         if (out_np)   *out_np   = 1;
         if (out_kw)   *out_kw   = kw;
         if (out_grid) *out_grid = grid;
@@ -197,14 +204,18 @@ static inline int r4d_nemo_i8_kpar2_pick_ex(long long N, long long K, long long 
     else return 0;
 
     const long long ngrp = K / group;
-    int grid = (pref == 64) ? 64 : 128;
+    /* Use exact paired grid = N / 32 when clean (2048..4096, 64..128 blocks, zero remainder). */
+    int grid = (blocks_pref == 0 && N <= 4096 && (N % 32) == 0)
+        ? (int)(N / 32)
+        : ((pref == 64) ? 64 : 128);
     if (grid > (int)(N / 16)) grid = (int)(N / 16);
     const int kw = (ngrp == 22)
-        ? 2
-        : ((grid == 128)
-               ? 3
+        ? 4
+        : ((grid > 64)
+               ? (((ngrp % 4) == 0 && (unbounded || grid * 4 <= 384)) ? 4 : 3)
                : (((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3)));
-    if (grid * kw > 384 || ngrp < (long long)kw) return 0;
+    if (!unbounded && grid * kw > 384 && grid > 64 && 64 * kw <= 384) grid = 64;
+    if ((!unbounded && grid * kw > 384) || ngrp < (long long)kw) return 0;
     if (out_np)   *out_np   = np;
     if (out_kw)   *out_kw   = kw;
     if (out_grid) *out_grid = grid;

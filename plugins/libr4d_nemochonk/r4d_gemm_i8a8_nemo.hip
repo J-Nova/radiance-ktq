@@ -1363,7 +1363,7 @@ int nemo_kpar2_pick_local(long long N, long long K, long long group,
         if (K < kmin || K > 12288 || (K % group) != 0) return 0;
         const long long ngrp = K / group;
         const int grid = (int)(N / 16); /* 32 (N=512) or 48 (N=768), zero idle blocks */
-        const int kw   = (ngrp == 22) ? 2 : (((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3));
+        const int kw   = (ngrp == 22) ? 4 : (((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3));
         if ((!i8_chain_unbounded() && grid * kw > 384) || ngrp < (long long)kw) return 0;
         if (out_np)   *out_np   = 1;
         if (out_kw)   *out_kw   = kw;
