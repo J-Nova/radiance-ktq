@@ -637,38 +637,38 @@ __device__ __forceinline__ void arn_handshake(const NemoArNrankPeerTab& ptab,
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 }
 
+__device__ __forceinline__ void arn_vsum_acc_add(const int4 v, float (&acc)[8]) {
+    const uint32_t w0 = (uint32_t)v.x, w1 = (uint32_t)v.y;
+    const uint32_t w2 = (uint32_t)v.z, w3 = (uint32_t)v.w;
+    acc[0] += arn_bf_f32((uint16_t)w0);       acc[1] += arn_bf_f32((uint16_t)(w0 >> 16));
+    acc[2] += arn_bf_f32((uint16_t)w1);       acc[3] += arn_bf_f32((uint16_t)(w1 >> 16));
+    acc[4] += arn_bf_f32((uint16_t)w2);       acc[5] += arn_bf_f32((uint16_t)(w2 >> 16));
+    acc[6] += arn_bf_f32((uint16_t)w3);       acc[7] += arn_bf_f32((uint16_t)(w3 >> 16));
+}
+
 template <int WS>
 __device__ __forceinline__ int4 arn_vsum_bf16_8(const int4* __restrict__ my_slot,
                                                 size_t slot_stride16,
                                                 const int4 self_v, int rank, size_t k) {
     float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
     if constexpr (WS == 4) {
-        int4 wv[4];
-#pragma unroll
-        for (int r = 0; r < 4; ++r)
-            wv[r] = (r == rank) ? self_v : my_slot[(size_t)r * slot_stride16 + k];
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const uint32_t w[4] = { (uint32_t)wv[r].x, (uint32_t)wv[r].y,
-                                    (uint32_t)wv[r].z, (uint32_t)wv[r].w };
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                acc[2 * q]     += arn_bf_f32((uint16_t)w[q]);
-                acc[2 * q + 1] += arn_bf_f32((uint16_t)(w[q] >> 16));
-            }
-        }
+        /* Explicit if/else avoids Clang 24 int4 ternary lowering to a 32-byte private alloca. */
+        int4 wv0, wv1, wv2, wv3;
+        if (rank == 0) wv0 = self_v; else wv0 = my_slot[k];
+        if (rank == 1) wv1 = self_v; else wv1 = my_slot[slot_stride16 + k];
+        if (rank == 2) wv2 = self_v; else wv2 = my_slot[(size_t)2 * slot_stride16 + k];
+        if (rank == 3) wv3 = self_v; else wv3 = my_slot[(size_t)3 * slot_stride16 + k];
+        arn_vsum_acc_add(wv0, acc);
+        arn_vsum_acc_add(wv1, acc);
+        arn_vsum_acc_add(wv2, acc);
+        arn_vsum_acc_add(wv3, acc);
     } else {
 #pragma unroll 1
         for (int r = 0; r < WS; ++r) {
             int4 v;
             if (r == rank) v = self_v;
             else           v = my_slot[(size_t)r * slot_stride16 + k];
-            const uint32_t w[4] = { (uint32_t)v.x, (uint32_t)v.y, (uint32_t)v.z, (uint32_t)v.w };
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                acc[2 * q]     += arn_bf_f32((uint16_t)w[q]);
-                acc[2 * q + 1] += arn_bf_f32((uint16_t)(w[q] >> 16));
-            }
+            arn_vsum_acc_add(v, acc);
         }
     }
     return make_int4(
