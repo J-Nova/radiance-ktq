@@ -24,6 +24,7 @@
 #include <arch/rad_draft_head.h>
 #include <arch/rad_linear.h>
 #include <rad_spechub.h>
+#include "ktq_dense_op.h"
 #include "rad_nemo_trellis.h"
 
 #include <cstdio>
@@ -45,6 +46,7 @@ struct Ml5Mtp {
         ActQ       act{}, route{};
         const char* lm_ckpt = nullptr; /* checkpoint lm_head name ("output.weight") for U2 draft head */
         uint32_t    head_dtype = RAD_BF16;
+        const rad::ktq::KtqDenseWeight* ktq_head = nullptr; /* non-null when output.weight is ktqi */
         bool       images = false;   /* the trunk declares the vision tower: image rows merge here too */
         bool       coupled = false;  /* --draft-coupling on: shortlist + mtp_couple_propose planes */
         bool       shortcut_moe = true; /* true: Nano shortcut MoE; false: Flash sequential MoE */
@@ -137,6 +139,8 @@ struct Ml5Mtp {
                e.n_planes > 0 && e.plane[0].dtype == RAD_U2;
     }
     rad_op op_add_norm = 0, op_final = 0, op_norm = 0, op_head = 0;
+    rad_op op_ktqi_rerank = 0;
+    rad_weight ktqi_rr_w[3] = {};
     rad_op op_ids_remap = 0, op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
     rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
@@ -164,7 +168,8 @@ struct Ml5Mtp {
         w = wire;
         layer = l;
         E = g.n_embd;
-        if (!b || !w.final_hidden || !w.logits || !w.branch || !w.token || !w.head || !w.act.x ||
+        const bool has_head = (w.head != 0) || (w.ktq_head && w.ktq_head->is_ktqi);
+        if (!b || !w.final_hidden || !w.logits || !w.branch || !w.token || !has_head || !w.act.x ||
             (w.shortcut_moe && !w.route.x) || g.max_spec < 1)
             return RAD_E_INVAL;
         const int64_t T = g.max_tok;
@@ -476,12 +481,21 @@ struct Ml5Mtp {
         shortlist_rows = 0;
         w_draft_ids = 0;
         op_ids_remap = 0;
+        op_ktqi_rerank = 0;
+        ktqi_rr_w[0] = ktqi_rr_w[1] = ktqi_rr_w[2] = 0;
         sl_head = 0;
         sl_logits = 0;
         sl_ids = 0;
         sl_uploaded = false;
         dhead.topk.ids = 0;
+        const bool head_is_ktqi = (w.ktq_head && w.ktq_head->is_ktqi);
         const bool sl = w.coupled && w.head_src && !w.vocab.empty();
+        if (sl && head_is_ktqi) {
+            std::fprintf(stderr, "radiance: nemochonk_ktq: --draft-vocab shortlist requires a "
+                                 "plain BF16 or int8 output.weight (use a baked 2-bit draft head "
+                                 "with ktqi output.weight)\n");
+            return RAD_E_UNSUPPORTED;
+        }
         const char* q2_opt = (w.q2_opt && *w.q2_opt) ? w.q2_opt : "on";
         const bool v_sharded = (g.world > 1) && ((g.n_vocab_all % (16 * g.world)) == 0);
         const bool q2_off = std::strcmp(q2_opt, "off") == 0 ||
@@ -620,8 +634,18 @@ struct Ml5Mtp {
             const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]) && parts_ok;
             const bool head_dt_ok = (w.head_dtype == RAD_I8 || w.head_dtype == RAD_F8E4M3 ||
                                      w.head_dtype == RAD_BF16);
-            if (want_rerank && w.head && head_dt_ok && (head_sharded || g.world <= 1) &&
-                rad_op_declared(b, "logit_rerank")) {
+            if (want_rerank && head_is_ktqi && (head_sharded || g.world <= 1)) {
+                const rad_op ro = rad::ktq::decl_ktqi_rerank(b, *w.ktq_head, g, g.max_seqs,
+                                                             kCoupleR, head_sharded, ktqi_rr_w);
+                if (ro) {
+                    const rad_buf rd[2] = { hidden, didx };
+                    const rad_buf wr[3] = { didx, dval, dpairs };
+                    rad_op_reads(b, ro, rd, 2);
+                    rad_op_writes(b, ro, wr, head_sharded ? 3 : 2);
+                    op_ktqi_rerank = ro;
+                }
+            } else if (want_rerank && w.head && head_dt_ok && (head_sharded || g.world <= 1) &&
+                       rad_op_declared(b, "logit_rerank")) {
                 RAD_ARCH_TRY(dhead.declare_rerank(b, g, g.max_seqs, kCoupleR, g.n_vocab,
                                                   head_sharded, w.head, hidden, didx, dval, dpairs));
             }
@@ -674,6 +698,7 @@ struct Ml5Mtp {
             }
             const rad_op last_op = w.coupled ? op_couple[g.max_spec - 1]
                                  : head_sharded ? op_dmerge
+                                 : op_ktqi_rerank ? op_ktqi_rerank
                                  : dhead.op_drerank ? dhead.op_drerank
                                  : op_ids_remap ? op_ids_remap
                                  : dhead.topk.op_topk;
@@ -688,14 +713,29 @@ struct Ml5Mtp {
             return rad_declare_drafter(b, &dd);
         }
 
-        op_head = rw(b, RAD_OP(b, "logits_gemm",
-                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                          RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", E),
-                                          RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(w.head)),
-                     { hidden }, { w.logits });
+        int64_t topk_n = g.n_vocab;
+        if (head_is_ktqi) {
+            const int64_t kv = w.ktq_head->replicated ? g.n_vocab_all : g.n_vocab;
+            if (w.ktq_head->rows != kv) {
+                std::fprintf(stderr, "radiance: nemochonk_ktq: padded ktqi output.weight (%lld "
+                                     "rows vs %lld) requires a 2-bit MTP draft head\n",
+                             (long long)w.ktq_head->rows, (long long)kv);
+                return RAD_E_UNSUPPORTED;
+            }
+            op_head = rad::ktq::decl_ktq_proj(b, g.max_logit_rows, kv, E, g.dtype,
+                                              *w.ktq_head, hidden, w.logits);
+            head_sharded = (g.world > 1) && !w.ktq_head->replicated;
+            topk_n = kv;
+        } else {
+            op_head = rw(b, RAD_OP(b, "logits_gemm",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                              RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", E),
+                                              RAD_STR("dtype", "bf16")),
+                                   RAD_WEIGHTS(w.head)),
+                         { hidden }, { w.logits });
+            head_sharded = g.world > 1;
+        }
         if (!op_head) return RAD_E_INVAL;
-        head_sharded = g.world > 1;
         if (w.coupled) {
             if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
                 std::fprintf(stderr, "radiance: nemochonk_ktq: --draft-coupling on requires "
@@ -729,7 +769,7 @@ struct Ml5Mtp {
             op_dtopk = head_sharded
                 ? rw(b, RAD_OP(b, "row_topk",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
-                                          RAD_INT("N", g.n_vocab),
+                                          RAD_INT("N", topk_n),
                                           RAD_INT("R", kCoupleR),
                                           RAD_INT("vocab_off", g.vocab_off),
                                           RAD_STR("dtype", "f32")),
@@ -737,7 +777,7 @@ struct Ml5Mtp {
                      { w.logits }, { didx, dval, dpairs })
                 : rw(b, RAD_OP(b, "row_topk",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
-                                          RAD_INT("N", g.n_vocab),
+                                          RAD_INT("N", topk_n),
                                           RAD_INT("R", kCoupleR),
                                           RAD_STR("dtype", "f32")),
                                RAD_NOWEIGHTS),
@@ -949,7 +989,12 @@ struct Ml5Mtp {
                 const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;
                 RAD_ISSUE_N(c, op_ids_remap, L, RAD_W(w_draft_ids), brows(didx, L), v_in, p_out);
             }
-            if (dhead.op_drerank) {
+            if (op_ktqi_rerank) {
+                const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;
+                RAD_ISSUE_N(c, op_ktqi_rerank, L, brows(hidden, L),
+                            RAD_W(ktqi_rr_w[0]), RAD_W(ktqi_rr_w[1]), RAD_W(ktqi_rr_w[2]),
+                            brows(didx, L), brows(didx, L), brows(dval, L), p_out);
+            } else if (dhead.op_drerank) {
                 const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;
                 RAD_ISSUE_N(c, dhead.op_drerank, L, brows(hidden, L), RAD_W(w.head),
                             brows(didx, L), brows(didx, L), brows(dval, L), p_out);
@@ -966,7 +1011,11 @@ struct Ml5Mtp {
             }
             return;
         }
-        RAD_ISSUE_N(c, op_head, L, brows(hidden, L), RAD_W(w.head), brows(w.logits, L));
+        if (w.ktq_head && w.ktq_head->is_ktqi) {
+            rad::ktq::issue_ktq_proj(c, op_head, L, *w.ktq_head, hidden, w.logits);
+        } else {
+            RAD_ISSUE_N(c, op_head, L, brows(hidden, L), RAD_W(w.head), brows(w.logits, L));
+        }
         if (w.coupled) {
             if (head_sharded) {
                 RAD_ISSUE_N(c, op_dtopk, L, brows(w.logits, L), brows(didx, L), brows(dval, L),
