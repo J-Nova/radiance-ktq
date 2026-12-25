@@ -5867,6 +5867,322 @@ void test_pr1_v2130_parity_s8_head_trellis_vram_dflash2() {
     std::printf("  -> PR-1 (v2.13.0 parity, S8-Step3/Decode/mixed-wo, ktqi head+rerank, Trellis, VRAM, DFlash2) OK\n");
 }
 
+void test_r2_sdsa_sparse_prep_and_tbo() {
+    /* 1. Optional sdsa_sparse_prep for ctx > 2048 decode/verify (M <= 64) + fallback when absent. */
+    auto run_sparse_prep_case = [](int mode) {
+        /* mode: 0 = available, 1 = undeclared, 2 = refused by resolver */
+        RadBuilder b{};
+        if (mode == 1) b.undeclared.insert("sdsa_sparse_prep");
+        if (mode == 2) b.refuse.insert("sdsa_sparse_prep");
+        b.encs = {
+            { "attn_qkv.weight", mk_iq8r(128) },
+            { "attn_idx_wq_b.weight", mk_iq8r(128) },
+            { "attn_idx_wkw.weight", mk_bf16() },
+            { "attn_output.weight", mk_iq8r(128) },
+        };
+        Geom g{};
+        g.n_embd = 3072; g.n_head_all = 32; g.head_dim = 256;
+        g.max_tok = 256; g.max_ctx = 65536; g.max_seqs = 8;
+        g.world = 1; g.attn_world = 1; g.rank = 0;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-5; g.i8_group = 128;
+
+        Names nm{};
+        Sdsa::Caches caches{};
+        Sdsa::Wire sw{};
+        sw.in.x  = decl_b(&b, "sp_in_x",  RAD_BF16, { 256, 3072 }, RAD_BUF_PERSIST);
+        sw.in.q8 = decl_b(&b, "sp_in_q8", RAD_I8,   { 256, 3072 }, RAD_BUF_PERSIST);
+        sw.in.s8 = decl_b(&b, "sp_in_s8", RAD_F32,  { 256, 24 },   RAD_BUF_PERSIST);
+        sw.in.g8 = 128; sw.in.q8_fed = true; sw.in.q8_rot = true;
+        sw.out   = decl_b(&b, "sp_out",   RAD_BF16, { 256, 3072 }, RAD_BUF_PERSIST);
+        assert(Sdsa::declare_wire(&b, nm, g, &sw, 4) == RAD_OK);
+
+        Sdsa::Config sc{};
+        sc.fp8_kv = true;
+        sc.idx_heads = 4;
+        sc.reduce_out = false;
+        Sdsa sdsa{};
+        assert(sdsa.declare(&b, nm, g, 0, sw, "layers.0.attention", &caches, sc) == RAD_OK);
+        if (mode == 0) {
+            assert(sdsa.op_sparse_prep != 0);
+            const auto* ro = b.op_of(sdsa.op_sparse_prep);
+            assert(ro != nullptr && ro->op == "sdsa_sparse_prep");
+            assert(op_param_i(*ro, "head_dim") == 256);
+            assert(op_param_i(*ro, "idx_n") == 128);
+            assert(op_param_i(*ro, "idx_k") == 3072);
+            assert(op_param_i(*ro, "heads") == 4);
+            assert(op_param_i(*ro, "block_size") == 16);
+            assert(op_param_f(*ro, "eps") == 1e-6);
+            assert(op_param_s(*ro, "dtype") == "bf16");
+        } else {
+            assert(sdsa.op_sparse_prep == 0);
+        }
+
+        auto run_step = [&](int64_t T, int64_t pitch) {
+            std::vector<int32_t> pos((size_t)T), slots((size_t)T), bt((size_t)pitch, 0);
+            for (int64_t i = 0; i < T; ++i) { pos[(size_t)i] = (int32_t)(pitch * 16 - T + i); slots[(size_t)i] = (int32_t)i; }
+            int32_t cu[2] = { 0, (int32_t)T };
+            int32_t seq_used[1] = { (int32_t)(pitch * 16) };
+            RadKVGroupBatch kvb[2]{};
+            kvb[0].group = caches.core;  kvb[0].slot_mapping = slots.data(); kvb[0].block_table = bt.data();
+            kvb[0].block_table_pitch = pitch; kvb[0].seqused = seq_used; kvb[0].block_size = 16;
+            kvb[1].group = caches.index; kvb[1].slot_mapping = slots.data(); kvb[1].block_table = bt.data();
+            kvb[1].block_table_pitch = pitch; kvb[1].seqused = seq_used; kvb[1].block_size = 16;
+            RadBatch batch{};
+            batch.n_tok = T; batch.n_seq = 1;
+            batch.phase = (T <= 64) ? RAD_PHASE_DECODE : RAD_PHASE_PREFILL;
+            batch.positions = pos.data(); batch.cu_seqlens = cu;
+            batch.kv = kvb; batch.n_kv_groups = 2;
+            RadCtx c{ &b, &batch };
+            sdsa.step(&c, &batch);
+            assert(c.step_fail.empty());
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+            return c;
+        };
+
+        /* ctx > 2048 (pitch=256 -> 4096) at T=4 and T=16: uses sdsa_sparse_prep iff mode == 0. */
+        for (int64_t T : { (int64_t)4, (int64_t)16 }) {
+            RadCtx c = run_step(T, 256);
+            int sp_cnt = 0, dp_cnt = 0, kv_cnt = 0, idx_cnt = 0;
+            for (const auto& is : c.issues) {
+                const std::string& on = b.op_of(is.op)->op;
+                if (on == "sdsa_sparse_prep") {
+                    ++sp_cnt;
+                    assert(is.n == T && is.opd.size() == 11);
+                }
+                if (on == "sdsa_dense_prep") ++dp_cnt;
+                if (on == "kv_store_fp8ds") ++kv_cnt;
+                if (on == "sdsa_idx_k_store_gate") ++idx_cnt;
+            }
+            if (mode == 0) {
+                assert(sp_cnt == 1 && dp_cnt == 0 && kv_cnt == 0 && idx_cnt == 0);
+            } else {
+                assert(sp_cnt == 0 && dp_cnt == 0 && kv_cnt == 1 && idx_cnt == 1);
+            }
+        }
+
+        /* T=128 (> 64) at ctx > 2048: always falls back to separate ops even when mode == 0. */
+        {
+            RadCtx c = run_step(128, 256);
+            int sp_cnt = 0, kv_cnt = 0, idx_cnt = 0;
+            for (const auto& is : c.issues) {
+                const std::string& on = b.op_of(is.op)->op;
+                if (on == "sdsa_sparse_prep") ++sp_cnt;
+                if (on == "kv_store_fp8ds") ++kv_cnt;
+                if (on == "sdsa_idx_k_store_gate") ++idx_cnt;
+            }
+            assert(sp_cnt == 0 && kv_cnt == 1 && idx_cnt == 1);
+        }
+
+        /* ctx <= 2048 (pitch=64 -> 1024) at T=4: dense bypass still takes sdsa_dense_prep. */
+        {
+            RadCtx c = run_step(4, 64);
+            int sp_cnt = 0, dp_cnt = 0;
+            for (const auto& is : c.issues) {
+                const std::string& on = b.op_of(is.op)->op;
+                if (on == "sdsa_sparse_prep") ++sp_cnt;
+                if (on == "sdsa_dense_prep") ++dp_cnt;
+            }
+            assert(sp_cnt == 0 && dp_cnt == 1);
+        }
+    };
+    run_sparse_prep_case(0);
+    run_sparse_prep_case(1);
+    run_sparse_prep_case(2);
+
+    /* 2. RADIANCE_NEMO_TBO=0 / unset: exact Nano 1M VRAM invariance (zero extra TBO buffers). */
+    setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "1", 1);
+    {
+        NanoMetaFixture fx(4);
+        RadBuildCtx ctx{};
+        ctx.world_size = 4;
+        ctx.rank = 0;
+        ctx.max_tok = 4096;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 8;
+        ctx.max_spec = 0;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.tp_wire_lossy = 1;
+
+        unsetenv("RADIANCE_NEMO_TBO");
+        RadBuilder bu{};
+        NanoMetaFixture::fill_encs(bu, 128, false);
+        assert(nemochonk_ktq::declare(&bu, &fx.meta, &ctx) == RAD_OK);
+        const auto& mu = *nemochonk_ktq::models[0];
+        assert(!mu.tbo_enabled && mu.tbo_cu == 0);
+        assert(rad_fake::find_b(bu, "tbo_cu") == nullptr);
+
+        setenv("RADIANCE_NEMO_TBO", "0", 1);
+        RadBuilder b0{};
+        NanoMetaFixture::fill_encs(b0, 128, false);
+        assert(nemochonk_ktq::declare(&b0, &fx.meta, &ctx) == RAD_OK);
+        const auto& m0 = *nemochonk_ktq::models[0];
+        assert(!m0.tbo_enabled && m0.tbo_cu == 0);
+        assert(rad_fake::find_b(b0, "tbo_cu") == nullptr);
+        assert(b0.bufs.size() == bu.bufs.size());
+        assert(b0.concurrent.size() == bu.concurrent.size());
+        assert(rad_fake::graph_hash(b0) == rad_fake::graph_hash(bu));
+
+        /* 3. RADIANCE_NEMO_TBO=1 at T=4096, S=1: lint_step == 0, ALL collectives on lane 1,
+         *    GDP piece A strictly before piece B with mix_write(A) on lane 1 between them,
+         *    and MoE ffn_write(A) on lane 1 before fc2(B)+shared(B) on lane 0. */
+        setenv("RADIANCE_NEMO_TBO", "1", 1);
+        RadBuilder b1{};
+        NanoMetaFixture::fill_encs(b1, 128, false);
+        assert(nemochonk_ktq::declare(&b1, &fx.meta, &ctx) == RAD_OK);
+        const auto& m1 = *nemochonk_ktq::models[0];
+        assert(m1.tbo_enabled && m1.tbo_cu != 0);
+        assert(b1.bufs.size() == b0.bufs.size() + 1);
+        const auto* btbo = rad_fake::find_b(b1, "tbo_cu");
+        assert(btbo != nullptr && btbo->d.kind == RAD_BUF_PERSIST && btbo->d.shape[0] == 3);
+
+        auto is_collective_op = [](const std::string& on) -> bool {
+            return on == "all_reduce" || on == "all_gather" || on == "reduce_scatter" ||
+                   on == "all_to_all" || on.rfind("ar_", 0) == 0 ||
+                   on.find("alltoall") != std::string::npos ||
+                   on.find("_exch") != std::string::npos ||
+                   on.find("exchange") != std::string::npos;
+        };
+
+        auto run_full = [&](RadBuilder& b, int world, int64_t T, int32_t ctx_len) {
+            std::vector<int32_t> tok((size_t)T, 7), pos((size_t)T), slots((size_t)T);
+            for (int64_t i = 0; i < T; ++i) {
+                pos[(size_t)i] = ctx_len + (int32_t)i;
+                slots[(size_t)i] = (int32_t)i;
+            }
+            const int64_t pitch = 512;
+            std::vector<int32_t> bt((size_t)pitch, 0);
+            int32_t cu[2] = { 0, (int32_t)T };
+            int32_t ctxl[1] = { ctx_len };
+            int32_t seqused[1] = { ctx_len + (int32_t)T };
+            int32_t out1[1] = { (int32_t)(T - 1) };
+            int32_t seq0[1] = { 0 };
+            int32_t nacc[1] = { 1 };
+            int32_t sidx[4] = { 0, 1, 2, 3 };
+            std::vector<RadKVGroupBatch> kvb;
+            for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) {
+                RadKVGroupBatch kb{};
+                kb.group = (rad_kvgroup)(gi + 1);
+                kb.slot_mapping = slots.data();
+                kb.block_table = bt.data();
+                kb.block_table_pitch = pitch;
+                kb.seqused = seqused;
+                kb.state_index = sidx;
+                kb.state_index_pitch = 4;
+                kb.block_size = 16;
+                kvb.push_back(kb);
+            }
+            RadBatch batch{};
+            batch.n_tok = T;
+            batch.n_seq = 1;
+            batch.phase = (T >= 64) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+            batch.max_q_len = (int32_t)T;
+            batch.max_q_len_prefill = (T >= 64) ? (int32_t)T : 0;
+            batch.n_tok_decode = (T >= 64) ? 0 : T;
+            batch.n_seq_decode = (T >= 64) ? 0 : 1;
+            batch.n_out = 1;
+            batch.out_ids = out1;
+            batch.seq_ids = seq0;
+            batch.token_ids = tok.data();
+            batch.positions = pos.data();
+            batch.cu_seqlens = cu;
+            batch.ctx_lens = ctxl;
+            batch.num_accepted = nacc;
+            batch.kv = kvb.data();
+            batch.n_kv_groups = (int)kvb.size();
+            RadCtx c{ &b, &batch };
+            c.rank = 0;
+            c.world = world;
+            c.slot_base = 0;
+            nemochonk_ktq::step(&c, &batch);
+            assert(c.step_fail.empty());
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+            return c;
+        };
+
+        for (int32_t ctx_len : { 0, 4096 }) {
+            RadCtx c4k = run_full(b1, 4, 4096, ctx_len);
+            int coll_l1 = 0, coll_l0 = 0, emb_ar_l1 = 0;
+            int gdp_blk0_a = -1, gdp_blk0_b = -1, mw_blk0_a = -1;
+            int moe_fw_a = -1, moe_fc2_b = -1;
+            const rad_op gdp0_chunk = m1.layers[0].gdp.op_chunk;
+            const rad_op fc2_moe1_op = m1.layers[1].moe.fc2.op;
+            const rad_op fc2_moe1_op2 = m1.layers[1].moe.fc2.op2;
+            for (size_t ii = 0; ii < c4k.issues.size(); ++ii) {
+                const auto& is = c4k.issues[ii];
+                const auto* ro = b1.op_of(is.op);
+                assert(ro != nullptr);
+                if (is_collective_op(ro->op)) {
+                    if (is.lane == 1) {
+                        ++coll_l1;
+                        assert((int32_t)is.op >= b1.lane1_w0 && (int32_t)is.op <= b1.lane1_w1);
+                        if (is.op == m1.embed_ar) ++emb_ar_l1;
+                    } else {
+                        ++coll_l0;
+                    }
+                }
+                if (is.op == gdp0_chunk) {
+                    assert(is.lane == 0 && is.n == 2048);
+                    if (gdp_blk0_a < 0) {
+                        assert(is.opd[0].offset == 0);
+                        gdp_blk0_a = (int)ii;
+                    } else if (gdp_blk0_b < 0) {
+                        assert(is.opd[0].offset > 0);
+                        gdp_blk0_b = (int)ii;
+                    }
+                }
+                if (gdp_blk0_a >= 0 && gdp_blk0_b < 0 && is.lane == 1 && is.n == 2048 &&
+                    (ro->op.rfind("ar_wres_write", 0) == 0 || ro->op == "all_reduce")) {
+                    if (mw_blk0_a < 0) mw_blk0_a = (int)ii;
+                }
+                if (is.lane == 1 && is.n == 2048 && is.opd.size() > 0 && is.opd[0].offset == 0 &&
+                    (is.op == m1.layers[1].ffn_write.op_ar_write_read_wht6_ov ||
+                     is.op == m1.layers[1].ffn_write.op_ar_write_read_wht6_pf ||
+                     is.op == m1.layers[1].ffn_write.op_ar_write_read_pf ||
+                     is.op == m1.layers[1].ffn_write.op_ar_fallback_ov ||
+                     is.op == m1.layers[1].ffn_write.op_ar_fallback)) {
+                    if (moe_fw_a < 0) moe_fw_a = (int)ii;
+                }
+                if ((is.op == fc2_moe1_op || (fc2_moe1_op2 && is.op == fc2_moe1_op2)) &&
+                    is.n == 2048 && is.opd.size() > 0 && is.opd[0].offset > 0) {
+                    assert(is.lane == 0);
+                    if (moe_fc2_b < 0) moe_fc2_b = (int)ii;
+                }
+            }
+            assert(coll_l0 == 0 && coll_l1 > 0 && emb_ar_l1 == 1);
+            assert(gdp_blk0_a >= 0 && mw_blk0_a > gdp_blk0_a && gdp_blk0_b > mw_blk0_a);
+            assert(moe_fw_a >= 0 && moe_fc2_b > moe_fw_a);
+        }
+
+        /* Non-TBO fallback at T=1024 and T=4 stays clean under RADIANCE_NEMO_TBO=1. */
+        (void)run_full(b1, 4, 1024, 0);
+        (void)run_full(b1, 4, 4, 4096);
+
+        /* Flash-422B TP4 at T=4096 under RADIANCE_NEMO_TBO=1 also passes lint_step + lane-1 invariant. */
+        {
+            Flash422bMetaFixture ffx;
+            RadBuilder bf{};
+            Flash422bMetaFixture::fill_encs(bf, true);
+            assert(nemochonk_ktq::declare(&bf, &ffx.meta, &ctx) == RAD_OK);
+            const auto& mf = *nemochonk_ktq::models[0];
+            assert(mf.tbo_enabled);
+            RadCtx cf = run_full(bf, 4, 4096, 4096);
+            int f_coll_l0 = 0, f_coll_l1 = 0;
+            for (const auto& is : cf.issues) {
+                const auto* ro = bf.op_of(is.op);
+                assert(ro != nullptr);
+                if (is_collective_op(ro->op)) {
+                    if (is.lane == 1) ++f_coll_l1;
+                    else ++f_coll_l0;
+                }
+            }
+            assert(f_coll_l0 == 0 && f_coll_l1 > 0);
+        }
+    }
+    unsetenv("RADIANCE_NEMO_TBO");
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    std::printf("  -> R2 (sdsa_sparse_prep + fallback, TBO=0 VRAM invariance, TBO=1 2x2048 lane-1 & GDP/MoE order + lint_step) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -5900,6 +6216,7 @@ int main() {
     test_wave4_v212_arch_features();
     test_v2130_parity();
     test_pr1_v2130_parity_s8_head_trellis_vram_dflash2();
+    test_r2_sdsa_sparse_prep_and_tbo();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

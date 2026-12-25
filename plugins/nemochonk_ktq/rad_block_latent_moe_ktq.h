@@ -250,33 +250,46 @@ struct NemoChonkRelu2Mlp {
         }
         return RAD_OK;
     }
-    void step_up(RadCtx* c, int64_t T) const {
-        if (op_up_relu2_i8g && T <= up_relu2_rows) {
-            RAD_ISSUE_N(c, op_up_relu2_i8g, T,
-                        brows(in.q8, T), brows(in.s8, T),
+    void step_up_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rn) const {
+        if (op_up_relu2_i8g && rn <= up_relu2_rows) {
+            const int64_t fg8 = ff.g8 > 0 ? ff.g8 : (int64_t)RAD_SCALE_GROUP;
+            RAD_ISSUE_N(c, op_up_relu2_i8g, rn,
+                        brow_slice(in.q8, r0, rn, n_embd),
+                        brow_slice(in.s8, r0, rn, n_embd / in.g8),
                         RAD_W(up.w), RAD_W(up.ws),
-                        brows(ff.q8, T), brows(ff.s8, T),
+                        brow_slice(ff.q8, r0, rn, n_ff),
+                        brow_slice(ff.s8, r0, rn, n_ff / fg8),
                         RAD_NONE);
             return;
         }
-        up.step(c, in, hup, T);
+        up.step(c, in, hup, T, r0, rn);
     }
-    void step_act(RadCtx* c, int64_t T) const {
-        if (op_up_relu2_i8g && T <= up_relu2_rows) return;
-        if (op_act_i8)
-            RAD_ISSUE_N(c, op_act_i8, T, brows(hup, T), brows(ff.q8, T), brows(ff.s8, T), RAD_NONE);
-        else
-            act.step(c, hup, T);
+    void step_act_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rn) const {
+        if (op_up_relu2_i8g && rn <= up_relu2_rows) return;
+        if (op_act_i8) {
+            const int64_t fg8 = ff.g8 > 0 ? ff.g8 : (int64_t)RAD_SCALE_GROUP;
+            RAD_ISSUE_N(c, op_act_i8, rn,
+                        brow_slice(hup, r0, rn, n_ff),
+                        brow_slice(ff.q8, r0, rn, n_ff),
+                        brow_slice(ff.s8, r0, rn, n_ff / fg8), RAD_NONE);
+        } else {
+            act.step(c, hup, T, r0, rn);
+        }
     }
-    void step_down(RadCtx* c, int64_t T) const {
-        down.step(c, ff, out, T);
-        if (op_ar) RAD_ISSUE_N(c, op_ar, T * n_embd, brows(out, T), RAD_NONE);
+    void step_down_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rn, bool skip_ar = false) const {
+        down.step(c, ff, out, T, r0, rn);
+        if (op_ar && !skip_ar)
+            RAD_ISSUE_N(c, op_ar, rn * n_embd, brow_slice(out, r0, rn, n_embd), RAD_NONE);
     }
-    void step(RadCtx* c, int64_t T) const {
-        step_up(c, T);
-        step_act(c, T);
-        step_down(c, T);
+    void step_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rn, bool skip_ar = false) const {
+        step_up_slice(c, T, r0, rn);
+        step_act_slice(c, T, r0, rn);
+        step_down_slice(c, T, r0, rn, skip_ar);
     }
+    void step_up(RadCtx* c, int64_t T) const { step_up_slice(c, T, 0, T); }
+    void step_act(RadCtx* c, int64_t T) const { step_act_slice(c, T, 0, T); }
+    void step_down(RadCtx* c, int64_t T) const { step_down_slice(c, T, 0, T); }
+    void step(RadCtx* c, int64_t T) const { step_slice(c, T, 0, T); }
 };
 
 /* ================================================================== `-`: the dense FFN */
@@ -344,6 +357,9 @@ struct NemoChonkDense {
     }
     /* in -> out, overwriting out. */
     void step(RadCtx* c, const RadBatch* batch) const { mlp.step(c, batch->n_tok); }
+    void step_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rn, bool skip_ar = false) const {
+        mlp.step_slice(c, T, r0, rn, skip_ar);
+    }
 };
 
 /* ================================================================== `E`: the latent MoE */
@@ -1165,31 +1181,43 @@ struct NemoChonkMoe {
                (op_ln_arn4 != 0 && (ln_nq.gm.wire_exact || ar_wire_is_exact(ln_nq.gm, T))) ||
                (op_ln_arn6_nrank != 0 && !ln_nq.gm.wire_exact && !ar_wire_is_exact(ln_nq.gm, T));
     }
-    void step_ln_nq(RadCtx* c, int64_t T, bool lane1_ov = false) const {
-        if (op_ln_arn6_nrank && !ln_nq.gm.wire_exact && !ar_wire_is_exact(ln_nq.gm, T)) {
+    void step_ln_nq_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rn, bool lane1_ov = false) const {
+        const int64_t lg8 = w.ln.cg();
+        if (op_ln_arn6_nrank && !ln_nq.gm.wire_exact && !ar_wire_is_exact(ln_nq.gm, rn)) {
             const rad_op h = (lane1_ov && op_ln_arn6_nrank_ov) ? op_ln_arn6_nrank_ov
                                                                : op_ln_arn6_nrank;
-            RAD_ISSUE_N(c, h, T, brows(w.lat.x, T), RAD_NONE, RAD_W(w_lnorm),
-                        brows(w.ln.q8, T), brows(w.ln.s8, T), brows(w.ln.x, T));
+            RAD_ISSUE_N(c, h, rn, brow_slice(w.lat.x, r0, rn, s.latent), RAD_NONE, RAD_W(w_lnorm),
+                        brow_slice(w.ln.q8, r0, rn, s.latent),
+                        brow_slice(w.ln.s8, r0, rn, s.latent / lg8),
+                        brow_slice(w.ln.x, r0, rn, s.latent));
             return;
         }
-        if (op_ln_arn4 && (ln_nq.gm.wire_exact || ar_wire_is_exact(ln_nq.gm, T))) {
+        if (op_ln_arn4 && (ln_nq.gm.wire_exact || ar_wire_is_exact(ln_nq.gm, rn))) {
             const rad_op h = (lane1_ov && op_ln_arn4_ov) ? op_ln_arn4_ov : op_ln_arn4;
-            RAD_ISSUE_N(c, h, T, brows(w.lat.x, T), RAD_NONE, RAD_W(w_lnorm),
-                        brows(w.ln.q8, T), brows(w.ln.s8, T), brows(w.ln.x, T));
+            RAD_ISSUE_N(c, h, rn, brow_slice(w.lat.x, r0, rn, s.latent), RAD_NONE, RAD_W(w_lnorm),
+                        brow_slice(w.ln.q8, r0, rn, s.latent),
+                        brow_slice(w.ln.s8, r0, rn, s.latent / lg8),
+                        brow_slice(w.ln.x, r0, rn, s.latent));
             return;
         }
-        if (lane1_ov && op_ln_arn6_ov && !ln_nq.gm.wire_exact && !ar_wire_is_exact(ln_nq.gm, T)) {
-            RAD_ISSUE_N(c, op_ln_arn6_ov, T, brows(w.lat.x, T), RAD_NONE, RAD_W(w_lnorm),
-                        brows(w.ln.q8, T), brows(w.ln.s8, T), brows(w.ln.x, T));
+        if (lane1_ov && op_ln_arn6_ov && !ln_nq.gm.wire_exact && !ar_wire_is_exact(ln_nq.gm, rn)) {
+            RAD_ISSUE_N(c, op_ln_arn6_ov, rn, brow_slice(w.lat.x, r0, rn, s.latent), RAD_NONE,
+                        RAD_W(w_lnorm), brow_slice(w.ln.q8, r0, rn, s.latent),
+                        brow_slice(w.ln.s8, r0, rn, s.latent / lg8),
+                        brow_slice(w.ln.x, r0, rn, s.latent));
             return;
         }
-        if (!ln_nq.takes_ar(T) && ln_nq.op_arn6 != 0 && !ar_wire_is_exact(ln_nq.gm, T)) {
-            RAD_ISSUE_N(c, ln_nq.op_arn6, T, brows(w.lat.x, T), RAD_NONE, RAD_W(w_lnorm),
-                        brows(w.ln.q8, T), brows(w.ln.s8, T), brows(w.ln.x, T));
+        if (!ln_nq.takes_ar(rn) && ln_nq.op_arn6 != 0 && !ar_wire_is_exact(ln_nq.gm, rn)) {
+            RAD_ISSUE_N(c, ln_nq.op_arn6, rn, brow_slice(w.lat.x, r0, rn, s.latent), RAD_NONE,
+                        RAD_W(w_lnorm), brow_slice(w.ln.q8, r0, rn, s.latent),
+                        brow_slice(w.ln.s8, r0, rn, s.latent / lg8),
+                        brow_slice(w.ln.x, r0, rn, s.latent));
             return;
         }
-        ln_nq.step(c, T);
+        ln_nq.step(c, T, r0, rn);
+    }
+    void step_ln_nq(RadCtx* c, int64_t T, bool lane1_ov = false) const {
+        step_ln_nq_slice(c, T, 0, T, lane1_ov);
     }
 
     bool can_overlap() const {
@@ -1234,12 +1262,39 @@ struct NemoChonkMoe {
         if (tap_n > 0) lat_tap_capture_route_and_write(c, tap_n);
     }
 
-    void step_routed_ar_norm(RadCtx* c, int64_t T, bool lane1_ov = false) const {
-        if (op_lat_ar && !ln_takes_ar(T)) {
+    void step_pre_ar_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t rn,
+                           bool do_report = false) const {
+        const int64_t T = batch->n_tok;
+        step_fc1_slice(c, batch, T, r0, rn);
+        moe.pass(c, T, r0, rn, true, nullptr, batch ? batch->vl_mask : nullptr, nullptr, nullptr, false);
+        if (do_report) moe.route_report(c);
+    }
+
+    void step_routed_ar_norm_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rn,
+                                   bool lane1_ov = false) const {
+        if (op_lat_ar && !ln_takes_ar(rn)) {
             const rad_op ar_op = (lane1_ov && op_lat_ar_ov) ? op_lat_ar_ov : op_lat_ar;
-            RAD_ISSUE_N(c, ar_op, T * s.latent, brows(w.lat.x, T), RAD_NONE);
+            RAD_ISSUE_N(c, ar_op, rn * s.latent, brow_slice(w.lat.x, r0, rn, s.latent), RAD_NONE);
         }
-        step_ln_nq(c, T, lane1_ov);
+        step_ln_nq_slice(c, T, r0, rn, lane1_ov);
+    }
+
+    void step_shared_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rn) const {
+        shared.step_slice(c, T, r0, rn);
+    }
+
+    void step_routed_finish_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rn,
+                                  bool skip_ar = false) const {
+        fc2.step(c, w.ln, w.out, T, r0, rn);
+        if (op_fc2_ar && !skip_ar)
+            RAD_ISSUE_N(c, op_fc2_ar, rn * s.embd, brow_slice(w.out, r0, rn, s.embd), RAD_NONE);
+        if (op_add)
+            RAD_ISSUE_N(c, op_add, rn, brow_slice(w.out, r0, rn, s.embd),
+                        brow_slice(w.sout, r0, rn, s.embd), brow_slice(w.out, r0, rn, s.embd));
+    }
+
+    void step_routed_ar_norm(RadCtx* c, int64_t T, bool lane1_ov = false) const {
+        step_routed_ar_norm_slice(c, T, 0, T, lane1_ov);
     }
 
     void step_shared(RadCtx* c, int64_t T) const {
@@ -1247,11 +1302,7 @@ struct NemoChonkMoe {
     }
 
     void step_routed_finish(RadCtx* c, int64_t T) const {
-        fc2.step(c, w.ln, w.out, T);
-        if (op_fc2_ar) RAD_ISSUE_N(c, op_fc2_ar, T * s.embd, brows(w.out, T), RAD_NONE);
-        if (op_add)
-            RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, s.embd),
-                        brow_slice(w.sout, 0, T, s.embd), brow_slice(w.out, 0, T, s.embd));
+        step_routed_finish_slice(c, T, 0, T, false);
     }
 
     void step_post_ar(RadCtx* c, const RadBatch* batch) const {
@@ -1295,19 +1346,25 @@ struct NemoChonkMoe {
     void step_rows(RadCtx* c, int64_t T) const { step_impl(c, nullptr, T); }
 
 private:
-    void step_fc1(RadCtx* c, const RadBatch* batch, int64_t T) const {
-        const bool skip_lat_q = moe.use_mx_up_relu2(T) &&
+    void step_fc1_slice(RadCtx* c, const RadBatch* batch, int64_t T, int64_t r0, int64_t rn) const {
+        const bool skip_lat_q = moe.use_mx_up_relu2(rn) &&
                                 (!batch || !(batch->ckpt_cut > 0 && batch->ckpt_cut < T && batch->ckpt_cu));
-        if (has_lat_q && !skip_lat_q && op_fc1_qfp8 && T <= fc1_qfp8_rows) {
-            RAD_ISSUE_N(c, op_fc1_qfp8, T,
-                        brows(w.shortcut.q8, T), brows(w.shortcut.s8, T),
+        if (has_lat_q && !skip_lat_q && op_fc1_qfp8 && rn <= fc1_qfp8_rows) {
+            RAD_ISSUE_N(c, op_fc1_qfp8, rn,
+                        brow_slice(w.shortcut.q8, r0, rn, s.embd),
+                        brow_slice(w.shortcut.s8, r0, rn, s.embd / w.shortcut.g8),
                         RAD_W(fc1.w), RAD_W(fc1.ws),
-                        brows(w.lat.q, T), brows(w.lat.s, T),
+                        brow_slice(w.lat.q, r0, rn, s.latent),
+                        brow_slice(w.lat.s, r0, rn, s.latent / w.lat.cg()),
                         RAD_NONE);
             return;
         }
-        fc1.step(c, w.shortcut, w.lat.x, T);
-        if (has_lat_q && !skip_lat_q) lat_q.step(c, T);
+        fc1.step(c, w.shortcut, w.lat.x, T, r0, rn);
+        if (has_lat_q && !skip_lat_q) lat_q.step_n(c, T, r0, rn);
+    }
+
+    void step_fc1(RadCtx* c, const RadBatch* batch, int64_t T) const {
+        step_fc1_slice(c, batch, T, 0, T);
     }
 
     struct SharedSide {

@@ -147,6 +147,11 @@ struct GdpQ {
      * whose serial scan leaves most of the card idle. Not called on a step without prefill rows. */
     void step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*, void*) = nullptr,
               void* arg = nullptr) const;
+    /* Pure-prefill single-sequence row slice [r0, r0 + rn) over device cu_piece = {0, rn}.
+     * Used by Asymmetric Ping-Pong TBO (2x2048): piece A updates conv and recurrent caches before
+     * piece B runs with warm_init=true. */
+    void step_piece(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t rn,
+                    const int32_t* cu_piece, bool warm_init, bool lane1_ar = false) const;
 };
 
 inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -562,6 +567,68 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*,
     }
     out.step(c, w.o, w.out, T);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
+}
+
+inline void GdpQ::step_piece(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t rn,
+                             const int32_t* cu_piece, bool warm_init, bool lane1_ar) const {
+    const RadKVGroupBatch *st = kv_batch(batch, kv_state), *cv = kv_batch(batch, kv_conv);
+    if (!st || !cv || !st->state_index || !cv->state_index || !cu_piece) {
+        rad_step_fail(c, "mistrallarge5 GDP piece requires recurrent and convolution state indices");
+        return;
+    }
+    const int64_t T = batch->n_tok;
+    const int64_t pitch = st->state_index_pitch > 0 ? st->state_index_pitch : 1;
+    const int64_t H = cfg.n_head;
+    const int64_t qd = cfg.q_dim(), kd = cfg.k_dim(), vd = cfg.v_dim(), zd = cfg.z_dim();
+    const int64_t conv_dim = cfg.conv_dim(), in_dim = cfg.in_dim(), ab_dim = cfg.ab_dim();
+
+    in.step(c, w.h, w.in, T, r0, rn);
+    RAD_ISSUE_N(c, op_ab, rn, brow_slice(w.h.x, r0, rn, g.n_embd), RAD_W(w_ab),
+                brow_slice(w.ab, r0, rn, ab_dim));
+
+    const RadOperand cu   = praw(cu_piece, RAD_I32, 2);
+    const RadOperand init = warm_init ? praw(batch->positions + r0, RAD_I32, 1)
+                                      : praw(batch->ctx_lens, RAD_I32, 1);
+    const RadOperand cidx = praw(cv->state_index, RAD_I32, 1);
+    const RadOperand idx  = praw2(st->state_index, RAD_I32, 1, pitch);
+    RAD_ISSUE_N(c, op_conv, rn, bcol_at(w.in, r0, in_dim, 0, conv_dim, rn), RAD_W(w_conv),
+                kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, RAD_NONE,
+                brow_slice(w.qkv, r0, rn, conv_dim));
+
+    const RadOperand q  = bcol_at(w.qkv, r0, conv_dim, 0, qd, rn);
+    const RadOperand k  = bcol_at(w.qkv, r0, conv_dim, qd, kd, rn);
+    const RadOperand v  = bcol_at(w.qkv, r0, conv_dim, qd + kd, vd, rn);
+    const RadOperand a  = bcol_at(w.ab,  r0, ab_dim,   0, H, rn);
+    const RadOperand bb = bcol_at(w.ab,  r0, ab_dim,   H, H * cfg.householder, rn);
+    RAD_ISSUE_N(c, op_chunk, rn, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                kv_cache(kv_state, layer), idx, cu, init, brow_slice(w.core, r0, rn, zd));
+
+    if (op_post_i8) {
+        RAD_ISSUE_N(c, op_post_i8, rn,
+                    bcol_at(w.in, r0, in_dim, conv_dim, zd, rn),
+                    brow_slice(w.core, r0, rn, zd), RAD_W(w_gain),
+                    brow_slice(w.o.q8, r0, rn, zd),
+                    brow_slice(w.o.s8, r0, rn, zd / w.o.g8), RAD_NONE);
+    } else {
+        RAD_ISSUE_N(c, op_gate, rn, bcol_at(w.in, r0, in_dim, conv_dim, zd, rn),
+                    brow_slice(w.core, r0, rn, zd), brow_slice(w.o.x, r0, rn, zd));
+        RAD_ISSUE_N(c, op_norm, rn * H, brow_slice(w.o.x, r0, rn, zd), RAD_NONE,
+                    brow_slice(w.o.x, r0, rn, zd));
+        RAD_ISSUE_N(c, op_gain, rn, brow_slice(w.o.x, r0, rn, zd), RAD_W(w_gain),
+                    brow_slice(w.o.x, r0, rn, zd));
+        q_o.step_n(c, T, r0, rn);
+    }
+    out.step(c, w.o, w.out, T, r0, rn);
+    if (op_ar) {
+        if (lane1_ar && rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+            RAD_ISSUE_N(c, op_ar, rn * g.n_embd, brow_slice(w.out, r0, rn, g.n_embd), RAD_NONE);
+            rad_lane(c, 0);
+            rad_lane_join(c, 1, 0);
+        } else {
+            rad_lane(c, 0);
+            RAD_ISSUE_N(c, op_ar, rn * g.n_embd, brow_slice(w.out, r0, rn, g.n_embd), RAD_NONE);
+        }
+    }
 }
 
 }  /* namespace arch */

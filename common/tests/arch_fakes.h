@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -99,6 +100,7 @@ struct RadBuilder {
     rad_weight score_table = 0;
     std::vector<RecWeight> weights;
     std::vector<RecBuf>    bufs;
+    std::deque<std::string> str_pool;   /* owns copied C-strings in recorded decls (source/planes/derive) */
     std::set<std::string>  seen_bufs;   /* buffer names declared so far; a repeat is a duplicate */
     std::vector<RecOp>     ops;
     std::vector<RecMap>    maps;
@@ -215,7 +217,16 @@ struct RadCtx {
 
 /* -------------------------------------------------------------------- the declare-side ABI */
 extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d) {
-    b->weights.push_back({name, *d});
+    RadWeightDecl copy = *d;
+    if (copy.source) {
+        b->str_pool.emplace_back(copy.source);
+        copy.source = b->str_pool.back().c_str();
+    }
+    if (copy.planes) {
+        b->str_pool.emplace_back(copy.planes);
+        copy.planes = b->str_pool.back().c_str();
+    }
+    b->weights.push_back({name, copy});
     return (rad_weight)b->weights.size();
 }
 
@@ -245,7 +256,12 @@ extern "C" rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBuf
         return RAD_NULL_HANDLE;
     }
     if (name) b->seen_bufs.insert(name);
-    b->bufs.push_back({name, *d});
+    RadBufDecl copy = *d;
+    if (copy.derive) {
+        b->str_pool.emplace_back(copy.derive);
+        copy.derive = b->str_pool.back().c_str();
+    }
+    b->bufs.push_back({name, copy});
     return (rad_buf)b->bufs.size();
 }
 
