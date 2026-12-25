@@ -1,0 +1,68 @@
+# mistralai/NemoChonk-Flash-422B-A15B-Preview KTQ-v1 on 4x RDNA 4 32 GiB + Host RAM
+# Expert-Tiered TP4 Fast Serving Profile (coupled MTP 1..5, FP8 KV + FP8 MTP KV, Vision and Embed in RAM).
+#
+# Run with:
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/nemochonk-flash-422b-tp4-tiered.yaml
+#
+# Notes:
+#   - `server.kernels:` is omitted so Radiance auto-loads `libr4d_nemochonk` and `ktqi` ahead of
+#     stock `libr4d` under `RADIANCE_HOME`.
+#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.8+.
+#   - `placement: expert_tiered` with `expert-split: experts` pins hot routed experts in VRAM and
+#     streams cold experts from pinned host RAM (`host-pool-mib`). Tune `host-pool-mib` to your host RAM.
+#   - In Docker, pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` for pinned host RAM and io_uring.
+#   - Non-P2P rigs (no direct PCIe peer access): set `p2p: off` (host-mailbox AR twins select automatically).
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+
+memory:
+  gpu-headroom-mib: 128
+
+models:
+  nemochonk-flash-422b-tp4-tiered:
+    model: /rad/nemochonk-flash-422b-a15b-preview-ktq-v1.rad
+    tp: 4
+    p2p: on
+    tp-wire: wht6
+    placement: expert_tiered
+    host-pool-mib: 163840
+    kv-cache-dtype: fp8
+    state-cache-dtype: f32
+    embedding-placement: ram
+    vision-tower-placement: ram
+    draft-expert-placement: auto
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-max: 5
+    draft-depth-min: 1
+    draft-depth-lag: 1
+    draft-depth-stop: 0.30
+    draft-depth-load: on
+    draft-suffix: on
+    draft-suffix-max: 6
+    draft-hybrid: off
+    prefill-span: 4
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-interval: 2048
+    checkpoint-slots: 32
+    checkpoint-dtype: bf16
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005
+    reasoning-effort: high
+    plugin-options:
+      nemochonk_ktq:
+        expert-split: experts
+        mtp-kv-fp8: true
+      ktqi:
+        moe-h-a8: on
