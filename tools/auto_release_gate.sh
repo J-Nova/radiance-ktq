@@ -109,7 +109,8 @@ if [ -z "$OUT_DIR" ]; then
   OUT_DIR="${WORK_DIR}/out"
 fi
 
-PKG="radiance-ktq-${VERSION}-${ARCH}"
+VERSION_STEM="${VERSION#ktq-}"
+PKG="radiance-ktq-${VERSION_STEM}-${ARCH}"
 TARBALL="${OUT_DIR}/${PKG}.tar.gz"
 NOTES_OUT="${OUT_DIR}/RELEASE_NOTES_${VERSION}.md"
 REPORT="${OUT_DIR}/GATE_REPORT_${VERSION}.md"

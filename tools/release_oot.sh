@@ -116,7 +116,8 @@ if [ -z "$NOTES_OUT" ]; then
   NOTES_OUT="${OUT_DIR}/RELEASE_NOTES_${VERSION}.md"
 fi
 
-PKG="radiance-ktq-${VERSION}-${ARCH}"
+VERSION_STEM="${VERSION#ktq-}"
+PKG="radiance-ktq-${VERSION_STEM}-${ARCH}"
 TARBALL="${OUT_DIR}/${PKG}.tar.gz"
 
 if [ "$DRY_RUN" -eq 1 ]; then

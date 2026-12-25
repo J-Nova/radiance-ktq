@@ -152,7 +152,7 @@ class TestPluginManifest(unittest.TestCase):
             self.assertEqual(manifest["radiance_version"], rad_ver)
             self.assertEqual(manifest["radiance_abi"], rad_abi)
 
-            pkg = "radiance-ktq-ktq-2.9.0-r0.6.7-test-linux-x86_64-gfx1201"
+            pkg = "radiance-ktq-2.9.0-r0.6.7-test-linux-x86_64-gfx1201"
             tarball = out_dir / f"{pkg}.tar.gz"
             sha_file = out_dir / f"{pkg}.tar.gz.sha256"
 

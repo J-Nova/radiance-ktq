@@ -163,7 +163,8 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             head_ref="HEAD",
         )
         self.assertIn("# ktq-2.6.0-r0.6.0-test", text)
-        self.assertIn("radiance-ktq-ktq-2.6.0-r0.6.0-test-", text)
+        self.assertIn("radiance-ktq-2.6.0-r0.6.0-test-", text)
+        self.assertNotIn("radiance-ktq-ktq-", text)
         self.assertIn("## Contributors", text)
         self.assertIn("[@keptn42](https://codeberg.org/keptn42)", text)
         self.assertIn("Full contributors list: [CONTRIBUTORS.md](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/src/branch/main/CONTRIBUTORS.md)", text)
@@ -331,7 +332,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
-            pkg = "radiance-ktq-ktq-2.6.0-r0.6.0-test-linux-x86_64-gfx1201"
+            pkg = "radiance-ktq-2.6.0-r0.6.0-test-linux-x86_64-gfx1201"
             tarball = out / f"{pkg}.tar.gz"
             sha_file = out / f"{pkg}.tar.gz.sha256"
             self.assertTrue(tarball.is_file())

@@ -8,11 +8,11 @@ See [Releases](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/releases
 
 ### Option A: Prebuilt Release Tarball (`gfx1201`)
 
-Download `radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz` from [Releases](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/releases), unpack it, and prepend it to `RADIANCE_HOME`:
+Download `radiance-ktq-<version>-linux-x86_64-gfx1201.tar.gz` from [Releases](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/releases), unpack it, and prepend it to `RADIANCE_HOME`:
 
 ```bash
 mkdir -p ./oot-plugins
-tar -xzf radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz --strip-components=1 -C ./oot-plugins
+tar -xzf radiance-ktq-<version>-linux-x86_64-gfx1201.tar.gz --strip-components=1 -C ./oot-plugins
 
 # Docker (bind-mount onto unmodified stock Radiance):
 docker run --rm --entrypoint rad-info \
@@ -29,7 +29,7 @@ RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
 
 ```bash
 docker build -f Dockerfile.overlay \
-  --build-arg PLUGIN_SRC=radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz \
+  --build-arg PLUGIN_SRC=radiance-ktq-<version>-linux-x86_64-gfx1201.tar.gz \
   -t radiance-ktq:2.13.0 .
 docker run --rm --entrypoint rad-info radiance-ktq:2.13.0 --plugins
 ```
