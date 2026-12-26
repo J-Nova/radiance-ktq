@@ -83,13 +83,6 @@ void claims(const std::string& so) {
         "ar_rmsnorm_ihc_junction",
         "ar_rmsnorm_ihc_junction_host",
     };
-    static const std::set<std::string> kUnchained = {
-        "dsa_score_fp8_h16",
-        "dsa_score_i8",
-        "dsa_score_i8_h16",
-        "dsa_query_i8",
-    };
-
     std::set<std::string> got_rows;
     if (ka_fn && kc_fn && chn_fn && conc_fn && coll_fn) {
         const int n = kc_fn();
@@ -100,8 +93,7 @@ void claims(const std::string& so) {
             if (!k || !k->name || !k->op) continue;
             got_rows.insert(k->name);
             check(k->domain == RAD_DOMAIN_DEVICE, "all delta rows are RAD_DOMAIN_DEVICE");
-            const bool expect_chain = (kUnchained.count(k->name) == 0);
-            check(chn_fn(i) == (expect_chain ? 2 : 0), "rad_kernel_chain matches expected");
+            check(chn_fn(i) == 2, "all 15 delta rows report rad_kernel_chain == 2");
             const bool is_ar = (std::strncmp(k->name, "ar_", 3) == 0);
             check(coll_fn(i) == (is_ar ? 1 : 0), "rad_kernel_collective matches ar_ prefix");
             check(conc_fn(i) == (is_ar ? 0 : 1), "rad_kernel_concurrent matches stateless rows");

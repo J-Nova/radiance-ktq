@@ -218,10 +218,10 @@ Hy4Kernels load_plugin(const char* path) {
             std::strcmp(row->name, "ar_rmsnorm_ihc_junction_4rank_lane") == 0) {
             ++shadow_stock;
         }
-        check_bind(row, i, "dsa_score_fp8_h16", k.dsa_score_fp8_h16, 0);
-        check_bind(row, i, "dsa_score_i8", k.dsa_score_i8, 0);
-        check_bind(row, i, "dsa_score_i8_h16", k.dsa_score_i8_h16, 0);
-        check_bind(row, i, "dsa_query_i8", k.dsa_query_i8, 0);
+        check_bind(row, i, "dsa_score_fp8_h16", k.dsa_score_fp8_h16, 2);
+        check_bind(row, i, "dsa_score_i8", k.dsa_score_i8, 2);
+        check_bind(row, i, "dsa_score_i8_h16", k.dsa_score_i8_h16, 2);
+        check_bind(row, i, "dsa_query_i8", k.dsa_query_i8, 2);
         check_bind(row, i, "hy4_kv_store_i8", k.hy4_kv_store_i8, 2);
         check_bind(row, i, "hy4_kv_store_streamed_i8", k.hy4_kv_store_streamed_i8, 2);
         check_bind(row, i, "hy4_qsa_select_bf16", k.hy4_qsa_select_bf16, 2);
@@ -595,19 +595,29 @@ void test_dsa_query_i8_suite(const Hy4Kernels& hk) {
             }
         }
         DevBuf<uint16_t> d_x(h_x);
-        DevBuf<int8_t> d_q((size_t)M * 128);
-        DevBuf<float> d_s((size_t)M);
+        DevBuf<int8_t> d_q((size_t)M * 128), d_q_ch((size_t)M * 128);
+        DevBuf<float> d_s((size_t)M), d_s_ch((size_t)M);
         RadTensor ts[] = {
             mk_t(d_x.ptr, RAD_BF16, { c.T, c.H * 128 }),
             mk_t(d_q.ptr, RAD_I8, { M, 128 }),
             mk_t(d_s.ptr, RAD_F32, { M, 1 }),
         };
-        RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", 128), RAD_STR("dtype", "bf16") };
-        RadArgs a{ ts, 3, ps, 3, nullptr, 0 };
+        RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", 128), RAD_STR("dtype", "bf16"), RAD_INT("chain", 0) };
+        RadArgs a{ ts, 3, ps, 4, nullptr, 0 };
         check(hk.dsa_query_i8->launch(&a, nullptr) == RAD_OK, "dsa_query_i8 launch ok");
+        RadTensor ts_ch[] = {
+            mk_t(d_x.ptr, RAD_BF16, { c.T, c.H * 128 }),
+            mk_t(d_q_ch.ptr, RAD_I8, { M, 128 }),
+            mk_t(d_s_ch.ptr, RAD_F32, { M, 1 }),
+        };
+        RadParam ps_ch[] = { RAD_INT("M", M), RAD_INT("n", 128), RAD_STR("dtype", "bf16"), RAD_INT("chain", 1) };
+        RadArgs a_ch{ ts_ch, 3, ps_ch, 4, nullptr, 0 };
+        check(hk.dsa_query_i8->launch(&a_ch, nullptr) == RAD_OK, "dsa_query_i8 chain=1 launch ok");
         HIPCHECK(hipDeviceSynchronize());
         auto got_q = d_q.to_host();
         auto got_s = d_s.to_host();
+        check(got_q == d_q_ch.to_host() && got_s == d_s_ch.to_host(),
+              "dsa_query_i8 chain=0 == chain=1 bit-exact");
         int max_qdiff = 0;
         float max_srel = 0.0f;
         for (int r = 0; r < M; ++r) {
@@ -1136,7 +1146,8 @@ void test_dsa_score_suite(const Hy4Kernels& hk) {
         }
 
         DevBuf<uint8_t> d_q(h_q), d_k(h_k);
-        DevBuf<float> d_qs(h_qs), d_g(h_g), d_ks(h_ks), d_o((size_t)c.M * c.blocks);
+        DevBuf<float> d_qs(h_qs), d_g(h_g), d_ks(h_ks), d_o((size_t)c.M * c.blocks),
+            d_o_ch((size_t)c.M * c.blocks);
         DevBuf<int32_t> d_bt(h_bt), d_cu(h_cu), d_nc(h_nc);
         const uint32_t qk_dt = c.i8 ? RAD_I8 : RAD_F8E4M3;
         RadTensor ts[9] = {
@@ -1153,12 +1164,33 @@ void test_dsa_score_suite(const Hy4Kernels& hk) {
         RadParam ps[] = {
             RAD_INT("M", c.M), RAD_INT("n", 128), RAD_INT("heads", c.H),
             RAD_INT("blocks", c.blocks), RAD_INT("seqs", c.seqs), RAD_STR("dtype", c.dtype),
+            RAD_INT("chain", 0),
         };
         RadArgs a{ ts, 9, ps, (int)(sizeof(ps) / sizeof(ps[0])), nullptr, 0 };
         check(c.kinfo->launch(&a, nullptr) == RAD_OK, "dsa_score launch ok");
+        RadTensor ts_ch[9] = {
+            ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7],
+            mk_t(d_o_ch.ptr, RAD_F32, { c.M, c.blocks }),
+        };
+        RadParam ps_ch[] = {
+            RAD_INT("M", c.M), RAD_INT("n", 128), RAD_INT("heads", c.H),
+            RAD_INT("blocks", c.blocks), RAD_INT("seqs", c.seqs), RAD_STR("dtype", c.dtype),
+            RAD_INT("chain", 1),
+        };
+        RadArgs a_ch{ ts_ch, 9, ps_ch, (int)(sizeof(ps_ch) / sizeof(ps_ch[0])), nullptr, 0 };
+        check(c.kinfo->launch(&a_ch, nullptr) == RAD_OK, "dsa_score chain=1 launch ok");
         HIPCHECK(hipDeviceSynchronize());
 
         const auto got = d_o.to_host();
+        const auto got_ch = d_o_ch.to_host();
+        bool chain_eq = got.size() == got_ch.size();
+        for (size_t i = 0; chain_eq && i < got.size(); ++i) {
+            uint32_t u0 = 0, u1 = 0;
+            std::memcpy(&u0, &got[i], 4);
+            std::memcpy(&u1, &got_ch[i], 4);
+            chain_eq = (u0 == u1);
+        }
+        check(chain_eq, "dsa_score chain=0 == chain=1 bit-exact");
         float max_diff = 0.0f;
         bool inf_ok = true;
         for (size_t i = 0; i < ref_o.size(); ++i) {

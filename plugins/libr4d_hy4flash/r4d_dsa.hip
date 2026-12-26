@@ -5,6 +5,7 @@
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 #include <hip/hip_runtime.h>
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_fwht.h"
@@ -15,9 +16,10 @@
 
 namespace {
 /* INT8 index query quantization: Hadamard in f32, symmetric int8 codes at f32 scale amax / 127
- * (matches libref ref_dsa_query_i8). */
-__global__ void dsa_query_i8_kernel(const uint16_t* x, uint8_t* q, float* scale, long xp, long qp,
-                                    long sp, int rows) {
+ * (matches libref ref_dsa_query_i8). Factored into a __device__ helper so early returns never
+ * skip r4d_chain_done() on the chained form. */
+__device__ __forceinline__ void dsa_query_i8_work(const uint16_t* x, uint8_t* q, float* scale,
+                                                  long xp, long qp, long sp, int rows) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= rows) return;
     float v[4];
@@ -43,6 +45,16 @@ __global__ void dsa_query_i8_kernel(const uint16_t* x, uint8_t* q, float* scale,
         for (int d = 0; d < 4; ++d) dst[d] = (uint8_t)(packed >> (8 * d));
     }
 }
+
+template <class C>
+__global__ __launch_bounds__(128) void dsa_query_i8_kernel(const uint16_t* x, uint8_t* q,
+                                                           float* scale, long xp, long qp,
+                                                           long sp, int rows) {
+    if constexpr (C::on) r4d_chain_wait();
+    dsa_query_i8_work(x, q, scale, xp, qp, sp, rows);
+    if constexpr (C::on) r4d_chain_done();
+}
+
 int query_i8_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     RadTensor x = a->t[0];
@@ -63,7 +75,14 @@ int query_i8_body(const RadArgs* a, RadStream stream) {
         s.shape[1] != 1 || x.stride[1] != 1 || q.stride[1] != 1 || s.stride[1] != 1 ||
         x.stride[0] < 128 || q.stride[0] < 128 || s.stride[0] < 1)
         return RAD_E_SHAPE;
-    return R4D_EMIT(stream, dsa_query_i8_kernel, dim3((x.shape[0] + 3) / 4), dim3(128), 0,
+    const uint32_t nblk = (uint32_t)((x.shape[0] + 3) / 4);
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && nblk <= 96u;
+    if (ch) {
+        return R4D_EMIT(stream, (dsa_query_i8_kernel<r4dchain>), dim3(nblk), dim3(128), 0,
+                        (const uint16_t*)x.data, (uint8_t*)q.data, (float*)s.data, x.stride[0],
+                        q.stride[0], s.stride[0], (int)x.shape[0]);
+    }
+    return R4D_EMIT(stream, (dsa_query_i8_kernel<R4dUnchained>), dim3(nblk), dim3(128), 0,
                     (const uint16_t*)x.data, (uint8_t*)q.data, (float*)s.data, x.stride[0],
                     q.stride[0], s.stride[0], (int)x.shape[0]);
 }
@@ -76,31 +95,41 @@ __device__ uint32_t bytes4(const uint8_t* p) {
     if (!((uintptr_t)p & 3)) return *(const uint32_t*)p;
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+template <int kScoreTiles, int kWaves>
+struct ScoreLds {
+    static constexpr int kScoreKeys = 16 * kScoreTiles, kHeads = 16 * kWaves;
+    __align__(16) uint8_t qa[kHeads * 136];
+    __align__(16) uint8_t kb[kScoreKeys * 136];
+    int seq;
+    int pages[kScoreKeys];
+    float scales[kScoreKeys];
+    float coefficients[kHeads];
+    float partial[kWaves][kScoreKeys];
+};
 /* `kWaves` waves cover the heads, 16 a wave (two for GLM's 32, one for Hy4-flash's 16), and reuse
  * the query across `kScoreTiles` 16-key tiles, one up to 32 blocks and two past them. FP8 dot products stay on WMMA; scales and the signed per-head gates
  * fold only after the per-head ReLU. The query operands start at a part's first row, so only the
  * sequence lookup sees the step row (`row0 + r`). I8: the same tile on v_wmma_i32_16x16x16_iu8 (the
  * fp8 rate) over int8 codes; an exact int32 sum (<= 128 * 127 * 127) is read back as a float. */
 template <int kScoreTiles, int kWaves, bool I8>
-__global__ void dsa_score_kernel(const uint8_t* q, const float* qs, const float* gate,
-                                 const uint8_t* k, const float* ks, const int* bt, const int* cu,
-                                 const int* nc, float* out, ScoreMeta m) {
+__device__ __forceinline__ void dsa_score_work(const uint8_t* q, const float* qs, const float* gate,
+                                               const uint8_t* k, const float* ks, const int* bt,
+                                               const int* cu, const int* nc, float* out,
+                                               const ScoreMeta& m,
+                                               ScoreLds<kScoreTiles, kWaves>& L) {
     constexpr int kScoreKeys = 16 * kScoreTiles, kHeads = 16 * kWaves, kThreads = 32 * kWaves;
-    __shared__ __align__(16) uint8_t qa[kHeads * 136], kb[kScoreKeys * 136];
-    __shared__ int seq, pages[kScoreKeys];
-    __shared__ float scales[kScoreKeys], coefficients[kHeads], partial[kWaves][kScoreKeys];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int r = blockIdx.y, b0 = blockIdx.x * kScoreKeys;
     if (!tid) {
-        seq = -1;
+        L.seq = -1;
         for (int s = 0; s < m.seqs; ++s)
             if (m.row0 + r >= cu[(long)s * m.cur] && m.row0 + r < cu[(long)(s + 1) * m.cur]) {
-                seq = s;
+                L.seq = s;
                 break;
             }
     }
     lds_barrier();
-    const int live = seq >= 0 ? min(nc[(long)seq * m.ncr], m.blocks) : 0;
+    const int live = L.seq >= 0 ? min(nc[(long)L.seq * m.ncr], m.blocks) : 0;
     if (b0 >= live) {
         for (int i = tid; i < kScoreKeys; i += kThreads)
             if (b0 + i < m.blocks) out[(long)r * m.op + b0 + i] = -INFINITY;
@@ -108,23 +137,23 @@ __global__ void dsa_score_kernel(const uint8_t* q, const float* qs, const float*
     }
     for (int i = tid; i < kScoreKeys; i += kThreads) {
         const int b = b0 + i;
-        int p = seq >= 0 && b < m.blocks && b < nc[(long)seq * m.ncr]
-                    ? bt[(long)seq * m.btr + b * m.btc]
+        int p = L.seq >= 0 && b < m.blocks && b < nc[(long)L.seq * m.ncr]
+                    ? bt[(long)L.seq * m.btr + b * m.btc]
                     : -1;
         if (p >= m.pages) p = -1;
-        pages[i] = p;
-        scales[i] = p >= 0 ? ks[(long)p * m.ksr] : 0;
+        L.pages[i] = p;
+        L.scales[i] = p >= 0 ? ks[(long)p * m.ksr] : 0;
     }
     if (tid < kHeads)
-        coefficients[tid] = qs[(long)r * m.qsr + tid * m.qsc] * gate[(long)r * m.gr + tid * m.gc];
+        L.coefficients[tid] = qs[(long)r * m.qsr + tid * m.qsc] * gate[(long)r * m.gr + tid * m.gc];
     for (int j = tid; j < kHeads * 32; j += kThreads) {
         const int h = j / 32, d = (j % 32) * 4;
-        *(uint32_t*)(qa + h * 136 + d) = bytes4(q + (long)r * m.qr + (long)h * m.qh + d);
+        *(uint32_t*)(L.qa + h * 136 + d) = bytes4(q + (long)r * m.qr + (long)h * m.qh + d);
     }
     lds_barrier();
     for (int j = tid; j < kScoreKeys * 32; j += kThreads) {
-        const int b = j / 32, d = (j % 32) * 4, p = pages[b];
-        *(uint32_t*)(kb + b * 136 + d) = p >= 0 ? bytes4(k + (long)p * m.kr + d) : 0;
+        const int b = j / 32, d = (j % 32) * 4, p = L.pages[b];
+        *(uint32_t*)(L.kb + b * 136 + d) = p >= 0 ? bytes4(k + (long)p * m.kr + d) : 0;
     }
     lds_barrier();
     r4d_fp8::f8v acc[kScoreTiles];
@@ -132,26 +161,37 @@ __global__ void dsa_score_kernel(const uint8_t* q, const float* qs, const float*
     for (int tile = 0; tile < kScoreTiles; ++tile) acc[tile] = r4d_fp8::acc_zero();
 #pragma unroll
     for (int d = 0; d < 128; d += 16) {
-        const auto a = r4d_fp8::frag<128>(qa, wave * 16, d, lane);
+        const auto a = r4d_fp8::frag<128>(L.qa, wave * 16, d, lane);
 #pragma unroll
         for (int tile = 0; tile < kScoreTiles; ++tile)
-            acc[tile] = r4d_fp8::mma8<I8>(a, r4d_fp8::frag<128>(kb, tile * 16, d, lane), acc[tile]);
+            acc[tile] = r4d_fp8::mma8<I8>(a, r4d_fp8::frag<128>(L.kb, tile * 16, d, lane), acc[tile]);
     }
 #pragma unroll
     for (int tile = 0; tile < kScoreTiles; ++tile) {
         float value = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j)
-            value += fmaxf(r4d_fp8::acc_val<I8>(acc[tile][j]), 0.0f) * coefficients[wave * 16 + (lane >> 4) * 8 + j];
+            value += fmaxf(r4d_fp8::acc_val<I8>(acc[tile][j]), 0.0f) *
+                     L.coefficients[wave * 16 + (lane >> 4) * 8 + j];
         value += r4d_xor_lane<16>(value);
-        if (lane < 16) partial[wave][tile * 16 + lane] = value;
+        if (lane < 16) L.partial[wave][tile * 16 + lane] = value;
     }
     lds_barrier();
     for (int i = tid; i < kScoreKeys; i += kThreads)
         if (b0 + i < m.blocks) {
-            const float sum = kWaves == 2 ? partial[0][i] + partial[kWaves - 1][i] : partial[0][i];
-            out[(long)r * m.op + b0 + i] = pages[i] >= 0 ? sum * scales[i] * m.norm : -INFINITY;
+            const float sum = kWaves == 2 ? L.partial[0][i] + L.partial[kWaves - 1][i] : L.partial[0][i];
+            out[(long)r * m.op + b0 + i] = L.pages[i] >= 0 ? sum * L.scales[i] * m.norm : -INFINITY;
         }
+}
+
+template <int kScoreTiles, int kWaves, bool I8, class C>
+__global__ __launch_bounds__(32 * kWaves) void dsa_score_kernel(
+    const uint8_t* q, const float* qs, const float* gate, const uint8_t* k, const float* ks,
+    const int* bt, const int* cu, const int* nc, float* out, ScoreMeta m) {
+    if constexpr (C::on) r4d_chain_wait();
+    __shared__ ScoreLds<kScoreTiles, kWaves> L;
+    dsa_score_work<kScoreTiles, kWaves, I8>(q, qs, gate, k, ks, bt, cu, nc, out, m, L);
+    if constexpr (C::on) r4d_chain_done();
 }
 /* The step's cu rebased to a part's first row: an op that reads cu over the part's own rows
  * (qsa_select) then finds each row's sequence unchanged. */
@@ -256,14 +296,23 @@ int score_body(const RadArgs* a, RadStream stream) {
     }
 #define SCORE(NT) (i8 ? (H == 16 ? SCORE1(NT, 1, true) : SCORE1(NT, 2, true))                      \
                       : SCORE1(NT, 1, false))
-#define SCORE1(NT, NW, I8_)                                                                        \
-    R4D_EMIT(stream, (dsa_score_kernel<NT, NW, I8_>), dim3((m.blocks + 16 * NT - 1) / (16 * NT), m.rows), \
-             dim3(32 * NW), 0, (const uint8_t*)q.data, (const float*)qs.data, (const float*)g.data,     \
+#define SCORE_EMIT(NT, NW, I8_, CH_)                                                               \
+    R4D_EMIT(stream, (dsa_score_kernel<NT, NW, I8_, CH_>),                                         \
+             dim3((m.blocks + 16 * NT - 1) / (16 * NT), m.rows), dim3(32 * NW), 0,                 \
+             (const uint8_t*)q.data, (const float*)qs.data, (const float*)g.data,                  \
              (const uint8_t*)k.data, (const float*)ks.data, (const int*)bt.data,                   \
              (const int*)cu.data, (const int*)nc.data, (float*)o.data, m)
+#define SCORE1(NT, NW, I8_)                                                                        \
+    ((!cu_part && r4d_geti_or(a, "chain", 0) != 0 &&                                               \
+      (uint64_t)((m.blocks + 16 * NT - 1) / (16 * NT)) * (uint64_t)m.rows <= 128ull &&             \
+      (uint64_t)((m.blocks + 16 * NT - 1) / (16 * NT)) * (uint64_t)m.rows * (uint64_t)NW <=        \
+          384ull)                                                                                  \
+         ? SCORE_EMIT(NT, NW, I8_, r4dchain)                                                       \
+         : SCORE_EMIT(NT, NW, I8_, R4dUnchained))
     if (m.blocks <= 32) return SCORE(1);
     return SCORE(2);
 #undef SCORE1
+#undef SCORE_EMIT
 #undef SCORE
 }
 }
