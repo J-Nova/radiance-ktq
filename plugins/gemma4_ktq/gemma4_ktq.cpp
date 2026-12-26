@@ -2743,9 +2743,21 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
      * natural halves (Rank 0 multiplies b_e, Rank 1 multiplies b_hn), cutting HBM reads by 50%
      * and eliminating b_c, op_hcopy, op_ecopy, and layer 0's standalone rmsnorm via j_pre. */
     shard_pre = (g.world == 2) && ((n_trunk % 256) == 0);
-    mtp_aq.allow_f16_weights = true;
     ClassGeom hs = cs; hs.n_head = nh;
     ClassGeom hgc = cg; hgc.n_head = nh;
+    mtp_aq.name              = nm.f("mtp_ktq_aq");
+    mtp_aq.rows              = rows;
+    mtp_aq.width             = rad::ktq::ktq_aq_row_width({ {n, 2}, {hs.q_dim(), 1}, {hgc.q_dim(), 1}, {n_ff, 1} });
+    mtp_aq.name_xb           = nm.f("mtp_ktq_aq_xb");
+    mtp_aq.rows_xb           = std::min<int64_t>(rows, KTQI_AQ_XB_MAX_ROWS);
+    mtp_aq.width_xb          = rad::ktq::ktq_aq_xb_row_width({ {n, 2}, {hs.q_dim(), 1}, {hgc.q_dim(), 1}, {n_ff, 1} });
+    mtp_aq.name_f16          = nm.f("mtp_ktq_aq_f16");
+    mtp_aq.rows_f16          = std::min<int64_t>(rows, KTQI_AQ_F16_MAX_ROWS);
+    mtp_aq.width_f16         = rad::ktq::ktq_aq_f16_row_width({ {n, 2}, {hs.q_dim(), 1}, {hgc.q_dim(), 1}, {n_ff, 1} });
+    mtp_aq.allow_f16_weights = true;
+    mtp_prep.name            = nm.f("mtp_ktq_nt_prep");
+    mtp_prep.rows            = rows;
+    mtp_prep.width           = rad::ktq::ktq_nt_prep_row_width({ {n, 2} });
     if (!shard_pre) b_c = decl_b(b, nm.f("mtp_c"), g.act_dtype, {rows, 2 * n_trunk});
     b_e   = decl_b(b, nm.f("mtp_e"),   g.act_dtype, {rows, n_trunk});
     b_x   = decl_b(b, nm.f("mtp_x"),   g.act_dtype, {rows, n});
@@ -2891,7 +2903,7 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                                         { &L.ln_q.xw }, &mtp_aq, b_h, 0, 0, 0,
                                         /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true));
         }
-        RAD_ARCH_TRY(L.ln_q.finalize_ktq_proj(b, g, b_h, L.q, L.aq_q.op ? &L.aq_q : nullptr, 0));
+        RAD_ARCH_TRY(L.ln_q.finalize_ktq_proj(b, g, b_h, L.q, L.aq_q.any() ? &L.aq_q : nullptr, 0));
 
         RAD_ARCH_TRY(L.ln_o.declare(b, nm, g, nm.f("mtp.blk.%lld.attn_o", (long long)l),
                                     { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
@@ -2908,7 +2920,8 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                                        nm.ckpt("%s.%lld.mlp.up_proj.weight",   pre, (long long)l) },
                                      2 * n_ff, n, RAD_SHARD_ROW, grp_layer(gl), b_h, b_gu,
                                      { n_ff, n_ff }, nullptr, true));
-        if (L.ln_gu.ktq && (rad::ktq::ktq_kernel_opts().int8_verify || L.ln_gu.xw.w_suh1)) {
+        if (L.ln_gu.ktq && rad::ktq::ktq_aq_weight(L.ln_gu.xw) &&
+            (rad::ktq::ktq_kernel_opts().int8_verify || L.ln_gu.xw.w_suh1)) {
             RAD_ARCH_TRY(L.aq_gu.declare(b, rows, n, "none", 0.0, 0.0, g.act_dtype,
                                          { &L.ln_gu.xw }, &mtp_aq, b_h, 0, 0, 0,
                                          /*allow_xb=*/(L.ln_gu.xw.w_suh1 != 0), /*limit=*/0.0,
@@ -2920,7 +2933,7 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                                            L.aq_gu.op ? &L.aq_gu : nullptr));
         }
         RAD_ARCH_TRY(L.ln_gu.finalize_ktq_proj(b, g, b_h, b_gu,
-                                               L.aq_gu.op ? &L.aq_gu : nullptr, 0,
+                                               L.aq_gu.any() ? &L.aq_gu : nullptr, 0,
                                                L.prep_gu.op ? &L.prep_gu : nullptr));
 
         RAD_ARCH_TRY(L.ln_down.declare(b, nm, g, nm.f("mtp.blk.%lld.ffn_down", (long long)l),
