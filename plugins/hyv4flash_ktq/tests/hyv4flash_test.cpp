@@ -2607,7 +2607,7 @@ void test_dfly21_fusions_and_fallbacks() {
         assert(rad_fake::count_op(b, "q_split_rope") == 1);
         assert(rad_fake::count_op(b, "silu_mul_split") == 7);
         assert(rad_fake::count_op(b, "logits_gemm_k128_scale_add_topk") == 7);
-        assert(rad_fake::count_op(b, "logits_gemm") == 1);  /* only hoisted op_head_all */
+        assert(rad_fake::count_op(b, "logits_gemm") == 2);  /* target m.op_head + hoisted dfly.op_head_all */
 
         auto dec = rad_fake::kit(b, { 1, 1 }, {});
         for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
