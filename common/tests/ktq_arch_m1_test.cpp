@@ -2488,6 +2488,20 @@ static void test_r2_audit_contracts() {
         t1d.shape[0] = 6144;
         assert(r4d_rows_pitch_ge(&t1d, 3072, &rows) == 3072 && rows == 2);
     }
+    /* Issue #505 runtime override: RADIANCE_KTQ_FP8_PREFILL upgrades f16 body weights (mad & cub)
+     * to fp8g128 while preserving output.weight/lm_head.weight/score.weight and explicit a8* weights. */
+    {
+        char act[KTQ_ACT_STR] = {};
+        setenv("RADIANCE_KTQ_FP8_PREFILL", "fp8g128", 1);
+        assert(rad::ktq::ktq_act_of("blk.0.attn_q.weight", act) == RAD_OK && std::string(act) == "fp8g128");
+        assert(rad::ktq::ktq_act_of("output.weight", act) == RAD_OK && std::string(act) == "f16");
+        assert(rad::ktq::ktq_act_of("mtp.output.weight", act) == RAD_OK && std::string(act) == "f16");
+        assert(rad::ktq::ktq_act_of("lm_head.weight", act) == RAD_OK && std::string(act) == "f16");
+        assert(rad::ktq::ktq_act_of("score.weight", act) == RAD_OK && std::string(act) == "f16");
+        setenv("RADIANCE_KTQ_FP8_PREFILL", "a8g128", 1);
+        assert(rad::ktq::ktq_act_of("blk.0.attn_q.weight", act) == RAD_E_FORMAT);
+        unsetenv("RADIANCE_KTQ_FP8_PREFILL");
+    }
     std::printf("  -> OK\n");
 }
 

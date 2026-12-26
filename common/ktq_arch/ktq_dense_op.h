@@ -110,54 +110,84 @@ struct KtqActScope {
     KtqActScope& operator=(const KtqActScope&) = delete;
 };
 
+inline bool ktq_is_head_or_score_weight(const char* name) {
+    if (!name) return false;
+    auto ends_with = [](const char* s, const char* suf) -> bool {
+        const size_t n = std::strlen(s), m = std::strlen(suf);
+        return n >= m && std::memcmp(s + (n - m), suf, m) == 0 &&
+               (n == m || s[n - m - 1] == '.');
+    };
+    return ends_with(name, "output.weight") ||
+           ends_with(name, "lm_head.weight") ||
+           ends_with(name, "score.weight");
+}
+
 /* The mode of weight `name`: its key's value ("ktq.act.<name>", or legacy "exl3.act.<name>" until r0.9.0, issue #71),
- * "f16" when absent. RAD_E_FORMAT for a value ktq_act.h does not parse (never read as f16: the weight was chosen for
- * some mode). */
+ * "f16" when absent. When RADIANCE_KTQ_FP8_PREFILL is set to fp8t or fp8g<N>, non-head weights whose container mode is
+ * "f16" upgrade to two-pass RDNA 4 FP8 prefill at M >= 129 while keeping exact f16 at M <= 128. RAD_E_FORMAT for any
+ * value ktq_act.h does not parse. */
 inline int ktq_act_of(const char* name, char* out) {
     char key[320];
     KtqAct a{};
     std::snprintf(out, KTQ_ACT_STR, "f16");
     const RadModelMeta* m = ktq_act_meta();
-    if (!m || ktq_act_key(name, key, sizeof key) != 0) return RAD_OK;
-    const char* v = rad_meta_gets(m, key, nullptr);
-    bool from_legacy = false;
-    if (!v) {
-        char legacy_key[320];
-        if (ktq_act_legacy_key(name, legacy_key, sizeof legacy_key) == 0) {
-            v = rad_meta_gets(m, legacy_key, nullptr);
+    if (m && ktq_act_key(name, key, sizeof key) == 0) {
+        const char* v = rad_meta_gets(m, key, nullptr);
+        bool from_legacy = false;
+        if (!v) {
+            char legacy_key[320];
+            if (ktq_act_legacy_key(name, legacy_key, sizeof legacy_key) == 0) {
+                v = rad_meta_gets(m, legacy_key, nullptr);
+                if (v) {
+                    std::snprintf(key, sizeof key, "%s", legacy_key);
+                    from_legacy = true;
+                }
+            }
+        }
+        if (!v) {
+            v = rad_meta_gets(m, "ktq.act.*", nullptr);
+            if (v) std::snprintf(key, sizeof key, "ktq.act.*");
+        }
+        if (!v) {
+            v = rad_meta_gets(m, "exl3.act.*", nullptr);
             if (v) {
-                std::snprintf(key, sizeof key, "%s", legacy_key);
+                std::snprintf(key, sizeof key, "exl3.act.*");
                 from_legacy = true;
             }
         }
-    }
-    if (!v) {
-        v = rad_meta_gets(m, "ktq.act.*", nullptr);
-        if (v) std::snprintf(key, sizeof key, "ktq.act.*");
-    }
-    if (!v) {
-        v = rad_meta_gets(m, "exl3.act.*", nullptr);
+        if (from_legacy) {
+            static int warned_legacy_act = 0;
+            if (__atomic_exchange_n(&warned_legacy_act, 1, __ATOMIC_RELAXED) == 0) {
+                std::fprintf(stderr,
+                             "radiance: %s: note: reading legacy 'exl3.act.*' activation metadata "
+                             "(compatibility alias; will be removed in r0.9.0)\n",
+                             ktq_log_tag());
+            }
+        }
         if (v) {
-            std::snprintf(key, sizeof key, "exl3.act.*");
-            from_legacy = true;
+            if (ktq_act_parse(v, &a) != 0) {
+                std::fprintf(stderr,
+                             "radiance: %s: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>, fp8t, fp8g<N>)\n",
+                             ktq_log_tag(), key, v);
+                return RAD_E_FORMAT;
+            }
+            ktq_act_str(&a, out);
         }
     }
-    if (from_legacy) {
-        static int warned_legacy_act = 0;
-        if (__atomic_exchange_n(&warned_legacy_act, 1, __ATOMIC_RELAXED) == 0) {
+    const char* fp8_env = std::getenv("RADIANCE_KTQ_FP8_PREFILL");
+    if (fp8_env && fp8_env[0] != '\0' && std::strcmp(fp8_env, "0") != 0 &&
+        std::strcmp(fp8_env, "off") != 0 && std::strcmp(fp8_env, "f16") != 0) {
+        KtqAct a_env{};
+        if (ktq_act_parse(fp8_env, &a_env) != 0 || a_env.kind != KTQ_ACT_FP8) {
             std::fprintf(stderr,
-                         "radiance: %s: note: reading legacy 'exl3.act.*' activation metadata "
-                         "(compatibility alias; will be removed in r0.9.0)\n",
-                         ktq_log_tag());
+                         "radiance: %s: RADIANCE_KTQ_FP8_PREFILL='%s': expected fp8t or fp8g<N> (or off)\n",
+                         ktq_log_tag(), fp8_env);
+            return RAD_E_FORMAT;
+        }
+        if (std::strcmp(out, "f16") == 0 && !ktq_is_head_or_score_weight(name)) {
+            ktq_act_str(&a_env, out);
         }
     }
-    if (!v) return RAD_OK;
-    if (ktq_act_parse(v, &a) != 0) {
-        std::fprintf(stderr, "radiance: %s: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>, fp8t, fp8g<N>)\n",
-                     ktq_log_tag(), key, v);
-        return RAD_E_FORMAT;
-    }
-    ktq_act_str(&a, out);
     return RAD_OK;
 }
 
