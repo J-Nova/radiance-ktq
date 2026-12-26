@@ -41,6 +41,8 @@
 #ifndef HYV4FLASH_ATTN_H
 #define HYV4FLASH_ATTN_H
 
+#include <cassert>
+
 #include "hyv4flash_common.h"
 
 namespace hyv4flash {
