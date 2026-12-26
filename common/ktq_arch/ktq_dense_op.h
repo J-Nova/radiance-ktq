@@ -263,8 +263,8 @@ inline int ktq_act_same(const char* group, int layer, std::initializer_list<cons
     for (const KtqDenseWeight* w : ws) if (w->is_i8) return RAD_OK;
     const KtqDenseWeight* first = nullptr;
     for (const KtqDenseWeight* w : ws) {
-        /* Non-grid codebooks (cub) run f16 only and never join A8 groups; allow them beside a8g128 mad siblings. */
-        if (w->is_ktqi && !ktq_grid_cb(w->codebook)) continue;
+        /* Non-grid codebooks (cub) on plain f16 never join A8 groups; allow them beside a8g128 mad siblings. */
+        if (w->is_ktqi && !ktq_grid_cb(w->codebook) && std::strcmp(w->act, "f16") == 0) continue;
         if (!first) { first = w; continue; }
         if (std::strcmp(first->act, w->act) != 0) {
             std::fprintf(stderr, "radiance: %s: blk.%d %s: one activation mode a shared-input group, got '%s' and '%s'\n",
@@ -629,9 +629,20 @@ inline KtqTestPins& ktq_test_pins() {
 #define KTQI_FP8_MIN_ROWS 129
 #endif
 
+inline int64_t ktq_twopass_min_rows(const char* act) {
+    KtqAct a{};
+    if (act && ktq_act_parse(act, &a) == 0 && (a.kind == KTQ_ACT_I8T || a.kind == KTQ_ACT_I8G))
+        return ktq_i8_min_rows();
+    return KTQI_FP8_MIN_ROWS;
+}
+inline bool ktq_aq_i8g128_weight(const KtqDenseWeight& w) {
+    return w.is_ktqi && !w.r16 && ktq_f16_or_fp8_cb(w.codebook) && std::strcmp(w.act, "i8g128") == 0;
+}
 inline bool ktq_aq_weight(const KtqDenseWeight& w) {
-    /* R16 weights (lm_head) do not accept aq past T > 8 (nt.c); never attach KtqAq to them. */
-    return w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook) && std::strcmp(w.act, "a8g128") == 0;
+    /* R16 weights (lm_head) do not accept aq past T > 8 (nt.c); never attach KtqAq to them.
+     * Both mad a8g128 and mad/cub i8g128 consume ktqi_actq's per-128 signed int8 planes + f32 scales. */
+    return (w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook) && std::strcmp(w.act, "a8g128") == 0) ||
+           ktq_aq_i8g128_weight(w);
 }
 inline bool ktq_aq_f16_weight(const KtqDenseWeight& w) {
     /* MAD and CUB weights on f16 (at all T >= 1) or i8g/fp8g (at T < KTQI_FP8_MIN_ROWS) accept form="f16" aq_f16. */
@@ -732,12 +743,18 @@ struct KtqAq {
         if (!rad_op_declared(b, KTQI_OP_ACTQ)) return RAD_OK;   /* a ktqi from before version 3 */
         int n = 0;
         bool all_a8 = true;
+        bool all_a8g128 = true;
+        bool all_i8g128 = true;
         bool all_f16 = true;
         for (const KtqDenseWeight* w : ws) {
             if (!w) return RAD_OK;
             all_a8 = all_a8 && ktq_aq_weight(*w);
+            all_a8g128 = all_a8g128 && (w->is_ktqi && !w->r16 && ktq_grid_cb(w->codebook) &&
+                                         std::strcmp(w->act, "a8g128") == 0);
+            all_i8g128 = all_i8g128 && ktq_aq_i8g128_weight(*w);
             all_f16 = all_f16 && ktq_aq_f16_weight(*w);
             if (!all_a8 && !all_f16) return RAD_OK;
+            if (!all_a8g128 && !all_i8g128) all_a8 = false;
             if (n + (w->w_suh1 ? 2 : 1) > KTQI_AQ_MAX_PLANES) return RAD_OK;
             s[n++] = w->w_suh;
             if (w->w_suh1) s[n++] = w->w_suh1;
@@ -748,13 +765,14 @@ struct KtqAq {
         if (norm) wts.push_back(gain);
         const bool pair_x = std::strcmp(pre, "silu_mul") == 0 || std::strcmp(pre, "gelu_mul") == 0 || clamped;
 
-        /* Opt-in f16-only site: all consumers are MAD/CUB act="f16" or "fp8*" weights; declare only form="f16" over [1..hi]. */
+        /* Opt-in f16-only site: all consumers are MAD/CUB act="f16" or non-AQ twopass ("fp8*"/"i8t") weights;
+         * declare only form="f16" over [1..hi]. */
         if (!all_a8) {
             if (!ab->allow_f16_weights || !ktq_aq_f16_enabled() || !ab->name_f16) return RAD_OK;
             int64_t hi = std::min<int64_t>(max_tok, ab->rows_f16);
             for (const KtqDenseWeight* w : ws) {
                 if (w && ktq_act_is_twopass_prefill_str(w->act))
-                    hi = std::min<int64_t>(hi, (int64_t)KTQI_FP8_MIN_ROWS - 1);
+                    hi = std::min<int64_t>(hi, ktq_twopass_min_rows(w->act) - 1);
             }
             if (hi < 1) return RAD_OK;
             if (ab->width_f16 < ktqi_aq_f16_row_elems(K, n) || (ab->width_f16 % 8) != 0)
@@ -796,11 +814,11 @@ struct KtqAq {
         else if (h_buf)      rad::arch::rw(b, o, { x_buf }, { aq_buf, h_buf });
         else                 rad::arch::rw(b, o, { x_buf }, { aq_buf });
         op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
-        min_rows = ktq_aq_min_rows();
+        min_rows = all_i8g128 ? ktq_i8_min_rows() : ktq_aq_min_rows();
         this->max_tok = max_tok; this->K = K; this->x_width = pair_x ? 2 * K : K;
         this->eps = eps; this->wadd = wadd;
-        /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad */
-        all_mad = true;
+        /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad a8g128 */
+        all_mad = all_a8g128;
         for (const KtqDenseWeight* w : ws) all_mad = all_mad && w->codebook == KTQI_CB_MAD;
         if (allow_xb && all_mad && ktq_aq_xb_enabled()) {
             const int64_t mx = std::min<int64_t>(max_tok, KTQI_AQ_XB_ISSUE_ROWS);
@@ -827,11 +845,12 @@ struct KtqAq {
                 if (!aq_xb) return RAD_E_INVAL;
             }
         }
-        /* form="f16": fused pre + rotation to [planes][K] f16 for M in [2..min_rows-1]
-         * (2..16 with int8_verify=1, 2..128 with int8_verify=0), when ab->name_f16 is configured. */
-        if (all_mad && ktq_aq_f16_enabled() && ab->name_f16 && min_rows > KTQI_AQ_XB_ISSUE_ROWS + 1) {
-            const int64_t lo = KTQI_AQ_XB_ISSUE_ROWS + 1;
-            const int64_t hi = std::min<int64_t>(max_tok, min_rows - 1);
+        /* form="f16": fused pre + rotation to [planes][K] f16 below min_rows (from M=2 behind xb on mad a8g128,
+         * or from M=1 on i8g128 / non-xb sites), when ab->name_f16 is configured. */
+        const int64_t f16_lo = (op_xb != 0 || (reserve_xb && all_mad)) ? (int64_t)(KTQI_AQ_XB_ISSUE_ROWS + 1) : 1;
+        if ((all_mad || all_i8g128) && ktq_aq_f16_enabled() && ab->name_f16 && min_rows > f16_lo) {
+            const int64_t lo = f16_lo;
+            const int64_t hi = std::min<int64_t>(std::min<int64_t>(max_tok, min_rows - 1), ab->rows_f16);
             if (hi >= lo) {
                 RadParam pf[7] = { RAD_RANGE("M", lo, hi), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
                                    RAD_STR("form", "f16") };
@@ -840,7 +859,7 @@ struct KtqAq {
                 else if (clamped) { pf[npf++] = RAD_F64("limit", limit); }
                 rad_op of = rad_decl_op(b, KTQI_OP_ACTQ, pf, npf, wts.data(), (int)wts.size());
                 if (of && rad_op_resolved(b, of)) {
-                    if (ab->rows_f16 < hi || ab->width_f16 < ktqi_aq_f16_row_elems(K, n) || (ab->width_f16 % 8) != 0)
+                    if (ab->width_f16 < ktqi_aq_f16_row_elems(K, n) || (ab->width_f16 % 8) != 0)
                         return RAD_E_INVAL;
                     const rad_buf f16_buf = ab->get_f16(b);
                     if (!f16_buf) return RAD_E_INVAL;
@@ -934,11 +953,13 @@ struct KtqAq {
                 (xb ? op_xb_sw : op_sw) = o;
             }
         }
-        if (all_mad && ktq_aq_f16_enabled() && ab->name_f16 &&
-            (op ? (min_rows > KTQI_AQ_XB_ISSUE_ROWS + 1) : (op_f16 != 0))) {
-            const int64_t lo = op ? (int64_t)(KTQI_AQ_XB_ISSUE_ROWS + 1)
+        const int64_t sw_f16_lo = (allow_xb && all_mad && ktq_aq_xb_enabled() && ab->name_xb)
+                                      ? (int64_t)(KTQI_AQ_XB_ISSUE_ROWS + 1) : 1;
+        if (ktq_aq_f16_enabled() && ab->name_f16 &&
+            (op ? (min_rows > sw_f16_lo) : (op_f16 != 0))) {
+            const int64_t lo = op ? (f16_min_rows > 0 ? f16_min_rows : sw_f16_lo)
                                   : (f16_min_rows > 0 ? f16_min_rows : 1);
-            const int64_t hi = op ? std::min<int64_t>(max_tok, min_rows - 1)
+            const int64_t hi = op ? std::min<int64_t>(std::min<int64_t>(max_tok, min_rows - 1), ab->rows_f16)
                                   : (f16_max_rows > 0 ? f16_max_rows : std::min<int64_t>(max_tok, ab->rows_f16));
             if (hi >= lo && ab->rows_f16 >= hi && ab->width_f16 >= ktqi_aq_f16_row_elems(K, planes) &&
                 (ab->width_f16 % 8) == 0) {
@@ -1235,7 +1256,8 @@ struct KtqNtPrep {
         int nf16 = 0, na8 = 0, f16_planes = 0, a8_planes = 0;
         bool any_other = false;
         bool any_a8g128 = false;
-        bool any_fp8 = false;
+        bool any_twopass = false;
+        int64_t twopass_lim = KTQI_FP8_MIN_ROWS;
         for (const KtqDenseWeight* w : ws) {
             if (!w) continue;
             if (!ktq_nt_prep_weight(*w)) {
@@ -1246,7 +1268,11 @@ struct KtqNtPrep {
             if (std::strcmp(w->act, "f16") == 0 || ktq_act_is_twopass_prefill_str(w->act)) {
                 if (nf16 < KTQI_AQ_MAX_PLANES) f16_ws[nf16++] = w;
                 f16_planes += wp;
-                if (ktq_act_is_twopass_prefill_str(w->act)) any_fp8 = true;
+                if (ktq_act_is_twopass_prefill_str(w->act)) {
+                    const int64_t lim = ktq_twopass_min_rows(w->act);
+                    if (!any_twopass || lim < twopass_lim) twopass_lim = lim;
+                    any_twopass = true;
+                }
             } else {
                 if (na8 < KTQI_AQ_MAX_PLANES) a8_ws[na8++] = w;
                 a8_planes += wp;
@@ -1266,15 +1292,15 @@ struct KtqNtPrep {
         if (f16_planes >= min_p && f16_planes <= KTQI_AQ_MAX_PLANES) {
             use_f16_only = true;
             non_prep = (na8 > 0) || any_other;
-            if (any_fp8) hi = std::min<int64_t>(hi, (int64_t)KTQI_FP8_MIN_ROWS - 1);
+            if (any_twopass) hi = std::min<int64_t>(hi, twopass_lim - 1);
             for (int i = 0; i < nf16; ++i) {
                 sel_ws[n_sel++] = f16_ws[i];
                 s[n++] = f16_ws[i]->w_suh;
                 if (f16_ws[i]->w_suh1) s[n++] = f16_ws[i]->w_suh1;
             }
             if (aq_site && aq_site->op_f16) {
-                if (aq_site->f16_min_rows <= lo && aq_site->f16_max_rows >= max_tok) return RAD_OK;
-                if (aq_site->min_rows > max_tok)
+                if (aq_site->f16_min_rows <= lo && aq_site->f16_max_rows >= hi) return RAD_OK;
+                if (aq_site->f16_min_rows <= lo)
                     lo = std::max<int64_t>(lo, aq_site->f16_max_rows + 1);
             }
         } else if (na8 > 0 && !any_other && (f16_planes + a8_planes) >= 2 &&

@@ -36,7 +36,7 @@ static_assert(sizeof(KtqiAqArgs) <= RAD_CHAIN_KARG_OFF, "KtqiAqArgs must fit bef
 // group's blocks held in registers (1, 2, 4, 8 = a8g128 .. a8g1024); 0: any count, rotated twice (absmax, then the
 // values: a8t and the wider groups).
 template <int NB>
-__global__ void __launch_bounds__(256) ktqi_a8_actq_kernel(KtqiA8Args a) {
+static __device__ __forceinline__ void ktqi_a8_actq_body(KtqiA8Args a) {
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int G = a.K / a.group, nbg = a.group / 128, nkb = a.K / 128;
@@ -78,18 +78,28 @@ __global__ void __launch_bounds__(256) ktqi_a8_actq_kernel(KtqiA8Args a) {
   }
 }
 
+static_assert(sizeof(KtqiA8Args) <= RAD_CHAIN_KARG_OFF, "KtqiA8Args must fit before RAD_CHAIN_KARG_OFF");
+
+template <int NB, class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) ktqi_a8_actq_kernel(KtqiA8Args a) {
+  if constexpr (CH::on) r4d_chain_wait();
+  ktqi_a8_actq_body<NB>(a);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
 extern "C" int ktqi_a8_actq(const KtqiA8Args* a, void* stream) {
   if (!a || a->M < 1 || a->K % 128 || a->group < 128 || a->group % 128 || a->K % a->group) return RAD_E_SHAPE;
   if (a->mats == 2 && !a->suh1) return RAD_E_INVAL;
   const long long tasks = (long long)a->mats * a->M * (a->K / a->group);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
+  const bool ch = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
   const void* fn;
   switch (a->group / 128) {
-    case 1: fn = (const void*)ktqi_a8_actq_kernel<1>; break;
-    case 2: fn = (const void*)ktqi_a8_actq_kernel<2>; break;
-    case 4: fn = (const void*)ktqi_a8_actq_kernel<4>; break;
-    case 8: fn = (const void*)ktqi_a8_actq_kernel<8>; break;
-    default: fn = (const void*)ktqi_a8_actq_kernel<0>; break;
+    case 1: fn = ch ? (const void*)ktqi_a8_actq_kernel<1, r4dchain> : (const void*)ktqi_a8_actq_kernel<1, R4dUnchained>; break;
+    case 2: fn = ch ? (const void*)ktqi_a8_actq_kernel<2, r4dchain> : (const void*)ktqi_a8_actq_kernel<2, R4dUnchained>; break;
+    case 4: fn = ch ? (const void*)ktqi_a8_actq_kernel<4, r4dchain> : (const void*)ktqi_a8_actq_kernel<4, R4dUnchained>; break;
+    case 8: fn = ch ? (const void*)ktqi_a8_actq_kernel<8, r4dchain> : (const void*)ktqi_a8_actq_kernel<8, R4dUnchained>; break;
+    default: fn = ch ? (const void*)ktqi_a8_actq_kernel<0, r4dchain> : (const void*)ktqi_a8_actq_kernel<0, R4dUnchained>; break;
   }
   KtqiA8Args q;
   std::memcpy(&q, a, sizeof q);

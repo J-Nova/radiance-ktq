@@ -20,6 +20,9 @@
 #include "ktqi_fp8_tile.hip.h"
 #include "ktqi_pin.h"
 #include "ktqi_slot_table.h"
+#include "ktqi_chain.hip.h"
+
+static_assert(sizeof(KtqiFp8Args) <= RAD_CHAIN_KARG_OFF, "KtqiFp8Args must fit before RAD_CHAIN_KARG_OFF");
 
 static __device__ __forceinline__ uint32_t fp8_pack4_f16(v2u v, float inv) {
   v2h h0, h1;
@@ -34,7 +37,7 @@ static __device__ __forceinline__ uint32_t fp8_pack4_f16(v2u v, float inv) {
 
 // ============================================================================= actq (FP8 E4M3)
 template <int NB>
-__global__ void __launch_bounds__(256) ktqi_fp8_actq_kernel(KtqiFp8Args a) {
+static __device__ __forceinline__ void ktqi_fp8_actq_body(KtqiFp8Args a) {
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int G = a.K / a.group, nbg = a.group / 128, nkb = a.K / 128;
@@ -76,6 +79,13 @@ __global__ void __launch_bounds__(256) ktqi_fp8_actq_kernel(KtqiFp8Args a) {
   }
 }
 
+template <int NB, class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) ktqi_fp8_actq_kernel(KtqiFp8Args a) {
+  if constexpr (CH::on) r4d_chain_wait();
+  ktqi_fp8_actq_body<NB>(a);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
 extern "C" int ktqi_fp8_actq(const KtqiFp8Args* a, void* stream) {
   if (!a || a->M < 1 || a->K % 128 || a->group < 128 || a->group % 128 || a->K % a->group) return RAD_E_SHAPE;
   if (a->mats == 2 && !a->suh1) return RAD_E_INVAL;
@@ -93,17 +103,19 @@ extern "C" int ktqi_fp8_actq(const KtqiFp8Args* a, void* stream) {
     a8.group = a->group;
     a8.mats = a->mats;
     a8.x_bf16 = a->x_bf16;
+    a8.chain = a->chain;
     return ktqi_a8_actq(&a8, stream);
   }
   const long long tasks = (long long)a->mats * a->M * (a->K / a->group);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
+  const bool ch = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
   const void* fn;
   switch (a->group / 128) {
-    case 1: fn = (const void*)ktqi_fp8_actq_kernel<1>; break;
-    case 2: fn = (const void*)ktqi_fp8_actq_kernel<2>; break;
-    case 4: fn = (const void*)ktqi_fp8_actq_kernel<4>; break;
-    case 8: fn = (const void*)ktqi_fp8_actq_kernel<8>; break;
-    default: fn = (const void*)ktqi_fp8_actq_kernel<0>; break;
+    case 1: fn = ch ? (const void*)ktqi_fp8_actq_kernel<1, r4dchain> : (const void*)ktqi_fp8_actq_kernel<1, R4dUnchained>; break;
+    case 2: fn = ch ? (const void*)ktqi_fp8_actq_kernel<2, r4dchain> : (const void*)ktqi_fp8_actq_kernel<2, R4dUnchained>; break;
+    case 4: fn = ch ? (const void*)ktqi_fp8_actq_kernel<4, r4dchain> : (const void*)ktqi_fp8_actq_kernel<4, R4dUnchained>; break;
+    case 8: fn = ch ? (const void*)ktqi_fp8_actq_kernel<8, r4dchain> : (const void*)ktqi_fp8_actq_kernel<8, R4dUnchained>; break;
+    default: fn = ch ? (const void*)ktqi_fp8_actq_kernel<0, r4dchain> : (const void*)ktqi_fp8_actq_kernel<0, R4dUnchained>; break;
   }
   KtqiFp8Args q;
   std::memcpy(&q, a, sizeof q);
@@ -118,12 +130,23 @@ extern "C" int ktqi_fp8_actq(const KtqiFp8Args* a, void* stream) {
 // 8 tiles of 16x16 FP16 values, computes exact per-row absmax across all 128 K-elements
 // (lane ^ 16 exchange), stores f32 scale ws[kb][rt*16 + row], and packs to fp8_e4m3 or signed int8 fragment plane wq.
 static __device__ __forceinline__ unsigned i8_pack4_h(const v8h& hv, int base, float inv) {
-  const int q0 = ktqi_a8_q((float)hv[base + 0], inv);
-  const int q1 = ktqi_a8_q((float)hv[base + 1], inv);
-  const int q2 = ktqi_a8_q((float)hv[base + 2], inv);
-  const int q3 = ktqi_a8_q((float)hv[base + 3], inv);
-  return (unsigned)(q0 & 0xFF) | (unsigned)(q1 & 0xFF) << 8 |
-         (unsigned)(q2 & 0xFF) << 16 | (unsigned)(q3 & 0xFF) << 24;
+  const unsigned q0 = (unsigned)ktqi_a8_q((float)hv[base + 0], inv);
+  const unsigned q1 = (unsigned)ktqi_a8_q((float)hv[base + 1], inv);
+  const unsigned q2 = (unsigned)ktqi_a8_q((float)hv[base + 2], inv);
+  const unsigned q3 = (unsigned)ktqi_a8_q((float)hv[base + 3], inv);
+  const unsigned p01 = __builtin_amdgcn_perm(q1, q0, 0x0C0C0400u);
+  const unsigned p23 = __builtin_amdgcn_perm(q3, q2, 0x04000C0Cu);
+  return p01 | p23;
+}
+
+static __device__ __forceinline__ float amax8_h(const v8h& hv) {
+  v2u a, b;
+  const uint4 u = __builtin_bit_cast(uint4, hv);
+  a[0] = u.x & 0x7FFF7FFFu;
+  a[1] = u.y & 0x7FFF7FFFu;
+  b[0] = u.z & 0x7FFF7FFFu;
+  b[1] = u.w & 0x7FFF7FFFu;
+  return fmaxf(amax4(a), amax4(b));
 }
 
 template <class R, bool I8 = false>
@@ -159,8 +182,7 @@ static __device__ __forceinline__ void wdec_fp8_block(const KtqiFp8Args& a, cons
         }
     }
     wf[t] = plan.decode(wd);
-#pragma unroll
-    for (int e = 0; e < 8; e++) amax = fmaxf(amax, fabsf((float)wf[t][e]));
+    amax = fmaxf(amax, amax8_h(wf[t]));
   }
   amax = fmaxf(amax, x16_f(amax));
   const float inv = I8 ? ktqi_a8_inv(amax) : ktqi_fp8_inv(amax);
@@ -203,7 +225,7 @@ static __device__ __forceinline__ void wdec_fp8_block(const KtqiFp8Args& a, cons
 }
 
 template <class R, bool I8 = false>
-__global__ void __launch_bounds__(256) ktqi_fp8_wdec_kernel(KtqiFp8Args a) {
+static __device__ __forceinline__ void ktqi_fp8_wdec_body(KtqiFp8Args a) {
   const int lane = (int)threadIdx.x % WAVE32;
   const int ntc = a.nc / 16, nkb = a.K / 128;
   const size_t st = (size_t)blockIdx.x * 8 + threadIdx.x / WAVE32;
@@ -213,6 +235,13 @@ __global__ void __launch_bounds__(256) ktqi_fp8_wdec_kernel(KtqiFp8Args a) {
   wdec_fp8_block<R, I8>(a, plan, rt, kb, lane);
 }
 
+template <class R, bool I8 = false, class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) ktqi_fp8_wdec_kernel(KtqiFp8Args a) {
+  if constexpr (CH::on) r4d_chain_wait();
+  ktqi_fp8_wdec_body<R, I8>(a);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
 template <class R>
 static int fp8_wdec_go(const KtqiFp8Args* a, void* stream) {
   const size_t st = (size_t)(a->nc / 16) * (a->K / 128);
@@ -220,8 +249,11 @@ static int fp8_wdec_go(const KtqiFp8Args* a, void* stream) {
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&q};
   const unsigned nb = ktqi_cliff_rows((unsigned)((st + 7) / 8), 1u, 8u);
-  const void* fn = a->i8 ? (const void*)ktqi_fp8_wdec_kernel<R, true>
-                         : (const void*)ktqi_fp8_wdec_kernel<R, false>;
+  const bool ch = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
+  const void* fn = a->i8 ? (ch ? (const void*)ktqi_fp8_wdec_kernel<R, true, r4dchain>
+                               : (const void*)ktqi_fp8_wdec_kernel<R, true, R4dUnchained>)
+                         : (ch ? (const void*)ktqi_fp8_wdec_kernel<R, false, r4dchain>
+                               : (const void*)ktqi_fp8_wdec_kernel<R, false, R4dUnchained>);
   return hipLaunchKernel(fn, dim3(nb), dim3(256), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -348,6 +380,10 @@ static int fp8_gemmd_go(const KtqiFp8Args* a, unsigned* ctl, void* stream) {
   p.Ws = a->ws;
   p.svh = (const uint16_t*)a->svh;
   p.y = a->y;
+  p.a_ld = a->a_ld ? (uint64_t)a->a_ld : (uint64_t)a->K;
+  p.a_ms = a->a_ld ? (uint64_t)a->a_ms : (uint64_t)a->M * a->K;
+  p.sa_ld = a->a_ld ? (uint64_t)a->sa_ld : (uint64_t)(a->K / 128);
+  p.sa_ms = a->a_ld ? (uint64_t)a->sa_ms : (uint64_t)a->M * (a->K / 128);
   p.M = (uint32_t)a->M;
   p.K = (uint32_t)a->K;
   p.N = (uint32_t)a->N;
@@ -364,7 +400,7 @@ static int fp8_gemmd_go(const KtqiFp8Args* a, unsigned* ctl, void* stream) {
   KtqiFp8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&p, &q, &ctl};
-  if (gm128 * gn < 64u) {
+  if (a->M <= 64 || gm128 * gn < 64u) {
     const unsigned gm64 = (unsigned)((a->M + 63) / 64);
     unsigned gn_pad = ktqi_cliff_rows(gn, gm64, kPWW);
     if (gn_pad > 65535u) gn_pad = gn;
@@ -415,7 +451,9 @@ extern "C" int ktqi_fp8_gemmd(const KtqiFp8Args* a, void* stream) {
   if (a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N ||
       (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2)
     return RAD_E_SHAPE;
+  if (a->a_ld && (a->a_ld < a->K || a->a_ld % 16)) return RAD_E_SHAPE;
   if (a->nc / 128 > 4096) return RAD_E_UNSUPPORTED;
+  if (a->M <= 128) return RAD_E_UNSUPPORTED;
   if (a->K > 8192 && a->M <= 4 * (int)ktqi_fp8_tile::kPBM) return RAD_E_UNSUPPORTED;
   unsigned* const ctl = ktqi_fp8d_ctl_for(stream, a->y);
   if (!ctl) return RAD_E_UNSUPPORTED;

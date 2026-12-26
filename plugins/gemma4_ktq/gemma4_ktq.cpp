@@ -873,8 +873,9 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                               { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
                               g.n_embd, qd, RAD_SHARD_COL, grp_layer(l), w.attn, w.h,
                               {}, nullptr, true));
-    /* Single-consumer o_proj AQ (no xb at T=1): enables int8_verify (17..128 rows) on attn_o. */
-    if (w.aq && ln_o.ktq && rad::ktq::ktq_kernel_opts().int8_verify) {
+    /* Single-consumer o_proj AQ (no xb at T=1): enables int8_verify / i8g128 wcache on attn_o. */
+    if (w.aq && ln_o.ktq &&
+        (rad::ktq::ktq_kernel_opts().int8_verify || rad::ktq::ktq_aq_i8g128_weight(ln_o.xw))) {
         RAD_ARCH_TRY(aq_o.declare(b, g.max_tok, qd, "none", 0.0, 0.0, g.act_dtype,
                                   { &ln_o.xw }, w.aq, w.attn, 0, 0, 0, /*allow_xb=*/false));
     }
@@ -1187,8 +1188,9 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                               { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
                               g.n_embd, qd, RAD_SHARD_COL, grp_layer(l), w.attn, w.h,
                               {}, nullptr, true));
-    /* Single-consumer o_proj AQ (no xb at T=1): enables int8_verify (17..128 rows) on attn_o. */
-    if (w.aq && ln_o.ktq && rad::ktq::ktq_kernel_opts().int8_verify) {
+    /* Single-consumer o_proj AQ (no xb at T=1): enables int8_verify / i8g128 wcache on attn_o. */
+    if (w.aq && ln_o.ktq &&
+        (rad::ktq::ktq_kernel_opts().int8_verify || rad::ktq::ktq_aq_i8g128_weight(ln_o.xw))) {
         RAD_ARCH_TRY(aq_o.declare(b, g.max_tok, qd, "none", 0.0, 0.0, g.act_dtype,
                                   { &ln_o.xw }, w.aq, w.attn, 0, 0, 0, /*allow_xb=*/false));
     }
@@ -1833,7 +1835,8 @@ int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
         if (w.aq_norm_pre) {
             RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                        { &ln_gu.xw }, w.aq, w.x, 0, w_norm, 0));
-        } else if (rad::ktq::ktq_kernel_opts().int8_verify || ln_gu.xw.w_suh1) {
+        } else if (rad::ktq::ktq_kernel_opts().int8_verify || ln_gu.xw.w_suh1 ||
+                   rad::ktq::ktq_aq_i8g128_weight(ln_gu.xw)) {
             RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
                                        { &ln_gu.xw }, w.aq, w.h, 0, 0, 0,
                                        /*allow_xb=*/(ln_gu.xw.w_suh1 != 0), /*limit=*/0.0,
@@ -2809,7 +2812,7 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
     mtp_aq.rows_xb           = std::min<int64_t>(rows, KTQI_AQ_XB_MAX_ROWS);
     mtp_aq.width_xb          = rad::ktq::ktq_aq_xb_row_width({ {n, 2}, {hs.q_dim(), 1}, {hgc.q_dim(), 1}, {n_ff, 1} });
     mtp_aq.name_f16          = nm.f("mtp_ktq_aq_f16");
-    mtp_aq.rows_f16          = std::min<int64_t>(rows, rad::ktq::ktq_aq_f16_max_rows());
+    mtp_aq.rows_f16          = std::min<int64_t>(rows, (int64_t)(KTQI_AQ_MIN_ROWS - 1));
     mtp_aq.width_f16         = rad::ktq::ktq_aq_f16_row_width({ {n, 2}, {hs.q_dim(), 1}, {hgc.q_dim(), 1}, {n_ff, 1} });
     mtp_aq.allow_f16_weights = true;
     mtp_prep.name            = nm.f("mtp_ktq_nt_prep");
@@ -2972,7 +2975,8 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                                     { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
                                     n, L.cls.q_dim(), RAD_SHARD_COL, grp_layer(gl), L.attn, b_h,
                                     {}, nullptr, true));
-        if (L.ln_o.ktq && rad::ktq::ktq_kernel_opts().int8_verify) {
+        if (L.ln_o.ktq &&
+            (rad::ktq::ktq_kernel_opts().int8_verify || rad::ktq::ktq_aq_i8g128_weight(L.ln_o.xw))) {
             RAD_ARCH_TRY(L.aq_o.declare(b, rows, L.cls.q_dim(), "none", 0.0, 0.0, g.act_dtype,
                                         { &L.ln_o.xw }, &mtp_aq, L.attn, 0, 0, 0, /*allow_xb=*/false));
         }
@@ -2984,7 +2988,8 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                                      2 * n_ff, n, RAD_SHARD_ROW, grp_layer(gl), b_h, b_gu,
                                      { n_ff, n_ff }, nullptr, true));
         if (L.ln_gu.ktq && rad::ktq::ktq_aq_weight(L.ln_gu.xw) &&
-            (rad::ktq::ktq_kernel_opts().int8_verify || L.ln_gu.xw.w_suh1)) {
+            (rad::ktq::ktq_kernel_opts().int8_verify || L.ln_gu.xw.w_suh1 ||
+             rad::ktq::ktq_aq_i8g128_weight(L.ln_gu.xw))) {
             RAD_ARCH_TRY(L.aq_gu.declare(b, rows, n, "none", 0.0, 0.0, g.act_dtype,
                                          { &L.ln_gu.xw }, &mtp_aq, b_h, 0, 0, 0,
                                          /*allow_xb=*/(L.ln_gu.xw.w_suh1 != 0), /*limit=*/0.0,
@@ -3734,7 +3739,8 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
         if (w.aq_norm_pre) {
             RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, E, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                        { &ln_gu.xw }, w.aq, w.x, 0, w_norm, 0));
-        } else if (rad::ktq::ktq_kernel_opts().int8_verify || ln_gu.xw.w_suh1) {
+        } else if (rad::ktq::ktq_kernel_opts().int8_verify || ln_gu.xw.w_suh1 ||
+                   rad::ktq::ktq_aq_i8g128_weight(ln_gu.xw)) {
             RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, E, "none", 0.0, 0.0, g.act_dtype,
                                        { &ln_gu.xw }, w.aq, w.h, 0, 0, 0,
                                        /*allow_xb=*/(ln_gu.xw.w_suh1 != 0), /*limit=*/0.0,
@@ -4945,7 +4951,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.aq.width_xb = rad::ktq::ktq_aq_xb_row_width({ { g.n_embd, 3 }, { ff_max, 1 } });
 #ifdef KTQI_AQ_HAS_FORM_F16
         m.aq.name_f16  = nm.f("ktq_aq_f16");
-        m.aq.rows_f16  = std::min<int64_t>(g.max_tok, rad::ktq::ktq_aq_f16_max_rows());
+        m.aq.rows_f16  = std::min<int64_t>(g.max_tok, (int64_t)(KTQI_AQ_MIN_ROWS - 1));
         m.aq.width_f16 = rad::ktq::ktq_aq_f16_row_width({ { g.n_embd, 3 }, { ff_max, 1 }, { qd_max, 1 } });
 #endif
         m.nt_prep.name  = nm.f("ktq_nt_prep");

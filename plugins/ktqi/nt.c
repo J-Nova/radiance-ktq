@@ -97,12 +97,12 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
     if (!rad_ptr_aligned((*x)->data, 8) || ((*x)->stride[0] * 2) % 8) return RAD_E_ALIGN;
     if (!rad_ptr_aligned((*y)->data, 16) || rad_dtype_bytes((*y)->dtype, (*y)->stride[0]) % 16) return RAD_E_ALIGN;
     /* The record, as the layout hook stored it. KTQI_DT_TILES_R16 (rows in R16 order) is the f16
-     * row's; a mad R16 weight also takes a8g128 or fp8* below the two-pass threshold. */
+     * row's; a mad R16 weight also takes a8g128 or two-pass fp8*/i8* below the two-pass threshold. */
     const int mad_a8g128 = g->cb == KTQI_CB_MAD && g->act.kind == KTQ_ACT_A8G &&
                            g->act.group == 128;
-    const int cb_fp8 = (g->cb == KTQI_CB_MAD || g->cb == KTQI_CB_CUB) && act_is_fp8(g->act.kind);
+    const int cb_twopass = (g->cb == KTQI_CB_MAD || g->cb == KTQI_CB_CUB) && act_is_twopass(g->act.kind);
     if ((*tr)->dtype == KTQI_DT_TILES_R16 &&
-        ((g->act.kind != KTQ_ACT_F16 && !mad_a8g128 && !cb_fp8) || *ts1 || g->N % 128))
+        ((g->act.kind != KTQ_ACT_F16 && !mad_a8g128 && !cb_twopass) || *ts1 || g->N % 128))
         return RAD_E_UNSUPPORTED;
     if (((*tr)->dtype != KTQI_DT_TILES && (*tr)->dtype != KTQI_DT_TILES_R16) ||
         (*tr)->rank != 2 || (*tr)->shape[0] != rec / 16 ||
@@ -158,6 +158,8 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
 #define KTQI_WCACHE_FLOOR (16LL << 20)
 #define KTQI_WCACHE_A8 1
 #define KTQI_WCACHE_T2 2
+#define KTQI_WCACHE_FP8 3
+#define KTQI_WCACHE_I8 4
 
 static int g_ks_env_ready = 0;
 static int g_ks_narrow_min_blocks = KTQI_KS_NARROW_BLOCKS;
@@ -717,10 +719,11 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     return rc;
 }
 
-/* The FP8 two-pass prefill threshold and chunk: shares the A8 test pins for threshold/chunk overrides. */
-static int64_t fp8_min_rows(void) {
+/* The FP8/INT8 two-pass prefill threshold and chunk: shares the A8 test pins for threshold/chunk overrides. */
+static int64_t twopass_min_rows(int kind) {
     const int64_t p = ktqi_pins[KTQI_PIN_A8_MIN_ROWS];
-    return p > 0 ? p : KTQI_FP8_MIN_ROWS;
+    if (p > 0) return p;
+    return act_is_i8p(kind) ? ktq_i8_min_rows() : KTQI_FP8_MIN_ROWS;
 }
 static int64_t fp8_chunk_bytes(void) {
     const int64_t p = ktqi_pins[KTQI_PIN_A8_CHUNK_MB];
@@ -736,8 +739,9 @@ static int fp8_launch(const RadArgs* a, RadStream s) {
     ktqi_span_parse(a->p, a->n_p, g.N, &row0, &rec);
     if (rec != g.N || row0 != 0) return RAD_E_SHAPE;
     const int64_t T = x->shape[0], group = ktqi_fp8_group(g.act.kind, g.act.group, g.K);
+    const int64_t min_r = twopass_min_rows(g.act.kind);
     KtqiFp8Plan pl;
-    if (ktqi_fp8_plan(T, g.N, g.K, ts1 != 0, group, fp8_chunk_bytes(), fp8_min_rows(), &pl) != 0) return RAD_E_SHAPE;
+    if (ktqi_fp8_plan(T, g.N, g.K, ts1 != 0, group, fp8_chunk_bytes(), min_r, &pl) != 0) return RAD_E_SHAPE;
     if (!a->scratch || a->scratch_bytes < pl.total) return RAD_E_SCRATCH;
     if (!rad_ptr_aligned(a->scratch, KTQI_FP8_ALIGN)) return RAD_E_ALIGN;
     if (!rad_ptr_aligned(tv->data, 16)) return RAD_E_ALIGN;
@@ -765,8 +769,47 @@ static int fp8_launch(const RadArgs* a, RadStream s) {
     q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
     q.cb = g.cb;
     q.i8 = act_is_i8p(g.act.kind);
+    q.chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0 && T <= KTQI_CHAIN_MAX_M;
+    const RadTensor* aq = a->n_t > KTQI_OPD_AQ ? rad_arg_in(a, KTQI_OPD_AQ) : 0;
+    const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
+    const int ext_aq = aq && aq->data && np > 0;
+    if (ext_aq) {
+        const int64_t rb = ktqi_aq_row_bytes(g.K, (int)np), nkb = g.K / 128;
+        if (!q.i8 || T < min_r) return RAD_E_SHAPE;
+        if (group != 128 || np < 1 || np > KTQI_AQ_MAX_PLANES || p0 < 0 || p0 + pl.mats > np) return RAD_E_SHAPE;
+        if (aq->rank != 2 || aq->shape[0] < T || aq->stride[0] < rb || aq->stride[0] % 16 || rad_dtype_bytes(aq->dtype, 1) != 1)
+            return RAD_E_SHAPE;
+        if (!rad_ptr_aligned(aq->data, 16)) return RAD_E_ALIGN;
+        q.aq = (uint8_t*)aq->data + p0 * g.K;
+        q.sa = (float*)((char*)aq->data + np * g.K) + p0 * nkb;
+        q.a_ld = aq->stride[0];
+        q.a_ms = g.K;
+        q.sa_ld = aq->stride[0] / 4;
+        q.sa_ms = nkb;
+    } else {
+        rc = ktqi_fp8_actq(&q, s);
+        if (rc != RAD_OK) return rc;
+    }
+    const int64_t bottom_used = ext_aq ? 0 : (pl.sa_off + pl.sa_bytes);
+    if (pl.chunk == g.N && rad_param_geti(a->p, a->n_p, "wcache", 0) != 0 && ktqi_wcache_on()) {
+        int hit = 0;
+        const int wc_kind = q.i8 ? KTQI_WCACHE_I8 : KTQI_WCACHE_FP8;
+        const int64_t wc_bytes = pl.w_bytes + pl.ws_bytes;
+        void* wc = ktqi_wcache_get(a->scratch, a->scratch_bytes, s, bottom_used, tr->data,
+                                   (int32_t)g.N, (int32_t)g.K, g.m, g.cb, wc_kind, wc_bytes, &hit);
+        if (wc) {
+            q.wq = (uint8_t*)wc;
+            q.ws = (float*)((char*)wc + pl.w_bytes);
+            q.c0 = 0;
+            q.nc = (int32_t)g.N;
+            if (hit) return ktqi_fp8_gemm(&q, s);
+            rc = ktqi_fp8_gemmd(&q, s);
+            if (rc != RAD_E_UNSUPPORTED) return rc;
+            rc = ktqi_fp8_wdec(&q, s);
+            return rc == RAD_OK ? ktqi_fp8_gemm(&q, s) : rc;
+        }
+    }
     ktqi_wcache_clobber(a->scratch, 0, pl.fp8_bytes);
-    rc = ktqi_fp8_actq(&q, s);
     for (int64_t c0 = 0; rc == RAD_OK && c0 < g.N; c0 += pl.chunk) {
         q.c0 = (int32_t)c0;
         q.nc = (int32_t)(g.N - c0 < pl.chunk ? g.N - c0 : pl.chunk);
@@ -862,13 +905,16 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
                          q.g.T >= KTQI_AQ_I8V_MIN_ROWS && q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
     const int aq_f16 = aq_on && aq->dtype == RAD_F16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
                        (kind == KTQ_ACT_F16 ||
-                        (act_is_twopass(kind) && q.g.T < fp8_min_rows()) ||
+                        (act_is_twopass(kind) && q.g.T < twopass_min_rows(kind)) ||
                         (!act_is_twopass(kind) && q.g.T < a8_min_rows() && !i8v_band));
     /* version 4: a mad a8g128 launch of 1 .. KTQI_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && !aq_f16 && cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
     /* INT8 VERIFY: from KTQI_AQ_I8V_MIN_ROWS rows below the A8 threshold aq is the int8 form, read by nt_pass_i8 */
     const int aq_i8 = aq_on && !aq_f16 && !aq_xb && i8v_band && cb == KTQI_CB_MAD && q.g.T < a8_min_rows();
-    if (aq_on && !aq_f16 && !aq_xb && !aq_i8 && (kind != KTQ_ACT_A8G || q.g.T < a8_min_rows() || q.r16))   /* R16: no A8 path to read it */
+    const int aq_twopass_i8 = aq_on && !aq_f16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
+                              kind == KTQ_ACT_I8G && q.g.T >= twopass_min_rows(kind) && !q.r16 && !q.cnt;
+    if (aq_on && !aq_f16 && !aq_xb && !aq_i8 && !aq_twopass_i8 &&
+        (kind != KTQ_ACT_A8G || q.g.T < a8_min_rows() || q.r16))   /* R16: no A8 path to read it */
         return RAD_E_SHAPE;
     if (aq_f16) {
         const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
@@ -925,7 +971,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     }
     if (kind != KTQ_ACT_F16) {
         if (act_is_twopass(kind)) {
-            if (q.g.T >= fp8_min_rows() && !q.r16 && !q.cnt) return fp8_launch(a, s);
+            if (q.g.T >= twopass_min_rows(kind) && !q.r16 && !q.cnt) return fp8_launch(a, s);
         } else {
             if (q.g.T >= a8_min_rows() && !q.r16 && !q.cnt) return a8_launch(a, s);
         }
@@ -937,7 +983,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
             const int64_t K = q.g.cls[0].cols, N = q.g.y_cols, total_T = q.g.T;
             const int64_t x_row_bytes = x->stride[0] * 2;
             const int64_t y_row_bytes = rad_dtype_bytes(y->dtype, y->stride[0]);
-            const int64_t r16_lim = act_is_fp8(kind) ? fp8_min_rows() : a8_min_rows();
+            const int64_t r16_lim = act_is_twopass(kind) ? twopass_min_rows(kind) : a8_min_rows();
             int64_t step = r16_lim > 1 ? r16_lim - 1 : 1;
             while (step > 1 && a->scratch_bytes < region_bytes(step, K)) step /= 2;
             if (!q.g.xr || a->scratch_bytes < region_bytes(step, K)) return RAD_E_SCRATCH;
@@ -1003,8 +1049,16 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
             if (g.cb != KTQI_CB_MAD && g.cb != KTQI_CB_CUB) return -1;
             KtqiFp8Plan pl;
             if (ktqi_fp8_plan(g.M, g.N, g.K, stacked, ktqi_fp8_group(g.act.kind, g.act.group, g.K),
-                              fp8_chunk_bytes(), fp8_min_rows(), &pl) != 0)
+                              fp8_chunk_bytes(), twopass_min_rows(g.act.kind), &pl) != 0)
                 return -1;
+            if (stacked && g.M >= 1024 && pl.chunk == g.N &&
+                rad_param_geti(a->p, a->n_p, "wcache", 0) != 0 && ktqi_wcache_on()) {
+                const int64_t wc_gu = pl.w_bytes + pl.ws_bytes;
+                const int64_t wc_dn = ktqi_fp8_align(g.K * (g.N / 2)) +
+                                      ktqi_fp8_align(((g.N / 2) / 128) * g.K * 4);
+                const int64_t pair_need = KTQI_WCACHE_FLOOR + ktqi_fp8_align(wc_gu + wc_dn);
+                if (pair_need <= fp8_chunk_bytes() && pair_need > pl.total) pl.total = pair_need;
+            }
             return ks_scratch(&g, pl.total);
         }
         if (g.cb != KTQI_CB_MAD) return -1;
