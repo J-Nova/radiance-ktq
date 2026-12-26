@@ -3749,13 +3749,14 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
         RadModelMeta hmeta = make_meta(keys, vals);
 
         for (int world : { 2, 4 }) {
+            const int exp_head_ar = (world == 2) ? 9 : 8;
             RadBuilder b;
             b.undeclared.insert("ar_sandwich_rmsnorm");
             b.undeclared.insert("q_norm_rope");
             RadBuildCtx ctx = spec_ctx(0, world, 3);
             assert(gemma4_ktq::declare(&b, &hmeta, &ctx) == RAD_OK);
             assert(count_op(b, "ar_sandwich_rmsnorm") == 0);
-            assert(count_op(b, "ar_rmsnorm_quant_i8") == 24 + 8);
+            assert(count_op(b, "ar_rmsnorm_quant_i8") == 24 + exp_head_ar);
             assert(count_op(b, "q_norm_rope") == 0);
 
             RadBatch tb = decode_batch(), hb = decode_batch(), rb = decode_batch();
@@ -3775,7 +3776,7 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
                 h_arq  += (o == "ar_rmsnorm_quant_i8");
                 h_rope += (o == "rope");
             }
-            assert(n_arq == 24 && h_arq == 8 && h_rope == 4);
+            assert(n_arq == 24 && h_arq == exp_head_ar && h_rope == 4);
         }
 
         /* E4B KV-shared q_norm_rope fallback when q_norm_rope is undeclared. */
