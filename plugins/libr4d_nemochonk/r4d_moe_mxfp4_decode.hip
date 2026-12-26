@@ -779,7 +779,7 @@ void moe_mxfp4_down_stream_kernel(
             i = min(i, cols - 1); /* past the end: a cached re-read, no branch around the loads */
 #pragma unroll
             for (int g = 0; g < GPL; ++g) {
-                if (!PARTIAL || g == 0 || (lane + g * 32) < n_grp) {
+                if (!PARTIAL || (lane + g * 32) < n_grp) {
                     b.w[g] = *(mx_gu4)(wbase + (long)i * m.wrow[cls] + g * 512);
                     b.e[g] = ((mx_gu8)sbase)[(long)i * m.srow[cls] + g * 32];
                 } else {
@@ -802,7 +802,7 @@ void moe_mxfp4_down_stream_kernel(
                     const float*   const sr = as + (long)(rs + (two ? r : 0)) * m.sr + lane;
 #pragma unroll
                     for (int g = 0; g < GPL; ++g) {
-                        if (!PARTIAL || g == 0 || (lane + g * 32) < n_grp) {
+                        if (!PARTIAL || (lane + g * 32) < n_grp) {
                             a[r].q[2 * g]     = *(mx_gv4)(ar + g * 1024);
                             a[r].q[2 * g + 1] = *(mx_gv4)(ar + g * 1024 + 16);
                             a[r].s[g]         = ((mx_gf32)sr)[g * 32];
@@ -821,7 +821,7 @@ void moe_mxfp4_down_stream_kernel(
                     const float*   const sr = as + (long)(rs + (two ? r : 0)) * m.sr + lane;
 #pragma unroll
                     for (int g = 0; g < GPL; ++g) {
-                        if (!PARTIAL || g == 0 || (lane + g * 32) < n_grp) {
+                        if (!PARTIAL || (lane + g * 32) < n_grp) {
                             raw[r][2 * g]     = *(mx_gv4)(ar + g * 1024);
                             raw[r][2 * g + 1] = *(mx_gv4)(ar + g * 1024 + 16);
                             a[r].s[g]         = ((mx_gf32)sr)[g * 32];
@@ -846,7 +846,7 @@ void moe_mxfp4_down_stream_kernel(
                 float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll
                 for (int g = 0; g < GPL; ++g) {
-                    if (!PARTIAL || g == 0 || (lane + g * 32) < n_grp) {
+                    if (!PARTIAL || (lane + g * 32) < n_grp) {
                         const float ws = mx_e8m0_f32((uint8_t)b.e[g]);
                         float g0 = 0.0f, g1 = 0.0f;
                         if constexpr (kPackedAct) {
@@ -1095,6 +1095,9 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs* a, RadStream s)
              (const int32_t*)tsor->data, (const int32_t*)toff->data,                               \
              w[1]->data, sc[1]->data, (uint16_t*)ty->data, m)
     const bool chained = mx_chain_ok(ch, gw);
+    if (K < 1024 && (K % 32) == 0)
+        return chained ? MX_DN_EMIT(moe_mxfp4_down_stream_kernel<1, true, r4dchain>)
+                       : MX_DN_EMIT(moe_mxfp4_down_stream_kernel<1, true, R4dUnchained>);
     if (K == 1024)
         return chained ? MX_DN_EMIT(moe_mxfp4_down_stream_kernel<1, false, r4dchain>)
                        : MX_DN_EMIT(moe_mxfp4_down_stream_kernel<1, false, R4dUnchained>);

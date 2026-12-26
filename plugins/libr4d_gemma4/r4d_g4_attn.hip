@@ -221,14 +221,15 @@ template <int I, int N> struct StaticFor {
     }
 };
 
-template <int BQ>
+template <int BQ, int NW = kWaves>
 __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* s_res,
                           int& s_out, int& lt_out) {
+    constexpr int NTHR = NW * 32;
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     if (tid == 0) { s_res[0] = -1; s_res[1] = 0; }
     lds_barrier();
     int base = 0;
-    for (int c0 = 0; c0 < n_seq; c0 += kThreads) {
+    for (int c0 = 0; c0 < n_seq; c0 += NTHR) {
         const int s = c0 + tid;
         int nt = 0;
         if (s < n_seq) {
@@ -244,7 +245,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
         lds_barrier();
         int before = 0, total = 0;
 #pragma unroll
-        for (int w = 0; w < kWaves; ++w) {
+        for (int w = 0; w < NW; ++w) {
             const int v = s_scan[w];
             before += (w < wave) ? v : 0;
             total  += v;
@@ -262,14 +263,15 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
     lt_out = s_res[1];
 }
 
-/* ================================================================== h256 & h512 WMMA split-KV decode */
+/* ================================================================== h256 & h512 WMMA split-KV + prefill */
 
-template <int HD, int GQA, int KV8>
+template <int HD, int GQA, int KV8, int NW = kWaves>
 __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
+    constexpr int NTHR = NW * 32;
     constexpr int DQ   = 128;
     constexpr int NS   = HD / DQ;      /* 2 for h256, 4 for h512 */
-    constexpr int RG   = kWaves / NS;  /* 4 for h256, 2 for h512 */
-    constexpr int R    = RG * 16;      /* 64 for h256, 32 for h512 */
+    constexpr int RG   = NW / NS;      /* 4 for h256, 2 (decode) or 4 (prefill NW=16) for h512 */
+    constexpr int R    = RG * 16;      /* 64 for h256 & h512 prefill, 32 for h512 decode */
     constexpr int BQ   = R / GQA;
     constexpr int KS   = HD * 2 + 16;  /* 528 B for h256, 1040 B for h512 */
     constexpr int VS   = 48;           /* 16 f16 keys + 16 B pad */
@@ -279,16 +281,16 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
     constexpr int NCH  = HD / CW;
     constexpr int NKI  = 16 * NCH;
     constexpr int NVI  = 8 * NCH;
-    constexpr int KPT  = (NKI + kThreads - 1) / kThreads;
-    constexpr int VPT  = (NVI + kThreads - 1) / kThreads;
+    constexpr int KPT  = (NKI + NTHR - 1) / NTHR;
+    constexpr int VPT  = (NVI + NTHR - 1) / NTHR;
     static_assert((HD == 256 || HD == 512) && (NS == 2 || NS == 4), "WMMA head_dim must be 256 or 512");
-    static_assert(R == (HD == 256 ? kH256R : kH512R) && R % GQA == 0, "WMMA geometry mismatch");
+    static_assert(RG >= 1 && (NW % NS) == 0 && R % GQA == 0, "WMMA geometry mismatch");
 
     __shared__ u32x4    s_k[16 * KS / 16];
     __shared__ u32x4    s_vt[HD * VS / 16];
-    __shared__ float4   s_x[kWaves * 32 * 2];
+    __shared__ float4   s_x[NW * 32 * 2];
     __shared__ unsigned s_sc[KV8 == 2 ? 16 : 1];
-    __shared__ int      s_scan[kWaves];
+    __shared__ int      s_scan[NW];
     __shared__ int      s_res[2];
 
     const int tid  = (int)threadIdx.x;
@@ -304,7 +306,7 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
 
     int s = -1, lt = 0;
     if (A.cu) {
-        find_tile<BQ>(A.cu, A.n_seq, tile, s_scan, s_res, s, lt);
+        find_tile<BQ, NW>(A.cu, A.n_seq, tile, s_scan, s_res, s, lt);
     } else {
         s  = tile / A.tps;
         lt = tile - s * A.tps;
@@ -388,7 +390,7 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
             A.kv + ((long long)(blk >= 0 ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
-            const int idx = tid + j * kThreads;
+            const int idx = tid + j * NTHR;
             pk[j] = zero_u32x4();
             if (pre_ok && idx < NKI) {
                 const int key = idx / NCH;
@@ -402,7 +404,7 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
         }
 #pragma unroll
         for (int j = 0; j < VPT; ++j) {
-            const int idx = tid + j * kThreads;
+            const int idx = tid + j * NTHR;
             pv[j][0] = zero_u32x4();
             pv[j][1] = zero_u32x4();
             if (pre_ok && idx < NVI) {
@@ -425,7 +427,7 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
 
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
-            const int idx = tid + j * kThreads;
+            const int idx = tid + j * NTHR;
             if (idx < NKI) {
                 const int  key  = idx / NCH;
                 const int  ch   = idx - key * NCH;
@@ -450,7 +452,7 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
         }
 #pragma unroll
         for (int j = 0; j < VPT; ++j) {
-            const int idx = tid + j * kThreads;
+            const int idx = tid + j * NTHR;
             if (idx < NVI) {
                 const int kp  = idx & 7;
                 const int ch  = idx >> 3;
@@ -629,8 +631,13 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
 template <int HD, int GQA, int KV8, class CH>
 __global__ __launch_bounds__(kThreads) void g4_attn_wmma_kernel(G4AttnArgs A) {
     if constexpr (CH::on) r4d_chain_wait();
-    g4_attn_wmma_body<HD, GQA, KV8>(A);
+    g4_attn_wmma_body<HD, GQA, KV8, kWaves>(A);
     if constexpr (CH::on) r4d_chain_done();
+}
+
+template <int GQA, int KV8>
+__global__ __launch_bounds__(512) void g4_attn_wmma_prefill_h512_kernel(G4AttnArgs A) {
+    g4_attn_wmma_body<512, GQA, KV8, 16>(A);
 }
 
 /* ================================================================== shared split-KV merge */
@@ -850,27 +857,32 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     if (!r4d_aligned(kv->data, 16) || ((kv->stride[0] * ESZ) & 15) != 0 || ((kv->stride[1] * ESZ) & 15) != 0)
         return R4D_NO(RAD_E_ALIGN);
 
-    constexpr int R  = (HD == 256) ? kH256R : kH512R;
-    constexpr int BQ = R / GQA;
+    const bool unbounded = r4d_chain_unbounded();
+    const bool chain     = (r4d_geti_or(a, "chain", 0) != 0) && (rows <= (unbounded ? 128 : 64));
+    const bool pf_h512   = (HD == 512) && !chain && (rows >= 64);
+
+    constexpr int R_DEC  = (HD == 256) ? kH256R : kH512R;
+    constexpr int BQ_DEC = R_DEC / GQA;
+    constexpr int BQ_PF  = 64 / GQA;
+    const int     bq_cur = pf_h512 ? BQ_PF : BQ_DEC;
+
     int64_t nt = 0, tps = 0, qlen_u = 0;
     if (!cu) {
         if ((rows % n_seq) != 0) return R4D_NO(RAD_E_SHAPE);
         qlen_u = rows / n_seq;
-        tps    = (qlen_u + BQ - 1) / BQ;
+        tps    = (qlen_u + bq_cur - 1) / bq_cur;
         nt     = n_seq * tps;
     } else {
         if (r4d_numel(cu) != n_seq + 1) return R4D_NO(RAD_E_SHAPE);
         int64_t qmax = r4d_geti_or(a, "q_len", rows);
         if (qmax <= 0 || qmax > rows) qmax = rows;
-        const int64_t b1 = (rows + n_seq * (BQ - 1)) / BQ;
-        const int64_t b2 = n_seq * ((qmax + BQ - 1) / BQ);
+        const int64_t b1 = (rows + n_seq * (bq_cur - 1)) / bq_cur;
+        const int64_t b2 = n_seq * ((qmax + bq_cur - 1) / bq_cur);
         nt = (b1 < b2) ? b1 : b2;
     }
     if (nt <= 0) return RAD_OK;
     if (nt > 0x7fffffff) return R4D_NO(RAD_E_SHAPE);
 
-    const bool unbounded = r4d_chain_unbounded();
-    const bool chain     = (r4d_geti_or(a, "chain", 0) != 0) && (rows <= (unbounded ? 128 : 64));
     const int  part_cap  = (HD == 256)
         ? (unbounded ? kH256PartCap : kH256PartBound)
         : (unbounded ? kH512PartCap : kH512PartBound);
@@ -880,10 +892,10 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
 
     int64_t ns = 1;
     const int64_t pairs = nt * kvh;
-    if (nt <= kTinfoMax && pairs < budget) {
+    if (!pf_h512 && nt <= kTinfoMax && pairs < budget) {
         ns = budget / pairs;
         if (ns > kMaxSplit) ns = kMaxSplit;
-        const int64_t span = window > 0 ? window + BQ
+        const int64_t span = window > 0 ? window + BQ_DEC
                                         : r4d_geti_or(a, "max_ctx", max_blocks * 16);
         const int64_t nkt = (span + 15) / 16 + 1;
         if (ns > nkt / 2) ns = nkt / 2;
@@ -924,6 +936,11 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     ka.n_split    = (int)ns;
 
     const dim3 grid((uint32_t)nt, (uint32_t)kvh, (uint32_t)ns);
+    if constexpr (HD == 512) {
+        if (pf_h512)
+            return R4D_EMIT(stream, (g4_attn_wmma_prefill_h512_kernel<GQA, KV8>),
+                            grid, dim3(512), 0, ka);
+    }
     int rc = chain ? R4D_EMIT(stream, (g4_attn_wmma_kernel<HD, GQA, KV8, r4dchain>),
                               grid, dim3(kThreads), 0, ka)
                    : R4D_EMIT(stream, (g4_attn_wmma_kernel<HD, GQA, KV8, R4dUnchained>),
@@ -931,9 +948,9 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     if (rc != RAD_OK) return rc;
     if (ns > 1) {
         const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
-        rc = chain ? R4D_EMIT(stream, (g4_attn_merge_kernel<HD, GQA, R, r4dchain>),
+        rc = chain ? R4D_EMIT(stream, (g4_attn_merge_kernel<HD, GQA, R_DEC, r4dchain>),
                               mgrid, dim3(kThreads), 0, ka)
-                   : R4D_EMIT(stream, (g4_attn_merge_kernel<HD, GQA, R, R4dUnchained>),
+                   : R4D_EMIT(stream, (g4_attn_merge_kernel<HD, GQA, R_DEC, R4dUnchained>),
                               mgrid, dim3(kThreads), 0, ka);
     }
     return rc;

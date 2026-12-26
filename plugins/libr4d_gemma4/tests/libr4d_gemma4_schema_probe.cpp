@@ -15,7 +15,10 @@ int  r4d_rad_g4_ar_rmsnorm_quant_i8_4rank(const RadArgs*, RadStream) { return RA
 int r4d_rad_g4_sandwich_rmsnorm(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_rmsnorm_quant_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_logits_gemm_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_gemm_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_logits_gemm_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_cast_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_gelu_mul_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_q_norm_rope(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 
 int64_t r4d_rad_g4_attn_h256_scratch(const RadArgs*) {

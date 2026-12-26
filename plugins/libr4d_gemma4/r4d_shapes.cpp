@@ -180,6 +180,50 @@ extern "C" int r4d_shape_g4_logits_gemm(const RadParam* p, int n_p,
     }
 }
 
+extern "C" int r4d_shape_g4_logits_gemm_bf16(const RadParam* p, int n_p,
+                                             int operand, RadOpdDesc* out) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t M       = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t n_vocab = rad_param_geti(p, n_p, "n_vocab", 0);
+    const int64_t n_embd  = rad_param_geti(p, n_p, "n_embd", 0);
+    if (M < 1 || n_vocab < 8 || (n_vocab % 8) != 0 || n_embd < 128 || (n_embd % 128) != 0)
+        return RAD_E_SHAPE;
+    switch (operand) {
+        case 0: return set_2d(out, RAD_BF16, M, n_embd);
+        case 1: return set_2d(out, RAD_BF16, n_vocab, n_embd);
+        case 2: return set_2d(out, RAD_F32,  M, n_vocab);
+        default: return RAD_E_INVAL;
+    }
+}
+
+extern "C" int r4d_shape_g4_gemm_bf16(const RadParam* p, int n_p,
+                                      int operand, RadOpdDesc* out) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t M = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t N = rad_param_geti(p, n_p, "N", 0);
+    const int64_t K = rad_param_geti(p, n_p, "K", 0);
+    if (M < 1 || N < 8 || (N % 8) != 0 || K < 128 || (K % 128) != 0) return RAD_E_SHAPE;
+    switch (operand) {
+        case 0: return set_2d(out, RAD_BF16, M, K);
+        case 1: return set_2d(out, RAD_BF16, N, K);
+        case 2: return set_2d(out, RAD_BF16, M, N);
+        default: return RAD_E_INVAL;
+    }
+}
+
+extern "C" int r4d_shape_g4_gelu_mul_bf16(const RadParam* p, int n_p,
+                                          int operand, RadOpdDesc* out) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t M = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t n = rad_param_geti(p, n_p, "n", 0);
+    if (M < 1 || n < 1) return RAD_E_SHAPE;
+    switch (operand) {
+        case 0: return set_2d(out, RAD_BF16, M, 2 * n);
+        case 1: return set_2d(out, RAD_BF16, M, n);
+        default: return RAD_E_INVAL;
+    }
+}
+
 extern "C" int r4d_shape_g4_cast_bf16(const RadParam* p, int n_p,
                                       int operand, RadOpdDesc* out) {
     if (!p || !out) return RAD_E_INVAL;

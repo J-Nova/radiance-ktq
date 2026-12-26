@@ -70,7 +70,8 @@ static inline int r4d_nemo_i8_kpar2_pick_flash(long long N, long long K, long lo
     if (group == 128 && N == 5632 && (K == 384 || K == 640 || K == 896)) {
         const long long ngrp = K / 128;
         const int grid = (pref == 64) ? 64 : 128;
-        const int kw   = (grid == 64 && (ngrp % 6) == 0) ? 6 : 3;
+        const int kw   = (grid == 64 && (ngrp % 6) == 0) ? 6
+                       : ((grid == 64 && ngrp == 5) ? 5 : 3);
         if ((!r4d_nemo_i8_chain_unbounded() && grid * kw > 384) || ngrp < (long long)kw) return 0;
         if (out_np)   *out_np   = 2;
         if (out_kw)   *out_kw   = kw;
