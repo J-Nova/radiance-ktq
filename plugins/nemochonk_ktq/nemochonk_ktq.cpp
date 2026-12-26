@@ -441,6 +441,11 @@ struct Model {
     std::map<int64_t, ExpertWire> moe_exp_wires; /* keyed by local expert width (exact stride) */
     int64_t              mtp_local_eff_w = 0;
     bool                 mtp_same_wire = false;
+    bool                 want_mtp_ws = false;
+    bool                 can_mtp_ws = false;
+    int64_t              mtp_sff_align = RAD_SCALE_GROUP;
+    rad::ktq::KtqNtPrepBuf nt_prep_buf{};
+    rad::ktq::KtqNtPrepBuf nt_prep_route_buf{};
     /* An int8 trunk (i8 codes, a scale per 128 or IQ8R's 256 of K), from the first dense FFN's w2;
      * a bf16 trunk sets Geom::w_bf16 instead. */
     bool    trunk_i8 = false;
@@ -606,10 +611,23 @@ static bool linear_needs_bf16_x(RadBuilder* b, const LinearQ& lin, const ActQ& a
     return !(linear_is_w8h(e) || linear_is_wnh(e));
 }
 
-/* Probe the trunk format from the first dense FFN w2 (plain BF16 or rotated int8),
- * then probe the first GDP output and MoE fc2 projections for per-linear scale groups. */
+/* Probe the trunk format from the dense FFN, GDP, SDSA, and MoE projections (plain BF16,
+ * rotated int8 / IQ8R / IQR trellis, or ktqi mad / cub), tracking per-linear scale groups and
+ * alignment requirements. */
 static int probe_trunk(RadBuilder* b, Model& m) {
-    bool found_dense = false;
+    bool any_i8 = false;
+    int64_t first_i8_g8 = RAD_SCALE_GROUP;
+    auto note_i8 = [&](const NemoLinKTQ& lin) {
+        if (lin.probed_i8) {
+            if (!any_i8) first_i8_g8 = lin.probed_g8;
+            any_i8 = true;
+        }
+    };
+
+    NemoLinKTQ* first_dense_up = nullptr;
+    NemoLinKTQ* first_dense_dn = nullptr;
+    const char* first_dense_up_base = nullptr;
+    const char* first_dense_dn_base = nullptr;
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
         const int j = lay.bl.ffn_at;
@@ -620,31 +638,23 @@ static int probe_trunk(RadBuilder* b, Model& m) {
         const bool known = weight_enc(b, m.nm.f("%s.weight", dn), &e);
         const bool plain = known && rad_enc_is(&e, "plain") && e.n_planes == 1 &&
                            e.plane[0].dtype == RAD_BF16;
-        m.trunk_i8 = lay.dense.mlp.down.probed_i8;
-        m.trunk_g8 = lay.dense.mlp.down.probed_g8;
-        m.g.w_bf16 = plain;
-        if (!plain && !m.trunk_i8) {
+        if (!plain && !lay.dense.mlp.down.is_ktqi && !lay.dense.mlp.down.probed_i8) {
             fprintf(stderr, "radiance: mistrallarge5: the trunk linears are served as plain bf16 "
-                            "(the release as stored), int8 (IQ8R), or trellis (IQR); '%s' is none\n",
+                            "(the release as stored), int8 (IQ8R), trellis (IQR), or ktqi "
+                            "(mad/cub); '%s' is none\n",
                     m.nm.ckpt("layers.%d.ffn.ffn.w2.weight", j));
             return RAD_E_UNSUPPORTED;
         }
-        found_dense = true;
+        note_i8(lay.dense.mlp.down);
+        first_dense_dn = &lay.dense.mlp.down;
+        first_dense_dn_base = dn;
         break;
     }
-    if (!found_dense) {
-        /* No dense FFN: the trunk's form is the mixers' business. */
-        m.g.w_bf16 = true;
-    }
-    m.dff_g8 = m.trunk_g8;
-    m.ffn_in_g8 = m.trunk_g8;
-    m.sff_g8 = m.trunk_g8;
-    m.dff_align = m.trunk_g8;
-    m.sff_align = m.trunk_g8;
+
     /* Probe first GDP layer's input and output projections so mixer act (trunk_g8) and gdp_o
-     * (gdp_out_i8 / gdp_out_g8) match even on mixed g256-mixer / g128-FFN or BF16-gdp_out containers. */
-    m.gdp_out_i8 = m.trunk_i8;
-    m.gdp_out_g8 = m.trunk_g8;
+     * (gdp_out_i8 / gdp_out_g8) match on mixed g256-mixer / g128-FFN, BF16, or ktqi containers. */
+    NemoLinKTQ* first_gdp_in = nullptr;
+    NemoLinKTQ* first_gdp_out = nullptr;
     for (Layer& lay : m.layers) {
         if (lay.bl.mixer != 'M') continue;
         const int i = lay.bl.mix;
@@ -654,65 +664,164 @@ static int probe_trunk(RadBuilder* b, Model& m) {
                                         m.nm.ckpt("%s.wk.weight", pre),
                                         m.nm.ckpt("%s.wv.weight", pre),
                                         m.nm.ckpt("%s.wo_gate.weight", pre) }));
-        if (lay.gdp.in.probed_i8) m.trunk_g8 = lay.gdp.in.probed_g8;
+        note_i8(lay.gdp.in);
         RAD_ARCH_TRY(lay.gdp.out.probe(b, m.nm, m.g, m.nm.f("blk.%d.gdp_out", i),
                                        { m.nm.ckpt("%s.wo.weight", pre) }));
-        m.gdp_out_i8 = lay.gdp.out.probed_i8;
-        if (lay.gdp.out.probed_i8) m.gdp_out_g8 = lay.gdp.out.probed_g8;
+        note_i8(lay.gdp.out);
+        first_gdp_in = &lay.gdp.in;
+        first_gdp_out = &lay.gdp.out;
         break;
     }
+
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
         const int j = lay.bl.ffn_at;
         const char* up_base = m.nm.f("blk.%d.ffn_up", j);
-        const char* dn_base = m.nm.f("blk.%d.ffn_down", j);
         RAD_ARCH_TRY(lay.dense.mlp.up.probe(b, m.nm, m.g, up_base,
                                             { m.nm.ckpt("layers.%d.ffn.ffn.w1.weight", j) }));
-        if (lay.dense.mlp.up.probed_i8) m.ffn_in_g8 = lay.dense.mlp.up.probed_g8;
-        RadEncoding up_enc{}, dn_enc{};
-        if (weight_enc(b, m.nm.f("%s.weight", up_base), &up_enc) && linear_is_trellis(up_enc)) {
-            const int64_t ra = linear_w8h_row_align(up_enc);
-            if (ra > m.dff_align) m.dff_align = ra;
-        }
-        if (weight_enc(b, m.nm.f("%s.weight", dn_base), &dn_enc) && linear_is_trellis(dn_enc)) {
-            const int64_t ca = linear_w8h_col_align(dn_enc);
-            if (ca > m.dff_align) m.dff_align = ca;
-        }
+        note_i8(lay.dense.mlp.up);
+        first_dense_up = &lay.dense.mlp.up;
+        first_dense_up_base = up_base;
         break;
     }
-    /* Probe first MoE layer's fc2 and shared expert w1/w2 so per-linear groups (128 or 256)
-     * and trellis alignment match. */
-    m.fc2_g8 = m.trunk_g8;
+
+    /* Probe first SDSA layer via local scratch descriptors so lay.sdsa.{idx_wq_b,wo}.reads_x
+     * stays false (preserving layernorm_had_quant_i8g and o_exchange_i8g fusions). */
+    NemoLinKTQ sdsa_qkv_p{};
+    NemoLinKTQ* first_sdsa_qkv = nullptr;
+    for (Layer& lay : m.layers) {
+        if (lay.bl.mixer != '*') continue;
+        const int i = lay.bl.mix;
+        const char* pre = m.nm.ckpt("layers.%d.attention", i);
+        RAD_ARCH_TRY(sdsa_qkv_p.probe(b, m.nm, m.g, m.nm.f("blk.%d.attn_qkv", i),
+                                      { m.nm.ckpt("%s.wq.weight", pre),
+                                        m.nm.ckpt("%s.wk.weight", pre),
+                                        m.nm.ckpt("%s.wv.weight", pre) }));
+        lay.sdsa.qkv.mapped = true;
+        note_i8(sdsa_qkv_p);
+        first_sdsa_qkv = &sdsa_qkv_p;
+        NemoLinKTQ sdsa_wqb_p{}, sdsa_wo_p{};
+        RAD_ARCH_TRY(sdsa_wqb_p.probe(b, m.nm, m.g, m.nm.f("blk.%d.attn_idx_wq_b", i),
+                                      { m.nm.ckpt("%s.indexer.wq_b.weight", pre) }));
+        lay.sdsa.idx_wq_b.mapped = true;
+        note_i8(sdsa_wqb_p);
+        RAD_ARCH_TRY(sdsa_wo_p.probe(b, m.nm, m.g, m.nm.f("blk.%d.attn_output", i),
+                                     { m.nm.ckpt("%s.wo.weight", pre) }));
+        lay.sdsa.wo.mapped = true;
+        note_i8(sdsa_wo_p);
+        break;
+    }
+
+    /* Probe first MoE layer's fc1, fc2, and shared expert w1/w2 so per-linear groups (128 or 256)
+     * and trellis/ktqi alignment match. */
+    NemoLinKTQ* first_moe_fc2 = nullptr;
+    NemoLinKTQ* first_moe_su = nullptr;
+    NemoLinKTQ* first_moe_sd = nullptr;
+    const char* first_moe_su_base = nullptr;
+    const char* first_moe_sd_base = nullptr;
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != 'E') continue;
         const int j = lay.bl.ffn_at;
+        RAD_ARCH_TRY(lay.moe.fc1.probe(b, m.nm, m.g, m.nm.f("blk.%d.ffn_latent_in", j),
+                                       { m.nm.ckpt("layers.%d.routed_expert_down_proj.weight", j) }));
+        note_i8(lay.moe.fc1);
         RAD_ARCH_TRY(lay.moe.fc2.probe(b, m.nm, m.g, m.nm.f("blk.%d.ffn_latent_out", j),
                                        { m.nm.ckpt("layers.%d.routed_expert_up_proj.weight", j) }));
-        if (lay.moe.fc2.probed_i8) m.fc2_g8 = lay.moe.fc2.probed_g8;
+        note_i8(lay.moe.fc2);
+        first_moe_fc2 = &lay.moe.fc2;
         const char* su_base = m.nm.f("blk.%d.ffn_up_shexp", j);
         const char* sd_base = m.nm.f("blk.%d.ffn_down_shexp", j);
         RAD_ARCH_TRY(lay.moe.shared.up.probe(
             b, m.nm, m.g, su_base,
             { m.nm.ckpt("layers.%d.shared_experts.w1.weight", j) }));
-        if (lay.moe.shared.up.probed_i8) m.ffn_in_g8 = lay.moe.shared.up.probed_g8;
+        note_i8(lay.moe.shared.up);
         RAD_ARCH_TRY(lay.moe.shared.down.probe(
             b, m.nm, m.g, sd_base,
             { m.nm.ckpt("layers.%d.shared_experts.w2.weight", j) }));
-        if (lay.moe.shared.down.probed_i8) {
-            m.sff_g8 = lay.moe.shared.down.probed_g8;
+        note_i8(lay.moe.shared.down);
+        first_moe_su = &lay.moe.shared.up;
+        first_moe_sd = &lay.moe.shared.down;
+        first_moe_su_base = su_base;
+        first_moe_sd_base = sd_base;
+        break;
+    }
+
+    m.trunk_i8 = any_i8;
+    m.g.w_bf16 = !any_i8;
+    if (any_i8) {
+        m.trunk_g8 = (first_dense_dn && first_dense_dn->probed_i8) ? first_dense_dn->probed_g8
+                                                                   : first_i8_g8;
+        m.dff_g8 = m.trunk_g8;
+        m.ffn_in_g8 = m.trunk_g8;
+        m.sff_g8 = m.trunk_g8;
+        m.dff_align = m.trunk_g8;
+        m.sff_align = m.trunk_g8;
+        if (first_gdp_in && first_gdp_in->probed_i8) m.trunk_g8 = first_gdp_in->probed_g8;
+        else if (first_sdsa_qkv && first_sdsa_qkv->probed_i8) m.trunk_g8 = first_sdsa_qkv->probed_g8;
+        m.gdp_out_i8 = first_gdp_out ? first_gdp_out->probed_i8 : false;
+        m.gdp_out_g8 = (first_gdp_out && first_gdp_out->probed_i8) ? first_gdp_out->probed_g8
+                                                                   : m.trunk_g8;
+        if (first_dense_up && first_dense_up->probed_i8) m.ffn_in_g8 = first_dense_up->probed_g8;
+        m.fc2_g8 = (first_moe_fc2 && first_moe_fc2->probed_i8) ? first_moe_fc2->probed_g8
+                                                               : m.trunk_g8;
+        if (first_moe_su && first_moe_su->probed_i8) m.ffn_in_g8 = first_moe_su->probed_g8;
+        if (first_moe_sd && first_moe_sd->probed_i8) {
+            m.sff_g8 = first_moe_sd->probed_g8;
             m.sff_align = m.sff_g8;
         }
-        RadEncoding su_enc{}, sd_enc{};
-        if (weight_enc(b, m.nm.f("%s.weight", su_base), &su_enc) && linear_is_trellis(su_enc)) {
+    } else {
+        m.trunk_g8 = RAD_SCALE_GROUP;
+        m.ffn_in_g8 = RAD_SCALE_GROUP;
+        m.dff_g8 = 0;
+        m.sff_g8 = 0;
+        m.fc2_g8 = 0;
+        m.gdp_out_i8 = false;
+        m.gdp_out_g8 = 0;
+        m.dff_align = RAD_SCALE_GROUP;
+        m.sff_align = RAD_SCALE_GROUP;
+    }
+
+    if (first_dense_up_base) {
+        RadEncoding up_enc{};
+        if (weight_enc(b, m.nm.f("%s.weight", first_dense_up_base), &up_enc) &&
+            linear_is_trellis(up_enc)) {
+            const int64_t ra = linear_w8h_row_align(up_enc);
+            if (ra > m.dff_align) m.dff_align = ra;
+        }
+    }
+    if (first_dense_dn_base) {
+        RadEncoding dn_enc{};
+        if (weight_enc(b, m.nm.f("%s.weight", first_dense_dn_base), &dn_enc) &&
+            linear_is_trellis(dn_enc)) {
+            const int64_t ca = linear_w8h_col_align(dn_enc);
+            if (ca > m.dff_align) m.dff_align = ca;
+        }
+    }
+    if ((first_dense_up && first_dense_up->is_ktqi) ||
+        (first_dense_dn && first_dense_dn->is_ktqi)) {
+        if (m.dff_align < 128) m.dff_align = 128;
+    }
+    if (first_moe_su_base) {
+        RadEncoding su_enc{};
+        if (weight_enc(b, m.nm.f("%s.weight", first_moe_su_base), &su_enc) &&
+            linear_is_trellis(su_enc)) {
             const int64_t ra = linear_w8h_row_align(su_enc);
             if (ra > m.sff_align) m.sff_align = ra;
         }
-        if (weight_enc(b, m.nm.f("%s.weight", sd_base), &sd_enc) && linear_is_trellis(sd_enc)) {
+    }
+    if (first_moe_sd_base) {
+        RadEncoding sd_enc{};
+        if (weight_enc(b, m.nm.f("%s.weight", first_moe_sd_base), &sd_enc) &&
+            linear_is_trellis(sd_enc)) {
             const int64_t ca = linear_w8h_col_align(sd_enc);
             if (ca > m.sff_align) m.sff_align = ca;
         }
-        break;
     }
+    if ((first_moe_su && first_moe_su->is_ktqi) ||
+        (first_moe_sd && first_moe_sd->is_ktqi)) {
+        if (m.sff_align < 128) m.sff_align = 128;
+    }
+    m.mtp_sff_align = m.sff_align;
     return RAD_OK;
 }
 
@@ -773,17 +882,47 @@ static int probe_moe_experts(RadBuilder* b, Model& m, const char* expert_split) 
         RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.mtp.nm, m.g, l, m.mtp_moe_shape, m.mtp_moe_cfg,
                                          Ml5Mtp::kPre, &m.mtp_moe_probed));
         m.mtp_moe_is_probed = true;
+        if (m.mtp_moe_probed.cfg.expert_ktqi && m.want_mtp_ws && m.can_mtp_ws &&
+            m.mtp_moe_cfg.n_expert != m.mtp_moe_shape.experts) {
+            RAD_ARCH_TRY(NemoChonkMoe::configure_tp(
+                m.mtp_moe_shape, m.g.world, m.g.rank, /*width_split=*/true, &m.mtp_moe_cfg,
+                expert_split));
+            m.mtp_moe_probed.cfg.n_expert    = m.mtp_moe_cfg.n_expert;
+            m.mtp_moe_probed.cfg.expert_base = m.mtp_moe_cfg.expert_base;
+            m.mtp_moe_probed.cfg.n_ff_exp    = m.mtp_moe_cfg.n_ff_exp;
+        }
         m.mtp_local_eff_w = m.mtp_moe_probed.cfg.n_ff_exp > 0
                                 ? m.mtp_moe_probed.cfg.n_ff_exp
                                 : NemoChonkMoe::local_expert_ff(m.mtp_moe_shape, m.mtp_moe_cfg);
         if (m.mtp_moe_probed.cfg.expert_bf16) any_bf16 = true;
         if (m.mtp_moe_probed.cfg.expert_mx) any_mx = true;
+        char sh_up_buf[64], sh_dn_buf[64];
+        std::snprintf(sh_up_buf, sizeof sh_up_buf, "blk.%d.ffn_up_shexp", l);
+        std::snprintf(sh_dn_buf, sizeof sh_dn_buf, "blk.%d.ffn_down_shexp", l);
+        const char* sh_up_stem = NemoChonkMoe::resolve_stem(b, m.mtp.nm, sh_up_buf);
+        const char* sh_dn_stem = NemoChonkMoe::resolve_stem(b, m.mtp.nm, sh_dn_buf);
+        if (!m.mtp_moe.shared.up.mapped) {
+            RAD_ARCH_TRY(m.mtp_moe.shared.up.probe(
+                b, m.mtp.nm, m.g, sh_up_stem,
+                { m.mtp.nm.ckpt("%s.shared_experts.w1.weight", Ml5Mtp::kPre) }));
+        }
         if (!m.mtp_moe.shared.down.mapped) {
-            char sh_dn_buf[64];
-            std::snprintf(sh_dn_buf, sizeof sh_dn_buf, "blk.%d.ffn_down_shexp", l);
             RAD_ARCH_TRY(m.mtp_moe.shared.down.probe(
-                b, m.mtp.nm, m.g, NemoChonkMoe::resolve_stem(b, m.mtp.nm, sh_dn_buf),
+                b, m.mtp.nm, m.g, sh_dn_stem,
                 { m.mtp.nm.ckpt("%s.shared_experts.w2.weight", Ml5Mtp::kPre) }));
+        }
+        m.mtp_sff_align = m.mtp_moe.shared.down.probed_i8 ? m.mtp_moe.shared.down.probed_g8
+                                                          : (int64_t)RAD_SCALE_GROUP;
+        RadEncoding msu_enc{}, msd_enc{};
+        if (weight_enc(b, m.mtp.nm.f("%s.weight", sh_up_stem), &msu_enc) &&
+            linear_is_trellis(msu_enc)) {
+            const int64_t ra = linear_w8h_row_align(msu_enc);
+            if (ra > m.mtp_sff_align) m.mtp_sff_align = ra;
+        }
+        if (weight_enc(b, m.mtp.nm.f("%s.weight", sh_dn_stem), &msd_enc) &&
+            linear_is_trellis(msd_enc)) {
+            const int64_t ca = linear_w8h_col_align(msd_enc);
+            if (ca > m.mtp_sff_align) m.mtp_sff_align = ca;
         }
         if (!m.mtp_moe.shared.down.probed_i8 || m.mtp_moe.shared.down.probed_g8 != sfg8)
             all_sff_fused = false;
@@ -862,9 +1001,34 @@ static int buffers(RadBuilder* b, Model& m) {
 
     /* The blocks' scratch, shared by every layer of a kind (each declare binds the layer's own
      * weights). The mixers and the FFNs read the normed input (act) and write the branch (y). */
+    {
+        const int64_t dff_loc =
+            s.n_dense ? NemoChonkRelu2Mlp::local_width(g, m.moe_shape.dense_ff, true, m.dff_align)
+                      : 0;
+        const int64_t sff_loc =
+            need_moe ? NemoChonkRelu2Mlp::local_width(
+                           g, m.moe_shape.shared_ff, NemoChonkRelu2Mlp::want_shard_shared(),
+                           m.sff_align)
+                     : 0;
+        const int64_t max_k = std::max<int64_t>({
+            m.want_mtp ? 2 * E : E,
+            dff_loc,
+            sff_loc,
+            need_moe ? m.moe_shape.latent : 0,
+            s.n_gdp ? m.gdp_cfg.z_dim() : 0,
+            need_sdsa ? ((g.n_head_all * Sdsa::kHeadDim) / g.world) : 0,
+        });
+        m.nt_prep_buf.name = nm.f("ktq.nt_prep");
+        m.nt_prep_buf.rows = T;
+        m.nt_prep_buf.width = ((2 * max_k + 127) / 128) * 128;
+        m.nt_prep_route_buf.name = nm.f("ktq.nt_prep_route");
+        m.nt_prep_route_buf.rows = T;
+        m.nt_prep_route_buf.width = ((2 * E + 127) / 128) * 128;
+    }
     if (s.n_gdp) {
         m.gdp_wire.h = m.act;
         m.gdp_wire.out = m.y;
+        m.gdp_wire.nt_prep = &m.nt_prep_buf;
         const bool gdp_o_i8 = m.gdp_out_i8 && m.gdp_out_g8 > 0 &&
                               (m.gdp_cfg.z_dim() % m.gdp_out_g8) == 0;
         RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, gdp_o_i8, m.gdp_out_g8));
@@ -872,23 +1036,35 @@ static int buffers(RadBuilder* b, Model& m) {
     if (need_sdsa) {
         m.sdsa_wire.in = m.act;
         m.sdsa_wire.out = m.y;
+        m.sdsa_wire.nt_prep = &m.nt_prep_buf;
         RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire, s.idx_heads));
     }
     if (s.n_dense) {
         m.dense_wire.in = m.ffn_act;
         m.dense_wire.out = m.y;
+        m.dense_wire.nt_prep = &m.nt_prep_buf;
         RAD_ARCH_TRY(NemoChonkDense::declare_wire(b, nm, g, m.moe_shape, &m.dense_wire, m.dff_g8,
                                                   m.need_dense_ff_x, m.dff_align));
     }
     if (need_moe) {
+        const int64_t trunk_sff = NemoChonkRelu2Mlp::local_width(
+            g, m.moe_shape.shared_ff, NemoChonkRelu2Mlp::want_shard_shared(), m.sff_align);
+        const int64_t mtp_sff = NemoChonkRelu2Mlp::local_width(
+            g, m.mtp_moe_shape.shared_ff, NemoChonkRelu2Mlp::want_shard_shared(), m.mtp_sff_align);
+        const int64_t mtp_ne =
+            (m.mtp_moe_is_probed && m.mtp_moe_probed.cfg.n_expert > 0)
+                ? m.mtp_moe_probed.cfg.n_expert
+                : NemoChonkMoe::local_experts(m.mtp_moe_shape, m.mtp_moe_cfg);
         m.mtp_same_wire =
             m.want_mtp && s.n_moe > 0 && m.ffn_in_g8 == m.trunk_g8 &&
-            NemoChonkMoe::local_experts(m.moe_shape, m.moe_cfg) ==
-                NemoChonkMoe::local_experts(m.mtp_moe_shape, m.mtp_moe_cfg);
+            trunk_sff == mtp_sff &&
+            NemoChonkMoe::local_experts(m.moe_shape, m.moe_cfg) == mtp_ne;
         if (s.n_moe) {
             m.moe_wire.shortcut = m.route;
             m.moe_wire.in = m.ffn_act;
             m.moe_wire.out = m.y;
+            m.moe_wire.nt_prep = &m.nt_prep_buf;
+            m.moe_wire.nt_prep_route = &m.nt_prep_route_buf;
             RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, m.moe_cfg, &m.moe_wire,
                                                     m.need_moe_eff_x, m.fc2_g8, m.sff_g8,
                                                     m.need_moe_mx_act, m.need_shared_ff_x,
@@ -919,6 +1095,8 @@ static int buffers(RadBuilder* b, Model& m) {
         if (m.want_mtp) {
             if (m.mtp_same_wire) {
                 m.mtp_moe_wire = m.moe_wire;
+                m.mtp_moe_wire.nt_prep = &m.nt_prep_buf;
+                m.mtp_moe_wire.nt_prep_route = &m.nt_prep_buf;
                 const auto ewit = m.moe_exp_wires.find(m.mtp_local_eff_w);
                 if (ewit == m.moe_exp_wires.end()) return RAD_E_INVAL;
                 m.mtp_moe_wire.moe.egu = ewit->second.egu;
@@ -928,11 +1106,14 @@ static int buffers(RadBuilder* b, Model& m) {
                 m.mtp_moe_wire.shortcut = m.mtp_shortcut_moe ? m.route : m.act;
                 m.mtp_moe_wire.in = m.act;
                 m.mtp_moe_wire.out = m.y;
+                m.mtp_moe_wire.nt_prep = &m.nt_prep_buf;
+                m.mtp_moe_wire.nt_prep_route = &m.nt_prep_buf;
                 RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, m.mtp.nm, g, m.mtp_moe_shape,
                                                         m.mtp_moe_cfg, &m.mtp_moe_wire,
                                                         m.need_moe_eff_x, m.fc2_g8, m.sff_g8,
                                                         m.need_moe_mx_act, m.need_shared_ff_x,
-                                                        /*with_expert_wire=*/true, m.sff_align));
+                                                        /*with_expert_wire=*/true,
+                                                        m.mtp_sff_align));
             }
         }
     }
@@ -1016,6 +1197,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
                                      : weight_codes_dtype(b, m.nm.f("output.weight"), RAD_BF16);
     w.act = m.act;
     w.route = m.mtp_shortcut_moe ? m.route : m.act;
+    w.nt_prep = &m.nt_prep_buf;
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
     /* A cache group holds one row format: when the MTP head keeps BF16 beside an FP8 trunk,
      * give it its own core group while sharing the FP8 indexer cache group. */
@@ -1148,41 +1330,50 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const bool opt_experts = exp_split_opt && !std::strcmp(exp_split_opt, "experts");
         const bool has_uneven = ctx->expert_split && *ctx->expert_split;
         const bool want_ws = !has_uneven && (opt_width || (!opt_experts && NemoChonkMoe::want_width_split()));
+        const char* env_mtp_ws = std::getenv("RADIANCE_NEMO_MTP_WIDTH_SPLIT");
+        const bool explicit_mtp_ws = env_mtp_ws && *env_mtp_ws && !(env_mtp_ws[0] == '0' && !env_mtp_ws[1]);
         const bool want_mtp_ws =
             !has_uneven && (opt_width || (!opt_experts && NemoChonkMoe::want_mtp_width_split()));
-        bool can_ws = world > 1 && !has_uneven && !ctx->expert_file_tier &&
-                      (s.moe.experts % 2) == 0;
+        const bool ws_base = world > 1 && !has_uneven && !ctx->expert_file_tier &&
+                             (s.moe.experts % 2) == 0;
+        bool can_trunk_ws = ws_base;
+        bool can_mtp_ws = ws_base;
         int64_t bad_width = 0;
         int bad_layer = -1;
-        if (can_ws) {
+        if (ws_base) {
             for (const Layer& lay : m.layers) {
                 if (lay.bl.ffn != 'E') continue;
                 const int64_t lw = s.moe_ff_at(lay.bl.ffn_at);
                 if (lw % ((int64_t)world * 128) != 0) {
-                    can_ws = false;
+                    can_trunk_ws = false;
                     bad_width = lw;
                     bad_layer = lay.bl.ffn_at;
                     break;
                 }
             }
-            if (can_ws && m.want_mtp && want_mtp_ws) {
+            if (m.want_mtp) {
                 const int ml = (int)s.n_sub;
                 const int64_t mw = s.moe_ff_at(ml);
                 if (mw % ((int64_t)world * 128) != 0) {
-                    can_ws = false;
-                    bad_width = mw;
-                    bad_layer = ml;
+                    can_mtp_ws = false;
+                    if (bad_layer < 0) {
+                        bad_width = mw;
+                        bad_layer = ml;
+                    }
                 }
             }
         }
+        const bool can_ws = can_trunk_ws && (!m.want_mtp || !want_mtp_ws || can_mtp_ws);
         if (opt_width && !can_ws && world > 1) {
             fprintf(stderr, "radiance: mistrallarge5: -o expert-split=width cannot split %lld-wide "
                             "experts (layer %d) across %d ranks under this configuration\n",
                     (long long)(bad_layer >= 0 ? bad_width : s.moe.expert_ff), bad_layer, world);
             return RAD_E_UNSUPPORTED;
         }
+        m.want_mtp_ws = want_mtp_ws;
+        m.can_mtp_ws = can_mtp_ws;
         const bool use_ws = want_ws && can_ws;
-        const bool use_mtp_ws = want_mtp_ws && can_ws;
+        const bool use_mtp_ws = want_mtp_ws && (explicit_mtp_ws ? can_mtp_ws : can_ws);
         RAD_ARCH_TRY(NemoChonkMoe::configure_tp(s.moe, world, ctx->rank, use_ws, &m.moe_cfg,
                                                 ctx->expert_split));
         m.mtp_moe_shape = s.moe_shape_for((int)s.n_sub);
@@ -1232,6 +1423,71 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "has no MTP head (mtp_linear, mtp_layers.0.*: converted with --max-spec "
                             "0, or before the head was declared); serve with 0\n", ctx->max_spec);
             return RAD_E_UNSUPPORTED;
+        }
+        if (!m.trunk_i8) {
+            /* If the trunk is pure ktqi/bf16 while MTP layer n_sub keeps rotated-int8 linears,
+             * enable the shared int8 activation planes so MTP SDSA/MoE linears resolve cleanly. */
+            const int ml = (int)s.n_sub;
+            const char* mpre = m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre);
+            char mbuf[64];
+            bool mtp_i8 = false;
+            int64_t mtp_g8 = RAD_SCALE_GROUP;
+            auto note_mtp_i8 = [&](const NemoLinKTQ& lin) {
+                if (lin.probed_i8) {
+                    if (!mtp_i8) mtp_g8 = lin.probed_g8;
+                    mtp_i8 = true;
+                }
+            };
+            NemoLinKTQ mtp_qkv_p{}, mtp_wqb_p{}, mtp_wo_p{};
+            std::snprintf(mbuf, sizeof mbuf, "blk.%d.attn_qkv", ml);
+            RAD_ARCH_TRY(mtp_qkv_p.probe(
+                b, m.mtp.nm, g, Sdsa::resolve_stem(b, m.mtp.nm, mbuf),
+                { m.mtp.nm.ckpt("%s.wq.weight", mpre), m.mtp.nm.ckpt("%s.wk.weight", mpre),
+                  m.mtp.nm.ckpt("%s.wv.weight", mpre) }));
+            m.mtp_sdsa.qkv.mapped = true;
+            note_mtp_i8(mtp_qkv_p);
+            std::snprintf(mbuf, sizeof mbuf, "blk.%d.attn_idx_wq_b", ml);
+            RAD_ARCH_TRY(mtp_wqb_p.probe(
+                b, m.mtp.nm, g, Sdsa::resolve_stem(b, m.mtp.nm, mbuf),
+                { m.mtp.nm.ckpt("%s.indexer.wq_b.weight", mpre) }));
+            m.mtp_sdsa.idx_wq_b.mapped = true;
+            note_mtp_i8(mtp_wqb_p);
+            std::snprintf(mbuf, sizeof mbuf, "blk.%d.attn_output", ml);
+            RAD_ARCH_TRY(mtp_wo_p.probe(
+                b, m.mtp.nm, g, Sdsa::resolve_stem(b, m.mtp.nm, mbuf),
+                { m.mtp.nm.ckpt("%s.wo.weight", mpre) }));
+            m.mtp_sdsa.wo.mapped = true;
+            note_mtp_i8(mtp_wo_p);
+            std::snprintf(mbuf, sizeof mbuf, "blk.%d.ffn_latent_in", ml);
+            RAD_ARCH_TRY(m.mtp_moe.fc1.probe(
+                b, m.mtp.nm, g, NemoChonkMoe::resolve_stem(b, m.mtp.nm, mbuf),
+                { m.mtp.nm.ckpt("%s.routed_expert_down_proj.weight", Ml5Mtp::kPre) }));
+            note_mtp_i8(m.mtp_moe.fc1);
+            std::snprintf(mbuf, sizeof mbuf, "blk.%d.ffn_latent_out", ml);
+            RAD_ARCH_TRY(m.mtp_moe.fc2.probe(
+                b, m.mtp.nm, g, NemoChonkMoe::resolve_stem(b, m.mtp.nm, mbuf),
+                { m.mtp.nm.ckpt("%s.routed_expert_up_proj.weight", Ml5Mtp::kPre) }));
+            note_mtp_i8(m.mtp_moe.fc2);
+            std::snprintf(mbuf, sizeof mbuf, "blk.%d.ffn_up_shexp", ml);
+            RAD_ARCH_TRY(m.mtp_moe.shared.up.probe(
+                b, m.mtp.nm, g, NemoChonkMoe::resolve_stem(b, m.mtp.nm, mbuf),
+                { m.mtp.nm.ckpt("%s.shared_experts.w1.weight", Ml5Mtp::kPre) }));
+            note_mtp_i8(m.mtp_moe.shared.up);
+            std::snprintf(mbuf, sizeof mbuf, "blk.%d.ffn_down_shexp", ml);
+            RAD_ARCH_TRY(m.mtp_moe.shared.down.probe(
+                b, m.mtp.nm, g, NemoChonkMoe::resolve_stem(b, m.mtp.nm, mbuf),
+                { m.mtp.nm.ckpt("%s.shared_experts.w2.weight", Ml5Mtp::kPre) }));
+            note_mtp_i8(m.mtp_moe.shared.down);
+            if (mtp_i8) {
+                m.trunk_i8 = true;
+                g.w_bf16 = false;
+                m.trunk_g8 = mtp_qkv_p.probed_i8 ? mtp_qkv_p.probed_g8 : mtp_g8;
+                m.ffn_in_g8 = m.mtp_moe.shared.up.probed_i8 ? m.mtp_moe.shared.up.probed_g8
+                                                            : m.trunk_g8;
+                m.sff_g8 = m.mtp_moe.shared.down.probed_i8 ? m.mtp_moe.shared.down.probed_g8
+                                                           : m.trunk_g8;
+                m.fc2_g8 = m.mtp_moe.fc2.probed_i8 ? m.mtp_moe.fc2.probed_g8 : m.trunk_g8;
+            }
         }
     }
     /* The int8 trunk's activations are quantised per the trunk's scale group (declare_trunk). */
@@ -1582,9 +1838,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
         {
-            const LinearQ& ffn_up = (bl.ffn == '-') ? lay.dense.mlp.up : lay.moe.shared.up;
-            const bool ffn_reads_x = ffn_up.bf16 || ffn_up.ggml != nullptr || ffn_up.row_i8 ||
-                                     ffn_up.w4 || (ffn_up.i8 && ffn_up.op_q != 0);
+            const NemoLinKTQ& ffn_up = (bl.ffn == '-') ? lay.dense.mlp.up : lay.moe.shared.up;
+            const bool ffn_reads_x = ffn_up.is_ktqi || ffn_up.bf16 || ffn_up.ggml != nullptr ||
+                                     ffn_up.row_i8 || ffn_up.w4 ||
+                                     (ffn_up.i8 && ffn_up.op_q != 0);
             if (ffn_reads_x && !need_ffn_x) {
                 fprintf(stderr, "radiance: nemochonk_ktq: layer %d FFN up consumer reads bf16 x "
                                 "while ffn_read suppressed want_x\n", j);
@@ -1641,10 +1898,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       l1_uses_route_q8 ? m.route.s8 : (rad_buf)0,
                                       l1_uses_lat_fp8 ? m.moe_wire.lat.q : (rad_buf)0,
                                       l1_uses_lat_fp8 ? m.moe_wire.lat.s : (rad_buf)0,
+                                      m.nt_prep_route_buf.buf,
                                       mw.logits, mw.ids, mw.ew, mw.eoff, mw.sorted,
                                       l1_uses_route_inv ? mw.inv : (rad_buf)0 })
                 if (rb) cbufs[ncb++] = rb;
         }
+        if (m.nt_prep_buf.buf) cbufs[ncb++] = m.nt_prep_buf.buf;
         cbufs[ncb++] = m.S;
         cbufs[ncb++] = m.y;
         if (l1_uses_rd && m.rd) cbufs[ncb++] = m.rd;

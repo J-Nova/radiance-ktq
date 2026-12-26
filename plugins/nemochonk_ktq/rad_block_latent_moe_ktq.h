@@ -87,14 +87,15 @@ inline Geom mistrallarge5_expert_geom(const Geom& g, int64_t width) {
  * dense/shared-expert kernel) -> down [embd, ff]. Supports TP sharding
  * (RAD_SHARD_ROW on up, RAD_SHARD_COL on down + all_reduce) when width divides world * i8_group. */
 struct NemoChonkRelu2Mlp {
-    LinearQ   up{}, down{};
-    GateQuant act{};
-    ActQ      in{}, ff{};
-    rad_buf   hup = 0, out = 0;
-    rad_op    op_act_i8 = 0, op_up_relu2_i8g = 0, op_ar = 0;
-    int64_t   n_ff = 0, n_embd = 0, up_relu2_rows = 0;
-    bool      sharded = false;
-    bool      own_reduce = true;
+    NemoLinKTQ up{}, down{};
+    GateQuant  act{};
+    ActQ       in{}, ff{};
+    rad_buf    hup = 0, out = 0;
+    rad_op     op_act_i8 = 0, op_up_relu2_i8g = 0, op_ar = 0;
+    int64_t    n_ff = 0, n_embd = 0, up_relu2_rows = 0;
+    bool       sharded = false;
+    bool       own_reduce = true;
+    rad::ktq::KtqNtPrepBuf* nt_prep_buf = nullptr;
 
     static bool want_fuse_up_relu2() {
         const char* e = std::getenv("RADIANCE_NEMO_FUSE_UP_RELU2");
@@ -146,6 +147,7 @@ struct NemoChonkRelu2Mlp {
         if (!up.mapped) RAD_ARCH_TRY(up.probe(b, nm, g, up_base, { src_up }));
         if (!down.mapped) RAD_ARCH_TRY(down.probe(b, nm, g, down_base, { src_down }));
         int64_t shard_align = down.probed_i8 ? down.probed_g8 : 0;
+        if ((up.is_ktqi || down.is_ktqi) && shard_align < 128) shard_align = 128;
         {
             RadEncoding up_enc{}, dn_enc{};
             if (weight_enc(b, nm.f("%s.weight", up_base), &up_enc) && linear_is_trellis(up_enc)) {
@@ -168,6 +170,7 @@ struct NemoChonkRelu2Mlp {
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", up_base), n_ff, g.n_embd));
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", down_base), g.n_embd, n_ff));
         const RadWeightGroup grp = grp_layer(layer);
+        up.nt_prep_buf = nt_prep_buf;
         RAD_ARCH_TRY(up.declare(b, nm, g, up_base, n_ff, g.n_embd,
                                 do_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp,
                                 { src_up }, in, hup));
@@ -241,6 +244,7 @@ struct NemoChonkRelu2Mlp {
                 }
             }
         }
+        down.nt_prep_buf = nt_prep_buf;
         RAD_ARCH_TRY(down.declare(b, nm, g, down_base, g.n_embd, n_ff,
                                   do_shard ? RAD_SHARD_COL : RAD_SHARD_NONE, grp,
                                   { src_down }, ff, out));
@@ -299,6 +303,7 @@ struct NemoChonkDense {
         rad_buf out = 0;   /* [max_tok, embd]      bf16, the update; set by the caller */
         rad_buf up = 0;    /* [max_tok, dense_ff]  bf16, w1's output */
         ActQ    ff{};      /* [max_tok, dense_ff]  the clamped relu^2 (+ codes for a quantised w2) */
+        rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
     };
     Geom              g{};
     Wire              w{};
@@ -350,6 +355,7 @@ struct NemoChonkDense {
                 return legacy;
             return stem;
         };
+        mlp.nt_prep_buf = w.nt_prep;
         return mlp.declare(b, nm, g, l, res(up_buf), res(dn_buf),
                            nm.ckpt("%s.ffn.ffn.w1.weight", pre),
                            nm.ckpt("%s.ffn.ffn.w2.weight", pre), s.dense_ff, s.clamp, w.in, w.up,
@@ -396,6 +402,8 @@ struct NemoChonkMoe {
         /* The routed arm's planes (logits, ids, f32 ew, eoff, ecnt, sorted, egu, eff at group 32,
          * edn); its `h` and `route` are set at declare. */
         MoeQKTQ::Wire moe{};
+        rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
+        rad::ktq::KtqNtPrepBuf* nt_prep_route = nullptr;
     };
 
     struct PackAr3840Desc {
@@ -414,7 +422,7 @@ struct NemoChonkMoe {
     int               layer = 0;
     bool              has_lat_q = false;
     rad_weight        w_lnorm = 0;
-    LinearQ           fc1{}, fc2{};
+    NemoLinKTQ        fc1{}, fc2{};
     QuantAct          lat_q{};
     NormQuant         ln_nq{};
     NemoChonkRelu2Mlp shared{};
@@ -799,6 +807,7 @@ struct NemoChonkMoe {
         const char* fc1_src = nm.ckpt("%s.routed_expert_down_proj.weight", pre);
         if (!fc1.mapped) RAD_ARCH_TRY(fc1.probe(b, nm, g, lat_in, { fc1_src }));
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", lat_in), s.latent, s.embd));
+        fc1.nt_prep_buf = w.nt_prep_route ? w.nt_prep_route : w.nt_prep;
         RAD_ARCH_TRY(fc1.declare(b, nm, g, lat_in, s.latent, s.embd,
                                  RAD_SHARD_NONE, grp, { fc1_src }, w.shortcut, w.lat.x));
 
@@ -884,12 +893,21 @@ struct NemoChonkMoe {
     int declare_post_ar(RadBuilder* b, Names& nm, const char* pre,
                         const PackAr3840Desc* pk = nullptr) {
         const RadWeightGroup grp = grp_layer(layer);
+        char lat_out_buf[64], sh_up_buf[64], sh_dn_buf[64];
+        std::snprintf(lat_out_buf, sizeof lat_out_buf, "blk.%d.ffn_latent_out", layer);
+        std::snprintf(sh_up_buf,   sizeof sh_up_buf,   "blk.%d.ffn_up_shexp", layer);
+        std::snprintf(sh_dn_buf,   sizeof sh_dn_buf,   "blk.%d.ffn_down_shexp", layer);
+        const char* fc2_base = resolve_stem(b, nm, lat_out_buf);
+        const char* sh_up    = resolve_stem(b, nm, sh_up_buf);
+        const char* sh_dn    = resolve_stem(b, nm, sh_dn_buf);
+        const char* fc2_src  = nm.ckpt("%s.routed_expert_up_proj.weight", pre);
         {
             const char* nn = nm.f("blk.%d.ffn_latent_norm.weight", layer);
             RAD_ARCH_TRY(map_copy(b, nn, nm.ckpt("%s.routed_expert_norm.weight", pre)));
             w_lnorm = decl_w(b, nn, RAD_F32, { s.latent }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                              grp);
             if (!w_lnorm) return RAD_E_INVAL;
+            if (!fc2.mapped) RAD_ARCH_TRY(fc2.probe(b, nm, g, fc2_base, { fc2_src }));
             op_lat_ar = 0;
             op_lat_ar_ov = 0;
             if (g.world > 1) {
@@ -902,7 +920,8 @@ struct NemoChonkMoe {
             Geom gn = g;
             gn.n_embd = s.latent;
             gn.eps = s.eps;
-            const int fuse_ar = (g.world == 2 && !g.w_bf16 && w.ln.q8_fed && w.ln.q8_rot &&
+            const int fuse_ar = (g.world == 2 && !g.w_bf16 && fc2.probed_i8 &&
+                                 w.ln.q8_fed && w.ln.q8_rot &&
                                  rad_op_declared(b, "ar_rmsnorm_had_quant_i8g"))
                                     ? kArAny : kArNone;
             RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, w.ln, s.latent, 0, 0, fuse_ar));
@@ -950,7 +969,7 @@ struct NemoChonkMoe {
              * prefill overlap is enabled. */
             op_ln_arn4 = 0;
             op_ln_arn4_ov = 0;
-            if ((gn.world == 4 || gn.world == 8) && !g.w_bf16 &&
+            if ((gn.world == 4 || gn.world == 8) && !g.w_bf16 && fc2.probed_i8 &&
                 w.ln.q8_fed && w.ln.q8_rot && w.ln.q8 && w.ln.s8 && w.ln.x &&
                 (w.ln.g8 == 128 || w.ln.g8 == 256) && (s.latent % w.ln.g8) == 0 &&
                 rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
@@ -990,7 +1009,7 @@ struct NemoChonkMoe {
              * prefill overlap is enabled) for n_lat >= 768 (n_lat % 256 == 0) and group in {128, 256}. */
             op_ln_arn6_nrank = 0;
             op_ln_arn6_nrank_ov = 0;
-            if ((gn.world == 4 || gn.world == 8) && !gn.wire_exact && !g.w_bf16 &&
+            if ((gn.world == 4 || gn.world == 8) && !gn.wire_exact && !g.w_bf16 && fc2.probed_i8 &&
                 w.ln.q8_fed && w.ln.q8_rot && w.ln.q8 && w.ln.s8 && w.ln.x &&
                 (w.ln.g8 == 128 || w.ln.g8 == 256) &&
                 (s.latent % 256) == 0 && s.latent >= 768 && (s.latent % w.ln.g8) == 0 &&
@@ -1029,7 +1048,7 @@ struct NemoChonkMoe {
             }
             op_lat_gather_ar = 0;
             lat_gather_ar_max_rows = 0;
-            if ((g.world == 2 || g.world == 4 || g.world == 8) && !g.w_bf16 &&
+            if ((g.world == 2 || g.world == 4 || g.world == 8) && !g.w_bf16 && fc2.probed_i8 &&
                 (s.latent == 768 || s.latent == 1536) && !moe.op_combine &&
                 w.ln.q8_fed && w.ln.q8_rot && w.ln.q8 && w.ln.s8 &&
                 (w.ln.g8 == 128 || w.ln.g8 == 256) && want_fuse_lat_gather_ar() &&
@@ -1061,8 +1080,9 @@ struct NemoChonkMoe {
             const bool pack_geom_ok = (g.n_embd == 3072 && s.latent == 768) ||
                                       (g.n_embd == 5632 && s.latent == 1536);
             if (pk && want_pack_ar3840() && want_fuse_lat_gather_ar() &&
-                (g.world == 2 || g.world == 4 || g.world == 8) && !g.w_bf16 && pack_geom_ok &&
-                !moe.op_combine && pk->u && pk->S && pk->wl && pk->rl && pk->r1 && pk->w1 &&
+                (g.world == 2 || g.world == 4 || g.world == 8) && !g.w_bf16 && fc2.probed_i8 &&
+                pack_geom_ok && !moe.op_combine && pk->u && pk->S && pk->wl && pk->rl &&
+                pk->r1 && pk->w1 &&
                 pk->ffn_out.q8_fed && pk->ffn_out.q8_rot && pk->ffn_out.q8 && pk->ffn_out.s8 &&
                 (pk->ffn_out.g8 == 128 || pk->ffn_out.g8 == 256) &&
                 w.ln.q8_fed && w.ln.q8_rot && w.ln.q8 && w.ln.s8 &&
@@ -1102,15 +1122,6 @@ struct NemoChonkMoe {
                 }
             }
         }
-        char lat_out_buf[64], sh_up_buf[64], sh_dn_buf[64];
-        std::snprintf(lat_out_buf, sizeof lat_out_buf, "blk.%d.ffn_latent_out", layer);
-        std::snprintf(sh_up_buf,   sizeof sh_up_buf,   "blk.%d.ffn_up_shexp", layer);
-        std::snprintf(sh_dn_buf,   sizeof sh_dn_buf,   "blk.%d.ffn_down_shexp", layer);
-        const char* fc2_base = resolve_stem(b, nm, lat_out_buf);
-        const char* sh_up    = resolve_stem(b, nm, sh_up_buf);
-        const char* sh_dn    = resolve_stem(b, nm, sh_dn_buf);
-        const char* fc2_src  = nm.ckpt("%s.routed_expert_up_proj.weight", pre);
-        if (!fc2.mapped) RAD_ARCH_TRY(fc2.probe(b, nm, g, fc2_base, { fc2_src }));
         /* Column-shard fc2 on TP2 (k_loc=384 for Nano latent=768) and TP4 (k_loc=384 for Flash
          * latent=1536) when g8=128 and k_loc satisfies the encoding's column alignment (128 for
          * rotated i8, 256 for W8hForm::Trellis); never shard on TP8 (k_loc=192 % 128 != 0) or on
@@ -1130,6 +1141,7 @@ struct NemoChonkMoe {
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", fc2_base), s.embd,
                                          fc2_sharded ? (s.latent / g.world) : s.latent));
         op_fc2_ar = 0;
+        fc2.nt_prep_buf = w.nt_prep;
         if (fc2_sharded) {
             const int64_t k_loc = s.latent / g.world;
             fc2.a_full_k = s.latent;
@@ -1147,6 +1159,7 @@ struct NemoChonkMoe {
 
         /* ---- the shared expert over ffn_in, and the combine. */
         shared.own_reduce = shared_own_reduce || cfg.combine;
+        shared.nt_prep_buf = w.nt_prep;
         RAD_ARCH_TRY(shared.declare(b, nm, g, layer, sh_up, sh_dn,
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),
                                     nm.ckpt("%s.shared_experts.w2.weight", pre), s.shared_ff,

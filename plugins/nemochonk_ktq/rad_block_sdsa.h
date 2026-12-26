@@ -84,6 +84,7 @@ struct Sdsa {
         rad_buf q_sh = 0, o_sh_x = 0, o_sh_q8 = 0, o_sh_s8 = 0;
         /* Optional TP decode indexer row-sharding scratch ([dec_max_rn, kTopk] / [dec_max_rn]). */
         rad_buf slots_sh = 0, len_sh = 0;
+        rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
     };
 
     struct Caches {
@@ -102,7 +103,7 @@ struct Sdsa {
     int64_t score_cols_m = 0, score_rows_m = 0;
     bool    multi_chunk = false;
 
-    LinearQ    qkv{}, idx_wq_b{}, idx_wkw{}, wo{};
+    NemoLinKTQ qkv{}, idx_wq_b{}, idx_wkw{}, wo{};
     QuantAct   qin_quant{}, attn_quant{};
     rad_weight w_qn_w = 0, w_qn_b = 0, w_kn_w = 0, w_kn_b = 0;
     rad_buf    scores_s = 0, scores_m = 0, scores_l = 0;
@@ -412,6 +413,8 @@ struct Sdsa {
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", qkv_stem),
                                          local_q + 2 * kHeadDim, E,
                                          { local_q, kHeadDim, kHeadDim }));
+        qkv.nt_prep_buf = w.nt_prep;
+        qkv.expect_span_parts = (g.world > 1);
         RAD_ARCH_TRY(qkv.declare(b, nm, g, qkv_stem, local_q + 2 * kHeadDim,
                                  E, RAD_SHARD_ROW, wg,
                                  { nm.ckpt("%s.wq.weight", ckpt), nm.ckpt("%s.wk.weight", ckpt),
@@ -480,14 +483,21 @@ struct Sdsa {
                       { w.in.x }, { w.qin.x });
         if (!op_qnorm) return RAD_E_INVAL;
         if (prune) RAD_ARCH_TRY(rad_op_reads(b, op_qnorm, RAD_BUFS(w.out)));
-        if (w.qin.cq()) RAD_ARCH_TRY(qin_quant.declare(b, g, w.qin, E));
         if (!idx_wq_b.mapped) {
             RAD_ARCH_TRY(map_linear(b, nm.f("%s.weight", wqb_stem),
                                     { nm.ckpt("%s.indexer.wq_b.weight", ckpt) }));
             idx_wq_b.mapped = true;
         }
+        bool wqb_is_ktqi = false;
+        {
+            RadEncoding wqb_enc{};
+            if (weight_enc(b, nm.f("%s.weight", wqb_stem), &wqb_enc))
+                wqb_is_ktqi = ktqi_encoding_is(&wqb_enc);
+        }
+        if (w.qin.cq() && !wqb_is_ktqi) RAD_ARCH_TRY(qin_quant.declare(b, g, w.qin, E));
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", wqb_stem),
                                          idx_heads * kIdxDim, E));
+        idx_wq_b.nt_prep_buf = w.nt_prep;
         RAD_ARCH_TRY(idx_wq_b.declare(b, nm, g, wqb_stem,
                                       idx_heads * kIdxDim, E, RAD_SHARD_NONE, wg,
                                       { nm.ckpt("%s.indexer.wq_b.weight", ckpt) }, w.qin, w.iq));
@@ -812,10 +822,13 @@ struct Sdsa {
         }
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", wo_stem), E, local_q));
         bool wo_rot_i8 = false;
+        bool wo_is_ktqi = false;
         {
             RadEncoding wo_enc{};
             if (weight_enc(b, nm.f("%s.weight", wo_stem), &wo_enc)) {
-                wo_rot_i8 = (linear_is_w8h(wo_enc) || linear_is_wnh(wo_enc)) &&
+                wo_is_ktqi = ktqi_encoding_is(&wo_enc);
+                wo_rot_i8 = !wo_is_ktqi &&
+                            (linear_is_w8h(wo_enc) || linear_is_wnh(wo_enc)) &&
                             linear_w8h_group(wo_enc) == w.attn.g8;
             }
         }
@@ -993,7 +1006,8 @@ struct Sdsa {
         /* The sliced scoring loop reuses the plane; keep the query codes and weights live to it. */
         RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.iqq, w.iqs, w.gate)));
         if (multi_chunk) RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.cu_step, w.cu_part)));
-        if (w.attn.cq()) RAD_ARCH_TRY(attn_quant.declare(b, g, w.attn, local_q));
+        if (w.attn.cq() && !wo_is_ktqi) RAD_ARCH_TRY(attn_quant.declare(b, g, w.attn, local_q));
+        wo.nt_prep_buf = w.nt_prep;
         RAD_ARCH_TRY(wo.declare(b, nm, g, wo_stem, E, local_q,
                                 RAD_SHARD_COL, wg, { nm.ckpt("%s.wo.weight", ckpt) }, w.attn,
                                 w.out));
@@ -1284,7 +1298,7 @@ struct Sdsa {
             RAD_ISSUE_N(ctx, (op_attn_pf && T >= 65) ? op_attn_pf : op_attn, T,
                         bcol(w.qkv, 0, local_q, T), kv_cache(caches.core, layer),
                         brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T));
-            if (!wo.bf16) attn_quant.step(ctx, T);
+            if (!wo.bf16 && !wo.is_ktqi) attn_quant.step(ctx, T);
         }
         wo.step(ctx, w.attn, w.out, T);
         if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
@@ -1488,7 +1502,7 @@ struct Sdsa {
                         brow_slice(w.slots, slice_r0, slice_n, kTopk),
                         brow_slice(w.length, slice_r0, slice_n, 1),
                         brow_slice(w.attn.x, slice_r0, slice_n, local_q));
-            if (!wo.bf16) attn_quant.step_n(ctx, T, slice_r0, slice_n);
+            if (!wo.bf16 && !wo.is_ktqi) attn_quant.step_n(ctx, T, slice_r0, slice_n);
         }
         wo.step(ctx, w.attn, w.out, T, slice_r0, slice_n);
         if (op_ar) {
@@ -1643,7 +1657,7 @@ struct Sdsa {
         } else {
             RAD_ISSUE_N(ctx, op_attn, 1, q1, kv_cache(caches.core, layer),
                         slots1, len1, brows(w.attn.x, 1));
-            attn_quant.step(ctx, 1);
+            if (!wo.bf16 && !wo.is_ktqi) attn_quant.step(ctx, 1);
         }
         wo.step(ctx, w.attn, w.out, 1);
         if (op_ar) RAD_ISSUE_N(ctx, op_ar, E, brows(w.out, 1), RAD_NONE);
@@ -1793,7 +1807,7 @@ struct Sdsa {
         } else {
             RAD_ISSUE_N(ctx, op_attn, S, brows(q_pruned, S), kv_cache(caches.core, layer),
                         brows(w.slots, S), brows(w.length, S), brows(w.attn.x, S));
-            attn_quant.step(ctx, S);
+            if (!wo.bf16 && !wo.is_ktqi) attn_quant.step(ctx, S);
         }
         wo.step(ctx, w.attn, w.out, S);
         if (op_ar) RAD_ISSUE_N(ctx, op_ar, S * g.n_embd, brows(w.out, S), RAD_NONE);
