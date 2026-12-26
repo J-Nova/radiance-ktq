@@ -2430,8 +2430,9 @@ void test_nt_prep_aq_f16_and_act_same() {
         for (int l = 0; l < 88; ++l)
             if (mb_seed.kinds[(size_t)l] == "moe") { moe_l = l; break; }
         assert(moe_l >= 0);
-        for (const auto& it : V3_MAP) mb.kv("ktq.act." + it.first, "a8g128");
-        mb.kv("ktq.act.blk." + std::to_string(moe_l) + ".ffn_up_shexp.weight", "f16");
+        const std::string bad_w = "blk." + std::to_string(moe_l) + ".ffn_up_shexp.weight";
+        for (const auto& it : V3_MAP)
+            mb.kv("ktq.act." + it.first, it.first == bad_w ? "f16" : "a8g128");
         RadModelMeta* m = mb.finish(false, false, false);
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(0, 1, 128, 0, 0);
