@@ -22,6 +22,7 @@ struct V3Weight {
     int64_t rows = 0, cols = 0;
     int r16 = 0;
     int i8 = 0;
+    int i8_group = 128;
 };
 
 static std::unordered_map<std::string, V3Weight> V3_MAP;
@@ -62,7 +63,12 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
                 rad_enc_copy_str(out->scheme, "affine");
                 rad_enc_copy_str(out->transform, "fwht128");
                 rad_enc_add_plane(out, "codes", RAD_I8, 1, 1);
-                rad_enc_add_plane(out, "scale", RAD_BF16, 1, 128);
+                if (w.i8_group == 256) {
+                    rad_enc_add_plane(out, "scale", RAD_U8, 1, 256);
+                    rad_enc_add_plane(out, "scale.1", RAD_BF16, 1, 0);
+                } else {
+                    rad_enc_add_plane(out, "scale", RAD_BF16, 1, w.i8_group);
+                }
                 return RAD_OK;
             }
             return w.r16 ? ktqi_encoding_make_r16(w.m, w.cb, w.stacked, w.rows, w.cols, out)
@@ -346,6 +352,7 @@ void test_probe_and_puzzle_88_tp() {
     RadArchProbe p{};
     assert(nemotronh_ktq::probe(m, &p) == RAD_OK);
     assert(p.shape_probe_ok == 1);
+    assert(p.ar_slots_bounded == 1);
     assert(p.draft_depth == 7);
     assert(p.draft_depth_fixed == 1);
     assert(p.enc_merge == 4);
@@ -366,7 +373,7 @@ void test_probe_and_puzzle_88_tp() {
             }
 
             int moe_up_cnt = 0, moe_dn_cnt = 0, pf_cnt = 0;
-            int aq_mamba = 0, aq_attn = 0, aq_res1 = 0;
+            int aq_mamba = 0, aq_attn = 0, aq_res1 = 0, aq_f16 = 0, aq_f16_res1 = 0;
             for (const auto& op : b.ops) {
                 if (op.op == "prefetch") {
                     ++pf_cnt;
@@ -376,7 +383,7 @@ void test_probe_and_puzzle_88_tp() {
                     assert(pf_b > 0 && pf_b <= nemotronh_ktq::kPrefetchBytes);
                 }
                 if (op.op == KTQI_OP_MOE_GU) assert(false);
-                if (op.op == KTQI_OP_MOE_UP) {
+                if (op.op == KTQI_OP_MOE_UP || op.op == "moe_ktq_up_mod4") {
                     ++moe_up_cnt;
                     bool got_relu2 = false, got_hrot = false;
                     for (const auto& pr : op.p) {
@@ -384,7 +391,7 @@ void test_probe_and_puzzle_88_tp() {
                         if (pr.key == "h_rot" && pr.ival == 1) got_hrot = true;
                     }
                     assert(got_relu2 && got_hrot);
-                } else if (op.op == KTQI_OP_MOE_DN) {
+                } else if (op.op == KTQI_OP_MOE_DN || op.op == KTQI_OP_MOE_DN4) {
                     ++moe_dn_cnt;
                 } else if (op.op == KTQI_OP_ACTQ) {
                     std::string pre, form;
@@ -396,6 +403,11 @@ void test_probe_and_puzzle_88_tp() {
                         if (pr.key == "res") res = pr.ival;
                     }
                     if (form == "xb") continue;
+                    if (form == "f16") {
+                        if (res == 1) ++aq_f16_res1;
+                        else          ++aq_f16;
+                        continue;
+                    }
                     if (res == 1) {
                         ++aq_res1;
                     } else if (pre == "rmsnorm") {
@@ -415,6 +427,8 @@ void test_probe_and_puzzle_88_tp() {
             assert(aq_attn == 8);
             assert(aq_mamba == 80);
             assert(aq_res1 == 88);
+            assert(aq_f16 == 88);
+            assert(aq_f16_res1 == 88);
 
             auto dc = rad_fake::kit(b, { 1 }, {});
             auto pf = rad_fake::kit(b, {}, { 512 }, 512);
@@ -581,6 +595,8 @@ void test_shared_experts_bf16_and_ktq() {
             if (it.first == "output.weight") continue;
             if (sm == kSharedMixedF16 &&
                 (it.first.find("shexp") != std::string::npos)) {
+                V3_MAP[it.first].cb = KTQI_CB_CUB;
+                V3_MAP[it.first].m = 72;
                 mb.kv("ktq.act." + it.first, "f16");
             } else {
                 mb.kv("ktq.act." + it.first, "a8g128");
@@ -648,7 +664,7 @@ void test_shared_experts_bf16_and_ktq() {
                         if (pr.key == "planes") planes = pr.ival;
                         if (pr.key == "res") res = pr.ival;
                     }
-                    if (form == "xb" || res != 0) continue;
+                    if (form == "xb" || form == "f16" || res != 0) continue;
                     if (planes == 2) ++aq_2plane;
                     if (planes == 1) ++aq_1plane;
                 }
@@ -1281,8 +1297,9 @@ void test_per_layer_width_shard_and_ep_fallback() {
         CHECK_PASSES(b, v);
     }
 
-    /* TP4: ff=1536 stays width-sharded (384 per rank), while ff=2304 falls back to EP. */
-    for (int rank : { 0, 3 }) {
+    /* TP4: ff=1536 uses 2-class width-sharding (384 per rank), while ff=2304 uses 4-class
+     * ff_lo4/ff_hi4 width-sharding (640 widest per rank). */
+    for (int rank : { 0, 1, 2, 3 }) {
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(rank, 4, 512, 0);
         assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
@@ -1290,9 +1307,11 @@ void test_per_layer_width_shard_and_ep_fallback() {
         const auto& c1 = mod.layers[(size_t)l_1536].moe.moe.c;
         const auto& c2 = mod.layers[(size_t)l_2304].moe.moe.c;
         assert(c1.n_expert == 240 && c1.n_expert_all == 240 && c1.expert_base == 0 &&
-               c1.probed_expert == 0 && c1.n_ff_exp == 384);
-        assert(c2.n_expert == 76 && c2.n_expert_all == 304 && c2.expert_base == rank * 76 &&
-               c2.probed_expert == rank * 76 && c2.n_ff_exp == 2304);
+               c1.probed_expert == 0 && c1.n_ff_exp == 384 && c1.n_ff_exp_full == 1536);
+        assert(c2.n_expert == 304 && c2.n_expert_all == 304 && c2.expert_base == 0 &&
+               c2.probed_expert == 0 && c2.n_ff_exp == 640 && c2.n_ff_exp_full == 2304);
+        assert(mod.layers[(size_t)l_2304].moe.moe.ktq_up_mod4);
+        assert(mod.layers[(size_t)l_2304].moe.moe.op_dn_gather == 0);
 
         const std::string p1 = "blk." + std::to_string(l_1536) + ".";
         const RecWeight* up1 = find_weight(b, p1 + "ffn_up_exps.0.weight.record");
@@ -1302,29 +1321,45 @@ void test_per_layer_width_shard_and_ep_fallback() {
         assert(dn1->d.shard == RAD_SHARD_COL && dn1->d.shape[1] == 384);
 
         const std::string p2 = "blk." + std::to_string(l_2304) + ".";
-        const std::string e0 = std::to_string(rank * 76);
-        const RecWeight* up2_rec = find_weight(b, p2 + "ffn_up_exps." + e0 + ".weight.record");
-        const RecWeight* up2_svh = find_weight(b, p2 + "ffn_up_exps." + e0 + ".weight.svh");
-        const RecWeight* dn2_rec = find_weight(b, p2 + "ffn_down_exps." + e0 + ".weight.record");
-        const RecWeight* dn2_suh = find_weight(b, p2 + "ffn_down_exps." + e0 + ".weight.suh");
-        assert(up2_rec && up2_svh && dn2_rec && dn2_suh);
-        assert(up2_rec->d.shard == RAD_SHARD_NONE && up2_rec->d.shape[0] == 2304 / 16);
-        assert(up2_svh->d.shard == RAD_SHARD_NONE && up2_svh->d.shape[0] == 2304);
-        assert(dn2_rec->d.shard == RAD_SHARD_NONE &&
-               dn2_rec->d.shape[1] == ktqi_row_words(2304, 64));
-        assert(dn2_suh->d.shard == RAD_SHARD_NONE && dn2_suh->d.shape[1] == 2304);
+        for (int q = 0; q < 4; ++q) {
+            int64_t lo = 0, hi = 0;
+            nemotronh_ktq::slice_of(2304 / 128, 4, rank, q, &lo, &hi);
+            assert(c2.ff_lo4[q] == lo * 128 && c2.ff_hi4[q] == hi * 128);
+            const std::string eq = std::to_string(q);
+            const RecWeight* up2_rec = find_weight(b, p2 + "ffn_up_exps." + eq + ".weight.record");
+            const RecWeight* dn2_suh = find_weight(b, p2 + "ffn_down_exps." + eq + ".weight.suh");
+            assert(up2_rec && dn2_suh);
+            assert(up2_rec->span_set && up2_rec->span_lo == lo * 8 && up2_rec->span_hi == hi * 8);
+            assert(dn2_suh->span_set && dn2_suh->span_lo == lo * 128 && dn2_suh->span_hi == hi * 128);
+        }
 
         const auto& w1 = mod.layers[(size_t)l_1536].moe.moe.w;
         const auto& w2 = mod.layers[(size_t)l_2304].moe.moe.w;
         assert(b.bufs[(size_t)w1.eoff - 1].d.shape[0] == 241);
         assert(b.bufs[(size_t)w1.ecnt - 1].d.shape[0] == 240);
-        assert(b.bufs[(size_t)w2.eoff - 1].d.shape[0] == 77);
-        assert(b.bufs[(size_t)w2.ecnt - 1].d.shape[0] == 76);
+        assert(b.bufs[(size_t)w2.eoff - 1].d.shape[0] == 305);
+        assert(b.bufs[(size_t)w2.ecnt - 1].d.shape[0] == 304);
 
         auto dc = rad_fake::kit(b, { 1 }, {});
         auto pf = rad_fake::kit(b, {}, { 512 }, 512);
         auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { dc.get(), pf.get() }, rank, 4);
         CHECK_PASSES(b, v);
+    }
+
+    /* When moe_ktq_up_mod4 is undeclared on TP4, ff=2304 falls back cleanly to EP. */
+    for (int rank : { 0, 3 }) {
+        RadBuilder b{};
+        b.undeclared.insert("moe_ktq_up_mod4");
+        RadBuildCtx ctx = make_ctx(rank, 4, 512, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+        const auto& mod = *nemotronh_ktq::g_models[ctx.slot_base + ctx.rank];
+        const auto& c2 = mod.layers[(size_t)l_2304].moe.moe.c;
+        assert(c2.n_expert == 76 && c2.n_expert_all == 304 && c2.expert_base == rank * 76 &&
+               c2.probed_expert == rank * 76 && c2.n_ff_exp == 2304);
+        const std::string p2 = "blk." + std::to_string(l_2304) + ".";
+        const std::string e0 = std::to_string(rank * 76);
+        const RecWeight* up2_rec = find_weight(b, p2 + "ffn_up_exps." + e0 + ".weight.record");
+        assert(up2_rec && up2_rec->d.shard == RAD_SHARD_NONE && up2_rec->d.shape[0] == 2304 / 16);
     }
 
     /* RADIANCE_EXPERTS_WHOLE=1 forces EP fallback even when ff divides 128 * world. */
@@ -1387,7 +1422,7 @@ void test_classes_key_no_collision() {
     };
     const Case cases[] = {
         { 2, { { 240, 2304 }, { 240, 1152 } }, 1152 },
-        { 4, { { 240, 2560 }, { 240, 640 } }, 640 }
+        { 4, { { 240, 1536 }, { 240, 384 } }, 384 }
     };
 
     for (const Case& cs : cases) {
@@ -1872,8 +1907,8 @@ void test_moe_router_fuse_inv_and_sideops() {
             const auto ops4k = rad_fake::issued_ops(b, *v4k[0]);
             assert(rad_fake::count_issued(ops4k, "router_sigmoid_topk_scatter") == 0);
             assert(rad_fake::count_issued(ops4k, "moe_scatter_inv") == 80);
-            assert(rad_fake::count_issued(ops4k, KTQI_OP_MOE_DNG) == 80);
-            assert(rad_fake::count_issued(ops4k, "moe_gather_inv") == 0);
+            assert(rad_fake::count_issued(ops4k, KTQI_OP_MOE_DNG) == (world == 4 ? 56 : 80));
+            assert(rad_fake::count_issued(ops4k, "moe_gather_inv") == (world == 4 ? 24 : 0));
             const int i_gat2 = find_issue(*v4k[0], KTQI_OP_MOE_DNG, "", 1);
             const int i_sup = find_issue(*v4k[0], rad::ktq::kKtqiDenseOp, p + "ffn_up_shexp.weight.record");
             const int i_sdn = find_issue(*v4k[0], rad::ktq::kKtqiDenseOp, p + "ffn_down_shexp.weight.record");
@@ -1992,8 +2027,9 @@ void test_issue_256_arn_i8v_dng_span_p2() {
     /* 3. TP2 coexistence with a8g128:
      * - T = 1 (form=xb) and T = 32 (int8_verify): input norm uses ktqi_actq + standalone all_reduce,
      *   while final norm still fuses into ar_rmsnorm (88 ktqi_actq, 1 ar_rmsnorm, 88 all_reduce).
-     * - T = 8 (between xb=1 and int8_verify=17): aq_in is inactive, so all 89 collectives fuse
-     *   into ar_rmsnorm (0 ktqi_actq, 89 ar_rmsnorm, 0 all_reduce). */
+     * - T = 8 (2..16 band): default KTQ_FUSE_AQ_F16 uses form="f16" ktqi_actq (88 ktqi_actq, 1
+     *   ar_rmsnorm, 88 all_reduce); with KTQ_FUSE_AQ_F16=0, all 89 collectives fuse into
+     *   ar_rmsnorm (0 ktqi_actq, 89 ar_rmsnorm, 0 all_reduce). */
     {
         MetaBuild mb;
         RadModelMeta* m = mb.finish(false, false, true);
@@ -2007,18 +2043,24 @@ void test_issue_256_arn_i8v_dng_span_p2() {
         auto k32 = rad_fake::kit(b, {}, { 32 }, 1);
         auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { k1.get(), k8.get(), k32.get() }, 0, 2);
         CHECK_PASSES(b, v);
-        for (size_t idx : { (size_t)0, (size_t)2 }) {
+        for (size_t idx : { (size_t)0, (size_t)1, (size_t)2 }) {
             const auto ops = rad_fake::issued_ops(b, *v[idx]);
             assert(rad_fake::count_issued(ops, "ktqi_actq") == 88);
             assert(rad_fake::count_issued(ops, "ar_rmsnorm") == 1);
             assert(rad_fake::count_issued(ops, "all_reduce") == 88);
         }
-        {
-            const auto ops8 = rad_fake::issued_ops(b, *v[1]);
-            assert(rad_fake::count_issued(ops8, "ktqi_actq") == 0);
-            assert(rad_fake::count_issued(ops8, "ar_rmsnorm") == 89);
-            assert(rad_fake::count_issued(ops8, "all_reduce") == 0);
-        }
+
+        EnvGuard aq_f16_guard("KTQ_FUSE_AQ_F16");
+        setenv("KTQ_FUSE_AQ_F16", "0", 1);
+        RadBuilder b_off{};
+        assert(nemotronh_ktq::declare(&b_off, m, &ctx) == RAD_OK);
+        auto k8_off = rad_fake::kit(b_off, { 8 }, {});
+        auto v_off = rad_fake::run_passes(b_off, nemotronh_ktq::step, { k8_off.get() }, 0, 2);
+        CHECK_PASSES(b_off, v_off);
+        const auto ops8 = rad_fake::issued_ops(b_off, *v_off[0]);
+        assert(rad_fake::count_issued(ops8, "ktqi_actq") == 0);
+        assert(rad_fake::count_issued(ops8, "ar_rmsnorm") == 89);
+        assert(rad_fake::count_issued(ops8, "all_reduce") == 0);
     }
 }
 
@@ -2114,6 +2156,364 @@ void test_int8_records() {
     V3_MAP.clear();
 }
 
+void test_iq8r_shared_expert_sg256() {
+    std::printf("[TEST] IQ8R (i8_group=256) shared expert sg=256 alignment across TP1/2/4...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(false, false, false);
+    reg_bolt_ktqi(mb_seed, kHeadKtqR16, kSharedKtq);
+    for (int l = 0; l < 88; ++l) {
+        if (mb_seed.kinds[(size_t)l] != "moe") continue;
+        const std::string dn = "blk." + std::to_string(l) + ".ffn_down_shexp.weight";
+        V3_MAP[dn].i8 = 1;
+        V3_MAP[dn].i8_group = 256;
+    }
+
+    int moe_l = -1;
+    for (int l = 0; l < 88; ++l)
+        if (mb_seed.kinds[(size_t)l] == "moe") { moe_l = l; break; }
+    assert(moe_l >= 0);
+    const std::string dn_nm = "blk." + std::to_string(moe_l) + ".ffn_down_shexp.weight";
+    const std::string up_rec = "blk." + std::to_string(moe_l) + ".ffn_up_shexp.weight.record";
+
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(false, false, true);
+
+    /* TP1: unspanned [5376] */
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 0, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+        const RecWeight* wdn = find_weight(b, dn_nm);
+        assert(wdn && !wdn->span_set && wdn->d.shape[1] == 5376);
+        auto pf = rad_fake::kit(b, {}, { 128 }, 0);
+        auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { pf.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+    }
+
+    /* TP2: 21 * 256 -> rank 0 gets [0, 2816), rank 1 gets [2816, 5376). */
+    const int64_t tp2_lo[2] = { 0, 2816 }, tp2_hi[2] = { 2816, 5376 };
+    for (int rank : { 0, 1 }) {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(rank, 2, 256, 0, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+        const RecWeight* wdn = find_weight(b, dn_nm);
+        const RecWeight* wup = find_weight(b, up_rec);
+        assert(wdn && wup);
+        assert(wdn->span_set && wdn->span_lo == tp2_lo[rank] && wdn->span_hi == tp2_hi[rank]);
+        assert(wup->span_set && wup->span_lo == tp2_lo[rank] / 16 && wup->span_hi == tp2_hi[rank] / 16);
+        assert((tp2_hi[rank] - tp2_lo[rank]) % 256 == 0);
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 128 }, 0);
+        auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { dc.get(), pf.get() }, rank, 2);
+        CHECK_PASSES(b, v);
+    }
+
+    /* TP4: 21 * 256 -> {1536, 1280, 1280, 1280} all 256-aligned. */
+    const int64_t tp4_lo[4] = { 0, 1536, 2816, 4096 };
+    const int64_t tp4_hi[4] = { 1536, 2816, 4096, 5376 };
+    for (int rank : { 0, 1, 2, 3 }) {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(rank, 4, 256, 0, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+        const RecWeight* wdn = find_weight(b, dn_nm);
+        const RecWeight* wup = find_weight(b, up_rec);
+        assert(wdn && wup);
+        assert(wdn->span_set && wdn->span_lo == tp4_lo[rank] && wdn->span_hi == tp4_hi[rank]);
+        assert(wup->span_set && wup->span_lo == tp4_lo[rank] / 16 && wup->span_hi == tp4_hi[rank] / 16);
+        assert((tp4_hi[rank] - tp4_lo[rank]) % 256 == 0);
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 128 }, 0);
+        auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { dc.get(), pf.get() }, rank, 4);
+        CHECK_PASSES(b, v);
+    }
+    V3_MAP.clear();
+}
+
+void test_tp4_mod4_uneven_widths_and_expert_file_tier() {
+    std::printf("[TEST] TP4 ff_lo4/ff_hi4 (ff=1792, 2304) and ctx->expert_file_tier EP...\n");
+    EnvGuard whole_guard("RADIANCE_EXPERTS_WHOLE");
+    unsetenv("RADIANCE_EXPERTS_WHOLE");
+
+    const std::vector<std::pair<int64_t, int64_t>> ef_mix = {
+        { 240, 1536 }, { 304, 1792 }, { 368, 2304 }
+    };
+    MetaBuild mb_seed;
+    mb_seed.finish(false, false, false, &ef_mix);
+    reg_bolt_ktqi(mb_seed, kHeadKtqR16, kSharedKtq, &ef_mix);
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(false, false, true, &ef_mix);
+
+    int l_1536 = -1, l_1792 = -1, l_2304 = -1;
+    for (int l = 0; l < 88; ++l) {
+        if (mb.kinds[(size_t)l] != "moe") continue;
+        if (l_1536 < 0 && LAYER_EF[(size_t)l].second == 1536) l_1536 = l;
+        if (l_1792 < 0 && LAYER_EF[(size_t)l].second == 1792) l_1792 = l;
+        if (l_2304 < 0 && LAYER_EF[(size_t)l].second == 2304) l_2304 = l;
+    }
+    assert(l_1536 >= 0 && l_1792 >= 0 && l_2304 >= 0);
+
+    for (int rank : { 0, 1, 2, 3 }) {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(rank, 4, 512, 0, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+        const auto& mod = *nemotronh_ktq::g_models[ctx.slot_base + ctx.rank];
+        const auto& c1 = mod.layers[(size_t)l_1536].moe.moe.c;
+        const auto& c2 = mod.layers[(size_t)l_1792].moe.moe.c;
+        const auto& c3 = mod.layers[(size_t)l_2304].moe.moe.c;
+        assert(c1.n_ff_exp == 384 && !mod.layers[(size_t)l_1536].moe.moe.ktq_up_mod4);
+        assert(c2.n_ff_exp == 512 && c2.n_ff_exp_full == 1792 &&
+               mod.layers[(size_t)l_1792].moe.moe.ktq_up_mod4 &&
+               mod.layers[(size_t)l_1792].moe.moe.op_dn_gather == 0);
+        assert(c3.n_ff_exp == 640 && c3.n_ff_exp_full == 2304 &&
+               mod.layers[(size_t)l_2304].moe.moe.ktq_up_mod4 &&
+               mod.layers[(size_t)l_2304].moe.moe.op_dn_gather == 0);
+        for (int q = 0; q < 4; ++q) {
+            int64_t lo = 0, hi = 0;
+            nemotronh_ktq::slice_of(1792 / 128, 4, rank, q, &lo, &hi);
+            assert(c2.ff_lo4[q] == lo * 128 && c2.ff_hi4[q] == hi * 128);
+        }
+        assert(rad_fake::count_op(b, "moe_ktq_up_mod4") > 0);
+        assert(rad_fake::count_op(b, KTQI_OP_MOE_DN4) > 0);
+
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 512 }, 512);
+        auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { dc.get(), pf.get() }, rank, 4);
+        CHECK_PASSES(b, v);
+    }
+
+    /* ctx->expert_file_tier = 1 forces whole-expert EP on both even (1536) and mod4 (1792, 2304). */
+    for (int rank : { 0, 3 }) {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(rank, 4, 512, 0, 0);
+        ctx.expert_file_tier = 1;
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+        const auto& mod = *nemotronh_ktq::g_models[ctx.slot_base + ctx.rank];
+        const auto& c1 = mod.layers[(size_t)l_1536].moe.moe.c;
+        const auto& c2 = mod.layers[(size_t)l_1792].moe.moe.c;
+        const auto& c3 = mod.layers[(size_t)l_2304].moe.moe.c;
+        assert(c1.n_expert == 60 && c1.n_expert_all == 240 && c1.expert_base == rank * 60 &&
+               c1.n_ff_exp == 1536);
+        assert(c2.n_expert == 76 && c2.n_expert_all == 304 && c2.expert_base == rank * 76 &&
+               c2.n_ff_exp == 1792);
+        assert(c3.n_expert == 92 && c3.n_expert_all == 368 && c3.expert_base == rank * 92 &&
+               c3.n_ff_exp == 2304);
+        assert(rad_fake::count_op(b, "moe_ktq_up_mod4") == 0);
+        assert(rad_fake::count_op(b, KTQI_OP_MOE_DN4) == 0);
+
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 512 }, 512);
+        auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { dc.get(), pf.get() }, rank, 4);
+        CHECK_PASSES(b, v);
+    }
+    V3_MAP.clear();
+}
+
+void test_nt_prep_aq_f16_and_act_same() {
+    std::printf("[TEST] KtqNtPrep, KtqAq(form=f16), fp8g128/i8g128, and ktq_act_same...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(false, false, false);
+
+    /* 1. Pure cub (act="f16") trunk: aq_f16 serves T <= 128, ktqi_nt_prep serves T > 128. */
+    reg_bolt_ktqi(mb_seed, kHeadKtqR16, kSharedKtq);
+    for (auto& kv : V3_MAP) {
+        if (kv.first == "output.weight") continue;
+        kv.second.cb = KTQI_CB_CUB;
+        kv.second.m = 72;
+    }
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(false, false, false);
+
+        for (int world : { 1, 2 }) {
+            RadBuilder b{};
+            RadBuildCtx ctx = make_ctx(0, world, 256, 0, 0);
+            ctx.max_seqs = 8;
+            assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+
+            /* 40 Mamba + 8 Attn + 40 LatentMoE = 88 ktqi_nt_prep sites (plus res=1 + plain). */
+            int n_prep_primary = 0, n_prep_res = 0, n_aq_f16 = 0;
+            for (const auto& op : b.ops) {
+                if (op.op == "ktqi_nt_prep") {
+                    const long long lo = rad_fake::pint(&op, "M");
+                    const long long res = rad_fake::pint(&op, "res");
+                    if (res == 1) ++n_prep_res;
+                    else if (rad_fake::pstr(&op, "pre") == "rmsnorm") {
+                        assert(lo == KTQI_AQ_MIN_ROWS);
+                        ++n_prep_primary;
+                    }
+                } else if (op.op == KTQI_OP_ACTQ && rad_fake::pstr(&op, "form") == "f16" &&
+                           rad_fake::pint(&op, "res") != 1) {
+                    ++n_aq_f16;
+                }
+            }
+            assert(n_prep_primary == 88 && n_prep_res == 88 && n_aq_f16 == 88);
+
+            const auto& mod = *nemotronh_ktq::g_models[0];
+            assert(mod.aq.buf_f16 != 0 && mod.nt_prep.buf != 0);
+            std::set<rad_buf> conc(b.concurrent.begin(), b.concurrent.end());
+            assert(conc.count(mod.aq.buf_f16));
+            assert(conc.count(mod.nt_prep.buf));
+
+            /* T=8 -> ktqi_actq(form=f16), T=256 -> ktqi_nt_prep. */
+            auto k8 = rad_fake::kit(b, { 8 }, {});
+            auto k256 = rad_fake::kit(b, {}, { 256 }, 0);
+            auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { k8.get(), k256.get() }, 0, world);
+            CHECK_PASSES(b, v);
+            assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), KTQI_OP_ACTQ) == 88);
+            assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "ktqi_nt_prep") == 0);
+            assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), KTQI_OP_ACTQ) == 0);
+            assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "ktqi_nt_prep") == 88);
+        }
+
+        /* With KTQ_FUSE_AQ_F16=0 on TP2: T=8 uses ar_rmsnorm + plain ktqi_nt_prep, T=256 uses
+         * fused ktqi_nt_prep (res=1). */
+        EnvGuard aq_f16_guard("KTQ_FUSE_AQ_F16");
+        setenv("KTQ_FUSE_AQ_F16", "0", 1);
+        {
+            RadBuilder b{};
+            RadBuildCtx ctx = make_ctx(0, 2, 256, 0, 0);
+            ctx.max_seqs = 8;
+            assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+            auto k8 = rad_fake::kit(b, { 8 }, {});
+            auto k256 = rad_fake::kit(b, {}, { 256 }, 0);
+            auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { k8.get(), k256.get() }, 0, 2);
+            CHECK_PASSES(b, v);
+            const auto ops8 = rad_fake::issued_ops(b, *v[0]);
+            const auto ops256 = rad_fake::issued_ops(b, *v[1]);
+            assert(rad_fake::count_issued(ops8, "ar_rmsnorm") == 89);
+            assert(rad_fake::count_issued(ops8, "ktqi_nt_prep") == 88);
+            assert(rad_fake::count_issued(ops256, "ktqi_nt_prep") == 88);
+        }
+
+        /* KTQ_FUSE_NT_PREP=0 disables ktqi_nt_prep cleanly. */
+        EnvGuard prep_guard("KTQ_FUSE_NT_PREP");
+        setenv("KTQ_FUSE_NT_PREP", "0", 1);
+        {
+            RadBuilder b{};
+            RadBuildCtx ctx = make_ctx(0, 1, 256, 0, 0);
+            assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+            assert(rad_fake::count_op(b, "ktqi_nt_prep") == 0);
+        }
+    }
+
+    /* 2. mad with act="i8g128" uses KtqAq(form="f16") at T=64 (<= 128). */
+    reg_bolt_ktqi(mb_seed, kHeadKtqR16, kSharedKtq);
+    {
+        MetaBuild mb;
+        for (const auto& it : V3_MAP) {
+            if (it.first == "output.weight") continue;
+            mb.kv("ktq.act." + it.first, "i8g128");
+        }
+        RadModelMeta* m = mb.finish(false, false, false);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 0, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+        auto k64 = rad_fake::kit(b, {}, { 64 }, 0);
+        auto v64 = rad_fake::run_passes(b, nemotronh_ktq::step, { k64.get() }, 0, 1);
+        CHECK_PASSES(b, v64);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v64[0]), KTQI_OP_ACTQ) == 88);
+    }
+
+    /* 3. ktq_act_same refuses mad a8g128 fc1 + mad f16 sh_up with RAD_E_FORMAT. */
+    reg_bolt_ktqi(mb_seed, kHeadBf16, kSharedKtq);
+    {
+        MetaBuild mb;
+        int moe_l = -1;
+        for (int l = 0; l < 88; ++l)
+            if (mb_seed.kinds[(size_t)l] == "moe") { moe_l = l; break; }
+        assert(moe_l >= 0);
+        for (const auto& it : V3_MAP) mb.kv("ktq.act." + it.first, "a8g128");
+        mb.kv("ktq.act.blk." + std::to_string(moe_l) + ".ffn_up_shexp.weight", "f16");
+        RadModelMeta* m = mb.finish(false, false, false);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 0, 0);
+        assert(stderr_of_rc([&] { return nemotronh_ktq::declare(&b, m, &ctx); }) == RAD_E_FORMAT);
+    }
+    V3_MAP.clear();
+}
+
+void test_xp_next_and_lilicorr_r16_span() {
+    std::printf("[TEST] xp_next 40-layer MoE chain + LiliCorrKTQ R16 span at TP2/TP4 (srows=7,14)...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(true, false, false);
+    reg_bolt_ktqi(mb_seed, kHeadKtqR16, kSharedKtq);
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(true, false, true);
+
+    /* 1. Verify xp_next links all 40 MoE layers cleanly across interleaved Mamba/Attn layers. */
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 2, 256, 7, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+        const auto& mod = *nemotronh_ktq::g_models[0];
+        const rad::ktq::MoeQKTQ* prev = nullptr;
+        int n_moe = 0, n_links = 0;
+        for (const auto& lay : mod.layers) {
+            if (lay.kind != nemotronh_ktq::kMoe) continue;
+            ++n_moe;
+            assert(lay.moe.moe.xp.n_parts == 4);
+            assert(lay.moe.moe.xp.sigmoid == 1);
+            assert(lay.moe.moe.xp.score_bias != 0);
+            if (prev) {
+                assert(prev->xp_next == &lay.moe.moe);
+                ++n_links;
+            }
+            prev = &lay.moe.moe;
+        }
+        assert(n_moe == 40 && n_links == 39);
+        assert(prev != nullptr && prev->xp_next == nullptr);
+    }
+
+    /* 2. R16 replicated output.weight uses decl_ktq_proj_span + all_gather when srows <= 16. */
+    for (int world : { 2, 4 }) {
+        for (int max_seqs : { 1, 2 }) {
+            const int64_t want_srows = (int64_t)max_seqs * 7;
+            const int64_t want_vr = 131072 / world;
+            for (int rank : { 0, world - 1 }) {
+                RadBuilder b{};
+                RadBuildCtx ctx = make_ctx(rank, world, 256, 7, 0);
+                ctx.max_seqs = max_seqs;
+                assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+                const auto& mod = *nemotronh_ktq::g_models[ctx.slot_base + ctx.rank];
+                assert(mod.wt_head.replicated);
+                assert(mod.lili.head_repl);
+                assert(mod.lili.head_span);
+                assert(mod.lili.srows == want_srows);
+
+                const RecBuf* llog = rad_fake::find_b(b, "lili_logits");
+                assert(llog && llog->d.shape[0] == want_srows && llog->d.shape[1] == want_vr);
+
+                const RecOp* op_l = b.op_of(mod.lili.op_logits);
+                assert(op_l && op_l->op == rad::ktq::kKtqiDenseOp);
+                assert(rad_fake::pint(op_l, "N") == want_vr);
+                assert(rad_fake::pint(op_l, "row0") == (int64_t)rank * want_vr);
+                assert(rad_fake::pint(op_l, "rec_rows") == 131072);
+
+                const RecOp* op_lp = b.op_of(mod.lili.op_stats);
+                assert(op_lp && op_lp->op == "sample_logprobs");
+                assert(rad_fake::pint(op_lp, "n_vocab") == want_vr);
+                assert(rad_fake::pint(op_lp, "vocab_off") == (int64_t)rank * want_vr);
+
+                assert(mod.lili.op_sgath != 0);
+                const RecOp* op_c = b.op_of(mod.lili.op_cand);
+                assert(op_c && rad_fake::pint(op_c, "world") == world);
+
+                auto tr = rad_fake::kit(b, std::vector<int>((size_t)max_seqs, 8), {});
+                auto cp = rad_fake::context_pass(b, *tr);
+                auto qp = rad_fake::query_pass(b, max_seqs, 8, 7);
+                std::vector<int32_t> arows((size_t)max_seqs, 0);
+                for (int s = 0; s < max_seqs; ++s) arows[(size_t)s] = s * 8;
+                qp->b.anchor_rows = arows.data();
+
+                auto v = rad_fake::run_passes(b, nemotronh_ktq::step,
+                                              { tr.get(), cp.get(), qp.get() }, rank, world);
+                CHECK_PASSES(b, v);
+            }
+        }
+    }
+    V3_MAP.clear();
+}
+
 }  /* namespace */
 
 int main() {
@@ -2135,6 +2535,10 @@ int main() {
     test_moe_router_fuse_inv_and_sideops();
     test_issue_256_arn_i8v_dng_span_p2();
     test_int8_records();
+    test_iq8r_shared_expert_sg256();
+    test_tp4_mod4_uneven_widths_and_expert_file_tier();
+    test_nt_prep_aq_f16_and_act_same();
+    test_xp_next_and_lilicorr_r16_span();
     assert(radtest::failures().load() == 0);
     std::printf("nemotronh_ktq_test: all checks passed\n");
     return 0;

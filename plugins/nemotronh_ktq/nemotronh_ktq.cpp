@@ -7,20 +7,24 @@
  * Implements Plugin ABI 53 for (nemotronh, ktq) with rad_arch_serves_imports() == 0:
  *   - Heterogeneous 88-layer Puzzle trunk (`layers_block_type`, per-layer `block_configs`):
  *       Mamba-2 (40 layers): KTQ `ssm_in_z` and `ssm_in_xbc` (row-mapped from `in_proj.weight`)
- *         sharing a 2-plane `KtqAq` (`h_buf = w.h` for BF16 `ssm_dt`), `ple_conv_bias`,
- *         `ssd_update` (anchor state when speculating), grouped `RMSNormGated`, KTQ `ssm_out`.
+ *         sharing a 2-plane `KtqAq` or `KtqNtPrep` (`h_buf = w.h` for BF16 `ssm_dt`),
+ *         `ple_conv_bias`, `ssd_update` (anchor state when speculating), grouped `RMSNormGated`,
+ *         KTQ `ssm_out`.
  *       NoPE GQA Attention (8 layers): separate KTQ `attn_q`, `attn_k`, `attn_v` sharing a
- *         3-plane `KtqAq` (`h_buf = 0`) with TP4 KV replication via `decl_ktq_weight_span`,
- *         `kv_store`, `attn_paged`, and KTQ `attn_output`.
+ *         3-plane `KtqAq` or `KtqNtPrep` (`h_buf = 0` when all three read AQ/prep) with TP4 KV
+ *         replication via `decl_ktq_weight_span`, `kv_store`, `attn_paged`, and KTQ `attn_output`.
  *       Latent MoE (40 layers): `ffn_latent_in` (`RAD_SHARD_NONE`), shared expert (`ffn_up_shexp`
- *         issued before `ffn_latent_out` overwrites `w.h`; supports BF16 and KTQ across TP1/2/4
- *         with `RAD_SHARD_COL` span support on `ffn_down_shexp`), `MoeQKTQ` (`c.ungated=1`,
- *         `c.expert_ktqi=1`, calling `moe_ktq_up` `relu2` + `moe_ktq_down`), `ffn_latent_out`.
+ *         issued before `ffn_latent_out` overwrites `w.h`; supports BF16, rotated i8/IQ8R, and KTQ
+ *         across TP1/2/4 with `sg`-aligned `RAD_SHARD_COL` span support on `ffn_down_shexp`),
+ *         `MoeQKTQ` (`c.ungated=1`, `c.expert_ktqi=1`, TP4 4-class `ff_lo4`/`ff_hi4` when `eb % 4`,
+ *         `xp_next` next-layer expert prefetch, `moe_ktq_up` `relu2` + `moe_ktq_down`),
+ *         `ffn_latent_out`.
  *   - Keeps `token_embd.weight` and `ssm_dt.weight` in BF16 (refusing `ktqi` with `RAD_E_DTYPE`).
  *   - Optional BF16 C-RADIO v4-H vision/video tower (`radio.h`) with text-only fallback when
  *     vision weights are absent.
  *   - Optional LiLiCorr drafter (`Dflash2(lili=1)` + `LiliCorrKTQ`) supporting BF16 and `ktqi`
- *     (natural or R16 replicated) `output.weight`.
+ *     (natural or R16 replicated, with `decl_ktq_proj_span` when `srows <= KTQI_SPAN_MAX_ROWS`)
+ *     `output.weight`.
  */
 #include <algorithm>
 #include <climits>
@@ -138,6 +142,7 @@ struct MambaKTQ {
         rad_buf y = 0;        /* [T, W] */
         rad_buf core_out = 0; /* [T, W] */
         KtqAqBuf* aq = nullptr;
+        KtqNtPrepBuf* nt_prep = nullptr;
     };
 
     static constexpr int64_t kNormGroup = 1024;
@@ -152,6 +157,7 @@ struct MambaKTQ {
     rad_weight taps = 0, bias = 0, alog = 0, dtb = 0, dskip = 0, gain = 0, pf_w = 0;
     KtqDenseWeight wt_in_z{}, wt_in_xbc{}, wt_out{};
     KtqAq aq_in{};
+    KtqNtPrep prep_in{};
     KtqI8In i8_in{}, i8_out{};
 
     rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_arn_embed = 0;
@@ -251,20 +257,28 @@ struct MambaKTQ {
                      { w.x }, { w.h });
         op_addnorm = decl_addnorm(b, g, g.wadd, w_norm, w.x, w.h);
 
-        /* Pass h_buf = w.h so BF16 ssm_dt still reads normed rows on the AQ path. */
+        /* Pass h_buf = w.h so BF16 ssm_dt still reads normed rows on the AQ / nt_prep path. */
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                    { &wt_in_z, &wt_in_xbc }, w.aq, w.x, 0, w_norm, w.h));
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
+        if (!aq_in.op && w.nt_prep) {
+            RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                         { &wt_in_z, &wt_in_xbc }, w.nt_prep, w.x, &aq_in,
+                                         "rmsnorm", g.eps, g.wadd, 0, w_norm, w.h));
+            if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+            prep_in.declare_plain(b, w.h);
+        }
         if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
         if (want_arn_embed) op_arn_embed = decl_ar_rmsnorm(b, g, w_norm, w.x, 0, w.h);
         RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h,
                                    { &wt_in_z, &wt_in_xbc }));
 
+        const KtqNtPrep* prepm = prep_in.op ? &prep_in : nullptr;
         op_in_z = decl_ktq_proj(b, g.max_tok, W, g.n_embd, g.dtype, wt_in_z, w.h, w.z, &aq_in,
-                                KtqAq::plane_of({ &wt_in_z, &wt_in_xbc }, &wt_in_z));
+                                KtqAq::plane_of({ &wt_in_z, &wt_in_xbc }, &wt_in_z), prepm);
         op_in_xbc = decl_ktq_proj(b, g.max_tok, W + 2 * GN, g.n_embd, g.dtype, wt_in_xbc, w.h,
                                    w.xbc, &aq_in,
-                                   KtqAq::plane_of({ &wt_in_z, &wt_in_xbc }, &wt_in_xbc));
+                                   KtqAq::plane_of({ &wt_in_z, &wt_in_xbc }, &wt_in_xbc), prepm);
         op_in_dt = decl_gemm_nt(b, g, H, g.n_embd, w_dt, w.h, w.dt);
 
         op_conv = rw(b, RAD_OP(b, "ple_conv_bias",
@@ -331,16 +345,20 @@ struct MambaKTQ {
         const int64_t pitch = st->state_index_pitch > 0 ? st->state_index_pitch : 1;
 
         const KtqAq* aqi = nullptr;
+        const KtqNtPrep* prepi = nullptr;
         if (embed_ar) {
             RAD_ISSUE_N(c, op_arn_embed, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm), brows(w.h, T));
+            prepi = prep_in.issue_plain(c, T);
         } else if (pend && pend_ar && arn_at(T)) {
             RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+            prepi = prep_in.issue_plain(c, T);
         } else {
-            aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+            aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in,
+                                     w.x, w.h, w_norm, &prepi);
         }
         i8_in.issue(c, T);
-        issue_ktq_proj(c, op_in_z, T, wt_in_z, w.h, w.z, aqi);
-        issue_ktq_proj(c, op_in_xbc, T, wt_in_xbc, w.h, w.xbc, aqi);
+        issue_ktq_proj(c, op_in_z, T, wt_in_z, w.h, w.z, aqi, prepi);
+        issue_ktq_proj(c, op_in_xbc, T, wt_in_xbc, w.h, w.xbc, aqi, prepi);
         RAD_ISSUE_N(c, op_in_dt, T, brows(w.h, T), RAD_W(w_dt), brows(w.dt, T));
 
         int64_t D = 0, DT = 0;
@@ -415,6 +433,7 @@ struct AttnNoPeKTQ {
         rad_buf v = 0;      /* [T, kv_dim] */
         rad_buf attn = 0;   /* [T, q_dim] */
         KtqAqBuf* aq = nullptr;
+        KtqNtPrepBuf* nt_prep = nullptr;
     };
 
     Geom g{};
@@ -425,6 +444,7 @@ struct AttnNoPeKTQ {
     rad_weight w_norm = 0, pf_w = 0;
     KtqDenseWeight wt_q{}, wt_k{}, wt_v{}, wt_o{};
     KtqAq aq_in{};
+    KtqNtPrep prep_in{};
     KtqI8In i8_in{}, i8_o{};
 
     rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_arn_embed = 0, op_q = 0, op_k = 0, op_v = 0;
@@ -499,17 +519,28 @@ struct AttnNoPeKTQ {
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                    { &wt_q, &wt_k, &wt_v }, w.aq, w.x, 0, w_norm, 0));
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
+        if (!aq_in.op && w.nt_prep) {
+            const bool need_h = !ktq_aq_f16_weight(wt_q) || !ktq_aq_f16_weight(wt_k) ||
+                                !ktq_aq_f16_weight(wt_v);
+            RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                         { &wt_q, &wt_k, &wt_v }, w.nt_prep, w.x, &aq_in,
+                                         "rmsnorm", g.eps, g.wadd, 0, w_norm,
+                                         need_h ? w.h : 0));
+            if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+            prep_in.declare_plain(b, w.h);
+        }
         if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
         if (want_arn_embed) op_arn_embed = decl_ar_rmsnorm(b, g, w_norm, w.x, 0, w.h);
         RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h,
                                    { &wt_q, &wt_k, &wt_v }));
 
+        const KtqNtPrep* prepa = prep_in.op ? &prep_in : nullptr;
         op_q = decl_ktq_proj(b, g.max_tok, q_dim, g.n_embd, g.dtype, wt_q, w.h, w.q, &aq_in,
-                             KtqAq::plane_of({ &wt_q, &wt_k, &wt_v }, &wt_q));
+                             KtqAq::plane_of({ &wt_q, &wt_k, &wt_v }, &wt_q), prepa);
         op_k = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, &aq_in,
-                             KtqAq::plane_of({ &wt_q, &wt_k, &wt_v }, &wt_k));
+                             KtqAq::plane_of({ &wt_q, &wt_k, &wt_v }, &wt_k), prepa);
         op_v = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_v, w.h, w.v, &aq_in,
-                             KtqAq::plane_of({ &wt_q, &wt_k, &wt_v }, &wt_v));
+                             KtqAq::plane_of({ &wt_q, &wt_k, &wt_v }, &wt_v), prepa);
 
         op_attn = rw(b, RAD_OP(b, "attn_paged",
                                RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
@@ -559,17 +590,21 @@ struct AttnNoPeKTQ {
         const int64_t T = batch->n_tok;
 
         const KtqAq* aqi = nullptr;
+        const KtqNtPrep* prepi = nullptr;
         if (embed_ar) {
             RAD_ISSUE_N(c, op_arn_embed, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm), brows(w.h, T));
+            prepi = prep_in.issue_plain(c, T);
         } else if (pend && pend_ar && arn_at(T)) {
             RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+            prepi = prep_in.issue_plain(c, T);
         } else {
-            aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+            aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in,
+                                     w.x, w.h, w_norm, &prepi);
         }
         i8_in.issue(c, T);
-        issue_ktq_proj(c, op_q, T, wt_q, w.h, w.q, aqi);
-        issue_ktq_proj(c, op_k, T, wt_k, w.h, w.k, aqi);
-        issue_ktq_proj(c, op_v, T, wt_v, w.h, w.v, aqi);
+        issue_ktq_proj(c, op_q, T, wt_q, w.h, w.q, aqi, prepi);
+        issue_ktq_proj(c, op_k, T, wt_k, w.h, w.k, aqi, prepi);
+        issue_ktq_proj(c, op_v, T, wt_v, w.h, w.v, aqi, prepi);
 
         RAD_ISSUE(c, op_kv_store, brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T),
                   kv_cache(kv, layer));
@@ -600,6 +635,7 @@ struct LatentMoeKTQ {
         rad_buf sout = 0;   /* [T, n_embd] shared down output */
         MoeQKTQ::Wire moe{};
         KtqAqBuf* aq = nullptr;
+        KtqNtPrepBuf* nt_prep = nullptr;
     };
 
     Geom g{};
@@ -609,6 +645,7 @@ struct LatentMoeKTQ {
     rad_weight w_norm = 0, pf_w = 0;
     KtqDenseWeight wt_fc1{}, wt_fc2{}, wt_sh_up{}, wt_sh_dn{};
     KtqAq aq_in{};
+    KtqNtPrep prep_in{};
     KtqI8In i8_in{}, i8_fc2{}, i8_sh_dn{};
     MoeQKTQ moe{};
 
@@ -624,7 +661,7 @@ struct LatentMoeKTQ {
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& s, int l,
                 const Wire& wire, const char* layer_pre, const char* mx_pre, MoeQKTQ::Src& ms,
                 int64_t sh_lo, int64_t sh_hi, int64_t sh_width, int64_t sh_tot,
-                bool want_arn = false, bool want_arn_embed = false) {
+                bool want_arn = false, bool want_arn_embed = false, bool sh_mapped = false) {
         g = geom;
         w = wire;
         sh_w = sh_width;
@@ -656,29 +693,42 @@ struct LatentMoeKTQ {
                                       g.world));
 
         if (sh_w > 0) {
-            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_up_shexp.weight", l),
-                                  nm.ckpt("%s.shared_experts.up_proj.weight", mx_pre)));
-            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_down_shexp.weight", l),
-                                  nm.ckpt("%s.shared_experts.down_proj.weight", mx_pre)));
+            if (!sh_mapped) {
+                RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_up_shexp.weight", l),
+                                      nm.ckpt("%s.shared_experts.up_proj.weight", mx_pre)));
+                RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_down_shexp.weight", l),
+                                      nm.ckpt("%s.shared_experts.down_proj.weight", mx_pre)));
+            }
             RAD_ARCH_TRY(decl_ktq_weight_span(b, nm.f("blk.%d.ffn_up_shexp.weight", l), sh_w,
                                                g.n_embd, RAD_SHARD_ROW, grp, 0, nullptr, &wt_sh_up,
                                                g.world, sh_lo, sh_hi, sh_tot));
             RAD_ARCH_TRY(decl_ktq_weight_span(b, nm.f("blk.%d.ffn_down_shexp.weight", l), g.n_embd,
                                                sh_w, RAD_SHARD_COL, grp, 0, nullptr, &wt_sh_dn,
                                                g.world, sh_lo, sh_hi, sh_tot));
+            if (wt_fc1.is_ktq && wt_sh_up.is_ktq)
+                RAD_ARCH_TRY(ktq_act_same("moe ffn_latent_in / ffn_up_shexp", l,
+                                          { &wt_fc1, &wt_sh_up }));
         }
 
-        /* Pack {fc1, sh_up} into 2-plane AQ when both are KTQ a8g128; otherwise pack {fc1}
-         * alone and always write w.h so GlmRouter and a BF16/f16 shared expert stay fed. */
-        if (sh_w > 0 && ktq_aq_weight(wt_fc1) && ktq_aq_weight(wt_sh_up)) {
+        /* Pack {fc1, sh_up} into 2-plane AQ or nt_prep when compatible; otherwise pack {fc1}
+         * alone and always write w.h so GlmRouter and a BF16/non-AQ shared expert stay fed. */
+        if (sh_w > 0) {
             RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd,
                                        g.act_dtype, { &wt_fc1, &wt_sh_up }, w.aq, w.x, 0,
                                        w_norm, w.h));
-        } else if (ktq_aq_weight(wt_fc1)) {
+        }
+        if (!aq_in.any()) {
             RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd,
                                        g.act_dtype, { &wt_fc1 }, w.aq, w.x, 0, w_norm, w.h));
         }
-        if (aq_in.op && ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
+        if (aq_in.any() && ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
+        if (sh_w > 0 && !aq_in.op && w.nt_prep && (!aq_in.any() || aq_in.planes == 2)) {
+            RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                         { &wt_fc1, &wt_sh_up }, w.nt_prep, w.x, &aq_in,
+                                         "rmsnorm", g.eps, g.wadd, 0, w_norm, w.h));
+            if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+            prep_in.declare_plain(b, w.h);
+        }
         if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
         if (want_arn_embed) op_arn_embed = decl_ar_rmsnorm(b, g, w_norm, w.x, 0, w.h);
 
@@ -692,14 +742,18 @@ struct LatentMoeKTQ {
                                        { &wt_fc1 }));
         }
 
-        const bool sh_aq = sh_w > 0 && aq_in.op && aq_in.planes == 2;
+        const bool sh_aq = sh_w > 0 && aq_in.any() && aq_in.planes == 2;
+        const KtqAq* fc1_aq = aq_in.any() ? &aq_in : nullptr;
+        const KtqNtPrep* prepe = prep_in.op ? &prep_in : nullptr;
         op_fc1 = decl_ktq_proj(b, g.max_tok, s.latent, g.n_embd, g.dtype, wt_fc1, w.h, w.lat,
-                                aq_in.op ? &aq_in : nullptr,
-                                sh_aq ? KtqAq::plane_of({ &wt_fc1, &wt_sh_up }, &wt_fc1) : 0);
+                               fc1_aq,
+                               sh_aq ? KtqAq::plane_of({ &wt_fc1, &wt_sh_up }, &wt_fc1) : 0,
+                               prepe);
         if (sh_w > 0) {
             op_sh_up = decl_ktq_proj(b, g.max_tok, sh_w, g.n_embd, g.dtype, wt_sh_up, w.h, w.sup,
                                       sh_aq ? &aq_in : nullptr,
-                                      sh_aq ? KtqAq::plane_of({ &wt_fc1, &wt_sh_up }, &wt_sh_up) : 0);
+                                      sh_aq ? KtqAq::plane_of({ &wt_fc1, &wt_sh_up }, &wt_sh_up) : 0,
+                                      prepe);
         }
 
         Geom ge = g;
@@ -756,11 +810,12 @@ struct LatentMoeKTQ {
         RadCtx* c = nullptr;
         int64_t T = 0;
         const KtqAq* aqi = nullptr;
+        const KtqNtPrep* prepi = nullptr;
         int next = 0;
         void stage(int s) {
             if (s == 0) {
                 issue_ktq_proj(c, self->op_sh_up, T, self->wt_sh_up, self->w.h, self->w.sup,
-                                (aqi && self->aq_in.planes == 2) ? aqi : nullptr);
+                                (aqi && self->aq_in.planes == 2) ? aqi : nullptr, prepi);
             } else if (s == 1) {
                 RAD_ISSUE_N(c, self->op_sh_act, T, brows(self->w.sup, T), brows(self->w.sup, T),
                             brows(self->w.sff, T));
@@ -778,17 +833,21 @@ struct LatentMoeKTQ {
               bool skip_ar = false, bool embed_ar = false) const {
         const int64_t T = batch->n_tok;
         const KtqAq* aqi = nullptr;
+        const KtqNtPrep* prepi = nullptr;
         if (embed_ar) {
             RAD_ISSUE_N(c, op_arn_embed, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm), brows(w.h, T));
+            prepi = prep_in.issue_plain(c, T);
         } else if (pend && pend_ar && arn_at(T)) {
             RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+            prepi = prep_in.issue_plain(c, T);
         } else {
-            aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+            aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in,
+                                     w.x, w.h, w_norm, &prepi);
         }
         i8_in.issue(c, T);
-        issue_ktq_proj(c, op_fc1, T, wt_fc1, w.h, w.lat, aqi);
+        issue_ktq_proj(c, op_fc1, T, wt_fc1, w.h, w.lat, aqi, prepi);
         if (sh_w > 0) {
-            SharedSide sd{ this, c, T, aqi, 0 };
+            SharedSide sd{ this, c, T, aqi, prepi, 0 };
             const SideOps so{ SharedSide::at, &sd };
             moe.step(c, batch, &so);
             sd.flush();
@@ -825,11 +884,17 @@ struct Model {
     rad_kvgroup kv_attn = 0, kv_state = 0, kv_conv = 0;
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_logits_span = 0, b_proj_on = 0;
     KtqAqBuf aq{};
+    KtqNtPrepBuf nt_prep{};
 
     MambaKTQ::Wire mw{};
     AttnNoPeKTQ::Wire aw{};
     LatentMoeKTQ::Wire ew{};
-    std::map<std::tuple<int64_t, int64_t, int64_t, int64_t>, MoeQKTQ::Wire> classes;
+    using MoeClassKey = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
+    static MoeClassKey moe_class_key(const MoeQKTQ::Config& c, int64_t T) {
+        const int64_t custom_rows = (c.rows > 0 && c.rows != T) ? c.rows : 0;
+        return { c.n_expert_all, c.n_expert, c.n_ff_exp, c.top_k, custom_rows };
+    }
+    std::map<MoeClassKey, MoeQKTQ::Wire> classes;
 
     rad_weight w_tok = 0, w_out_norm = 0;
     const char* bb_pre = "language_model.backbone";
@@ -1084,7 +1149,10 @@ static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBu
                               nm.ckpt("%s", m.head_ckpt), dw));
 
     const bool head_repl = m.wt_head.replicated && dg.world > 1;
-    const int64_t head_vocab = head_repl ? dg.n_vocab_all : dg.n_vocab;
+    const bool head_span = head_repl && sr <= KTQI_SPAN_MAX_ROWS && m.wt_head.is_ktqi &&
+                           dg.n_vocab_all % (128 * dg.world) == 0 &&
+                           dg.n_vocab == dg.n_vocab_all / dg.world;
+    const int64_t head_vocab = (head_repl && !head_span) ? dg.n_vocab_all : dg.n_vocab;
     const int64_t sw = 2 + 2 * LiliCorrKTQ::row_k(lc.k);
 
     LiliCorrKTQ::Wire& lw = m.lw;
@@ -1093,7 +1161,7 @@ static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBu
     lw.tokens = dw.tokens;
     lw.logits = decl_b(b, nm.f("lili_logits"), RAD_F32, { sr, head_vocab });
     lw.stats  = decl_b(b, nm.f("lili_stats"),  RAD_F32, { sr, sw });
-    if (!head_repl && dg.world > 1)
+    if ((!head_repl || head_span) && dg.world > 1)
         lw.sgath = decl_b(b, nm.f("lili_sgath"), RAD_F32, { sr, (int64_t)dg.world * sw });
     lw.pas    = decl_b(b, nm.f("lili_pas"),   A,       { sr, lc.hs });
     lw.cand   = decl_b(b, nm.f("lili_cand"),  RAD_I32, { lr });
@@ -1154,6 +1222,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->control_vector_ok = 1;
     out->ckpt_snap_ok = 1;
+    out->ar_slots_bounded = 1;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "LiLiCorr")) {
         const long long bs = rad_meta_geti(
@@ -1260,13 +1329,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool span_step = ctx->span_pass_step != 0;
     const int64_t moe_rows = span_step ? g.max_tok : std::min<int64_t>(g.max_tok, 2048);
     const bool whole_env = experts_whole_env();
+    const bool have_mod4 =
+        rad_op_declared(b, "moe_ktq_up_mod4") && rad_op_declared(b, KTQI_OP_MOE_DN4);
     for (int l = 0; l < (int)s.n_layer; ++l) {
         if (s.kind[(size_t)l] != kMoe) continue;
         const char* mx = nm.ckpt("%s.layers.%d.mixer", m.bb_pre, l);
         MoeQKTQ::Src& ms = msrc[(size_t)l];
         MoeQKTQ::Config& c = ms.cfg;
         const int64_t ne_all = s.experts[(size_t)l], ff = s.ff[(size_t)l];
-        const bool shard_w = world > 1 && ff % (world * 128) == 0 && !whole_env;
+        const bool tier_ok = !whole_env && !ctx->expert_file_tier;
+        const bool shard_w = world > 1 && ff % (world * 128) == 0 && tier_ok;
+        const bool shard_mod4 = !shard_w && world == 4 && ff >= world * 128 && ff % 128 == 0 &&
+                                ne_all >= 4 && ne_all % 4 == 0 && tier_ok && have_mod4;
         if (shard_w) {
             const int64_t ne_local = ne_all;
             if (ne_local < 2 || ne_local % 2 != 0) {
@@ -1280,6 +1354,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             c.expert_base = 0;
             c.probed_expert = 0;
             c.n_ff_exp = ff / world;
+            c.n_ff_exp_full = ff;
+        } else if (shard_mod4) {
+            const int64_t eb = ff / RAD_SCALE_GROUP;
+            int64_t widest = 0;
+            for (int q = 0; q < 4; ++q) {
+                int64_t lo = 0, hi = 0;
+                slice_of(eb, world, g.rank, q, &lo, &hi);
+                c.ff_lo4[q] = lo * RAD_SCALE_GROUP;
+                c.ff_hi4[q] = hi * RAD_SCALE_GROUP;
+                widest = std::max(widest, c.ff_hi4[q] - c.ff_lo4[q]);
+            }
+            c.n_expert = ne_all;
+            c.n_expert_all = ne_all;
+            c.expert_base = 0;
+            c.probed_expert = 0;
+            c.n_ff_exp = widest;
+            c.n_ff_exp_full = ff;
         } else {
             if (ne_all % world != 0) {
                 fprintf(stderr, "radiance: nemotronh_ktq: layer %d has %lld experts, not "
@@ -1303,6 +1394,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             c.expert_base = (int64_t)g.rank * ne_local;
             c.probed_expert = c.expert_base;
             c.n_ff_exp = ff;
+            c.n_ff_exp_full = ff;
         }
         c.top_k = s.top_k[(size_t)l];
         c.sigmoid_router = 1;
@@ -1324,19 +1416,43 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    /* Probe shared-expert encodings first so IQ8R (group 256) and W8hForm::Trellis (256-col
+     * align) slice ff_shared in sg-column units across TP2 and TP4. */
+    int64_t sg = RAD_SCALE_GROUP;
+    const bool sh_mapped = s.ff_shared > 0;
+    if (sh_mapped) {
+        for (int l = 0; l < (int)s.n_layer; ++l) {
+            if (s.kind[(size_t)l] != kMoe) continue;
+            const char* mx = nm.ckpt("%s.layers.%d.mixer", m.bb_pre, l);
+            const char* up = nm.f("blk.%d.ffn_up_shexp.weight", l);
+            const char* dn = nm.f("blk.%d.ffn_down_shexp.weight", l);
+            RAD_ARCH_TRY(map_copy(b, up, nm.ckpt("%s.shared_experts.up_proj.weight", mx)));
+            RAD_ARCH_TRY(map_copy(b, dn, nm.ckpt("%s.shared_experts.down_proj.weight", mx)));
+            RadEncoding eu{}, ed{};
+            if (rad_weight_encoding(b, up, &eu, nullptr, nullptr) == RAD_OK && ktq_i8_encoding(eu))
+                sg = ktq_i8_lcm(sg, ktq_i8_row_align(eu));
+            if (rad_weight_encoding(b, dn, &ed, nullptr, nullptr) == RAD_OK && ktq_i8_encoding(ed))
+                sg = ktq_i8_lcm(sg, ktq_i8_col_align(ed));
+        }
+        if (s.ff_shared % sg) {
+            fprintf(stderr, "radiance: nemotronh_ktq: shared expert %lld columns are not "
+                            "multiples of %lld\n", (long long)s.ff_shared, (long long)sg);
+            return RAD_E_SHAPE;
+        }
+    }
     int64_t sh_lo = 0, sh_hi = 0, sh_w = s.ff_shared / world;
     if (s.ff_shared > 0) {
-        const int64_t sb = s.ff_shared / RAD_SCALE_GROUP;
+        const int64_t sb = s.ff_shared / sg;
         if (sb % world) {
             slice_of(sb, world, g.rank, 0, &sh_lo, &sh_hi);
-            sh_lo *= RAD_SCALE_GROUP;
-            sh_hi *= RAD_SCALE_GROUP;
+            sh_lo *= sg;
+            sh_hi *= sg;
             sh_w = sh_hi - sh_lo;
         }
     }
     const int64_t sh_tot = sh_hi > 0 ? s.ff_shared : 0;
 
-    /* Shared activation buffers and AQ scratch. */
+    /* Shared activation buffers, AQ, and nt_prep scratch. */
     const int64_t T = g.max_tok, E = g.n_embd;
     const int64_t H = s.heads / world, W = H * s.head_dim, GN = (s.groups / world) * s.state;
     auto bf = [&](const char* n, std::initializer_list<int64_t> shp) {
@@ -1355,6 +1471,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.name_xb = nm.f("aq_xb");
     m.aq.rows_xb = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
     m.aq.width_xb = ktq_aq_xb_row_width({ { E, 3 } });
+    m.aq.name_f16 = nm.f("aq_f16");
+    m.aq.rows_f16 = std::min<int64_t>(T, (int64_t)(KTQI_AQ_MIN_ROWS - 1));
+    m.aq.width_f16 = ktq_aq_f16_row_width({ { E, 3 } });
+    m.aq.allow_f16_weights = true;
+    m.nt_prep.name = nm.f("nt_prep");
+    m.nt_prep.rows = T;
+    m.nt_prep.width = ktq_nt_prep_row_width({ { E, 3 } });
 
     m.mw.x = m.b_x;
     m.mw.h = m.b_h;
@@ -1365,6 +1488,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.mw.y = bf("ssm_y", { T, W });
     m.mw.core_out = bf("ssm_out", { T, W });
     m.mw.aq = &m.aq;
+    m.mw.nt_prep = &m.nt_prep;
 
     m.aw.x = m.b_x;
     m.aw.h = m.b_h;
@@ -1373,21 +1497,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aw.v = bf("attn_v", { T, g.kv_dim() });
     m.aw.attn = bf("attn_out", { T, g.q_dim() });
     m.aw.aq = &m.aq;
+    m.aw.nt_prep = &m.nt_prep;
 
     m.ew.x = m.b_x;
     m.ew.h = m.b_h;
     m.ew.lat = bf("latent", { T, s.latent });
     m.ew.aq = &m.aq;
+    m.ew.nt_prep = &m.nt_prep;
     if (sh_w > 0) {
         m.ew.sup = bf("shared_up", { T, sh_w });
         m.ew.sff = bf("shared_ff", { T, sh_w });
         m.ew.sout = bf("shared_out", { T, E });
     }
-    const bool need_proj_on =
-        ctx->cvec && ctx->cvec->dir && ctx->cvec->n_layers > 0 && ctx->cvec->n_embd == E;
-    if (!m.b_x || !m.b_h || !m.b_hout || (need_proj_on && !m.b_proj_on) || !m.mw.z ||
-        !m.mw.xbc || !m.mw.conv || !m.mw.dt || !m.mw.y || !m.mw.core_out || !m.aw.q || !m.aw.k ||
-        !m.aw.v || !m.aw.attn || !m.ew.lat ||
+    if (!m.b_x || !m.b_h || !m.b_hout || !m.mw.z || !m.mw.xbc || !m.mw.conv || !m.mw.dt ||
+        !m.mw.y || !m.mw.core_out || !m.aw.q || !m.aw.k || !m.aw.v || !m.aw.attn || !m.ew.lat ||
         (sh_w > 0 && (!m.ew.sup || !m.ew.sff || !m.ew.sout)))
         return RAD_E_INVAL;
     if (sh_w > 0) {
@@ -1399,7 +1522,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int64_t l = 0; l < s.n_layer; ++l) {
         if (s.kind[(size_t)l] != kMoe) continue;
         const MoeQKTQ::Config& c = msrc[(size_t)l].cfg;
-        const auto key = std::make_tuple(c.n_expert_all, c.n_expert, c.n_ff_exp, c.top_k);
+        const auto key = Model::moe_class_key(c, T);
         if (m.classes.count(key)) continue;
         const int64_t F = c.n_ff_exp, k = c.top_k, rows = c.rows;
         char tag[64];
@@ -1529,6 +1652,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     };
 
     m.layers.resize((size_t)s.n_layer);
+    MoeQKTQ* prev_moe = nullptr;
     for (int l = 0; l < (int)s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.kind = s.kind[(size_t)l];
@@ -1546,9 +1670,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             LatentMoeKTQ::Wire ew = m.ew;
             const MoeQKTQ::Config& c = msrc[(size_t)l].cfg;
-            ew.moe = m.classes[std::make_tuple(c.n_expert_all, c.n_expert, c.n_ff_exp, c.top_k)];
+            ew.moe = m.classes[Model::moe_class_key(c, T)];
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, s, l, ew, pre, mx, msrc[(size_t)l],
-                                         sh_lo, sh_hi, sh_w, sh_tot, want_arn, want_arn_embed));
+                                         sh_lo, sh_hi, sh_w, sh_tot, want_arn, want_arn_embed,
+                                         sh_mapped));
+            if (prev_moe) prev_moe->xp_next = &lay.moe.moe;
+            prev_moe = &lay.moe.moe;
         }
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec,
                                       m.b_proj_on, m.b_x, 1, 0, b_row_gates));
@@ -1561,8 +1688,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.embed_ar_fused = arn0 != 0;
     }
     if (sh_w > 0) {
-        if (m.aq.buf)    RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf));
-        if (m.aq.buf_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_xb));
+        if (m.aq.buf)      RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf));
+        if (m.aq.buf_xb)   RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_xb));
+        if (m.aq.buf_f16)  RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_f16));
+        if (m.nt_prep.buf) RAD_ARCH_TRY(rad_buf_concurrent(b, m.nt_prep.buf));
     }
 
     /* Skip KTQ weights: ktqi decode streams w_codes via nontemporal loads (KTQR4D_NT=1) that

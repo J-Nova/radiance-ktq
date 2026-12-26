@@ -62,7 +62,7 @@ void check_probe(void* h) {
     RadArchProbe p_text{};
     check(probe_fn(&text_meta.m, &p_text) == RAD_OK && p_text.shape_probe_ok == 1 &&
           p_text.chain_pays == RAD_CHAIN_ALWAYS && p_text.control_vector_ok == 1 &&
-          p_text.ckpt_snap_ok == 1 &&
+          p_text.ckpt_snap_ok == 1 && p_text.ar_slots_bounded == 1 &&
           p_text.draft_depth == 0 && p_text.draft_depth_fixed == 0 && p_text.enc_merge == 0,
           "rad_arch_probe text-only fields");
 
@@ -79,6 +79,7 @@ void check_probe(void* h) {
     RadArchProbe p_full{};
     check(probe_fn(&full_meta.m, &p_full) == RAD_OK && p_full.shape_probe_ok == 1 &&
           p_full.chain_pays == RAD_CHAIN_ALWAYS && p_full.control_vector_ok == 1 &&
+          p_full.ar_slots_bounded == 1 &&
           p_full.draft_depth == 7 && p_full.draft_depth_fixed == 1 && p_full.enc_merge == 4,
           "rad_arch_probe LiLiCorr + RADIO fields");
 }
