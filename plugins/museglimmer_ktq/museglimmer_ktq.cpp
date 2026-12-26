@@ -1501,7 +1501,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* Bounded leading-weight prefetch into the 64 MiB Infinity Cache beside TP decode collectives
-     * (default 8 MiB, RADIANCE_KTQ_PREFETCH_KB=0 disables; clamped to each weight's exact byte size). */
+     * for temporal-load weights (cub under default KTQI_PLAIN_DEC=1, non-KTQ BF16/i8, or mad when
+     * KTQI_PLAIN_DEC=2 / RADIANCE_KTQ_PREFETCH_MAD=1; RADIANCE_KTQ_PREFETCH_KB=0 disables). */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         int64_t pf_kb = 8192;
         if (const char* pfe = std::getenv("RADIANCE_KTQ_PREFETCH_KB")) {
@@ -1510,8 +1511,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (end != pfe && *end == '\0' && v >= 0 && v <= 65536) pf_kb = (int64_t)v;
         }
         const int64_t pf_cap = pf_kb << 10;
-        auto ktq_pf_w = [](const KtqDenseWeight& w) -> rad_weight {
-            return w.is_ktqi ? w.w_codes : (w.is_i8 ? w.w_i8 : w.w_bf16);
+        const char* pde = std::getenv("KTQI_PLAIN_DEC");
+        const int pmode = (pde && *pde) ? std::atoi(pde) : 1;
+        const char* pfm = std::getenv("RADIANCE_KTQ_PREFETCH_MAD");
+        const bool plain_cub = pf_cap > 0 && pmode > 0;
+        const bool plain_mad = pf_cap > 0 &&
+                               (pmode >= 2 || (pfm && (std::strcmp(pfm, "1") == 0 || std::strcmp(pfm, "on") == 0)));
+        auto ktq_pf_w = [plain_cub, plain_mad](const KtqDenseWeight& w) -> rad_weight {
+            if (w.is_ktqi)
+                return (w.codebook == KTQI_CB_CUB ? plain_cub : plain_mad) ? w.w_codes : (rad_weight)0;
+            return w.is_i8 ? w.w_i8 : w.w_bf16;
         };
         if (pf_cap > 0) {
             for (size_t li = 0; li < m.layers.size(); ++li) {

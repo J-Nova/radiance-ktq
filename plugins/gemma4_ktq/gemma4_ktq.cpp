@@ -225,6 +225,11 @@ struct G4Linear {
                    const rad::ktq::KtqNtPrep* prep = nullptr) const;
     /* The primary weight handle read from memory during decode, for prefetch_beside. */
     rad_weight pf_weight() const { return ktq ? xw.w_codes : w; }
+    bool pf_cached(bool plain_cub, bool plain_mad) const {
+        if (!ktq) return w != 0;
+        if (!xw.is_ktqi) return false;
+        return xw.codebook == KTQI_CB_CUB ? plain_cub : plain_mad;
+    }
     int64_t pf_bytes(int64_t ktq_cap, int64_t plain_cap) const {
         return ktq ? std::min<int64_t>(xw.codes_bytes, ktq_cap) : plain_cap;
     }
@@ -5303,9 +5308,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* ---- prefetch beside the reductions (see prefetch_beside): with cached temporal loads enabled
-     * on cub/fractional decode (KTQI_PLAIN_DEC=1), warming a bounded 8 MiB leading slice of the next
-     * GEMM's weight beside each TP decode all_reduce hides P2P latency without evicting KV/activations
-     * from the 64 MiB MALL cache (RADIANCE_KTQ_PREFETCH_KB=0 disables KTQ prefetch). */
+     * on cub decode (KTQI_PLAIN_DEC=1), warming a bounded 8 MiB leading slice of the next cub or
+     * non-KTQ GEMM's weight beside each TP decode all_reduce hides P2P latency without evicting KV
+     * from the 64 MiB MALL cache, while NT-loaded mad weights continue skipping MALL prefetch unless
+     * KTQI_PLAIN_DEC=2 or RADIANCE_KTQ_PREFETCH_MAD=1 opts in (RADIANCE_KTQ_PREFETCH_KB=0 disables). */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         int64_t ktq_pf_kb = 8192;
         if (const char* pfe = std::getenv("RADIANCE_KTQ_PREFETCH_KB")) {
@@ -5314,11 +5320,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (end != pfe && *end == '\0' && v >= 0 && v <= 65536) ktq_pf_kb = (int64_t)v;
         }
         const int64_t ktq_pf_cap = ktq_pf_kb << 10;
+        const char* pde = std::getenv("KTQI_PLAIN_DEC");
+        const int pmode = (pde && *pde) ? std::atoi(pde) : 1;
+        const char* pfm = std::getenv("RADIANCE_KTQ_PREFETCH_MAD");
+        const bool plain_cub = ktq_pf_cap > 0 && pmode > 0;
+        const bool plain_mad = ktq_pf_cap > 0 &&
+                               (pmode >= 2 || (pfm && (std::strcmp(pfm, "1") == 0 || std::strcmp(pfm, "on") == 0)));
         for (int64_t l = 0; l < m.n_main; ++l) {
             Layer& lay = m.layers[(size_t)l];
             const G4Linear& gu = m.moe ? lay.moe.ln_gu : lay.mlp.ln_gu;
             const int64_t gu_b = gu.pf_bytes(ktq_pf_cap, gemma4::kPrefetchBytes);
-            if ((!gu.ktq || ktq_pf_cap > 0) && gu_b >= 16) {
+            if (gu.pf_cached(plain_cub, plain_mad) && gu_b >= 16) {
                 lay.attn.pf_w  = gu.pf_weight();
                 lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, gu_b);
             }
@@ -5328,14 +5340,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (l + 1 < m.n_main) {
                 const Gemma4Attn& nx = m.layers[(size_t)l + 1].attn;
                 const G4Linear& nxl = nx.fused ? nx.ln_qkv : nx.ln_q;
-                if (!nxl.ktq || ktq_pf_cap > 0) {
+                if (nxl.pf_cached(plain_cub, plain_mad)) {
                     pf_next_w = nxl.pf_weight();
                     pf_next_b = nxl.pf_bytes(ktq_pf_cap, gemma4::kPrefetchBytes);
                 }
             } else if (!m.wt_lm.is_ktq) {
                 pf_next_w = m.w_lm;
                 pf_next_b = gemma4::kPrefetchBytes;
-            } else if (ktq_pf_cap > 0 && m.wt_lm.is_ktqi) {
+            } else if (m.wt_lm.is_ktqi &&
+                       (m.wt_lm.codebook == KTQI_CB_CUB ? plain_cub : plain_mad)) {
                 pf_next_w = m.wt_lm.w_codes;
                 pf_next_b = std::min<int64_t>(m.wt_lm.codes_bytes, ktq_pf_cap);
             }
