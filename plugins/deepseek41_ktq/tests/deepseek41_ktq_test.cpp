@@ -1979,6 +1979,7 @@ static void test_expert_rates_custom_order_and_ktq_host_table() {
     unsetenv("RADIANCE_DS41_EXPERT_ORDER");
 
     MetaPack mp = make_meta(false);
+    mp.kv("deepseek41.attention.output_group_count", "1");
     const RadModelMeta* meta = mp.build();
 
     /* 1. Multi-rate KTQ expert cohorts + ETP / EXPERT_ORDER guards. */
@@ -2062,6 +2063,7 @@ static void test_expert_rates_custom_order_and_ktq_host_table() {
 
         for (const char* mode : { "disk", "ram", "vram" }) {
             MetaPack mp_opt = make_meta(false);
+            mp_opt.kv("deepseek41.attention.output_group_count", "1");
             RadParam opt = RAD_STR("engram-placement", mode);
             mp_opt.build();
             mp_opt.m.options = &opt;
@@ -2150,6 +2152,7 @@ static void test_query_norm_pairs_and_reuse_dedup() {
     setenv("RADIANCE_DS41_DEDUP_Q", "1", 1);
 
     MetaPack mp = make_meta(true);
+    mp.kv("deepseek41.attention.output_group_count", "1");
     const RadModelMeta* meta = mp.build();
 
     RadEncoding ktq_gu{}, ktq_dn{};
