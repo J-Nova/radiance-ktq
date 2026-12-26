@@ -1,0 +1,37 @@
+# Tencent Hy4.1-flash KTQ-v1 on 4x RDNA 4 (32 GiB VRAM each) with stock Radiance v2.13.0 and radiance-ktq (ktq-2.13.0-r0.7.9+).
+# Includes 27-layer BF16 SigLIP2 vision tower, lossless ktq_eblock Engram tables (81.15 GiB), and DFly2.1 drafter.
+# Run with:
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/hy4.1-flash-tp4.yaml
+#
+# Notes:
+#   - `ktq_eblock` compresses the 118 GiB BF16 Engram tables bit-exactly to 81.15 GiB.
+#   - Set `plugin-options.ktqi.engram-placement: ram` on hosts with >= 128 GiB RAM (pass
+#     `--ulimit memlock=-1` in Docker), or `disk` to stream directly from NVMe (`--security-opt seccomp=unconfined`).
+#   - DFly2.1 uses block size 8 (depth 7) with coupled traversal verification.
+
+server:
+  host: 127.0.0.1
+  port: 8080
+
+models:
+  hy4.1-flash-ktq:
+    model: /path/to/hy4.1-flash-ktq-v1-m465.rad
+    tp: 4
+    p2p: on
+    tp-wire: wht6
+    placement: all_vram
+    host-pool-mib: 0
+    embedding-placement: vram
+    vision-tower-placement: ram
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    max-model-len: 131072
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    plugin-options:
+      ktqi:
+        engram-placement: ram

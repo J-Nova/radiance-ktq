@@ -8,7 +8,7 @@
 #   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist + exact logit_rerank_i8
 #
 # Runtime requirement:
-#   Official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.7+:
+#   Official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.9+:
 #
 #   docker run --rm --init --network host --group-add 44 --group-add 992 \
 #     --device /dev/kfd --device /dev/dri --ipc host --shm-size=8g \
@@ -70,5 +70,7 @@ models:
     min-p: 0.005
     reasoning-effort: high
     plugin-options:
+      nemochonk_ktq:
+        mtp-kv-fp8: true
       ktqi:
         moe-h-a8: on

@@ -1,4 +1,4 @@
-# Qwen 3.5 / 3.8 Dense (27B, 9B) / Ornith 1.5 9B KTQ-v1 (and legacy EXL3-V3) on RDNA 4 with stock Radiance v2.11.0.
+# Qwen 3.5 / 3.8 Dense (27B, 9B) / Ornith 1.5 9B KTQ-v1 (and legacy EXL3-V3) on RDNA 4 with stock Radiance v2.13.0 and radiance-ktq (ktq-2.13.0-r0.7.9+).
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/qwen35-dense-tp2.yaml
 #
@@ -9,7 +9,7 @@
 #   - Set `state-cache-dtype: f16` to halve GDN linear-attention state memory vs the f32 default.
 #   - Speculation hints:
 #     * Both native MTP and DFlash2 support `num-speculative-tokens: auto` and `draft-coupling: on`.
-#     * DFlash1 drafters reject `draft-coupling: on` in stock v2.11.0.
+#     * DFlash1 drafters reject `draft-coupling: on` in stock v2.13.0.
 
 server:
   host: 127.0.0.1

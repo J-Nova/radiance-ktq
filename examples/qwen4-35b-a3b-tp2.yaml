@@ -1,5 +1,5 @@
 # Qwen/Qwen4-35B-A3B KTQ-v1 (and legacy EXL3-V3) on 2x RDNA 4 32 GiB (TP2, 1M context)
-# with unmodified stock Radiance v2.11.0 and radiance-ktq (ktq-2.11.0-r0.7.0+).
+# with unmodified stock Radiance v2.13.0 and radiance-ktq (ktq-2.13.0-r0.7.9+).
 #
 # Lossless default profile (BF16 Hyper-Connections, f32 GDN state, exact TP2 wire):
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
@@ -26,8 +26,8 @@
 #     `ngram-placement: ram` keeps the full table in pinned host RAM with zero disk page faults.
 #     For BF16 PLE containers (38.15 GiB) on hosts with < 128 GiB free TTM/pinned RAM,
 #     switch to `ngram-placement: disk`.
-#   - Prepend `libr4d_qwen4_prefill,libr4d_qwen4moe` ahead of `libr4d` to enable the RDNA 4
-#     zero-LDS paired-row sparse QSA prefill kernel and OOT Qwen4 fused BF16-HC junctions.
+#   - Omitting `server.kernels:` auto-loads `libr4d_qwen4_prefill`, `libr4d_qwen4moe`, and `ktqi`
+#     ahead of stock `libr4d` via `RADIANCE_HOME`.
 #   - For single-card 32 GiB R9700 (TP1), see `examples/qwen4-35b-a3b-tp1.yaml`.
 
 server:
@@ -66,6 +66,8 @@ models:
     # draft-window: adaptive
     # draft-verify: traversal
     # draft-depth0: on
+    # Optional: disable weight prefetch to cut TP2 decode update p99 by ~4-4.8%:
+    # weight-prefetch: off
     # Optional Max-Speed knob: halve GDN recurrent state VRAM and cut update time by ~17% (lossy vs f32):
     # state-cache-dtype: f16
     # Optional: stream cold KV blocks to pinned host RAM at very long context (up to 1M):

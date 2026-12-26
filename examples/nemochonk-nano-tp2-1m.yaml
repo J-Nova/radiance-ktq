@@ -6,7 +6,7 @@
 #   - 11 least-sensitive routed MoE layers quantized to KTQ-v1 (mad)
 #   - IQ8R int8 trunk + int8 LM head + IQ8R MTP layer 72 + BF16 Pixtral Vision in RAM
 #   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist + exact logit_rerank_i8
-#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.7+
+#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.9+
 #   - Non-P2P rigs (no direct PCIe peer access): set p2p: off (host-mailbox AR twins select automatically).
 #   - Need even faster prefill on 1M all-VRAM? Use examples/nemochonk-nano-tp2-fast.yaml (tp-wire: wht6).
 
@@ -55,5 +55,7 @@ models:
     min-p: 0.005
     reasoning-effort: high
     plugin-options:
+      nemochonk_ktq:
+        mtp-kv-fp8: true
       ktqi:
         moe-h-a8: on

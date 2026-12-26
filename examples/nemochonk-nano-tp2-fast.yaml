@@ -5,7 +5,7 @@
 #   - Same hybrid KTQ-v1 + native MXFP4 weights, IQ8R trunk, and 98K 2-bit MTP shortlist as tp2-1m.yaml.
 #   - Switches TP2 all-reduce wire from lossless exact to 6-bit WHT (tp-wire: wht6) for +7-8% faster
 #     prompt processing while keeping True 1M (1,051,984 FP8 KV tokens) in all-VRAM via gpu-headroom-mib: 64.
-#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.7+
+#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.9+
 #   - Use examples/nemochonk-nano-tp2-1m.yaml if you want lossless tp-wire: exact.
 #   - Non-P2P rigs (no direct PCIe peer access): set p2p: off (host-mailbox AR twins select automatically).
 #
@@ -60,5 +60,7 @@ models:
     min-p: 0.005
     reasoning-effort: high
     plugin-options:
+      nemochonk_ktq:
+        mtp-kv-fp8: true
       ktqi:
         moe-h-a8: on
