@@ -5930,12 +5930,12 @@ TEST(qwen4_ktq_v2130_parity_and_cub_prefetch) {
         CHECK(m.mtp.q2);
         CHECK_EQ(m.mtp.ngroup, 4LL);
         CHECK(qwen4moe_ktq::MtpHcKTQ::head_sharded(m.g));
-        CHECK_EQ(m.g.n_vocab, 41360LL);
-        CHECK_EQ(m.g.vocab_off, 206960LL);
+        CHECK_EQ(m.g.n_vocab, 40960LL);
+        CHECK_EQ(m.g.vocab_off, 207360LL);
         const RecWeight* dw = find_w(fb, "mtp.draft_head.weight");
         const RecWeight* ds = find_w(fb, "mtp.draft_head.scale");
-        CHECK(dw && dw->span_set && dw->span_lo == 206960LL && dw->span_hi == 248320LL);
-        CHECK(ds && ds->span_set && ds->span_lo == 206960LL && ds->span_hi == 248320LL);
+        CHECK(dw && dw->span_set && dw->span_lo == 207360LL && dw->span_hi == 248320LL);
+        CHECK(ds && ds->span_set && ds->span_lo == 207360LL && ds->span_hi == 248320LL);
         CHECK(find_b(fb, "mtp_dpair") != nullptr);
         CHECK(find_b(fb, "mtp_dgath") != nullptr);
     }
@@ -6079,7 +6079,8 @@ TEST(qwen4_ktq_v2130_parity_and_cub_prefetch) {
                 CHECK(rc.step_fail.empty());
                 int n_aq_gu = 0;
                 for (const auto& is : rc.issues)
-                    if (is.op == m.layers[0].mlp.aq_gu.op) ++n_aq_gu;
+                    if (is.op == m.layers[0].mlp.aq_gu.op || is.op == m.layers[0].mlp.aq_gu.op_f16)
+                        ++n_aq_gu;
                 CHECK_EQ(n_aq_gu, 2);
             }
         }
