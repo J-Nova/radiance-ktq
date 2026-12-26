@@ -3230,6 +3230,33 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(7, 4096, 5376) == 7, "V: Gemma4-31B TP2 SWA q (4096x5376, T=7 verify) keeps min_blocks=6 -> ks=7");
         check(ktqi_ks_slices_for_test(7, 5376, 4096) == 5, "V: Gemma4-31B TP2 SWA o (5376x4096, T=7 verify) keeps min_blocks=6 -> ks=5");
         check(ktqi_ks_slices_for_test(7, 2048, 6656) == 8, "V: Muse TP2 q/gate (2048x6656, T=7 verify) keeps min_blocks=6 -> ks=8");
+        /* Issue #555: high-rate / cub decode & verify K-split relaxation + KTQI_PLAIN_DEC mode. */
+        check(ktqi_ks_slices_cb_for_test(16, 2048, 6656, 112, KTQI_CB_CUB) == 17,
+              "V: Muse TP2 cub q/gate (2048x6656, T=16) relaxes min_blocks=3 -> ks=17 (272 WGs)");
+        check(ktqi_ks_slices_cb_for_test(16, 6656, 2048, 112, KTQI_CB_CUB) == 5,
+              "V: Muse TP2 cub o_proj (6656x2048, T=16) relaxes min_blocks=3 -> ks=5 (260 WGs)");
+        check(ktqi_ks_slices_cb_for_test(7, 2048, 5376, 88, KTQI_CB_MAD) == 14,
+              "V: Gemma4-31B m562 TP2 SWA k/v (2048x5376, m=88, T=7) relaxes min_blocks=3 -> ks=14 (224 WGs)");
+        check(ktqi_ks_slices_cb_for_test(7, 4096, 5376, 88, KTQI_CB_MAD) == 7,
+              "V: Gemma4-31B m562 TP2 SWA q (4096x5376, m=88, T=7, 224 WGs) keeps min_blocks=6 -> ks=7");
+        check(ktqi_ks_slices_cb_for_test(1, 512, 5376, 88, KTQI_CB_MAD) == 21,
+              "V: Gemma4-31B m562 TP2 global k (512x5376, m=88, T=1) relaxes medium min_blocks=2 -> ks=21 (84 WGs)");
+        check(ktqi_ks_slices_cb_for_test(7, 1024, 2048, 88, KTQI_CB_MAD) == 8,
+              "V: Gemma4 Assistant o/down (1024x2048, m=88, T=7) relaxes medium min_blocks=2 -> ks=8 (64 WGs)");
+        unsetenv("KTQI_PLAIN_DEC");
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_plain_dec_mode() == 1, "V: KTQI_PLAIN_DEC default enabled (1)");
+        setenv("KTQI_PLAIN_DEC", "0", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_plain_dec_mode() == 0, "V: KTQI_PLAIN_DEC=0 disables cub plain decode loads");
+        setenv("KTQI_PLAIN_DEC", "2", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_plain_dec_mode() == 2, "V: KTQI_PLAIN_DEC=2 enables plain decode loads for cub + frac mad");
+        setenv("KTQI_PLAIN_DEC", "9", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_plain_dec_mode() == 1, "V: KTQI_PLAIN_DEC out-of-range falls back to 1");
+        unsetenv("KTQI_PLAIN_DEC");
+        ktqi_ks_env_reload_for_test();
         check(ktqi_ks_slices_for_test(1, 128, 128) == 1, "V: tiny K=128 (nkb=1) -> ks=1");
         /* Cliff-safe ks_slices: Gemma 4 12B down_proj (cbs=30, K=15360): s=17 -> 2040 waves (cliff), steps to s=16 (1920 waves). */
         check(ktqi_ks_slices_for_test(1, 3840, 15360) == 16, "V: Gemma4-12B down_proj (3840x15360) escapes 2040-wave cliff -> ks=16");

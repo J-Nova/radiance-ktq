@@ -170,6 +170,7 @@ static int g_t2_bm = 0;
 static int g_f16_bm128 = 1;
 static int g_alds_min_rows = KTQI_ALDS_DEFAULT_MIN_ROWS;
 static int g_wcache = 1;
+static int g_plain_dec = 1;
 
 static int ks_parse_t2_bm(void) {
     const char* s = getenv("KTQI_T2_BM");
@@ -236,6 +237,9 @@ static void ks_env_load(void) {
     __atomic_store_n(&g_wcache,
                      ks_parse_env_int("KTQI_WCACHE", 0, 1, 1),
                      __ATOMIC_RELAXED);
+    __atomic_store_n(&g_plain_dec,
+                     ks_parse_env_int("KTQI_PLAIN_DEC", 0, 2, 1),
+                     __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_env_ready, 1, __ATOMIC_RELEASE);
 }
 
@@ -296,6 +300,11 @@ int ktqi_alds_min_rows(void) {
 int ktqi_wcache_on(void) {
     if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
     return __atomic_load_n(&g_wcache, __ATOMIC_RELAXED);
+}
+
+int ktqi_plain_dec_mode(void) {
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    return __atomic_load_n(&g_plain_dec, __ATOMIC_RELAXED);
 }
 
 /* Top-of-scratch bump-ring cache for single-chunk decoded prefill weight planes (A8 int8 wq and T2 f16 raw).
@@ -480,7 +489,7 @@ void ktqi_wcache_reset_for_test(void) {
     wcache_unlock();
 }
 
-static int ks_slices(int64_t T, int64_t N, int64_t K) {
+static int ks_slices(int64_t T, int64_t N, int64_t K, int m, int cb_kind) {
     if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
     if (T > KTQI_KS_MAX_ROWS || T < 1) return 1;
     const int64_t nkb = K / 128, cb = N / 128;
@@ -500,6 +509,7 @@ static int ks_slices(int64_t T, int64_t N, int64_t K) {
      * if ceil lands in the cliff window or slightly over 512 (e.g. 32 * 16 = 512 or 40 * 13 = 520),
      * step down to floor. */
     if (T <= 16 && s > 1 && cbs * s >= 505 && cbs * (s - 1) >= 384) --s;
+    const int hi_rate = (cb_kind == KTQI_CB_CUB || m >= 88);
     int64_t min_blocks;
     if (cbs <= KTQI_KS_NARROW_MAX_CBS) {
         min_blocks = __atomic_load_n(&g_ks_narrow_min_blocks, __ATOMIC_RELAXED);
@@ -507,18 +517,25 @@ static int ks_slices(int64_t T, int64_t N, int64_t K) {
         min_blocks = KTQI_KS_MT_BLOCKS;
     } else if (cb >= KTQI_KS_DEC_WIDE) {
         min_blocks = __atomic_load_n(&g_ks_dec_min_blocks, __ATOMIC_RELAXED);
-        /* Relax the wide-decode 6-block floor down to 3 blocks on 1..2-row GEMV launches whenever
-         * 6 blocks/slice would leave fewer than 128 workgroups (< 2 WGs/CU on 64-CU gfx1201, such
-         * as Muse TP2/TP4 o_proj), while keeping 6 blocks on T >= 3 speculative verify and >= 128-WG
-         * shapes so atomic partial-sum reductions are not over-split. */
-        if (T <= 2 &&
-            !__atomic_load_n(&g_ks_dec_min_explicit, __ATOMIC_RELAXED) &&
-            min_blocks > KTQI_KS_DEC_UNDERFILL_BLOCKS &&
-            cbs * (nkb / min_blocks) < KTQI_KS_DEC_UNDERFILL_WGS) {
-            min_blocks = KTQI_KS_DEC_UNDERFILL_BLOCKS;
+        /* Relax the wide-decode 6-block floor down to 3 blocks on 1..2-row GEMV launches (< 128 WGs),
+         * and across the full T <= 16 decode/verify band on high-rate / cub weights (<= 128 WGs, where
+         * ~2x tile bytes and cubic polynomial eval amortize partial-sum reductions on e.g. Muse TP2
+         * q/gate/o_proj at T=16 and Gemma 4 SWA k/v and Assistant at T=1..7). */
+        if (!__atomic_load_n(&g_ks_dec_min_explicit, __ATOMIC_RELAXED) &&
+            min_blocks > KTQI_KS_DEC_UNDERFILL_BLOCKS) {
+            if (hi_rate) {
+                if (cbs * (nkb / min_blocks) <= KTQI_KS_DEC_UNDERFILL_WGS)
+                    min_blocks = KTQI_KS_DEC_UNDERFILL_BLOCKS;
+            } else if (T <= 2 && cbs * (nkb / min_blocks) < KTQI_KS_DEC_UNDERFILL_WGS) {
+                min_blocks = KTQI_KS_DEC_UNDERFILL_BLOCKS;
+            }
         }
     } else {
         min_blocks = 4;
+        if (hi_rate && !__atomic_load_n(&g_ks_dec_min_explicit, __ATOMIC_RELAXED) &&
+            cbs * (nkb / min_blocks) < KTQI_KS_DEC_UNDERFILL_WGS) {
+            min_blocks = 2;
+        }
     }
     if (s > nkb / min_blocks) s = nkb / min_blocks;
     if (s > 32) s = 32;
@@ -533,7 +550,10 @@ static int ks_slices(int64_t T, int64_t N, int64_t K) {
 }
 
 int ktqi_ks_slices_for_test(int64_t T, int64_t N, int64_t K) {
-    return ks_slices(T, N, K);
+    return ks_slices(T, N, K, 0, KTQI_CB_MAD);
+}
+int ktqi_ks_slices_cb_for_test(int64_t T, int64_t N, int64_t K, int m, int cb) {
+    return ks_slices(T, N, K, m, cb);
 }
 static int64_t region_bytes(int64_t T, int64_t K) { return (T * 2 * K * 2 + 255) / 256 * 256; }
 /* The byte-sum GEMV (mad, a8g128, T <= KTQI_MAD_MAX_ROWS): its rows for both matrices of a stacked weight. It does a
@@ -542,19 +562,19 @@ static int64_t region_bytes(int64_t T, int64_t K) { return (T * 2 * K * 2 + 255)
  * K2.5 126 vs 144 us, K4.125 164 vs 159; T 3: K2.5 232 vs 150), where the pre-pass pays (mad_gemv_rows). */
 #define KTQI_MAD_MAX_ROWS 8
 static int64_t mad_region_bytes(int64_t T, int64_t K) { return 2 * T * ktqi_mad_row_bytes(K); }
-static int64_t ks_bytes(int64_t T, int64_t N, int64_t K) {
-    const int s = ks_slices(T, N, K);
+static int64_t ks_bytes(int64_t T, int64_t N, int64_t K, int m, int cb_kind) {
+    const int s = ks_slices(T, N, K, m, cb_kind);
     return s > 1 ? (int64_t)s * T * N * 4 : 0;
 }
 
 /* Attach the K-split partial sums past the first `at` bytes of the arena when it holds them; else
  * leave the launch unsplit. */
-static void ks_attach(KtqiGemm* q, const RadArgs* a, int64_t T, int64_t N, int64_t K, int64_t at) {
-    const int64_t kb = ks_bytes(T, N, K);
+static void ks_attach(KtqiGemm* q, const RadArgs* a, int64_t T, int64_t N, int64_t K, int m, int cb_kind, int64_t at) {
+    const int64_t kb = ks_bytes(T, N, K, m, cb_kind);
     q->ksn = 1;
     q->part = 0;
     if (kb > 0 && a->scratch && a->scratch_bytes >= at + kb) {
-        q->ksn = ks_slices(T, N, K);
+        q->ksn = ks_slices(T, N, K, m, cb_kind);
         q->part = (float*)((char*)a->scratch + at);
     }
 }
@@ -595,7 +615,7 @@ static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
         d->raw = x->shape[0] >= KTQR4D_T2_MIN && a->scratch_bytes >= xr_bytes + t2_chunk
                      ? (float*)((char*)a->scratch + xr_bytes) : 0;
     }
-    ks_attach(q, a, x->shape[0], g.N, g.K, region_bytes(x->shape[0], g.K));
+    ks_attach(q, a, x->shape[0], g.N, g.K, g.m, g.cb, region_bytes(x->shape[0], g.K));
     d->xr_pitch = 2 * g.K;
     d->x_pitch = x->stride[0];
     d->y_pitch = y->stride[0];
@@ -919,7 +939,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         q.xq = (const unsigned char*)aq->data;
         q.xq_ld = aq->stride[0];
         q.xq_plane = (int32_t)p0;
-        ks_attach(&q, a, T, N, K, mad_region_bytes(T, K));
+        ks_attach(&q, a, T, N, K, q.m, q.cb, mad_region_bytes(T, K));
         ktqi_wcache_clobber(a->scratch, 0, mad_region_bytes(T, K) + ((q.ksn > 1 && q.part) ? (int64_t)q.ksn * T * N * 4 : 0));
         return ktqi_launch_mad_gemv(&q, KTQI_MAD_NPW, s);
     }
@@ -954,7 +974,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
                 sq.i8 = 0;
                 sq.chain = 0;
                 sq.kctr_key = q.g.y;
-                ks_attach(&sq, a, tc, N, K, region_bytes(tc, K));
+                ks_attach(&sq, a, tc, N, K, sq.m, sq.cb, region_bytes(tc, K));
                 const int src = launch_nt(&sq, s);
                 if (src != RAD_OK) return src;
             }
@@ -965,7 +985,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
             const int64_t T = q.g.T, N = q.g.y_cols, K = q.g.cls[0].cols;
             const int64_t at = mad_region_bytes(T, K);
             if (q.g.xr && a->scratch_bytes >= at) {
-                ks_attach(&q, a, T, N, K, at);
+                ks_attach(&q, a, T, N, K, q.m, q.cb, at);
                 ktqi_wcache_clobber(a->scratch, 0, at + ((q.ksn > 1 && q.part) ? (int64_t)q.ksn * T * N * 4 : 0));
                 return ktqi_launch_mad_gemv(&q, KTQI_MAD_NPW, s);
             }
@@ -981,10 +1001,10 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
 /* Room for KS's partial sums past the region across every splittable band up to min(M, KTQI_KS_MAX_ROWS).
  * Taking the max over {16, 64, KTQI_KS_MAX_ROWS} keeps scratch monotonic when ks_slices drops at 16->17 and 64->65. */
 static int64_t ks_scratch(const KtqiGeom* g, int64_t total) {
-    const int64_t caps[3] = { 16, 64, KTQI_KS_MAX_ROWS };
-    for (int i = 0; i < 3; ++i) {
+    const int64_t caps[4] = { 2, 16, 64, KTQI_KS_MAX_ROWS };
+    for (int i = 0; i < 4; ++i) {
         const int64_t T = g->M < caps[i] ? g->M : caps[i];
-        const int64_t kb = ks_bytes(T, g->N, g->K), need = region_bytes(T, g->K) + kb;
+        const int64_t kb = ks_bytes(T, g->N, g->K, g->m, g->cb), need = region_bytes(T, g->K) + kb;
         if (kb > 0 && need > total) total = need;
     }
     return total;

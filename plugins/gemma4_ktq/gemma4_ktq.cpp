@@ -225,6 +225,9 @@ struct G4Linear {
                    const rad::ktq::KtqNtPrep* prep = nullptr) const;
     /* The primary weight handle read from memory during decode, for prefetch_beside. */
     rad_weight pf_weight() const { return ktq ? xw.w_codes : w; }
+    int64_t pf_bytes(int64_t ktq_cap, int64_t plain_cap) const {
+        return ktq ? std::min<int64_t>(xw.codes_bytes, ktq_cap) : plain_cap;
+    }
     /* This rank's rows of each row part where they are not an even share (a replicated KV head),
      * on the weight and on its scale plane: every grid here keeps one scale row a weight row. */
     int  span_parts(RadBuilder* b, const int64_t* lo, const int64_t* hi, const int64_t* total,
@@ -5299,35 +5302,50 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.ar_rows = ar ? rows : 0;
     }
 
-    /* ---- prefetch beside the reductions (see prefetch_beside): skip KTQ weights because ktqi
-     * decode kernels use nontemporal loads (KTQR4D_NT=1) that bypass the 64 MB MALL cache, so
-     * prefetching 49 MB/layer of KTQ codes wastes HBM bandwidth and evicts live activations and KV.
-     * Keep prefetch for non-KTQ weights (such as output.weight after the last layer, or BF16/w4a8
-     * layers in mixed containers). */
+    /* ---- prefetch beside the reductions (see prefetch_beside): with cached temporal loads enabled
+     * on cub/fractional decode (KTQI_PLAIN_DEC=1), warming a bounded 8 MiB leading slice of the next
+     * GEMM's weight beside each TP decode all_reduce hides P2P latency without evicting KV/activations
+     * from the 64 MiB MALL cache (RADIANCE_KTQ_PREFETCH_KB=0 disables KTQ prefetch). */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        int64_t ktq_pf_kb = 8192;
+        if (const char* pfe = std::getenv("RADIANCE_KTQ_PREFETCH_KB")) {
+            char* end = nullptr;
+            const long v = std::strtol(pfe, &end, 10);
+            if (end != pfe && *end == '\0' && v >= 0 && v <= 65536) ktq_pf_kb = (int64_t)v;
+        }
+        const int64_t ktq_pf_cap = ktq_pf_kb << 10;
         for (int64_t l = 0; l < m.n_main; ++l) {
             Layer& lay = m.layers[(size_t)l];
             const G4Linear& gu = m.moe ? lay.moe.ln_gu : lay.mlp.ln_gu;
-            if (!gu.ktq) {
+            const int64_t gu_b = gu.pf_bytes(ktq_pf_cap, gemma4::kPrefetchBytes);
+            if ((!gu.ktq || ktq_pf_cap > 0) && gu_b >= 16) {
                 lay.attn.pf_w  = gu.pf_weight();
-                lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, gemma4::kPrefetchBytes);
+                lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, gu_b);
             }
             /* after the last layer the lm_head is the next weight streamed */
             rad_weight pf_next_w = 0;
+            int64_t pf_next_b = 0;
             if (l + 1 < m.n_main) {
                 const Gemma4Attn& nx = m.layers[(size_t)l + 1].attn;
                 const G4Linear& nxl = nx.fused ? nx.ln_qkv : nx.ln_q;
-                if (!nxl.ktq) pf_next_w = nxl.pf_weight();
+                if (!nxl.ktq || ktq_pf_cap > 0) {
+                    pf_next_w = nxl.pf_weight();
+                    pf_next_b = nxl.pf_bytes(ktq_pf_cap, gemma4::kPrefetchBytes);
+                }
             } else if (!m.wt_lm.is_ktq) {
                 pf_next_w = m.w_lm;
+                pf_next_b = gemma4::kPrefetchBytes;
+            } else if (ktq_pf_cap > 0 && m.wt_lm.is_ktqi) {
+                pf_next_w = m.wt_lm.w_codes;
+                pf_next_b = std::min<int64_t>(m.wt_lm.codes_bytes, ktq_pf_cap);
             }
-            if (pf_next_w) {
+            if (pf_next_w && pf_next_b >= 16) {
                 if (m.moe) {
                     lay.moe.pf_w  = pf_next_w;
-                    lay.moe.op_pf = decl_prefetch(b, lay.moe.pf_w, gemma4::kPrefetchBytes);
+                    lay.moe.op_pf = decl_prefetch(b, lay.moe.pf_w, pf_next_b);
                 } else {
                     lay.mlp.pf_w  = pf_next_w;
-                    lay.mlp.op_pf = decl_prefetch(b, lay.mlp.pf_w, gemma4::kPrefetchBytes);
+                    lay.mlp.op_pf = decl_prefetch(b, lay.mlp.pf_w, pf_next_b);
                 }
             }
             const G4Linear& dn = m.moe ? lay.moe.ln_down : lay.mlp.ln_down;

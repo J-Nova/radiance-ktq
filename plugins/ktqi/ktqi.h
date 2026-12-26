@@ -147,6 +147,8 @@ int     ktqi_check_kfd_topology(const char* root);
 void    ktqi_ks_env_init(void);
 void    ktqi_ks_env_reload_for_test(void);
 int     ktqi_ks_slices_for_test(int64_t T, int64_t N, int64_t K);
+int     ktqi_ks_slices_cb_for_test(int64_t T, int64_t N, int64_t K, int m, int cb);
+int     ktqi_plain_dec_mode(void);
 int     ktqi_wcache_on(void);
 void    ktqi_wcache_freed(const void* base, int64_t bytes);
 uint64_t ktqi_wcache_hits_for_test(void);

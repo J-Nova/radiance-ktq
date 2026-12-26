@@ -299,6 +299,8 @@ struct Layer {
     rad_op op_fnorm = 0, op_gu = 0, op_act = 0, op_down = 0, op_far = 0, op_far_ov = 0;
     rad_op op_fpost = 0, op_fadd = 0, op_fpost_add = 0, op_sw_ffn_next = 0, op_sw_ffn_next_rot = 0;
     rad_op op_ar_fpost = 0, op_ar_sw_ffn_next = 0, op_ar_sw_ffn_next_rot = 0;
+    rad_weight pf_gu_w = 0, pf_next_w = 0;
+    rad_op     op_pf_gu = 0, op_pf_next = 0;
 };
 
 struct SliceTrim {
@@ -1498,6 +1500,44 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.fv_on = true;
     }
 
+    /* Bounded leading-weight prefetch into the 64 MiB Infinity Cache beside TP decode collectives
+     * (default 8 MiB, RADIANCE_KTQ_PREFETCH_KB=0 disables; clamped to each weight's exact byte size). */
+    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        int64_t pf_kb = 8192;
+        if (const char* pfe = std::getenv("RADIANCE_KTQ_PREFETCH_KB")) {
+            char* end = nullptr;
+            const long v = std::strtol(pfe, &end, 10);
+            if (end != pfe && *end == '\0' && v >= 0 && v <= 65536) pf_kb = (int64_t)v;
+        }
+        const int64_t pf_cap = pf_kb << 10;
+        auto ktq_pf_w = [](const KtqDenseWeight& w) -> rad_weight {
+            return w.is_ktqi ? w.w_codes : (w.is_i8 ? w.w_i8 : w.w_bf16);
+        };
+        if (pf_cap > 0) {
+            for (size_t li = 0; li < m.layers.size(); ++li) {
+                Layer& lay = m.layers[li];
+                lay.pf_gu_w = ktq_pf_w(lay.wgu);
+                const int64_t gu_b = std::min<int64_t>(lay.wgu.codes_bytes, pf_cap);
+                if (lay.pf_gu_w && gu_b >= 16)
+                    lay.op_pf_gu = decl_prefetch(b, lay.pf_gu_w, gu_b);
+                if (li + 1 < m.layers.size()) {
+                    const Layer& nx = m.layers[li + 1];
+                    lay.pf_next_w = ktq_pf_w(nx.wq);
+                    const int64_t nx_b = std::min<int64_t>(nx.wq.codes_bytes, pf_cap);
+                    if (lay.pf_next_w && nx_b >= 16)
+                        lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, nx_b);
+                } else {
+                    lay.pf_next_w = m.wt_head.is_ktqi ? m.wt_head.w_codes : m.w_out;
+                    const int64_t hd_b = m.wt_head.is_ktqi
+                        ? std::min<int64_t>(m.wt_head.codes_bytes, pf_cap)
+                        : pf_cap;
+                    if (lay.pf_next_w && hd_b >= 16)
+                        lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, hd_b);
+                }
+            }
+        }
+    }
+
     /* 2-lane TP2/TP4 prefill overlap (default ON across exact and lossy wht6/ti8 wires;
      * RADIANCE_MUSE_PREFILL_PIPE=0 disables). Lane-1 reductions declare overlap=1 so they launch
      * the narrow 8x256 kernel without stealing CUs from concurrent Lane-0 ktqi GEMMs. */
@@ -2413,6 +2453,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 l.i8_o.issue(c, R);
             }
             issue_ktq_proj(c, l.op_o, R, l.wo, m.b_attn, m.b_h, aqo);
+            if (batch->phase == RAD_PHASE_DECODE && m.g.world > 1)
+                prefetch_beside(c, l.op_pf_gu, l.pf_gu_w, R);
         }
 
         /* Attention -> FFN sandwich junction (AR + post_norm(1e-8) + add + ffn_norm(1e-5)). */
@@ -2522,6 +2564,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.i8_down.issue(c, R);
         }
         issue_ktq_proj(c, l.op_down, R, l.wdown, m.b_ffn, m.b_h, aqd);
+        if (batch->phase == RAD_PHASE_DECODE && m.g.world > 1)
+            prefetch_beside(c, l.op_pf_next, l.pf_next_w, R);
 
         /* FFN -> next layer Attention sandwich junction (or final layer post_norm + add). */
         if (!is_last) {
