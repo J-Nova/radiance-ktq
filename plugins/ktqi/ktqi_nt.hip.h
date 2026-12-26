@@ -1566,6 +1566,8 @@ static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false, boo
                : nt_fn_ch<R, R4dUnchained>(npw, mt, ks, dot, pre, pl, alds1);
 }
 
+extern "C" int ktqi_plain_dec_mode(void);
+
 // Plain (not nontemporal) weight loads for an nt_pass launch: on cub (integer and fractional K4.5..K8.0),
 // plain cached loads at T <= 16 share 128-B cache lines across waves and retain leading tiles warmed in
 // the 64 MiB Infinity Cache by TP decode prefetch_beside (KTQI_PLAIN_DEC=0 restores NT; 2 enables plain
