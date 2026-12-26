@@ -113,6 +113,34 @@ extern "C" int r4d_shape_g4_ar_sandwich_rmsnorm(const RadParam* p, int n_p,
     }
 }
 
+extern "C" int r4d_shape_g4_ar_sandwich_rmsnorm_rot(const RadParam* p, int n_p,
+                                                    int operand, RadOpdDesc* out) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t M      = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t n      = rad_param_geti(p, n_p, "n", 0);
+    const int64_t planes = rad_param_geti(p, n_p, "planes", 0);
+    if (M < 1 || n < 128 || (n & 127) != 0 || planes < 1 || planes > 4) return RAD_E_SHAPE;
+    switch (operand) {
+        case 0:  return set_2d(out, RAD_BF16, M, n);          /* x */
+        case 1:  return set_2d(out, RAD_BF16, M, n);          /* residual */
+        case 2:  return set_1d(out, RAD_F32,  n);             /* w */
+        case 3:
+        case 4:
+        case 5:
+        case 6:  return set_2d(out, RAD_F16,  1, n);          /* s0..s3 */
+        case 7:  return set_2d(out, RAD_F16,  M, planes * n); /* aq_out */
+        case 8:  return set_2d(out, RAD_BF16, M, n);          /* y (optional) */
+        case 9:  return set_1d(out, RAD_F32,  n);             /* w_post */
+        case 10: return set_1d(out, RAD_F32,  1);             /* scalar */
+        default: return RAD_E_INVAL;
+    }
+}
+
+extern "C" int r4d_shape_g4_sandwich_rmsnorm(const RadParam* p, int n_p,
+                                             int operand, RadOpdDesc* out) {
+    return r4d_shape_g4_ar_sandwich_rmsnorm(p, n_p, operand, out);
+}
+
 extern "C" int r4d_shape_g4_rmsnorm_quant_i8(const RadParam* p, int n_p,
                                              int operand, RadOpdDesc* out) {
     if (!p || !out) return RAD_E_INVAL;
@@ -268,5 +296,72 @@ extern "C" int r4d_rad_g4_unrelayout_i8_logits(const RadParam* p, int n_p, int o
         std::memcpy(codes + r * g.K, s + r * stride, (size_t)g.K);
         std::memcpy(sc + r * g.sk, s + r * stride + g.K, (size_t)(2 * g.sk));
     }
+    return RAD_OK;
+}
+
+namespace {
+
+int g4_suh_check(int64_t expected_k, const RadEncoding* enc, const int* sel,
+                 const RadTensor* planes, int n_sel, int64_t* out_bytes) {
+    if (!enc || n_sel != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes)
+        return RAD_E_UNSUPPORTED;
+    const char* role = enc->plane[sel[0]].role;
+    const bool is_suh = (std::strcmp(role, "suh") == 0 || std::strcmp(role, "suh.1") == 0);
+    if (!is_suh) {
+        if (rad_enc_is(enc, "plain") && planes[0].dtype == RAD_F16) return RAD_E_UNSUPPORTED;
+        return RAD_E_DTYPE;
+    }
+    if (planes[0].dtype != RAD_F16 || planes[0].rank != 2) return RAD_E_DTYPE;
+    const int64_t numel = planes[0].shape[0] * planes[0].shape[1];
+    if (numel < 128 || (numel & 127) != 0) return RAD_E_SHAPE;
+    if (expected_k > 0 && numel != expected_k) return RAD_E_SHAPE;
+    if (out_bytes) *out_bytes = numel * 2;
+    return RAD_OK;
+}
+
+}  /* namespace */
+
+extern "C" int r4d_rad_g4_layout_suh(const RadParam* p, int n_p, int operand,
+                                     const RadEncoding* enc, const int* sel,
+                                     const RadTensor* planes, int n_sel, RadLayout* out) {
+    if (operand < 3 || operand > 6) return RAD_E_UNSUPPORTED;
+    int64_t bytes = 0;
+    const int rc = g4_suh_check(rad_param_geti(p, n_p, "n", 0), enc, sel, planes, n_sel, &bytes);
+    if (rc != RAD_OK) return rc;
+    if (!out) return RAD_E_INVAL;
+    std::memset(out, 0, sizeof *out);
+    out->rank     = 2;
+    out->shape[0] = planes[0].shape[0];
+    out->shape[1] = planes[0].shape[1];
+    out->align    = 256;
+    out->tag      = "ktqi.f16.vec";
+    out->dtype    = RAD_F16;
+    out->bytes    = bytes;
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_g4_relayout_suh(const RadParam* p, int n_p, int operand,
+                                       const RadEncoding* enc, const int* sel,
+                                       const RadTensor* planes, int n_sel,
+                                       void* dst, int64_t dst_bytes) {
+    if (operand < 3 || operand > 6) return RAD_E_UNSUPPORTED;
+    int64_t bytes = 0;
+    const int rc = g4_suh_check(rad_param_geti(p, n_p, "n", 0), enc, sel, planes, n_sel, &bytes);
+    if (rc != RAD_OK) return rc;
+    if (!dst || !planes[0].data || dst_bytes < bytes) return RAD_E_INVAL;
+    std::memcpy(dst, planes[0].data, (size_t)bytes);
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_g4_unrelayout_suh(const RadParam* p, int n_p, int operand,
+                                         const RadEncoding* enc, const int* sel,
+                                         const void* src, int64_t src_bytes,
+                                         const RadTensor* planes, int n_sel) {
+    if (operand < 3 || operand > 6) return RAD_E_UNSUPPORTED;
+    int64_t bytes = 0;
+    const int rc = g4_suh_check(rad_param_geti(p, n_p, "n", 0), enc, sel, planes, n_sel, &bytes);
+    if (rc != RAD_OK) return rc;
+    if (!src || !planes[0].data || src_bytes < bytes) return RAD_E_INVAL;
+    std::memcpy(planes[0].data, src, (size_t)bytes);
     return RAD_OK;
 }

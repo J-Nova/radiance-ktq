@@ -37,7 +37,7 @@ constexpr int kWaves         = kThreads / 32;
 constexpr int kTinfoMax      = 128;
 constexpr int kMaxSplit      = 64;
 constexpr int kH256R         = 64;   /* RG=4 x 16 query rows per WG (NS=2, DQ=128) */
-constexpr int kH512R         = 16;   /* RW=2 x 8 waves = 16 query rows per WG */
+constexpr int kH512R         = 32;   /* RG=2 x 16 query rows per WG (NS=4, DQ=128 WMMA) */
 constexpr int kH256PartCap   = 128;  /* unbounded split-KV block budget for h256 WMMA */
 constexpr int kH256PartBound = 32;   /* bounded chain_room() budget (32 * 8 = 256 waves) */
 constexpr int kH512PartCap   = 192;  /* unbounded split-KV block budget for h512 scalar */
@@ -262,19 +262,18 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
     lt_out = s_res[1];
 }
 
-/* ================================================================== h256 WMMA split-KV decode */
+/* ================================================================== h256 & h512 WMMA split-KV decode */
 
-template <int GQA, int KV8>
-__device__ __forceinline__ void g4_attn_h256_wmma_body(G4AttnArgs A) {
-    constexpr int HD  = 256;
-    constexpr int DQ  = 128;
-    constexpr int NS  = 2;
-    constexpr int RG  = kWaves / NS;  /* 4 row groups */
-    constexpr int R   = RG * 16;      /* 64 query rows per WG */
-    constexpr int BQ  = R / GQA;      /* 16 for gqa=4, 8 for gqa=8 */
-    constexpr int KS  = HD * 2 + 16;  /* 528 B */
-    constexpr int VS  = 48;           /* 16 f16 keys + 16 B pad */
-    constexpr int ESZ = (KV8 == 2) ? 1 : 2;
+template <int HD, int GQA, int KV8>
+__device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
+    constexpr int DQ   = 128;
+    constexpr int NS   = HD / DQ;      /* 2 for h256, 4 for h512 */
+    constexpr int RG   = kWaves / NS;  /* 4 for h256, 2 for h512 */
+    constexpr int R    = RG * 16;      /* 64 for h256, 32 for h512 */
+    constexpr int BQ   = R / GQA;
+    constexpr int KS   = HD * 2 + 16;  /* 528 B for h256, 1040 B for h512 */
+    constexpr int VS   = 48;           /* 16 f16 keys + 16 B pad */
+    constexpr int ESZ  = (KV8 == 2) ? 1 : 2;
     constexpr int SLOT = 2 * HD * ESZ + (KV8 == 2 ? 4 : 0);
     constexpr int CW   = 16 / ESZ;
     constexpr int NCH  = HD / CW;
@@ -282,7 +281,8 @@ __device__ __forceinline__ void g4_attn_h256_wmma_body(G4AttnArgs A) {
     constexpr int NVI  = 8 * NCH;
     constexpr int KPT  = (NKI + kThreads - 1) / kThreads;
     constexpr int VPT  = (NVI + kThreads - 1) / kThreads;
-    static_assert(R == kH256R && R % GQA == 0, "h256 WMMA geometry mismatch");
+    static_assert((HD == 256 || HD == 512) && (NS == 2 || NS == 4), "WMMA head_dim must be 256 or 512");
+    static_assert(R == (HD == 256 ? kH256R : kH512R) && R % GQA == 0, "WMMA geometry mismatch");
 
     __shared__ u32x4    s_k[16 * KS / 16];
     __shared__ u32x4    s_vt[HD * VS / 16];
@@ -296,9 +296,11 @@ __device__ __forceinline__ void g4_attn_h256_wmma_body(G4AttnArgs A) {
     const int wave = tid >> 5;
     const int rg   = wave / NS;
     const int sl   = wave - rg * NS;
-    const int tile = (int)(uint32_t)blockIdx.x;
-    const int kh   = (int)(uint32_t)blockIdx.y;
-    const int z    = (int)(uint32_t)blockIdx.z;
+    uint32_t bx_u = blockIdx.x, by_u = blockIdx.y, bz_u = blockIdx.z;
+    asm volatile("" : "+s"(bx_u), "+s"(by_u), "+s"(bz_u));
+    const int tile = (int)bx_u;
+    const int kh   = (int)by_u;
+    const int z    = (int)bz_u;
 
     int s = -1, lt = 0;
     if (A.cu) {
@@ -510,13 +512,31 @@ __device__ __forceinline__ void g4_attn_h256_wmma_body(G4AttnArgs A) {
         lds_barrier();
 
         float tot[8];
-        {
-            const int other = rg * NS + (1 - sl);
+        if constexpr (NS == 2) {
+            const int other = rg * 2 + (1 - sl);
             const float4 a0 = s_x[(other * 2 + 0) * 32 + lane];
             const float4 b0 = s_x[(other * 2 + 1) * 32 + lane];
             const float ov[8] = { a0.x, a0.y, a0.z, a0.w, b0.x, b0.y, b0.z, b0.w };
 #pragma unroll
             for (int e = 0; e < 8; ++e) tot[e] = (sl == 0) ? (sacc[e] + ov[e]) : (ov[e] + sacc[e]);
+        } else {
+            const int w0 = rg * 4;
+            const float4 a0 = s_x[((w0 + 0) * 2 + 0) * 32 + lane];
+            const float4 b0 = s_x[((w0 + 0) * 2 + 1) * 32 + lane];
+            const float4 a1 = s_x[((w0 + 1) * 2 + 0) * 32 + lane];
+            const float4 b1 = s_x[((w0 + 1) * 2 + 1) * 32 + lane];
+            const float4 a2 = s_x[((w0 + 2) * 2 + 0) * 32 + lane];
+            const float4 b2 = s_x[((w0 + 2) * 2 + 1) * 32 + lane];
+            const float4 a3 = s_x[((w0 + 3) * 2 + 0) * 32 + lane];
+            const float4 b3 = s_x[((w0 + 3) * 2 + 1) * 32 + lane];
+            tot[0] = (a0.x + a1.x) + (a2.x + a3.x);
+            tot[1] = (a0.y + a1.y) + (a2.y + a3.y);
+            tot[2] = (a0.z + a1.z) + (a2.z + a3.z);
+            tot[3] = (a0.w + a1.w) + (a2.w + a3.w);
+            tot[4] = (b0.x + b1.x) + (b2.x + b3.x);
+            tot[5] = (b0.y + b1.y) + (b2.y + b3.y);
+            tot[6] = (b0.z + b1.z) + (b2.z + b3.z);
+            tot[7] = (b0.w + b1.w) + (b2.w + b3.w);
         }
 
         if constexpr (KV8 == 2) {
@@ -606,236 +626,10 @@ __device__ __forceinline__ void g4_attn_h256_wmma_body(G4AttnArgs A) {
     }
 }
 
-template <int GQA, int KV8, class CH>
-__global__ __launch_bounds__(kThreads) void g4_attn_h256_wmma_kernel(G4AttnArgs A) {
+template <int HD, int GQA, int KV8, class CH>
+__global__ __launch_bounds__(kThreads) void g4_attn_wmma_kernel(G4AttnArgs A) {
     if constexpr (CH::on) r4d_chain_wait();
-    g4_attn_h256_wmma_body<GQA, KV8>(A);
-    if constexpr (CH::on) r4d_chain_done();
-}
-
-/* ================================================================== h512 scalar split-KV decode */
-
-template <int GQA, int KV8>
-__device__ __forceinline__ void g4_attn_h512_scalar_body(G4AttnArgs A) {
-    constexpr int HD  = 512;
-    constexpr int R   = kH512R;         /* 16 query rows per WG */
-    constexpr int BK  = 16;             /* 1 paged block per tile */
-    constexpr int RW  = R / kWaves;     /* 2 rows per wave */
-    constexpr int BQ  = R / GQA;        /* 4/2/1 positions per tile */
-    constexpr int EL  = 4;
-    constexpr int NC  = HD / (32 * EL); /* 4 chunks per lane */
-    constexpr int ESZ = (KV8 == 2) ? 1 : 2;
-    constexpr int KEY_BYTES = 2 * HD * ESZ + (KV8 == 2 ? 4 : 0);
-    constexpr int BLK_U4    = (16 * KEY_BYTES) / 16;
-    constexpr int NPT       = (BLK_U4 + kThreads - 1) / kThreads;
-    constexpr bool HAS_TAIL = (BLK_U4 % kThreads) != 0;
-    static_assert(R % GQA == 0 && RW == 2 && NC == 4, "h512 scalar geometry mismatch");
-
-    __shared__ u32x4 s_kv[NPT * kThreads];
-    __shared__ int   s_scan[kWaves];
-    __shared__ int   s_res[2];
-
-    const int tid  = (int)threadIdx.x;
-    const int lane = tid & 31;
-    const int wave = tid >> 5;
-    const int tile = (int)(uint32_t)blockIdx.x;
-    const int kh   = (int)(uint32_t)blockIdx.y;
-    const int z    = (int)(uint32_t)blockIdx.z;
-
-    int s = -1, lt = 0;
-    if (A.cu) {
-        find_tile<BQ>(A.cu, A.n_seq, tile, s_scan, s_res, s, lt);
-    } else {
-        s  = tile / A.tps;
-        lt = tile - s * A.tps;
-        if (s >= A.n_seq) s = -1;
-    }
-    int qlen = 0, tokb = 0, ctx = 0;
-    if (s >= 0) {
-        if (A.cu) { tokb = A.cu[s]; qlen = A.cu[s + 1] - tokb; }
-        else      { tokb = s * A.q_len; qlen = A.q_len; }
-        ctx = A.seqused[s];
-    }
-    const int pfirst = lt * BQ;
-    const int npos   = s >= 0 ? imax(0, imin(BQ, qlen - pfirst)) : 0;
-    if (A.n_split > 1 && kh == 0 && z == 0 && tid == 0) {
-        A.tinfo[2 * tile]     = tokb + pfirst;
-        A.tinfo[2 * tile + 1] = npos;
-    }
-    if (npos <= 0) return;
-
-    const int tok0  = tokb + pfirst;
-    const int qbase = ctx - qlen + pfirst;
-    const int plast = qbase + npos - 1;
-    int hi = A.causal ? plast + 1 : ctx;
-    hi = imin(imin(hi, ctx), A.max_blocks * 16);
-    const int lo   = A.window > 0 ? imax(0, qbase - A.window + 1) : 0;
-    const int lo_a = lo & ~15;
-    const int nkt  = hi > lo_a ? (hi - lo_a + 15) / 16 : 0;
-    const int per   = (nkt + A.n_split - 1) / A.n_split;
-    const int kt_lo = imin(nkt, z * per);
-    const int kt_hi = imin(nkt, kt_lo + per);
-
-    const float kds = A.kdes ? A.kdes[(long long)s * A.kv_heads + kh] : 1.0f;
-    const float vds = A.vdes ? A.vdes[(long long)s * A.kv_heads + kh] : 1.0f;
-
-    float qf[RW][NC][EL];
-    float o[RW][NC][EL];
-    float m[RW];
-    float l[RW];
-    int   pos[RW];
-    bool  val[RW];
-#pragma unroll
-    for (int i = 0; i < RW; ++i) {
-        const int r = wave * RW + i;
-        const int p = r / GQA;
-        const int g = r - p * GQA;
-        val[i] = p < npos;
-        pos[i] = qbase + p;
-        m[i]   = -__builtin_inff();
-        l[i]   = 0.0f;
-        const uint16_t* qp = A.q + (long long)(tok0 + (val[i] ? p : 0)) * A.q_rs +
-                             (long long)(kh * GQA + g) * A.q_hs;
-        const float qs = A.qscale * kds;
-#pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            float f[EL] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            if (val[i]) bf16x4(*reinterpret_cast<const uint2*>(qp + c * 128 + lane * 4), f);
-#pragma unroll
-            for (int e = 0; e < EL; ++e) {
-                qf[i][c][e] = f[e] * qs;
-                o[i][c][e]  = 0.0f;
-            }
-        }
-    }
-
-    u32x4 pre[NPT];
-    bool  pre_ok = false;
-    auto fetch = [&](int kt) __attribute__((always_inline)) {
-        const int k0 = lo_a + kt * BK;
-        const int lb = k0 >> 4;
-        int blk = -1;
-        if (lb < A.max_blocks && (lb << 4) < hi) blk = A.bt[(long long)s * A.bt_rs + lb];
-        pre_ok = blk >= 0;
-        const unsigned char* src =
-            A.kv + ((long long)(blk >= 0 ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
-#pragma unroll
-        for (int i = 0; i < NPT; ++i) {
-            const int gi = tid + i * kThreads;
-            if constexpr (HAS_TAIL) {
-                pre[i] = (pre_ok && gi < BLK_U4) ? ld_u32x4(src + (size_t)gi * 16u) : zero_u32x4();
-            } else {
-                pre[i] = pre_ok ? ld_u32x4(src + (size_t)gi * 16u) : zero_u32x4();
-            }
-        }
-    };
-
-    const unsigned char* sb = reinterpret_cast<const unsigned char*>(s_kv);
-    if (kt_lo < kt_hi) fetch(kt_lo);
-    for (int kt = kt_lo; kt < kt_hi; ++kt) {
-        lds_barrier();
-#pragma unroll
-        for (int i = 0; i < NPT; ++i) s_kv[tid + i * kThreads] = pre[i];
-        const bool ok0 = pre_ok;
-        lds_barrier();
-        const int k0 = lo_a + kt * BK;
-        if (kt + 1 < kt_hi) fetch(kt + 1);
-
-        const int  jl  = lane & 15;
-        const int  kk  = k0 + jl;
-        const bool kok = ok0 && kk >= lo && kk < hi;
-
-        auto row_step = [&](auto ic) __attribute__((always_inline)) {
-            constexpr int i = decltype(ic)::value;
-            if (!val[i]) return;
-            float sc[BK];
-#pragma unroll
-            for (int j = 0; j < BK; ++j) {
-                const unsigned char* row = sb + j * KEY_BYTES;
-                float acc = 0.0f;
-#pragma unroll
-                for (int c = 0; c < NC; ++c) {
-                    float k[EL];
-                    lds4<KV8>(row, c * 128 + lane * 4, k);
-#pragma unroll
-                    for (int e = 0; e < EL; ++e) acc = __builtin_fmaf(qf[i][c][e], k[e], acc);
-                }
-                if constexpr (KV8 == 2) acc *= f16_at(row + 2 * HD);
-                sc[j] = acc;
-            }
-#pragma unroll
-            for (int j = 0; j < BK; ++j) sc[j] += shfl_xor(sc[j], 16);
-            reduce_scatter<8, BK>(sc, lane);
-
-            const int pq = pos[i];
-            bool vis = kok && (A.causal ? kk <= pq : true);
-            if (A.window > 0) vis = vis && (pq - kk < A.window);
-            const float sv = vis ? sc[0] : -__builtin_inff();
-            const float mn = __builtin_fmaxf(m[i], wave_max_f(sv));
-            if (mn == -__builtin_inff()) return;
-            const float corr = ex2(m[i] - mn);
-            const float p    = vis ? ex2(sv - mn) : 0.0f;
-            l[i] = l[i] * corr + wave_sum_f((lane >= 16) ? 0.0f : p);
-            m[i] = mn;
-#pragma unroll
-            for (int c = 0; c < NC; ++c)
-#pragma unroll
-                for (int e = 0; e < EL; ++e) o[i][c][e] *= corr;
-
-#pragma unroll
-            for (int j = 0; j < BK; ++j) {
-                float pj = readlane(p, j);
-                if constexpr (KV8 == 2) pj *= f16_at(sb + j * KEY_BYTES + 2 * HD + 2);
-                const unsigned char* vrow = sb + j * KEY_BYTES + HD * ESZ;
-#pragma unroll
-                for (int c = 0; c < NC; ++c) {
-                    float v[EL];
-                    lds4<KV8>(vrow, c * 128 + lane * 4, v);
-#pragma unroll
-                    for (int e = 0; e < EL; ++e) o[i][c][e] = __builtin_fmaf(pj, v[e], o[i][c][e]);
-                }
-            }
-        };
-        StaticFor<0, RW>::run(row_step);
-    }
-
-#pragma unroll
-    for (int i = 0; i < RW; ++i) {
-        if (!val[i]) continue;
-        const int r = wave * RW + i;
-        const int p = r / GQA;
-        const int g = r - p * GQA;
-        if (A.n_split == 1) {
-            const float inv = l[i] > 0.0f ? vds / l[i] : 0.0f;
-            uint16_t* op = A.out + (long long)(tok0 + p) * A.o_rs + (long long)(kh * GQA + g) * A.o_hs;
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                *reinterpret_cast<uint2*>(op + c * 128 + lane * 4) =
-                    make_uint2(pack2(o[i][c][0] * inv, o[i][c][1] * inv),
-                               pack2(o[i][c][2] * inv, o[i][c][3] * inv));
-            }
-        } else {
-            const long long slot = (((long long)tile * A.kv_heads + kh) * A.n_split + z) * R + r;
-            float* pp = A.part + slot * (HD + 4);
-            if (lane == 0) {
-                pp[HD]     = m[i];
-                pp[HD + 1] = l[i];
-            }
-            if (m[i] == -__builtin_inff()) continue;
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                *reinterpret_cast<float4*>(pp + c * 128 + lane * 4) =
-                    make_float4(o[i][c][0] * vds, o[i][c][1] * vds,
-                                o[i][c][2] * vds, o[i][c][3] * vds);
-            }
-        }
-    }
-}
-
-template <int GQA, int KV8, class CH>
-__global__ __launch_bounds__(kThreads) void g4_attn_h512_scalar_kernel(G4AttnArgs A) {
-    if constexpr (CH::on) r4d_chain_wait();
-    g4_attn_h512_scalar_body<GQA, KV8>(A);
+    g4_attn_wmma_body<HD, GQA, KV8>(A);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -847,8 +641,10 @@ __device__ __forceinline__ void g4_attn_merge_body(G4AttnArgs A) {
     constexpr int NC = HD / (32 * EL);  /* 2 for h256, 4 for h512 */
     static_assert(kMaxSplit <= 64, "two splits per lane");
 
-    const int tile = (int)(uint32_t)blockIdx.x;
-    const int kh   = (int)(uint32_t)blockIdx.y;
+    uint32_t bx_u = blockIdx.x, by_u = blockIdx.y;
+    asm volatile("" : "+s"(bx_u), "+s"(by_u));
+    const int tile = (int)bx_u;
+    const int kh   = (int)by_u;
     const int lane = lane_id();
     const int wave = (int)(threadIdx.x >> 5);
     const int tok0 = A.tinfo[2 * tile];
@@ -1074,7 +870,7 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     if (nt > 0x7fffffff) return R4D_NO(RAD_E_SHAPE);
 
     const bool unbounded = r4d_chain_unbounded();
-    const bool chain     = (r4d_geti_or(a, "chain", 0) != 0) && (rows <= 64);
+    const bool chain     = (r4d_geti_or(a, "chain", 0) != 0) && (rows <= (unbounded ? 128 : 64));
     const int  part_cap  = (HD == 256)
         ? (unbounded ? kH256PartCap : kH256PartBound)
         : (unbounded ? kH512PartCap : kH512PartBound);
@@ -1128,18 +924,10 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     ka.n_split    = (int)ns;
 
     const dim3 grid((uint32_t)nt, (uint32_t)kvh, (uint32_t)ns);
-    int rc = RAD_OK;
-    if constexpr (HD == 256) {
-        rc = chain ? R4D_EMIT(stream, (g4_attn_h256_wmma_kernel<GQA, KV8, r4dchain>),
+    int rc = chain ? R4D_EMIT(stream, (g4_attn_wmma_kernel<HD, GQA, KV8, r4dchain>),
                               grid, dim3(kThreads), 0, ka)
-                   : R4D_EMIT(stream, (g4_attn_h256_wmma_kernel<GQA, KV8, R4dUnchained>),
+                   : R4D_EMIT(stream, (g4_attn_wmma_kernel<HD, GQA, KV8, R4dUnchained>),
                               grid, dim3(kThreads), 0, ka);
-    } else {
-        rc = chain ? R4D_EMIT(stream, (g4_attn_h512_scalar_kernel<GQA, KV8, r4dchain>),
-                              grid, dim3(kThreads), 0, ka)
-                   : R4D_EMIT(stream, (g4_attn_h512_scalar_kernel<GQA, KV8, R4dUnchained>),
-                              grid, dim3(kThreads), 0, ka);
-    }
     if (rc != RAD_OK) return rc;
     if (ns > 1) {
         const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);

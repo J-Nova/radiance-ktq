@@ -163,6 +163,74 @@ __device__ __forceinline__ void g4_rmsnorm_quant_i8_body(G4RmsQuantArgs A) {
     }
 }
 
+template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR>
+__device__ __forceinline__ void g4_sandwich_rmsnorm_body(G4RmsQuantArgs A) {
+    extern __shared__ uint16_t ybuf[];
+    __shared__ float l1[THR / kRqWave];
+    __shared__ float l2[THR / kRqWave];
+
+    const uint32_t tid = (uint32_t)threadIdx.x;
+    const uint32_t nb  = (uint32_t)gridDim.x;
+    const float    sv  = SCL ? rq_scalar(A.sc, A.sc_f32) : 1.0f;
+
+    for (uint32_t row = (uint32_t)blockIdx.x; row < A.M; row += nb) {
+        const uint16_t* __restrict__ xr = A.x + (size_t)row * A.x_ld;
+        uint16_t*       __restrict__ rr = RES ? (A.res + (size_t)row * A.r_ld) : nullptr;
+        uint16_t*       __restrict__ yr = A.yo + (size_t)row * A.y_ld;
+
+        float s1 = 0.0f;
+        if constexpr (POST) {
+            for (uint32_t i = tid; i < A.n; i += THR) ybuf[i] = xr[i];
+            float ss1 = 0.0f;
+            if constexpr (THR == kR4dSumLanes) {
+                for (uint32_t i = tid; i < A.n; i += THR) {
+                    const float f = bf16_to_f32(ybuf[i]);
+                    ss1 += f * f;
+                }
+            } else {
+                lds_barrier();
+                ss1 = rq_lanes_sumsq(ybuf, A.n);
+            }
+            s1 = rsqrtf(rq_block_sum<THR / kRqWave>(ss1, l1) / (float)A.n + A.eps);
+        }
+
+        float ss2 = 0.0f;
+        for (uint32_t i = tid; i < A.n; i += THR) {
+            uint16_t v = POST ? ybuf[i] : xr[i];
+            if constexpr (RES) {
+                if constexpr (POST)
+                    v = f32_to_bf16(bf16_to_f32(v) * s1 * (rq_gain(A.wp, i, WF32) + A.wadd));
+                v = f32_to_bf16(bf16_to_f32(rr[i]) + bf16_to_f32(v));
+                if constexpr (SCL) v = f32_to_bf16(bf16_to_f32(v) * sv);
+                rr[i] = v;
+            }
+            ybuf[i] = v;
+            if constexpr (THR == kR4dSumLanes) {
+                const float f = bf16_to_f32(v);
+                ss2 += f * f;
+            }
+        }
+        if constexpr (THR != kR4dSumLanes) {
+            lds_barrier();
+            ss2 = rq_lanes_sumsq(ybuf, A.n);
+        }
+        ss2 = rq_block_sum<THR / kRqWave>(ss2, l2);
+        const float s2 = rsqrtf(ss2 / (float)A.n + A.eps);
+
+        for (uint32_t i = tid; i < A.n; i += THR) {
+            yr[i] = f32_to_bf16(bf16_to_f32(ybuf[i]) * s2 * (rq_gain(A.w, i, WF32) + A.wadd));
+        }
+        if (row + nb < A.M) lds_barrier();
+    }
+}
+
+template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, class CH>
+__global__ __launch_bounds__(THR) void g4_sandwich_rmsnorm_kernel(G4RmsQuantArgs A) {
+    if constexpr (CH::on) r4d_chain_wait();
+    g4_sandwich_rmsnorm_body<WF32, RES, POST, SCL, THR>(A);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
 template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, class CH>
 __global__ __launch_bounds__(THR) void g4_rmsnorm_quant_i8_kernel(G4RmsQuantArgs A) {
     if constexpr (CH::on) r4d_chain_wait();
@@ -171,6 +239,97 @@ __global__ __launch_bounds__(THR) void g4_rmsnorm_quant_i8_kernel(G4RmsQuantArgs
 }
 
 }  /* namespace */
+
+extern "C" int r4d_rad_g4_sandwich_rmsnorm(const RadArgs* a, RadStream stream) {
+    if (!a) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* x  = r4d_opt(a, 0);
+    const RadTensor* rs = r4d_opt(a, 1);
+    const RadTensor* w  = r4d_opt(a, 2);
+    const RadTensor* y  = r4d_opt(a, 3);
+    const RadTensor* wp = r4d_opt(a, 4);
+    const RadTensor* sc = r4d_opt(a, 5);
+
+    if (!x || !w || !y) return R4D_NO(RAD_E_INVAL);
+    if ((wp || sc) && !rs) return R4D_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (rs && rs->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (wp && wp->dtype != w->dtype) return R4D_NO(RAD_E_DTYPE);
+    if (sc && sc->dtype != RAD_F32 && sc->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+
+    const long long n = r4d_geti_or(a, "n", r4d_dim(w, 0));
+    if (n < 16 || (n & 15) != 0 || n > 30720) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(w) != n || !r4d_contig(w)) return R4D_NO(RAD_E_SHAPE);
+    if (wp && (r4d_numel(wp) != n || !r4d_contig(wp))) return R4D_NO(RAD_E_SHAPE);
+    if (sc && r4d_numel(sc) != 1) return R4D_NO(RAD_E_SHAPE);
+
+    long long Mx = 0, Mr = 0, My = 0;
+    const long long xp = r4d_rows_pitch(x, n, &Mx);
+    if (xp < 0 || Mx < 1) return R4D_NO(RAD_E_STRIDE);
+    const long long M_param = r4d_geti_or(a, "M", Mx);
+    const long long M = (M_param > 0 && M_param < Mx) ? M_param : Mx;
+    const long long rp = rs ? r4d_rows_pitch(rs, n, &Mr) : n;
+    const long long yp = r4d_rows_pitch(y, n, &My);
+    if (rp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
+    if ((rs && Mr < M) || My < M) return R4D_NO(RAD_E_SHAPE);
+
+    const uint32_t lds = (uint32_t)((size_t)n * sizeof(uint16_t));
+    if (lds > 60u * 1024u) return R4D_NO(RAD_E_SHAPE);
+
+    const bool unbounded = r4d_chain_unbounded();
+    const bool chain     = (r4d_geti_or(a, "chain", 0) != 0) && (M <= (unbounded ? 128 : 64));
+    const bool use512    = (M <= 32 && n >= 2048);
+    const uint32_t thr   = use512 ? 512u : 256u;
+    const uint32_t waves = thr / kRqWave;
+
+    uint32_t blocks = (uint32_t)M;
+    if (chain && !unbounded) {
+        const uint32_t cap = use512 ? 16u : 32u;
+        if (blocks > cap) blocks = cap;
+    } else {
+        blocks = r4d_cliff_rows(blocks, 1u, waves);
+    }
+
+    G4RmsQuantArgs ka;
+    std::memset(&ka, 0, sizeof(ka));
+    ka.x      = static_cast<const uint16_t*>(x->data);
+    ka.res    = rs ? static_cast<uint16_t*>(rs->data) : nullptr;
+    ka.w      = w->data;
+    ka.wp     = wp ? wp->data : nullptr;
+    ka.sc     = sc ? sc->data : nullptr;
+    ka.yo     = static_cast<uint16_t*>(y->data);
+    ka.M      = (uint32_t)M;
+    ka.n      = (uint32_t)n;
+    ka.x_ld   = (uint32_t)xp;
+    ka.r_ld   = (uint32_t)rp;
+    ka.y_ld   = (uint32_t)yp;
+    ka.sc_f32 = sc ? (uint32_t)(sc->dtype == RAD_F32 ? 1u : 0u) : 0u;
+    ka.eps    = (float)r4d_getf(a, "eps", 1e-6);
+    ka.wadd   = (float)r4d_getf(a, "wadd", 0.0);
+
+    int rc = RAD_OK;
+#define G4_EMIT_SW(WF, RS, PO, SC, T)                                                         \
+    rc = chain                                                                                \
+        ? R4D_EMIT(stream, (g4_sandwich_rmsnorm_kernel<WF, RS, PO, SC, T, r4dchain>),         \
+                   dim3(blocks), dim3(T), lds, ka)                                            \
+        : R4D_EMIT(stream, (g4_sandwich_rmsnorm_kernel<WF, RS, PO, SC, T, R4dUnchained>),     \
+                   dim3(blocks), dim3(T), lds, ka)
+#define G4_DISP_SW_T(WF, RS, PO, SC)                                                          \
+    do { if (thr == 512u) G4_EMIT_SW(WF, RS, PO, SC, 512u);                                   \
+         else             G4_EMIT_SW(WF, RS, PO, SC, 256u); } while (0)
+#define G4_DISP_SW_W(WF)                                                                      \
+    do { if (!rs)             G4_DISP_SW_T(WF, false, false, false);                          \
+         else if (!wp && !sc) G4_DISP_SW_T(WF, true,  false, false);                          \
+         else if (wp && !sc)  G4_DISP_SW_T(WF, true,  true,  false);                          \
+         else if (wp && sc)   G4_DISP_SW_T(WF, true,  true,  true);                           \
+         else                 G4_DISP_SW_T(WF, true,  false, true); } while (0)
+    if (w->dtype == RAD_F32) G4_DISP_SW_W(true);
+    else                     G4_DISP_SW_W(false);
+#undef G4_DISP_SW_W
+#undef G4_DISP_SW_T
+#undef G4_EMIT_SW
+    return rc;
+}
 
 extern "C" int r4d_rad_g4_rmsnorm_quant_i8(const RadArgs* a, RadStream stream) {
     if (!a) return R4D_NO(RAD_E_INVAL);

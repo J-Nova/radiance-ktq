@@ -9,8 +9,10 @@ int  r4d_rad_g4_ar_init(const RadParam*, int, int, int, void**) { return RAD_E_U
 int  r4d_rad_g4_ar_host_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
 void r4d_rad_g4_ar_fini(void*) {}
 int  r4d_rad_g4_ar_sandwich_rmsnorm(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int  r4d_rad_g4_ar_sandwich_rmsnorm_rot(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int  r4d_rad_g4_ar_rmsnorm_quant_i8_4rank(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 
+int r4d_rad_g4_sandwich_rmsnorm(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_rmsnorm_quant_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_logits_gemm_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_cast_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
@@ -22,7 +24,7 @@ int64_t r4d_rad_g4_attn_h256_scratch(const RadArgs*) {
 }
 int64_t r4d_rad_g4_attn_h512_scratch(const RadArgs*) {
     const int64_t cap = r4d_chain_unbounded() ? 192 : 48;
-    return cap * 16 * (512 + 4) * (int64_t)sizeof(float) + 128 * 2 * (int64_t)sizeof(int);
+    return cap * 32 * (512 + 4) * (int64_t)sizeof(float) + 128 * 2 * (int64_t)sizeof(int);
 }
 int r4d_rad_g4_attn_h256_gqa4_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_attn_h256_gqa4_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }

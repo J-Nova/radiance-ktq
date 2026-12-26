@@ -105,8 +105,8 @@ int main(int argc, char** argv) {
 
     const int ns = sc_count();
     const int nk = k_count();
-    assert(ns == 8);
-    assert(nk == 28);  /* 25 base + 3 _host twins */
+    assert(ns == 10);
+    assert(nk == 37);  /* 32 base + 5 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -145,9 +145,9 @@ int main(int argc, char** argv) {
             assert(p2p == nullptr);
         }
     }
-    assert(n_coll == 6);
-    assert(n_attn_scratch == 16);
-    assert(p2p_ar.size() == 3 && host_ar.size() == 3);
+    assert(n_coll == 10);
+    assert(n_attn_scratch == 20);
+    assert(p2p_ar.size() == 5 && host_ar.size() == 5);
     for (const auto& kv : p2p_ar) {
         const auto it = host_ar.find(kv.first + "_host");
         assert(it != host_ar.end());
@@ -247,8 +247,13 @@ int main(int argc, char** argv) {
         }
 
         /* h512 decode rows sit at priority 55 (above WINDOW=50, below PREFILL=60). */
+        for (const char* nm : { "g4_attn_qrow_h512_gqa16_i8", "g4_attn_qrow_h512_gqa8_bf16",
+                                "g4_attn_qrow_h512_gqa8_i8", "g4_attn_qrow_h512_gqa4_bf16",
+                                "g4_attn_qrow_h512_gqa4_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && k->priority == R4D_PRIO_G4_ATTN_H512);
+        }
         const RadKernelInfo* h512 = by_name["g4_attn_qrow_h512_gqa16_i8"];
-        assert(h512 != nullptr && h512->priority == R4D_PRIO_G4_ATTN_H512);
         RadParam pa[] = {
             RAD_INT("q_len", 8), RAD_INT("head_dim", 512), RAD_INT("gqa", 16),
             RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 0),
@@ -259,10 +264,39 @@ int main(int argc, char** argv) {
         assert(h512->opd_shape(pa, 11, 0, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 8192);
         assert(h512->opd_shape(pa, 11, 1, &d) == RAD_OK && d.dtype == RAD_I8 && d.shape[3] == 1028);
         assert(h512->opd_shape(pa, 11, 7, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 8192);
+
+        /* Verify g4_ar_sandwich_rmsnorm_rot ktqi.f16.vec suh layout hooks and shapes. */
+        const RadKernelInfo* ar_rot = by_name["g4_ar_sandwich_rmsnorm_rot_2rank_bf16"];
+        assert(ar_rot != nullptr && ar_rot->layout != nullptr &&
+               ar_rot->relayout != nullptr && ar_rot->unrelayout != nullptr);
+        RadParam pr[] = {
+            RAD_INT("M", 7), RAD_INT("n", 256), RAD_INT("planes", 3),
+            RAD_F64("eps", 1e-6), RAD_INT("world_size", 2), RAD_STR("dtype", "bf16"),
+        };
+        assert(ar_rot->opd_shape(pr, 6, 3, &d) == RAD_OK && d.dtype == RAD_F16 && d.shape[1] == 256);
+        assert(ar_rot->opd_shape(pr, 6, 7, &d) == RAD_OK && d.dtype == RAD_F16 && d.shape[1] == 768);
+        RadEncoding esuh{};
+        std::strcpy(esuh.scheme, "ktqi");
+        esuh.n_planes = 1;
+        std::strcpy(esuh.plane[0].role, "suh");
+        esuh.plane[0].dtype = RAD_F16;
+        std::vector<uint16_t> suh_in(256, 0x3c00u), suh_out(256, 0);
+        RadTensor tsuh{};
+        tsuh.dtype = RAD_F16; tsuh.rank = 2; tsuh.shape[0] = 1; tsuh.shape[1] = 256; tsuh.data = suh_in.data();
+        const int sel0 = 0;
+        RadLayout Lsuh{};
+        assert(ar_rot->layout(pr, 6, 3, &esuh, &sel0, &tsuh, 1, &Lsuh) == RAD_OK);
+        assert(std::strcmp(Lsuh.tag, "ktqi.f16.vec") == 0 && Lsuh.align == 256 && Lsuh.bytes == 512);
+        std::vector<uint8_t> suh_pk(512, 0);
+        assert(ar_rot->relayout(pr, 6, 3, &esuh, &sel0, &tsuh, 1, suh_pk.data(), 512) == RAD_OK);
+        RadTensor tsuh_o = tsuh;
+        tsuh_o.data = suh_out.data();
+        assert(ar_rot->unrelayout(pr, 6, 3, &esuh, &sel0, suh_pk.data(), 512, &tsuh_o, 1) == RAD_OK);
+        assert(suh_out == suh_in);
     }
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_gemma4_claim_test (8 schemas, 28 chained kernels [25+3 host], 6 collectives [abi=2])\n");
+    std::printf("PASS libr4d_gemma4_claim_test (10 schemas, 37 chained kernels [32+5 host], 10 collectives [abi=2])\n");
     return 0;
 }

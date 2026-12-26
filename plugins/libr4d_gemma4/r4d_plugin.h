@@ -31,9 +31,11 @@ int  r4d_rad_g4_ar_init(const RadParam* p, int n_p, int rank, int world_size, vo
 int  r4d_rad_g4_ar_host_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
 void r4d_rad_g4_ar_fini(void* inst);
 int  r4d_rad_g4_ar_sandwich_rmsnorm(const RadArgs* a, RadStream s);
+int  r4d_rad_g4_ar_sandwich_rmsnorm_rot(const RadArgs* a, RadStream s);
 int  r4d_rad_g4_ar_rmsnorm_quant_i8_4rank(const RadArgs* a, RadStream s);
 
-/* Standalone chained RMSNorm + per-row int8 quantiser. */
+/* Standalone chained pure-BF16 sandwich RMSNorm and RMSNorm + per-row int8 quantiser. */
+int r4d_rad_g4_sandwich_rmsnorm(const RadArgs* a, RadStream s);
 int r4d_rad_g4_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 
 /* Chained int8 lm_head logits_gemm (M=1..2 MVM + M>=3 WMMA + cliff guard). */
@@ -59,7 +61,9 @@ int r4d_rad_g4_attn_h512_gqa16_i8(const RadArgs* a, RadStream s);
 
 /* Pure host shape hooks. */
 int r4d_shape_g4_ar_sandwich_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_g4_ar_sandwich_rmsnorm_rot(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_g4_ar_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_g4_sandwich_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_g4_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_g4_logits_gemm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_g4_cast_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -78,6 +82,17 @@ int r4d_rad_g4_unrelayout_i8_logits(const RadParam* p, int n_p, int operand,
                                     const RadEncoding* enc, const int* sel,
                                     const void* src, int64_t src_bytes,
                                     const RadTensor* planes, int n_sel);
+int r4d_rad_g4_layout_suh(const RadParam* p, int n_p, int operand,
+                          const RadEncoding* enc, const int* sel,
+                          const RadTensor* planes, int n_sel, RadLayout* out);
+int r4d_rad_g4_relayout_suh(const RadParam* p, int n_p, int operand,
+                            const RadEncoding* enc, const int* sel,
+                            const RadTensor* planes, int n_sel,
+                            void* dst, int64_t dst_bytes);
+int r4d_rad_g4_unrelayout_suh(const RadParam* p, int n_p, int operand,
+                              const RadEncoding* enc, const int* sel,
+                              const void* src, int64_t src_bytes,
+                              const RadTensor* planes, int n_sel);
 
 #ifdef __cplusplus
 }  /* extern "C" */
