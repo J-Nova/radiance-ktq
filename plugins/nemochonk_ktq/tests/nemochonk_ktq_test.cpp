@@ -7080,7 +7080,7 @@ void test_v2130_kvstream_dflash2_repl_parity_and_host_table() {
     /* 5. KtqHostTable (ktq_hpack) on token_embd.weight across trunk and MTP (TP2, lint_step == 0). */
     {
         RadEncoding hp{};
-        assert(ktq_hpack_encoding_make(3072, 128, KTQ_HPACK_I8, RAD_BF16, 0, 3072 * 128, &hp) == RAD_OK);
+        assert(ktq_hpack_encoding_make(131072, 3072, KTQ_HPACK_I8, RAD_BF16, 0, 131072 * 3072, &hp) == RAD_OK);
         NanoMetaFixture fx(2);
         RadBuilder b{};
         b.encs.push_back({ "token_embd.weight", hp });
