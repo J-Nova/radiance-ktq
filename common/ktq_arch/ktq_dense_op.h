@@ -1280,7 +1280,7 @@ struct KtqNtPrep {
             }
         } else if (na8 > 0 && !any_other && (f16_planes + a8_planes) >= 2 &&
                    (f16_planes + a8_planes) <= KTQI_AQ_MAX_PLANES) {
-            if (!ktq_aq_enabled() || !rad_op_declared(b, KTQI_OP_ACTQ)) return RAD_OK;
+            if (!ktq_aq_enabled() || !ktq_aq_f16_enabled() || !rad_op_declared(b, KTQI_OP_ACTQ)) return RAD_OK;
             for (const KtqDenseWeight* w : ws) {
                 if (!w) continue;
                 sel_ws[n_sel++] = w;
