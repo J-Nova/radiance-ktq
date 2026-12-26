@@ -7077,23 +7077,23 @@ void test_v2130_kvstream_dflash2_repl_parity_and_host_table() {
         }
     }
 
-    /* 5. KtqHostTable (ktq_eblock) on token_embd.weight across trunk and MTP (TP2, lint_step == 0). */
+    /* 5. KtqHostTable (ktq_hpack) on token_embd.weight across trunk and MTP (TP2, lint_step == 0). */
     {
-        RadEncoding eb{};
-        assert(ktq_eblock_encoding_make(3072, 64, &eb) == RAD_OK);
+        RadEncoding hp{};
+        assert(ktq_hpack_encoding_make(3072, 128, KTQ_HPACK_I8, RAD_BF16, 0, 3072 * 128, &hp) == RAD_OK);
         NanoMetaFixture fx(2);
         RadBuilder b{};
-        b.encs.push_back({ "token_embd.weight", eb });
+        b.encs.push_back({ "token_embd.weight", hp });
         NanoMetaFixture::fill_encs(b, 128, true);
         RadBuildCtx ctx{};
         ctx.world_size = 2; ctx.rank = 0; ctx.max_tok = 256;
         ctx.max_ctx = 4096; ctx.max_seqs = 2; ctx.max_spec = 3; ctx.kv_dtype = RAD_F8E4M3;
         assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
         const auto& m = *nemochonk_ktq::models[0];
-        assert(m.tok_host.active() && m.tok_host.is_eblock());
-        assert(b.op_of(m.embed)->op == "embed_lookup_eblock");
+        assert(m.tok_host.active() && m.tok_host.is_packed());
+        assert(b.op_of(m.embed)->op == "embed_lookup_packed");
         assert(m.embed_copy != 0 && m.embed_ar == 0);
-        assert(m.mtp.w.tok_host.active() && b.op_of(m.mtp.op_embed)->op == "embed_lookup_eblock");
+        assert(m.mtp.w.tok_host.active() && b.op_of(m.mtp.op_embed)->op == "embed_lookup_packed");
         assert(m.mtp.op_embed_copy != 0 && m.mtp.op_embed_ar == 0 && m.mtp.op_eh_ar_fused == 0);
         {
             RadCtx c0 = step_model_once(b, 2, 0, 4, 1, 0, 1);
