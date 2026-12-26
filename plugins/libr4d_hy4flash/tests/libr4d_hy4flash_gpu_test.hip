@@ -10,7 +10,7 @@
  *      group=128 & 256, form=2 vs form=3 parity, CPU FWHT+i8g reference).
  *   2. mla_row_norm_rope_store_bf16 (bf16 + i8/wht128 KV, gptj + imrope_gptj, f32 + bf16 gain).
  *   3. dsa_query_i8 (standard [M, 128] + multi-head [T, 64*128] flatten).
- *   4. quant_act_fp8_grp (group=16/64) + dequant_fp8_bf16 + had_quant_act_fp8 chain parity.
+ *   4. quant_act_fp8_grp (group=16/64) + dequant_fp8_bf16 chain parity.
  *   5. cast_rowtopk_f32 (R=8/24, chain=0 == chain=1 bit-exact + CPU top-k reference).
  *   6. hy4_qsa_select_bf16 (signed/unsigned, own=0/1, chain parity, wide M=65 prefill path).
  *   7. hy4_kv_store_i8 + hy4_kv_store_streamed_i8 (chain parity, negative slots, ring residency).
@@ -171,7 +171,6 @@ struct Hy4Kernels {
     const RadKernelInfo* cast_rowtopk_f32 = nullptr;
     const RadKernelInfo* dequant_fp8_bf16 = nullptr;
     const RadKernelInfo* quant_act_fp8_grp = nullptr;
-    const RadKernelInfo* had_quant_act_fp8 = nullptr;
     const RadKernelInfo* mla_attn_paged_sink = nullptr;
     const RadKernelInfo* mla_attn_sel_sink = nullptr;
     const RadKernelInfo* mla_project_kv = nullptr;
@@ -216,7 +215,7 @@ Hy4Kernels load_plugin(const char* path) {
     int ar_chained_found = 0;
 
     const int n = kc ? kc() : 0;
-    check(n == 26, "libr4d_hy4flash exposes exact 26 rows (24 base + 2 host twins)");
+    check(n == 25, "libr4d_hy4flash exposes exact 25 rows (23 base + 2 host twins)");
     int shadow_stock = 0;
     for (int i = 0; i < n; ++i) {
         const RadKernelInfo* row = ka(i);
@@ -241,7 +240,6 @@ Hy4Kernels load_plugin(const char* path) {
         check_bind(row, i, "cast_rowtopk_f32", k.cast_rowtopk_f32, 2);
         check_bind(row, i, "dequant_fp8_bf16", k.dequant_fp8_bf16, 2);
         check_bind(row, i, "quant_act_fp8_grp", k.quant_act_fp8_grp, 2);
-        check_bind(row, i, "had_quant_act_fp8", k.had_quant_act_fp8, 2);
         check_bind(row, i, "mla_attn_paged_sink_bf16", k.mla_attn_paged_sink, 2);
         check_bind(row, i, "mla_attn_sel_sink_bf16", k.mla_attn_sel_sink, 2);
         check_bind(row, i, "mla_project_kv_bf16", k.mla_project_kv, 2);
@@ -266,12 +264,12 @@ Hy4Kernels load_plugin(const char* path) {
     check(k.dsa_score_fp8_h16 && k.dsa_score_i8 && k.dsa_score_i8_h16 && k.dsa_query_i8 &&
               k.hy4_kv_store_i8 && k.hy4_kv_store_streamed_i8 && k.hy4_qsa_select_bf16 &&
               k.mla_row_norm_rope_store && k.moe_gather_inv_i8g && k.cast_rowtopk_f32 &&
-              k.dequant_fp8_bf16 && k.quant_act_fp8_grp && k.had_quant_act_fp8 &&
+              k.dequant_fp8_bf16 && k.quant_act_fp8_grp &&
               k.mla_attn_paged_sink && k.mla_attn_sel_sink && k.mla_project_kv &&
               k.mla_expand_gate && k.mla_expand_gate_had_quant_i8g && k.dfly_sel &&
               k.q_split_rope && k.silu_mul_split && k.logits_gemm_k128_scale_add_topk &&
               k.ar_ihc_4rank && k.ar_ihc_4rank_host,
-          "all 24 expected kernel handles resolved");
+          "all 23 expected kernel handles resolved");
     return k;
 }
 
@@ -663,7 +661,7 @@ void test_dsa_query_i8_suite(const Hy4Kernels& hk) {
 
 
 void test_quant_dequant_suite(const Hy4Kernels& hk) {
-    std::printf("[GPU] quant_act_fp8_grp + dequant_fp8_bf16 + had_quant_act_fp8 (chain parity)...\n");
+    std::printf("[GPU] quant_act_fp8_grp + dequant_fp8_bf16 (chain parity)...\n");
     for (auto [M, n, g] : {
              std::tuple<int,int,int>{1,  16, 16},
              std::tuple<int,int,int>{32, 64, 64},
@@ -710,34 +708,6 @@ void test_quant_dequant_suite(const Hy4Kernels& hk) {
         check(max_err < 0.35f, "quant_act_fp8_grp -> dequant_fp8_bf16 roundtrip bounded");
         std::printf("  ok quant_act_fp8_grp + dequant M=%d n=%d g=%d max_err=%.4f\n",
                     M, n, g, max_err);
-    }
-
-    /* had_quant_act_fp8 (n=512, group=128, chain=0 == chain=1) */
-    for (int M : { 1, 16, 64 }) {
-        const int n = 512, nkb = n / 128;
-        std::vector<uint16_t> h_x((size_t)M * n);
-        for (auto& v : h_x) v = f2bf(rndf(-2.0f, 2.0f));
-        DevBuf<uint16_t> d_x(h_x);
-        DevBuf<uint8_t> d_q0((size_t)M * n), d_q1((size_t)M * n);
-        DevBuf<float> d_s0((size_t)M * nkb), d_s1((size_t)M * nkb);
-        for (int ch : { 0, 1 }) {
-            RadTensor ts[3] = {
-                mk_t(d_x.ptr, RAD_BF16, { M, n }),
-                mk_t(ch ? d_q1.ptr : d_q0.ptr, RAD_F8E4M3, { M, n }),
-                mk_t(ch ? d_s1.ptr : d_s0.ptr, RAD_F32, { M, nkb }),
-            };
-            RadParam ps[5] = {
-                RAD_INT("M", M), RAD_INT("n", n), RAD_INT("group", 128),
-                RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
-            };
-            RadArgs a{ ts, 3, ps, 5, nullptr, 0 };
-            check(hk.had_quant_act_fp8->launch(&a, nullptr) == RAD_OK,
-                  "had_quant_act_fp8 launch ok");
-        }
-        HIPCHECK(hipDeviceSynchronize());
-        check(d_q0.to_host() == d_q1.to_host() && d_s0.to_host() == d_s1.to_host(),
-              "had_quant_act_fp8 chain=0 == chain=1 bit-exact");
-        std::printf("  ok had_quant_act_fp8 M=%d n=%d chain parity\n", M, n);
     }
 }
 
@@ -1087,7 +1057,37 @@ void test_hy4_kv_store_suite(const Hy4Kernels& hk) {
     check(std::memcmp(rk0.data() + 1 * brow, kv0.data() + 0 * brow, brow) == 0 &&
           std::memcmp(rk0.data() + 0 * brow, kv0.data() + 2 * brow, brow) == 0,
           "hy4_kv_store_streamed_i8 ring slots match resident blocks");
-    std::printf("  ok hy4_kv_store_streamed_i8 host mirror + ring residency parity\n");
+
+    /* 7-operand slot_block claim: blk 0 (off=0) and blk 1 (off=0) claim identity slots 0 and 1. */
+    const std::vector<int32_t> claim_slots = { 0, 1, -1, 16, 17 };
+    DevBuf<int32_t> d_csl(claim_slots);
+    DevBuf<int32_t> d_cres(std::vector<int32_t>(n_blocks, -1));
+    DevBuf<int32_t> d_csb(std::vector<int32_t>(ring_slots, -1));
+    DevBuf<uint8_t> d_crk((size_t)ring_slots * brow), d_chm((size_t)n_blocks * brow);
+    {
+        RadTensor ts[7] = {
+            mk_t(d_k.ptr, RAD_BF16, { M, 1, hd }),
+            mk_t(d_v.ptr, RAD_BF16, { M, 1, hd }),
+            mk_t(d_csl.ptr, RAD_I32, { M }),
+            mk_t(d_crk.ptr, RAD_I8, { ring_slots, 1, bs, rb }),
+            mk_t(d_cres.ptr, RAD_I32, { n_blocks }),
+            mk_t(d_chm.ptr, RAD_U8, { n_blocks, (int64_t)brow }),
+            mk_t(d_csb.ptr, RAD_I32, { ring_slots }),
+        };
+        RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("head_dim", hd), RAD_INT("n_head_kv", 1),
+            RAD_INT("block_size", bs), RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R),
+            RAD_INT("chain", 1),
+        };
+        RadArgs a{ ts, 7, ps, (int)(sizeof(ps) / sizeof(ps[0])), nullptr, 0 };
+        check(hk.hy4_kv_store_streamed_i8->launch(&a, nullptr) == RAD_OK,
+              "hy4_kv_store_streamed_i8 7-opd slot_block claim launch ok");
+    }
+    HIPCHECK(hipDeviceSynchronize());
+    const auto cres = d_cres.to_host(), csb = d_csb.to_host();
+    check(cres[0] == 0 && cres[1] == 1 && cres[2] == -1 && csb[0] == 0 && csb[1] == 1,
+          "hy4_kv_store_streamed_i8 slot_block claims identity slots 0 and 1");
+    std::printf("  ok hy4_kv_store_streamed_i8 host mirror + ring residency + slot_block claim parity\n");
 }
 
 float host_e4m3_to_f32(uint8_t b) {
@@ -1750,7 +1750,6 @@ void test_refusals(const Hy4Kernels& hk) {
     check(cast_rc == RAD_E_INVAL || cast_rc == RAD_E_SHAPE, "cast_rowtopk_f32 empty args refused");
     check(hk.dequant_fp8_bf16->launch(&empty, nullptr) == RAD_E_INVAL, "dequant_fp8_bf16 empty args refused");
     check(hk.quant_act_fp8_grp->launch(&empty, nullptr) == RAD_E_INVAL, "quant_act_fp8_grp empty args refused");
-    check(hk.had_quant_act_fp8->launch(&empty, nullptr) == RAD_E_INVAL, "had_quant_act_fp8 empty args refused");
     check(hk.mla_attn_paged_sink->launch(&empty, nullptr) != RAD_OK, "mla_attn_paged_sink empty args refused");
     check(hk.mla_attn_sel_sink->launch(&empty, nullptr) != RAD_OK, "mla_attn_sel_sink empty args refused");
     check(hk.mla_project_kv->launch(&empty, nullptr) != RAD_OK, "mla_project_kv empty args refused");

@@ -217,6 +217,7 @@ __global__ __launch_bounds__(kv_row_i8_threads()) void r4dchain_kv_store_i8_row(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv, uint32_t block_size,
     uint32_t n_blocks, KvRowI8 g) {
+    r4d_chain_flush_scalar();
     r4d_chain_wait();
     kv_store_i8_row_body(k, v, slot, kv, block_size, n_blocks, g);
     r4d_chain_done();
@@ -225,8 +226,8 @@ __global__ __launch_bounds__(kv_row_i8_threads()) void r4dchain_kv_store_i8_row(
 __device__ __forceinline__ void kv_store_streamed_i8_row_body(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host, uint32_t block_size,
-    uint32_t blocks, uint32_t slots, KvRowI8 g) {
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
+    uint32_t block_size, uint32_t blocks, uint32_t slots, KvRowI8 g) {
     uint32_t t = blockIdx.x;
     asm volatile("" : "+s"(t));
     const int32_t s = slot[t];
@@ -236,24 +237,30 @@ __device__ __forceinline__ void kv_store_streamed_i8_row_body(
     const size_t brow = (size_t)block_size * g.row_bytes;
     const size_t o = (size_t)off * g.row_bytes;
     kv_row_i8_store(k, v, t, g, host + (size_t)blk * brow + o);
-    const int32_t sl = res[blk];
+    __shared__ int32_t s_sl;
+    if (threadIdx.x == 0)
+        s_sl = r4d_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+                                   r4d_kv_stream_first(slot, t, s, off));
+    __syncthreads();
+    const int32_t sl = s_sl;
     if (sl >= 0 && (uint32_t)sl < slots)
         kv_row_i8_store(k, v, t, g, kv + (size_t)sl * brow + o);
 }
 __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_kernel(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host, uint32_t block_size,
-    uint32_t blocks, uint32_t slots, KvRowI8 g) {
-    kv_store_streamed_i8_row_body(k, v, slot, kv, res, host, block_size, blocks, slots, g);
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
+    uint32_t block_size, uint32_t blocks, uint32_t slots, KvRowI8 g) {
+    kv_store_streamed_i8_row_body(k, v, slot, kv, res, host, slot_block, block_size, blocks, slots, g);
 }
 __global__ __launch_bounds__(kv_row_i8_threads()) void r4dchain_kv_store_streamed_i8_row(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host, uint32_t block_size,
-    uint32_t blocks, uint32_t slots, KvRowI8 g) {
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
+    uint32_t block_size, uint32_t blocks, uint32_t slots, KvRowI8 g) {
+    r4d_chain_flush_scalar();
     r4d_chain_wait();
-    kv_store_streamed_i8_row_body(k, v, slot, kv, res, host, block_size, blocks, slots, g);
+    kv_store_streamed_i8_row_body(k, v, slot, kv, res, host, slot_block, block_size, blocks, slots, g);
     r4d_chain_done();
 }
 
@@ -815,22 +822,26 @@ extern "C" int r4d_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
     if (grc != RAD_OK) return grc;
     const RadTensor* res  = r4d_opt(a, 4);
     const RadTensor* host = r4d_opt(a, 5);
+    const RadTensor* sb   = r4d_opt(a, 6);
     if (!res || !host) return R4D_NO(RAD_E_INVAL);
     if (res->dtype != RAD_I32 || !r4d_contig(res)) return R4D_NO(RAD_E_STRIDE);
     if (host->dtype != RAD_U8 || !r4d_contig(host) || host->rank != 2)
         return R4D_NO(RAD_E_STRIDE);
+    if (sb && (sb->dtype != RAD_I32 || !r4d_contig(sb))) return R4D_NO(RAD_E_STRIDE);
     const long long row    = g.block_size * o.row_bytes;
     const long long blocks = host->shape[0], slots = g.kv->shape[0];
     if (blocks <= 0 || slots <= 0 || row <= 0) return R4D_NO(RAD_E_SHAPE);
     if (host->shape[1] != row || host->stride[0] != row) return R4D_NO(RAD_E_STRIDE);
     if (r4d_numel(res) < blocks) return R4D_NO(RAD_E_SHAPE);
+    if (sb && r4d_numel(sb) < slots) return R4D_NO(RAD_E_SHAPE);
     const bool chain = r4d_chain_ok(a, g.T, 64);
     return R4D_EMIT(stream,
                     (chain ? r4dchain_kv_store_streamed_i8_row : kv_store_streamed_i8_row_kernel),
                     dim3((uint32_t)g.T), dim3(kv_row_i8_threads()), 0,
                     (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),
                     (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),
-                    (const int32_t*)r4d_addr(res), (uint8_t*)r4d_addr(host),
+                    (int32_t*)r4d_addr(res), (uint8_t*)r4d_addr(host),
+                    (int32_t*)(sb ? r4d_addr(sb) : 0),
                     (uint32_t)g.block_size, (uint32_t)blocks, (uint32_t)slots, o) == RAD_OK
                ? RAD_OK
                : RAD_E_DEVICE;

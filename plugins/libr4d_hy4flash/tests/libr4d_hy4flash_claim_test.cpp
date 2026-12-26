@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_hy4flash_claim_test.cpp -- verify ABI exports, 21 schemas, 26 kernel rows,
+/* libr4d_hy4flash_claim_test.cpp -- verify ABI exports, 20 schemas, 25 kernel rows,
  * priority tiers (50 vs 600), and chaining/collective flags on libr4d_hy4flash.so. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
@@ -62,8 +62,8 @@ void claims(const std::string& so) {
           std::strcmp(info->name, "libr4d_hy4flash") == 0, "name == libr4d_hy4flash");
     check(opn_fn != nullptr, "rad_plugin_open present");
     check(fr_fn == nullptr, "rad_kernel_fetches_rows removed (delegated to stock libavx)");
-    check(sc_fn != nullptr && sc_fn() == 21, "rad_kernel_schema_count == 21");
-    check(kc_fn != nullptr && kc_fn() == 26, "rad_kernel_count == 26");
+    check(sc_fn != nullptr && sc_fn() == 20, "rad_kernel_schema_count == 20");
+    check(kc_fn != nullptr && kc_fn() == 25, "rad_kernel_count == 25");
 
     static const std::set<std::string> kPrioHy4Rows = {
         "mla_attn_paged_sink_bf16",
@@ -88,7 +88,6 @@ void claims(const std::string& so) {
         "cast_rowtopk_f32",
         "dequant_fp8_bf16",
         "quant_act_fp8_grp",
-        "had_quant_act_fp8",
         "ar_rmsnorm_ihc_junction",
         "ar_rmsnorm_ihc_junction_host",
         "mla_attn_paged_sink_bf16",
@@ -113,7 +112,7 @@ void claims(const std::string& so) {
             if (!k || !k->name || !k->op) continue;
             got_rows.insert(k->name);
             check(k->domain == RAD_DOMAIN_DEVICE, "all rows are RAD_DOMAIN_DEVICE");
-            check(chn_fn(i) == 2, "all 26 rows report rad_kernel_chain == 2");
+            check(chn_fn(i) == 2, "all 25 rows report rad_kernel_chain == 2");
             const int expect_prio = kPrioHy4Rows.count(k->name) ? 600 : 50;
             check(k->priority == expect_prio, "kernel priority matches tier (50 vs 600)");
             const bool is_ar = (std::strncmp(k->name, "ar_", 3) == 0);
@@ -146,7 +145,7 @@ void claims(const std::string& so) {
             }
         }
     }
-    check(got_rows == kExpectedRows, "exact 26 kernel rows present");
+    check(got_rows == kExpectedRows, "exact 25 kernel rows present");
     dlclose(h);
 }
 

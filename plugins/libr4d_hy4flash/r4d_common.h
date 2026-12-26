@@ -173,6 +173,27 @@ __device__ __forceinline__ float r4d_lanes_sumsq(const T* row, uint32_t n, F f) 
     return ss;
 }
 
+// Padding / cliff helpers and streamed KV slot claim.
+
+// Streamed KV store claim: claim the block's identity slot on its first row.
+__device__ __forceinline__ bool r4d_kv_stream_first(const int32_t* __restrict__ slot,
+                                                    uint32_t tok, int32_t s, uint32_t off) {
+    return off == 0u || (tok >= off && slot[tok - off] == s - (int32_t)off);
+}
+
+__device__ __forceinline__ int32_t r4d_kv_stream_claim(int32_t* __restrict__ res,
+                                                       int32_t* __restrict__ slot_block,
+                                                       uint32_t blk, uint32_t slots, int32_t rs,
+                                                       bool first) {
+    if (!slot_block || !first || (rs >= 0 && (uint32_t)rs < slots) || blk >= slots) return rs;
+    const int32_t own = atomicCAS(&slot_block[blk], -1, (int32_t)blk);
+    if (own != -1 && own != (int32_t)blk) return rs;
+    const int32_t r = atomicCAS(&res[blk], -1, (int32_t)blk);
+    if (r == -1 || r == (int32_t)blk) return (int32_t)blk;
+    if (own == -1) atomicCAS(&slot_block[blk], (int32_t)blk, -1);
+    return r;
+}
+
 // Pad row grids out of the R9700 (64 CUs x 2 SIMDs x 16 = 2048 waves) full-card residency cliff.
 constexpr uint32_t kR4dCliffWaves  = 2048;
 constexpr uint32_t kR4dCliffWindow = 32;

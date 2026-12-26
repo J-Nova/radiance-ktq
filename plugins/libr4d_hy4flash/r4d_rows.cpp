@@ -122,10 +122,6 @@ static const RadOperandSpec oDequant[] = {
     { "y",     RAD_OPD_OUT, 0 },
 };
 
-static const RadParamSpec pHadQuantActFp8[] = {
-    P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
-};
-
 static const RadParamSpec pHy4KvStore[] = {
     P_INT("M"), P_INT("head_dim"), P_INT("n_head_kv"), P_INT("block_size"),
     P_STR("kv_dtype"), P_F64O("k_scale"), P_F64O("v_scale"), P_INTO("rope_dim"),
@@ -143,6 +139,7 @@ static const RadOperandSpec oKvStoreStreamed[] = {
     { "kv_cache",     RAD_OPD_INOUT, 0 },
     { "res",          RAD_OPD_IN,    0 },
     { "host",         RAD_OPD_INOUT, 0 },
+    { "slot_block",   RAD_OPD_INOUT, 1 },
 };
 
 static const RadParamSpec pHy4QsaSelect[] = {
@@ -305,8 +302,8 @@ static const RadOpSchema kSchemas[] = {
            "dsa_query in INT8 form: normalized Hadamard in f32, symmetric int8 codes at an f32 scale max(amax, 1e-4) / 127 per query head row."),
     SCHEMA("hy4_kv_store", pHy4KvStore, oKvStore,
            "Hy4-flash int8 latent KV store with rope_dim."),
-    SCHEMA("hy4_kv_store_streamed", pHy4KvStore, oKvStoreStreamed,
-           "Hy4-flash streamed int8 latent KV store with rope_dim."),
+    SCHEMA("kv_store_streamed", pHy4KvStore, oKvStoreStreamed,
+           "Streamed KV store with optional rope_dim and slot_block claim."),
     SCHEMA("hy4_qsa_select", pHy4QsaSelect, oQsaSelect,
            "Hy4-flash sparse indexer page select with optional own-block append."),
     SCHEMA("mla_row_norm_rope_store", pMlaRowFront, oMlaRowFront,
@@ -319,8 +316,6 @@ static const RadOpSchema kSchemas[] = {
            "Dequantize E4M3 or int8 codes times their per-(row, group) f32 scale into bf16."),
     SCHEMA("quant_act_fp8", pQuantActFp8Ue8m0, oQuantActFp8,
            "Symmetric E4M3 quantization per group of contiguous elements into row-major codes and f32 scales."),
-    SCHEMA("had_quant_act_fp8", pHadQuantActFp8, oQuantActFp8,
-           "128-wide Hadamard rotation along K followed by per-(row, 128) symmetric E4M3 quantization."),
     SCHEMA("ar_rmsnorm_ihc_junction", pArIhcJunction, oIhcJunction,
            "Exact all-reduce of a (after optional add of b) fused with rmsnorm_ihc_junction."),
     SCHEMA("mla_attn_paged_sink", pMlaAttnPagedSink, oMlaAttnPagedSink,
@@ -389,9 +384,6 @@ static const RadConstraint cQuantActFp8Grp[] = {
     C_DIV("n", 4),
     C_IN("group", "4 8 12 16 20 24 28 36 40 44 48 52 56 60 64 68 72 76 80 84 88 92 96 100 104 108 112 116 120 124"),
     C_IN("dtype", "bf16"),
-};
-static const RadConstraint cHadQuantActFp8[] = {
-    C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cArIhcJunction2[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("n", 8), C_LE("n", 16384), C_DIV("n", 8),
@@ -525,10 +517,10 @@ static const RadKernelInfo kKernels[] = {
       ROW(cKvStoreI8), NOTUNE,
       nullptr, nullptr, r4d_rad_kv_store_i8, nullptr, nullptr, nullptr,
       r4d_shape_kv_store },
-    { "hy4_kv_store_streamed_i8", "hy4_kv_store_streamed", "attn",
+    { "hy4_kv_store_streamed_i8", "kv_store_streamed", "attn",
       "Hy4-flash streamed int8 latent KV store with rope_dim",
       "kv_dtype i8, head_dim multiple of 4, <= 1024",
-      "bf16 k / v, int8 mirror and ring, i32 slot mapping and residency map",
+      "bf16 k / v, int8 mirror and ring, i32 slot mapping, residency map, and optional slot_block",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
       ROW(cKvStoreStreamedI8), NOTUNE,
       nullptr, nullptr, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr,
@@ -548,7 +540,7 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
       ROW(cMlaRowFront), NOTUNE,
       nullptr, nullptr, r4d_rad_mla_row_norm_rope_store, nullptr, nullptr, nullptr,
-      nullptr },
+      r4d_shape_mla_row_norm_rope_store },
     { "moe_gather_inv_i8g", "moe_gather_inv_i8g", "moe",
       "moe_gather_inv with fused rotated int8 codes and scales for the summed row",
       "n a multiple of 256, top_k = 16, group 128 or 256, four-byte-aligned codes",
@@ -581,14 +573,6 @@ static const RadKernelInfo kKernels[] = {
       ROW(cQuantActFp8Grp), NOTUNE,
       nullptr, nullptr, r4d_rad_quant_act_fp8_grp, nullptr, nullptr, nullptr,
       r4d_shape_quant_act_fp8_grp },
-    { "had_quant_act_fp8", "had_quant_act_fp8", "quant",
-      "128-wide Hadamard along K followed by per-(row, 128) symmetric E4M3 quantization",
-      "n a multiple of 128 and group 128",
-      "bf16 in, row-major E4M3 out, f32 scale amax/448 per (row, 128)",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-      ROW(cHadQuantActFp8), NOTUNE,
-      nullptr, nullptr, r4d_rad_had_quant_act_fp8, nullptr, nullptr, nullptr,
-      r4d_shape_quant_act_fp8 },
     { "ar_rmsnorm_ihc_junction", "ar_rmsnorm_ihc_junction", "norm",
       "two-rank exact all-reduce over P2P IPC scratch fused with rmsnorm_ihc_junction",
       "2 ranks, peer-accessible; a unpitched; hc 2..8, rows 2..16, n multiple of 8",
@@ -834,7 +818,6 @@ extern "C" int rad_kernel_chain(int i) {
         "cast_rowtopk_f32",
         "dequant_fp8_bf16",
         "quant_act_fp8_grp",
-        "had_quant_act_fp8",
         "ar_rmsnorm_ihc_junction",
         "ar_rmsnorm_ihc_junction_host",
         "mla_attn_paged_sink_bf16",

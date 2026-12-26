@@ -1521,11 +1521,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * bounds), declared where step() issues them, with the switch only, so the sizing declare is the
      * same with the pipeline on and off. A library without the rows leaves the attention whole. */
     if (m.cut.buf) {
-        m.op_cut_fill = optional_op(b, mk(b, "fill", { RAD_RANGE("M", 1, 1), RAD_INT("n", PieceCut::kSlots),
-                                                      RAD_STR("dtype", "i32") },
-                                          {}, {}, { m.cu_prefill }));
-        m.op_cut_sub = optional_op(b, mk(b, "sub_i32", { RAD_RANGE("M", 1, 1) }, {}, { m.cu_prefill },
-                                         { m.cu_prefill }));
+        m.op_cut_fill = mk_opt(b, "fill", { RAD_RANGE("M", 1, 1), RAD_INT("n", PieceCut::kSlots),
+                                            RAD_STR("dtype", "i32") },
+                               {}, {}, { m.cu_prefill });
+        m.op_cut_sub = mk_opt(b, "sub_i32", { RAD_RANGE("M", 1, 1) }, {}, { m.cu_prefill },
+                              { m.cu_prefill });
     }
     RAD_ARCH_TRY(m.t_embed.declare(b, nm, T, "embed", -1, RAD_BF16, E, m.x0));
 

@@ -6,7 +6,7 @@ RDNA 4 (`gfx1201`) out-of-tree kernel plugin for Tencent Hy4-flash and Hy4.1-fla
 
 ## Role
 
-`libr4d_hy4flash.so` exposes **21 op schemas and 26 kernel rows** (`24` base device rows plus `2` synthesized host-mailbox collective twins) with zero `rad-schemas` disagreements against stock Radiance `v2.13.0`:
+`libr4d_hy4flash.so` exposes **20 op schemas and 25 kernel rows** (`23` base device rows plus `2` synthesized host-mailbox collective twins) with zero `rad-schemas` disagreements against stock Radiance `v2.13.0`:
 
 - Pure OOT delta bands (`R4D_PRIO_ONLY = 50`):
   - `16x128` tiled FP8 and INT8 DSA indexer: `dsa_score_fp8_h16`, `dsa_score_i8`, `dsa_score_i8_h16`, `dsa_query_i8`
@@ -14,7 +14,7 @@ RDNA 4 (`gfx1201`) out-of-tree kernel plugin for Tencent Hy4-flash and Hy4.1-fla
   - Fused MLA latent row front (`kv_dtype` `bf16` / `i8`): `mla_row_norm_rope_store_bf16`
   - Fused MoE gather plus rotated `i8g` quantizer: `moe_gather_inv_i8g`
   - Fused cast plus row top-k: `cast_rowtopk_f32`
-  - Engram dequant, small-group FP8 quant (`4 <= group <= 124`, `group != 32`), and rotated FP8 quant: `dequant_fp8_bf16`, `quant_act_fp8_grp`, `had_quant_act_fp8`
+  - Engram dequant and small-group FP8 quant (`4 <= group <= 124`, `group != 32`): `dequant_fp8_bf16`, `quant_act_fp8_grp`
   - DFly2.1 fusions: `q_split_rope_bf16`, `silu_mul_split_bf16`, `logits_gemm_k128_scale_add_topk_bf16`
   - 2-rank P2P and host-mailbox AR iHC junctions: `ar_rmsnorm_ihc_junction`, `ar_rmsnorm_ihc_junction_host`
 - Upgraded RDNA 4 Hy4/Hy4.1-flash overrides (`R4D_PRIO_HY4 = 600`, above stock `libr4d.so`):
