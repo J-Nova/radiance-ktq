@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_hy4flash_claim_test.cpp -- verify ABI exports and zero stock v2.13.0 overlap
- * on the compiled libr4d_hy4flash.so DSO. */
+/* libr4d_hy4flash_claim_test.cpp -- verify ABI exports, 21 schemas, 26 kernel rows,
+ * priority tiers (50 vs 600), and chaining/collective flags on libr4d_hy4flash.so. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -47,7 +47,6 @@ void claims(const std::string& so) {
     const auto inf_fn  = reinterpret_cast<const RadPluginInfo* (*)()>(dlsym(h, "rad_plugin_info"));
     const auto opn_fn  = reinterpret_cast<int (*)()>(dlsym(h, "rad_plugin_open"));
     const auto sc_fn   = reinterpret_cast<int (*)()>(dlsym(h, "rad_kernel_schema_count"));
-    const auto sa_fn   = reinterpret_cast<const RadOpSchema* (*)(int)>(dlsym(h, "rad_kernel_schema_at"));
     const auto kc_fn   = reinterpret_cast<int (*)()>(dlsym(h, "rad_kernel_count"));
     const auto ka_fn   = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h, "rad_kernel_at"));
     const auto chn_fn  = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_chain"));
@@ -63,9 +62,19 @@ void claims(const std::string& so) {
           std::strcmp(info->name, "libr4d_hy4flash") == 0, "name == libr4d_hy4flash");
     check(opn_fn != nullptr, "rad_plugin_open present");
     check(fr_fn == nullptr, "rad_kernel_fetches_rows removed (delegated to stock libavx)");
-    check(sc_fn != nullptr && sc_fn() == 12, "rad_kernel_schema_count == 12");
-    check(kc_fn != nullptr && kc_fn() == 15, "rad_kernel_count == 15");
+    check(sc_fn != nullptr && sc_fn() == 21, "rad_kernel_schema_count == 21");
+    check(kc_fn != nullptr && kc_fn() == 26, "rad_kernel_count == 26");
 
+    static const std::set<std::string> kPrioHy4Rows = {
+        "mla_attn_paged_sink_bf16",
+        "mla_attn_sel_sink_bf16",
+        "mla_project_kv_bf16",
+        "mla_expand_gate_bf16",
+        "mla_expand_gate_had_quant_i8g",
+        "dfly_sel_i32",
+        "ar_rmsnorm_ihc_junction_4rank",
+        "ar_rmsnorm_ihc_junction_4rank_host",
+    };
     static const std::set<std::string> kExpectedRows = {
         "dsa_score_fp8_h16",
         "dsa_score_i8",
@@ -82,6 +91,17 @@ void claims(const std::string& so) {
         "had_quant_act_fp8",
         "ar_rmsnorm_ihc_junction",
         "ar_rmsnorm_ihc_junction_host",
+        "mla_attn_paged_sink_bf16",
+        "mla_attn_sel_sink_bf16",
+        "mla_project_kv_bf16",
+        "mla_expand_gate_bf16",
+        "mla_expand_gate_had_quant_i8g",
+        "dfly_sel_i32",
+        "q_split_rope_bf16",
+        "silu_mul_split_bf16",
+        "logits_gemm_k128_scale_add_topk_bf16",
+        "ar_rmsnorm_ihc_junction_4rank",
+        "ar_rmsnorm_ihc_junction_4rank_host",
     };
     std::set<std::string> got_rows;
     if (ka_fn && kc_fn && chn_fn && conc_fn && coll_fn) {
@@ -92,10 +112,14 @@ void claims(const std::string& so) {
                   "kernel row valid with launch");
             if (!k || !k->name || !k->op) continue;
             got_rows.insert(k->name);
-            check(k->domain == RAD_DOMAIN_DEVICE, "all delta rows are RAD_DOMAIN_DEVICE");
-            check(chn_fn(i) == 2, "all 15 delta rows report rad_kernel_chain == 2");
+            check(k->domain == RAD_DOMAIN_DEVICE, "all rows are RAD_DOMAIN_DEVICE");
+            check(chn_fn(i) == 2, "all 26 rows report rad_kernel_chain == 2");
+            const int expect_prio = kPrioHy4Rows.count(k->name) ? 600 : 50;
+            check(k->priority == expect_prio, "kernel priority matches tier (50 vs 600)");
             const bool is_ar = (std::strncmp(k->name, "ar_", 3) == 0);
-            check(coll_fn(i) == (is_ar ? 1 : 0), "rad_kernel_collective matches ar_ prefix");
+            const bool is_4r_p2p = (std::strcmp(k->name, "ar_rmsnorm_ihc_junction_4rank") == 0);
+            check(coll_fn(i) == (is_4r_p2p ? 2 : (is_ar ? 1 : 0)),
+                  "rad_kernel_collective matches 4rank P2P=2, other AR=1, stateless=0");
             check(conc_fn(i) == (is_ar ? 0 : 1), "rad_kernel_concurrent matches stateless rows");
             if (std::strcmp(k->op, "quant_act_fp8") == 0) {
                 bool saw_group = false;
@@ -110,17 +134,19 @@ void claims(const std::string& so) {
                 check(saw_group, "quant_act_fp8_grp has group constraint");
             }
             if (std::strcmp(k->op, "ar_rmsnorm_ihc_junction") == 0) {
-                bool saw_ws2 = false;
+                const bool is_4r = (std::strstr(k->name, "4rank") != nullptr);
+                bool saw_ws = false;
                 for (int c = 0; c < k->n_constraints; ++c) {
                     if (k->constraints[c].key && std::strcmp(k->constraints[c].key, "world_size") == 0) {
-                        saw_ws2 = (k->constraints[c].op == RAD_C_EQ && k->constraints[c].ival == 2);
+                        saw_ws = (k->constraints[c].op == RAD_C_EQ &&
+                                  k->constraints[c].ival == (is_4r ? 4 : 2));
                     }
                 }
-                check(saw_ws2, "ar_rmsnorm_ihc_junction binds world_size == 2 only");
+                check(saw_ws, "ar_rmsnorm_ihc_junction binds expected world_size (2 or 4)");
             }
         }
     }
-    check(got_rows == kExpectedRows, "exact 15 delta kernel rows present");
+    check(got_rows == kExpectedRows, "exact 26 kernel rows present");
     dlclose(h);
 }
 

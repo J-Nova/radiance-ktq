@@ -84,6 +84,8 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         { "nemotron35_decision_ktq", 0, 5.1 },
         /* Muse Glimmer 1.0 / 1.5 dense KTQ: automatic int8_verify to 5.10 bpw (off at 6 bpw) */
         { "museglimmer_ktq", 0, 5.1 },
+        /* Hy4-flash / Hy4.1-flash (hyv4flash_ktq): int8_verify on for multi-seq verify and DFly2.1 up to 5.10 bpw. */
+        { "hyv4flash_ktq", 1, 5.1 },
         /* nemochonk_ktq declares ktqi_dense linears via NemoLinKTQ (currently without KtqAq or
          * ktq_kernel_opts_build), and deepseek41_ktq uses BF16/GGUF/IQ8R/MXFP4 trunk linears;
          * both stay on the "*" default. */

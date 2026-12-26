@@ -44,6 +44,15 @@ struct SelOut {
     int64_t first = 0;           /* the plane row the window starts at (layer base + step row) */
 };
 
+/* TP4 row-sharded DSA score+select prefill helper (opt-out: RADIANCE_DSA_ROW_SHARD=0).
+ * Runs are multiples of 4 rows so i32/f32 gathers of [R, G], [R], [R] are always 16B-aligned. */
+static constexpr int64_t kIxRowShardMin = 128;
+inline bool ix_row_shard_enabled() {
+    const char* e = std::getenv("RADIANCE_DSA_ROW_SHARD");
+    return !e || std::strcmp(e, "0") != 0;
+}
+inline int64_t ix_shard_run_rows(int64_t rows) { return 4 * ((rows + 15) / 16); }
+
 /* The planes every sparse layer's indexer shares. */
 struct IndexWire {
     rad_buf tk = 0;       /* [T, D] token keys */
@@ -56,9 +65,14 @@ struct IndexWire {
     rad_buf iq = 0;       /* [T, Hi, D] the rotated query */
     rad_buf iw = 0;       /* [T, Hi] head weights */
     rad_buf score = 0;    /* [T, blocks] f32 */
-    rad_buf sel = 0;      /* [T, group_topk] i32 page table a row */
-    rad_buf nsel = 0;     /* [T] i32 */
-    rad_buf len = 0;      /* [T] i32 */
+    rad_buf sel = 0;      /* [pad_T, group_topk] i32 page table a row */
+    rad_buf nsel = 0;     /* [pad_T] i32 */
+    rad_buf len = 0;      /* [pad_T] i32 */
+    /* TP4 row-sharded score+select scratch (per-rank slice before all_gather) */
+    rad_buf sel_part = 0;  /* [max_part, group_topk] i32 */
+    rad_buf nsel_part = 0; /* [max_part] i32 */
+    rad_buf len_part = 0;  /* [max_part] i32 */
+    rad_buf rpos_part = 0; /* [3 * max_part] i32, sliced M-RoPE positions for row-sharded query rope */
     /* RADIANCE_HY4_INDEXER=fp8 / int8 only */
     rad_buf iqf = 0;      /* [T * Hi, D] the rotated query, a row a head (dsa_query's form) */
     rad_buf qcodes = 0;   /* [T * Hi, D] int8 */
@@ -68,9 +82,13 @@ struct IndexWire {
     rad_buf zero_pos = 0; /* [work] i32 zeros: the pooled key before its rotation */
     rad_buf ident = 0;    /* [seqs, blocks] i32 the identity table: selections as group indices */
     rad_buf sel_ids = 0;  /* [T, group_topk] i32 */
-    int64_t work = 0, blocks = 0, ring = 0;
+    int64_t work = 0, blocks = 0, ring = 0, shard_part = 0;
     int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g) {
         const int64_t T = g.max_tok, D = s.ix_dim, R = s.sparse.qk_rope, Hi = s.ix_heads;
+        const bool row_shard = s.world == 4 && !taps_on() && T >= kIxRowShardMin &&
+                               ix_row_shard_enabled() && rad_op_declared(b, "all_gather");
+        shard_part = row_shard ? ix_shard_run_rows(T) : 0;
+        const int64_t pad_T = row_shard ? 4 * shard_part : T;
         work = (T + s.ix_pool - 1) / s.ix_pool + g.max_seqs;
         blocks = (g.max_ctx + s.ix_pool - 1) / s.ix_pool + 1;
         ring = s.ix_pool + g.max_spec;
@@ -93,12 +111,23 @@ struct IndexWire {
         iq = decl_b(b, nm.f("ix.query"), RAD_BF16, { T, Hi, D });
         iw = decl_b(b, nm.f("ix.head_weights"), RAD_BF16, { T, Hi });
         score = decl_b(b, nm.f("ix.score"), RAD_F32, { T, blocks });
-        sel = decl_b(b, nm.f("ix.selected"), RAD_I32, { T, s.ix_group_topk });
-        nsel = decl_b(b, nm.f("ix.nsel"), RAD_I32, { T });
-        len = decl_b(b, nm.f("ix.length"), RAD_I32, { T });
+        sel = decl_b(b, nm.f("ix.selected"), RAD_I32, { pad_T, s.ix_group_topk });
+        nsel = decl_b(b, nm.f("ix.nsel"), RAD_I32, { pad_T });
+        len = decl_b(b, nm.f("ix.length"), RAD_I32, { pad_T });
         if (!tk || !stage || !page || !bpos || !nc || !iqn || !iqr || !iq || !iw || !score ||
             !sel || !nsel || !len)
             return RAD_E_INVAL;
+        if (row_shard) {
+            sel_part = decl_b(b, nm.f("ix.selected_part"), RAD_I32, { shard_part, s.ix_group_topk });
+            nsel_part = decl_b(b, nm.f("ix.nsel_part"), RAD_I32, { shard_part });
+            len_part = decl_b(b, nm.f("ix.length_part"), RAD_I32, { shard_part });
+            if (!sel_part || !nsel_part || !len_part) return RAD_E_INVAL;
+            if (s.mrope) {
+                rpos_part = decl_b(b, nm.f("ix.rpos_part"), RAD_I32, { 3 * shard_part },
+                                   RAD_BUF_PERSIST);
+                if (!rpos_part) return RAD_E_INVAL;
+            }
+        }
         if (s.ix_fp8) {
             iqf = decl_b(b, nm.f("ix.query_rows"), RAD_BF16, { T * Hi, D });
             qcodes = decl_b(b, nm.f("ix.query_codes"), s.ix_i8 ? RAD_I8 : RAD_F8E4M3, { T * Hi, D });
@@ -126,11 +155,15 @@ struct Indexer {
     rad_buf xa = 0, qa = 0;
     rad_kvgroup index = 0, tail = 0, attn = 0;
     Lin key{}, query_nope{}, query_rope{}, head{};
+    rad::ktq::KtqAq aq_key{}, aq_q{}, aq_head{};
+    rad::ktq::KtqNtPrep prep_q{};
     rad_weight key_gain = 0, wv = 0, wg = 0, ape = 0, pool_gain = 0;
     rad_op op_key_norm = 0, op_work = 0, op_pool = 0, op_tail = 0;
     /* K-24: qsa_work + idx_pool_gated + the tail's store as one op, on the exact path. */
     rad_op op_front = 0;
     rad_op op_q_rope = 0, op_qn_copy = 0, op_qr_copy = 0, op_score = 0, op_select = 0;
+    rad_op op_gather_sel = 0, op_gather_nsel = 0, op_gather_len = 0;
+    rad_op op_copy_sel = 0, op_copy_nsel = 0, op_rpos_copy = 0;
     rad_op op_q_rows = 0, op_q_quant = 0, op_gate_f32 = 0;   /* RADIANCE_HY4_INDEXER=int8 */
     rad_op op_tap_zero = 0, op_tap_pool = 0, op_tap_ident = 0, op_tap_select = 0, op_tap_nsel0 = 0;
     Tap t_token_keys{}, t_group_keys{}, t_sel{}, t_nsel{}, t_score{};
@@ -161,6 +194,19 @@ struct Indexer {
         };
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, tail));
 
+        RAD_ARCH_TRY(key.declare_weight(b, nm, g, nm.f("blk.%d.index_key", l), D, s.n_embd,
+                                        RAD_SHARD_NONE, grp,
+                                        { nm.ckpt("%s.token_key_projection.weight", ip) }));
+        if (key.is_ktq()) {
+            if (Codes* cs = codes_of(b)) {
+                RAD_ARCH_TRY(aq_key.declare(b, T, s.n_embd, "none", 0.0, 0.0, RAD_BF16,
+                                            { &key.ktq }, &cs->ktq_aq, xa, 0, 0, 0));
+                if (aq_key.any()) {
+                    key.ktq_aq = &aq_key;
+                    key.ktq_aq_plane = 0;
+                }
+            }
+        }
         RAD_ARCH_TRY(key.declare(b, nm, g, nm.f("blk.%d.index_key", l), D, s.n_embd,
                                  RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.token_key_projection.weight", ip) }, act(xa), w.tk));
@@ -278,6 +324,33 @@ struct Indexer {
         RAD_ARCH_TRY(part(nm.f("blk.%d.index_query_nope.weight", l), 0, D - R));
         RAD_ARCH_TRY(part(nm.f("blk.%d.index_query_rope.weight", l), D - R, R));
         query_nope.mapped = query_rope.mapped = true;
+        query_nope.lead = "ix_q";
+        query_rope.feed = &query_nope;
+        RAD_ARCH_TRY(query_nope.declare_weight(b, nm, g, nm.f("blk.%d.index_query_nope", l),
+                                               Hi * (D - R), s.q_lora, RAD_SHARD_NONE, grp,
+                                               { qsrc }));
+        RAD_ARCH_TRY(query_rope.declare_weight(b, nm, g, nm.f("blk.%d.index_query_rope", l),
+                                               Hi * R, s.q_lora, RAD_SHARD_NONE, grp, { qsrc }));
+        if (query_nope.is_ktq() && query_rope.is_ktq()) {
+            if (Codes* cs = codes_of(b)) {
+                std::initializer_list<const rad::ktq::KtqDenseWeight*> ws = {
+                    &query_nope.ktq, &query_rope.ktq
+                };
+                RAD_ARCH_TRY(aq_q.declare(b, T, s.q_lora, "none", 0.0, 0.0, RAD_BF16, ws,
+                                          &cs->ktq_aq_q, qa, 0, 0, 0));
+                RAD_ARCH_TRY(prep_q.declare(b, T, s.q_lora, RAD_BF16, ws, &cs->ktq_prep_q, qa,
+                                            &aq_q));
+                const rad::ktq::KtqAq* aqp = aq_q.any() ? &aq_q : nullptr;
+                const rad::ktq::KtqNtPrep* prepp = prep_q.op ? &prep_q : nullptr;
+                for (Lin* ln : { &query_nope, &query_rope }) {
+                    const int ap_i = aqp ? rad::ktq::KtqAq::plane_of(ws, &ln->ktq) : -1;
+                    const int pp_i = prepp ? prep_q.plane_of(&ln->ktq) : -1;
+                    ln->ktq_aq = ap_i >= 0 ? aqp : nullptr;
+                    ln->ktq_aq_plane = ap_i >= 0 ? ap_i : 0;
+                    ln->ktq_prep = pp_i >= 0 ? prepp : nullptr;
+                }
+            }
+        }
         RAD_ARCH_TRY(query_nope.declare(b, nm, g, nm.f("blk.%d.index_query_nope", l), Hi * (D - R),
                                         s.q_lora, RAD_SHARD_NONE, grp, { qsrc }, act(qa), w.iqn));
         RAD_ARCH_TRY(query_rope.declare(b, nm, g, nm.f("blk.%d.index_query_rope", l), Hi * R,
@@ -291,6 +364,19 @@ struct Indexer {
         op_qn_copy = decl_copy(b, T, Hi * (D - R), RAD_BF16, w.iqn, w.iq);
         op_qr_copy = decl_copy(b, T, Hi * R, RAD_BF16, w.iqr, w.iq);
         HY4_NEED(op_q_rope && op_qn_copy && op_qr_copy, "rope / cast");
+        RAD_ARCH_TRY(head.declare_weight(b, nm, g, nm.f("blk.%d.index_head", l), Hi, s.n_embd,
+                                         RAD_SHARD_NONE, grp,
+                                         { nm.ckpt("%s.head_weight_projection.weight", ip) }));
+        if (head.is_ktq()) {
+            if (Codes* cs = codes_of(b)) {
+                RAD_ARCH_TRY(aq_head.declare(b, T, s.n_embd, "none", 0.0, 0.0, RAD_BF16,
+                                             { &head.ktq }, &cs->ktq_aq, xa, 0, 0, 0));
+                if (aq_head.any()) {
+                    head.ktq_aq = &aq_head;
+                    head.ktq_aq_plane = 0;
+                }
+            }
+        }
         RAD_ARCH_TRY(head.declare(b, nm, g, nm.f("blk.%d.index_head", l), Hi, s.n_embd,
                                   RAD_SHARD_NONE, grp,
                                   { nm.ckpt("%s.head_weight_projection.weight", ip) }, act(xa),
@@ -331,6 +417,50 @@ struct Indexer {
                          RAD_INT("seqs", g.max_seqs), RAD_INT("signed", 1), RAD_INT("own", 1) },
                        {}, { w.score, w.nc }, { w.sel, w.nsel, w.len });
         HY4_NEED(op_select, "hy4_qsa_select (own)");
+        if (w.shard_part > 0 && w.sel_part && w.nsel_part && w.len_part && !taps_on()) {
+            const int64_t G = s.ix_group_topk;
+            /* all_gather moves raw 32-bit words; f32 matches i32 element width and cArGather4. */
+            const RadParam ps_sel[] = {
+                RAD_INT("world_size", s.world),
+                RAD_RANGE("numel", 4 * G, w.shard_part * G),
+                RAD_STR("dtype", "f32"),
+            };
+            const RadParam ps_one[] = {
+                RAD_INT("world_size", s.world),
+                RAD_RANGE("numel", 4, w.shard_part),
+                RAD_STR("dtype", "f32"),
+            };
+            rad_op gs = optional_op(b, rad_decl_op_optional(b, "all_gather", ps_sel, 3, nullptr, 0));
+            if (gs) rad::arch::rw(b, gs, { w.sel_part }, { w.sel });
+            rad_op gn = optional_op(b, rad_decl_op_optional(b, "all_gather", ps_one, 3, nullptr, 0));
+            if (gn) rad::arch::rw(b, gn, { w.nsel_part }, { w.nsel });
+            rad_op gl = optional_op(b, rad_decl_op_optional(b, "all_gather", ps_one, 3, nullptr, 0));
+            if (gl) rad::arch::rw(b, gl, { w.len_part }, { w.len });
+            if (gs && gn && gl) {
+                op_gather_sel = gs;
+                op_gather_nsel = gn;
+                op_gather_len = gl;
+                const rad_buf part_wr[] = { w.sel_part, w.nsel_part, w.len_part };
+                RAD_ARCH_TRY(rad_op_writes(b, op_select, part_wr, 3));
+                /* Used only when sel_out points directly into a persistent snapshot plane. */
+                op_copy_sel = mk(b, "cast",
+                                 { RAD_RANGE("M", 1, T), RAD_INT("n", G),
+                                   RAD_STR("from", "i32"), RAD_STR("to", "i32") },
+                                 {}, { w.sel }, {});
+                op_copy_nsel = mk(b, "cast",
+                                  { RAD_RANGE("M", 1, T), RAD_INT("n", 1),
+                                    RAD_STR("from", "i32"), RAD_STR("to", "i32") },
+                                  {}, { w.nsel }, {});
+                if (w.rpos_part) {
+                    op_rpos_copy = mk(b, "cast",
+                                      { RAD_RANGE("M", 1, w.shard_part), RAD_INT("n", 1),
+                                        RAD_STR("from", "i32"), RAD_STR("to", "i32") },
+                                      {}, {}, { w.rpos_part });
+                    HY4_NEED(op_rpos_copy, "cast (mrope shard slice)");
+                    RAD_ARCH_TRY(rad_op_reads(b, op_q_rope, &w.rpos_part, 1));
+                }
+            }
+        }
 
         /* Taps: the token keys; each closing group's pooled key before its rotation (the pool
          * again at position 0, which turns nothing); the selection as group indices (the select
@@ -407,7 +537,9 @@ struct Indexer {
             return false;
         }
         const RadOperand rope = s.mrope ? praw2(batch->rope_pos, RAD_I32, 3, T) : RAD_NONE;
-        key.step(c, act(xa), w.tk, T);
+        const rad::ktq::KtqAq* aqk = key.is_ktq() ? aq_key.issue(c, T) : nullptr;
+        if (key.is_ktq()) key.step_ktq(c, xa, w.tk, T, 0, 0, -1, aqk);
+        else              key.step(c, act(xa), w.tk, T);
         RAD_ISSUE_N(c, op_key_norm, T, brows(w.tk, T), RAD_W(key_gain), brows(w.tk, T));
         t_token_keys.step(c, brows(w.tk, T), T);
         if (op_front) {
@@ -457,8 +589,91 @@ struct Indexer {
         const int64_t M = rows.n;
         const RadOperand qcu = praw(queries->cu_seqlens, RAD_I32, S + 1);
         const RadOperand qpos = praw(queries->positions, RAD_I32, M);
-        query_nope.step(c, act(qa), w.iqn, M);
-        query_rope.step(c, act(qa), w.iqr, M);
+        const int64_t G = s.ix_group_topk;
+        /* w.nsel is read by kv_resolve when the latent cache streams (ab->stream), by
+         * op_copy_nsel when sel_out targets a DFly snapshot window, and by dfly.snap_step on
+         * non-direct multi-span steps (rows.ids != nullptr). Skip the gather otherwise. */
+        const bool need_nsel = (ab && ab->stream) || sel_out || rows.ids;
+        const bool row_shard = op_gather_sel && op_gather_nsel && op_gather_len &&
+                               !taps_on() && !rows.ids && S == 1 && M >= kIxRowShardMin &&
+                               p.live > G - 1 && (!sel_out || (op_copy_sel && op_copy_nsel)) &&
+                               (!s.mrope || !queries->rope_pos || (w.rpos_part && op_rpos_copy));
+        if (row_shard) {
+            const int64_t Hi = s.ix_heads;
+            const int64_t Rp = ix_shard_run_rows(M);
+            const int64_t r0 = (int64_t)s.rank * Rp;
+            const int64_t rn = std::min(Rp, M - r0);
+            /* Shard query projections, rotary, assembly, and head weights to this rank's rows
+             * [r0, r0 + rn), writing at row 0 of w.iqn/w.iqr/w.iq/w.iw. */
+            if (rn > 0) {
+                const rad::ktq::KtqAq* aqq = (query_nope.is_ktq() && query_rope.is_ktq())
+                    ? aq_q.issue_rows(c, r0, rn) : nullptr;
+                const rad::ktq::KtqNtPrep* pq = (!aqq && query_nope.is_ktq() && query_rope.is_ktq())
+                    ? prep_q.issue_rows(c, r0, rn) : nullptr;
+                if (query_nope.is_ktq()) query_nope.step_ktq(c, qa, w.iqn, M, r0, rn, 0, aqq, pq);
+                else                     query_nope.step(c, act(qa), w.iqn, M, r0, rn, 0);
+                if (query_rope.is_ktq()) query_rope.step_ktq(c, qa, w.iqr, M, r0, rn, 0, aqq, pq);
+                else                     query_rope.step(c, act(qa), w.iqr, M, r0, rn, 0);
+                RadOperand rpos_r = praw(queries->positions + r0, RAD_I32, rn);
+                if (s.mrope && queries->rope_pos) {
+                    for (int64_t j = 0; j < 3; ++j)
+                        RAD_ISSUE_N(c, op_rpos_copy, rn,
+                                    praw(queries->rope_pos + j * queries->n_tok + r0, RAD_I32, rn),
+                                    brow_slice(w.rpos_part, j * rn, rn, 1));
+                    rpos_r = praw2(static_cast<const int32_t*>(rad_buf_ptr(c, w.rpos_part)),
+                                   RAD_I32, 3, rn);
+                }
+                RAD_ISSUE_N(c, op_q_rope, rn, brows(w.iqr, rn), rpos_r);
+                RadOperand qn = brows(w.iq, rn), qr = qn;
+                qn.cols = D - R;
+                qr.offset = D - R;
+                qr.cols = R;
+                RAD_ISSUE_N(c, op_qn_copy, rn, brows(w.iqn, rn), qn);
+                RAD_ISSUE_N(c, op_qr_copy, rn, brows(w.iqr, rn), qr);
+                const rad::ktq::KtqAq* aqh = head.is_ktq() ? aq_head.issue_rows(c, r0, rn) : nullptr;
+                if (head.is_ktq()) head.step_ktq(c, xa, w.iw, T, r0, rn, 0, aqh);
+                else               head.step(c, act(xa), w.iw, T, r0, rn, 0);
+                const RadOperand score_r = bcol_at(w.score, 0, w.blocks, 0, p.live, rn);
+                if (s.ix_fp8) {
+                    RAD_ISSUE_N(c, op_q_rows, rn * Hi, brows(w.iq, rn), brows(w.iqf, rn * Hi));
+                    RAD_ISSUE_N(c, op_q_quant, rn * Hi, brows(w.iqf, rn * Hi),
+                                brows(w.qcodes, rn * Hi), brows(w.qscale, rn * Hi));
+                    RAD_ISSUE_N(c, op_gate_f32, rn, brows(w.iw, rn), brows(w.iwf, rn));
+                    RAD_ISSUE_N(c, op_score, rn, brows(w.qcodes, rn * Hi), brows(w.qscale, rn * Hi),
+                                brows(w.iwf, rn), kv_cache(index, layer), RAD_NONE,
+                                praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), qcu,
+                                brows(w.nc, S), score_r, RAD_NONE);
+                } else {
+                    RAD_ISSUE_N(c, op_score, rn, brows(w.iq, rn), brows(w.iw, rn),
+                                kv_cache(index, layer),
+                                praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), qcu,
+                                brows(w.nc, S), score_r);
+                }
+                RAD_ISSUE_N(c, op_select, rn, score_r,
+                            praw2(ab->block_table, RAD_I32, S, ab->block_table_pitch),
+                            brows(w.nc, S), praw(queries->positions + r0, RAD_I32, rn), qcu,
+                            brows(w.sel_part, rn), brows(w.nsel_part, rn), brows(w.len_part, rn));
+            }
+            RAD_ISSUE_N(c, op_gather_sel, Rp * G, brows(w.sel_part, Rp), brows(w.sel, 4 * Rp));
+            if (need_nsel)
+                RAD_ISSUE_N(c, op_gather_nsel, Rp, brows(w.nsel_part, Rp), brows(w.nsel, 4 * Rp));
+            RAD_ISSUE_N(c, op_gather_len, Rp, brows(w.len_part, Rp), brows(w.len, 4 * Rp));
+            if (sel_out) {
+                RAD_ISSUE_N(c, op_copy_sel, M, brows(w.sel, M),
+                            brow_slice(sel_out->sel, sel_out->first, M, G));
+                RAD_ISSUE_N(c, op_copy_nsel, M, brows(w.nsel, M),
+                            brow_slice(sel_out->nsel, sel_out->first, M, 1));
+            }
+            return true;
+        }
+        const rad::ktq::KtqAq* aqq = (query_nope.is_ktq() && query_rope.is_ktq())
+            ? aq_q.issue(c, M) : nullptr;
+        const rad::ktq::KtqNtPrep* pq = (!aqq && query_nope.is_ktq() && query_rope.is_ktq())
+            ? prep_q.issue(c, M) : nullptr;
+        if (query_nope.is_ktq()) query_nope.step_ktq(c, qa, w.iqn, M, 0, M, -1, aqq, pq);
+        else                     query_nope.step(c, act(qa), w.iqn, M);
+        if (query_rope.is_ktq()) query_rope.step_ktq(c, qa, w.iqr, M, 0, M, -1, aqq, pq);
+        else                     query_rope.step(c, act(qa), w.iqr, M);
         RAD_ISSUE_N(c, op_q_rope, M, brows(w.iqr, M), rope_pos_of(s, queries, M));
         RadOperand qn = brows(w.iq, M), qr = qn;
         qn.cols = D - R;
@@ -466,9 +681,19 @@ struct Indexer {
         qr.cols = R;
         RAD_ISSUE_N(c, op_qn_copy, M, brows(w.iqn, M), qn);
         RAD_ISSUE_N(c, op_qr_copy, M, brows(w.iqr, M), qr);
-        rows.spans([&](int64_t src, int64_t dst, int64_t count) {
-            head.step(c, act(xa), w.iw, T, src, count, dst);
-        });
+        if (!rows.ids && head.is_ktq()) {
+            const rad::ktq::KtqAq* aqh = aq_head.issue(c, T);
+            head.step_ktq(c, xa, w.iw, T, 0, T, -1, aqh);
+        } else {
+            rows.spans([&](int64_t src, int64_t dst, int64_t count) {
+                if (head.is_ktq()) {
+                    const rad::ktq::KtqAq* aqh = aq_head.issue_rows(c, src, count);
+                    head.step_ktq(c, xa, w.iw, T, src, count, dst, aqh);
+                } else {
+                    head.step(c, act(xa), w.iw, T, src, count, dst);
+                }
+            });
+        }
         const RadOperand score = bcol_at(w.score, 0, w.blocks, 0, p.live, M);
         if (s.ix_fp8) {
             const int64_t Hi = s.ix_heads;

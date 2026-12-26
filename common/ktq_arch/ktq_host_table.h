@@ -19,6 +19,7 @@
 #define KTQ_HOST_TABLE_H
 
 #include <arch/rad_arch.h>
+#include <rad_plugin.h>
 #include "ktq_eblock.h"
 #include "ktq_hpack.h"
 
@@ -29,12 +30,35 @@
 namespace rad {
 namespace ktq {
 
-inline const char* eblock_placement_env() {
-    const char* v = std::getenv("RADIANCE_KTQ_EBLOCK_PLACEMENT");
-    if (!v || !*v || std::strcmp(v, "auto") == 0 || std::strcmp(v, "disk") == 0) return "disk";
+inline const char* eblock_placement_normalize(const char* v) {
+    if (!v || !*v || std::strcmp(v, "auto") == 0) return nullptr;
     if (std::strcmp(v, "ram") == 0) return "ram";
     if (std::strcmp(v, "vram") == 0) return "vram";
+    if (std::strcmp(v, "disk") == 0) return "disk";
+    return nullptr;
+}
+
+inline const char* eblock_placement_from(const RadModelMeta* meta) {
+    if (const char* r = eblock_placement_normalize(std::getenv("RADIANCE_KTQ_EBLOCK_PLACEMENT")))
+        return r;
+    if (meta) {
+        if (meta->options && meta->n_options > 0) {
+            for (const char* k : { "engram-placement", RAD_OPTION_PARAM_PREFIX "engram-placement" }) {
+                if (const char* r = eblock_placement_normalize(
+                        rad_param_gets(meta->options, meta->n_options, k, nullptr)))
+                    return r;
+            }
+        }
+        for (const char* k : { RAD_OPTION_PARAM_PREFIX "engram-placement", "engram-placement" }) {
+            if (const char* r = eblock_placement_normalize(rad_meta_gets(meta, k, nullptr)))
+                return r;
+        }
+    }
     return "disk";
+}
+
+inline const char* eblock_placement_env() {
+    return eblock_placement_from(nullptr);
 }
 
 struct KtqHostTable {
@@ -96,7 +120,7 @@ struct KtqHostTable {
     }
 
     static bool probe(const RadEncoding& te, int64_t n_rows, int64_t n_cols,
-                      KtqHostTable* out = nullptr) {
+                      KtqHostTable* out = nullptr, const RadModelMeta* meta = nullptr) {
         if (n_rows <= 0 || n_cols <= 0) return false;
         KtqHostTable t{};
         t.rows = n_rows;
@@ -133,7 +157,7 @@ struct KtqHostTable {
                 return false;
             t.kind = Kind::EBlock;
             t.codes_dtype = RAD_U11;
-            t.eblock_site = eblock_placement_env();
+            t.eblock_site = eblock_placement_from(meta);
             if (out) *out = t;
             return true;
         }
@@ -176,8 +200,8 @@ struct KtqHostTable {
 
     int declare_weights(RadBuilder* b, rad::arch::Names& nm, const char* src, const char* stem,
                         int64_t n_rows, int64_t n_cols, const RadEncoding& te,
-                        bool primary_name_is_src = false) {
-        if (!probe(te, n_rows, n_cols, this)) return RAD_E_DTYPE;
+                        bool primary_name_is_src = false, const RadModelMeta* meta = nullptr) {
+        if (!probe(te, n_rows, n_cols, this, meta)) return RAD_E_DTYPE;
         using namespace rad::arch;
         if (kind == Kind::Planes) {
             w0 = primary_name_is_src

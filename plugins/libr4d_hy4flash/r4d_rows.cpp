@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Code000
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Pearcenator and the RadianceTP4-Lab contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
-/* r4d_rows.cpp -- libr4d_hy4flash delta row table and op schemas (Plugin ABI 53).
+// Derived from Code000-211/RadianceHy4Flash, StillDeadcode/radiance (v2.13.0),
+// and Pearcenator/RadianceTP4-Lab, modified for KTQ.
+/* r4d_rows.cpp -- libr4d_hy4flash row table and op schemas (Plugin ABI 53).
  *
- * Stock Radiance v2.13.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock
- * Hy4-flash trunk, MLA, Engram, iHC, DFly2/DFly2.1, indexer, vision, 4-rank AR iHC junction, and
- * disk-backed embed_lookup_q ops. This pure OOT delta plugin declares only the 12 ops / 14 base
- * device rows (+ 1 synthesized host-mailbox collective twin = 15 total rows) not served by stock
- * v2.13.0 on gfx1201, with zero band overlap against stock libr4d.so, libgeneric.so, and
- * libavx.so.
+ * Exposes 21 op schemas and 24 base device rows (+ 2 synthesized host-mailbox collective twins =
+ * 26 total rows): pure OOT delta bands at R4D_PRIO_ONLY (50) and upgraded RDNA 4 Hy4/Hy4.1-flash
+ * overrides (MLA sink/KV, DFly2.1, TP4 AR iHC junction) at R4D_PRIO_HY4 (600), with zero
+ * rad-schemas disagreements against stock Radiance v2.13.0.
  */
 
 #include "r4d_plugin.h"
@@ -45,6 +45,7 @@
 #define NOTUNE                nullptr, 0, nullptr
 
 /* ==================================================================================== schemas */
+/* Every stock op schema below matches Radiance v2.13.0 abi/rad_op_schemas.h verbatim (0 disagree). */
 
 static const RadParamSpec pDsaScore[] = {
     P_INT("M"), P_INT("n"), P_INT("heads"), P_INT("blocks"), P_INT("seqs"),
@@ -76,6 +77,7 @@ static const RadOperandSpec oQuantActFp8[] = {
 static const RadParamSpec pMlaRowFront[] = {
     P_INT("M"), P_INT("latent"), P_INT("rope_dim"), P_F64("eps"), P_F64("theta"),
     P_F64O("scale"), P_STRO("mode"), P_STRO("sections"), P_INT("block_size"), P_STR("dtype"),
+    P_STRO("kv_dtype"),
 };
 static const RadOperandSpec oMlaRowFront[] = {
     { "row",          RAD_OPD_INOUT,  0 },
@@ -180,6 +182,122 @@ static const RadOperandSpec oIhcJunction[] = {
     { "xs",     RAD_OPD_OUT,    1 },
 };
 
+static const RadParamSpec pMlaAttnPagedSink[] = {
+    P_INT("M"), P_INT("heads"), P_INT("latent_dim"), P_INT("rope_dim"), P_INT("block_size"),
+    P_INT("window"), P_F64("scale"), P_STR("dtype"), P_INTO("stable"), P_F64O("rope_theta"),
+    P_F64O("rope_scale"), P_STRO("rope_mode"), P_STRO("rope_sections"), P_STRO("kv_dtype"),
+    P_STRO("kv_rot"),
+};
+static const RadOperandSpec oMlaAttnPagedSink[] = {
+    { "q",           RAD_OPD_IN,     0 },
+    { "q_rope",      RAD_OPD_IN,     0 },
+    { "kv",          RAD_OPD_IN,     0 },
+    { "block_table", RAD_OPD_IN,     0 },
+    { "seqused",     RAD_OPD_IN,     0 },
+    { "cu_seqlens",  RAD_OPD_IN,     0 },
+    { "sinks",       RAD_OPD_WEIGHT, 0 },
+    { "out",         RAD_OPD_OUT,    0 },
+    { "rope_pos",    RAD_OPD_IN,     1 },
+};
+
+static const RadParamSpec pMlaAttnSelSink[] = {
+    P_INT("M"), P_INT("heads"), P_INT("latent_dim"), P_INT("rope_dim"), P_INT("blocks"),
+    P_INT("block_size"), P_F64("scale"), P_STR("dtype"), P_INTO("stable"), P_F64O("rope_theta"),
+    P_F64O("rope_scale"), P_STRO("rope_mode"), P_STRO("rope_sections"), P_STRO("kv_dtype"),
+    P_STRO("kv_rot"),
+};
+static const RadOperandSpec oMlaAttnSelSink[] = {
+    { "q",        RAD_OPD_IN,     0 },
+    { "q_rope",   RAD_OPD_IN,     0 },
+    { "kv",       RAD_OPD_IN,     0 },
+    { "bt",       RAD_OPD_IN,     0 },
+    { "length",   RAD_OPD_IN,     0 },
+    { "sinks",    RAD_OPD_WEIGHT, 0 },
+    { "out",      RAD_OPD_OUT,    0 },
+    { "rope_pos", RAD_OPD_IN,     1 },
+};
+
+static const RadParamSpec pMlaProjectKv[] = {
+    P_INT("M"), P_INT("heads"), P_INT("k_dim"), P_INT("v_dim"), P_INT("latent_dim"),
+    P_STR("mode"), P_STR("dtype"), P_STRO("kv_rot"),
+};
+static const RadOperandSpec oMlaProjectKv[] = {
+    { "a", RAD_OPD_IN,     0 },
+    { "b", RAD_OPD_WEIGHT, 0 },
+    { "y", RAD_OPD_OUT,    0 },
+};
+
+static const RadParamSpec pMlaExpandGate[] = {
+    P_INT("M"), P_INT("heads"), P_INT("k_dim"), P_INT("v_dim"), P_INT("latent_dim"),
+    P_STR("dtype"), P_STRO("kv_rot"),
+};
+static const RadOperandSpec oMlaExpandGate[] = {
+    { "x", RAD_OPD_IN,     0 },
+    { "w", RAD_OPD_WEIGHT, 0 },
+    { "g", RAD_OPD_IN,     0 },
+    { "y", RAD_OPD_OUT,    0 },
+};
+
+static const RadParamSpec pMlaExpandGateQuant[] = {
+    P_INT("M"), P_INT("heads"), P_INT("k_dim"), P_INT("v_dim"), P_INT("latent_dim"),
+    P_INT("group"), P_STR("dtype"),
+};
+static const RadOperandSpec oMlaExpandGateQuant[] = {
+    { "x",        RAD_OPD_IN,     0 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "g",        RAD_OPD_IN,     0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+};
+
+static const RadParamSpec pDflySel[] = {
+    P_INT("M"), P_INT("blocks_in"), P_INT("blocks"), P_INT("ratio"), P_INT("seqs"),
+};
+static const RadOperandSpec oDflySel[] = {
+    { "sel",   RAD_OPD_IN,  0 },
+    { "nsel",  RAD_OPD_IN,  0 },
+    { "src",   RAD_OPD_IN,  0 },
+    { "bt",    RAD_OPD_IN,  0 },
+    { "pos",   RAD_OPD_IN,  0 },
+    { "cu",    RAD_OPD_IN,  0 },
+    { "out",   RAD_OPD_OUT, 0 },
+    { "len",   RAD_OPD_OUT, 0 },
+    { "count", RAD_OPD_OUT, 1 },
+};
+
+static const RadParamSpec pQSplitRope[] = {
+    P_INT("M"), P_INT("n_head"), P_INT("nope_dim"), P_INT("rotary_dim"),
+    P_F64("theta"), P_F64("scale"), P_STR("mode"), P_STRO("sections"),
+    P_F64O("yarn_factor"), P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
+    P_F64O("llama3_factor"), P_F64O("llama3_low"), P_F64O("llama3_high"), P_F64O("llama3_orig"),
+};
+static const RadOperandSpec oQSplitRope[] = {
+    { "q",      RAD_OPD_IN,  0 },
+    { "pos",    RAD_OPD_IN,  0 },
+    { "q_nope", RAD_OPD_OUT, 0 },
+    { "q_rope", RAD_OPD_OUT, 0 },
+};
+
+static const RadOperandSpec oSiluMulSplit[] = {
+    { "gate", RAD_OPD_IN,  0 },
+    { "up",   RAD_OPD_IN,  0 },
+    { "y",    RAD_OPD_OUT, 0 },
+};
+
+static const RadParamSpec pLogitsGemmK128[] = {
+    P_INT("M"), P_INT("n_vocab"), P_INT("n_embd"), P_INT("R"), P_INTO("vocab_off"), P_STR("dtype"),
+};
+static const RadOperandSpec oLogitsGemmK128[] = {
+    { "x",           RAD_OPD_IN,     0 },
+    { "lm_head",     RAD_OPD_WEIGHT, 0 },
+    { "scale",       RAD_OPD_WEIGHT, 0 },
+    { "base_logits", RAD_OPD_IN,     0 },
+    { "idx",         RAD_OPD_OUT,    0 },
+    { "val",         RAD_OPD_OUT,    0 },
+    { "pairs",       RAD_OPD_OUT,    1 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("dsa_score", pDsaScore, oDsaScore,
            "Per-head ReLU of FP8 or INT8 dot products, then signed head gates and scales; invalid history is -inf."),
@@ -205,6 +323,24 @@ static const RadOpSchema kSchemas[] = {
            "128-wide Hadamard rotation along K followed by per-(row, 128) symmetric E4M3 quantization."),
     SCHEMA("ar_rmsnorm_ihc_junction", pArIhcJunction, oIhcJunction,
            "Exact all-reduce of a (after optional add of b) fused with rmsnorm_ihc_junction."),
+    SCHEMA("mla_attn_paged_sink", pMlaAttnPagedSink, oMlaAttnPagedSink,
+           "Absorbed MLA paged latent attention with sliding window, sink, and optional fused RoPE."),
+    SCHEMA("mla_attn_sel_sink", pMlaAttnSelSink, oMlaAttnSelSink,
+           "Absorbed MLA selected-page latent attention with sink and optional fused RoPE."),
+    SCHEMA("mla_project_kv", pMlaProjectKv, oMlaProjectKv,
+           "Per-head MLA query absorption or value expansion through shared kv_b."),
+    SCHEMA("mla_expand_gate", pMlaExpandGate, oMlaExpandGate,
+           "MLA latent expansion followed by sigmoid gate multiplication in one launch."),
+    SCHEMA("mla_expand_gate_had_quant_i8g", pMlaExpandGateQuant, oMlaExpandGateQuant,
+           "MLA latent expansion, sigmoid gate, and 128-wide Hadamard int8 activation quantization."),
+    SCHEMA("dfly_sel", pDflySel, oDflySel,
+           "DFly2/DFly2.1 draft row page table and visible length assembly."),
+    SCHEMA("q_split_rope", pQSplitRope, oQSplitRope,
+           "Split q [M, H*(nope_dim+rotary_dim)] into q_nope and rotary-applied q_rope in one launch."),
+    SCHEMA("silu_mul_split", pMnDtype, oSiluMulSplit,
+           "silu(gate) * up over separate [M, n] gate and up planes, bit-exact with silu_mul."),
+    SCHEMA("logits_gemm_k128_scale_add_topk", pLogitsGemmK128, oLogitsGemmK128,
+           "Fused DFly2.1 logit correction head: scale x, K=128 dot, add base_logits, bf16 round, and top-R."),
 };
 
 /* ================================================================================ constraints */
@@ -262,6 +398,49 @@ static const RadConstraint cArIhcJunction2[] = {
     C_GE("hc", 2), C_LE("hc", 8), C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2), C_P2P,
 };
+static const RadConstraint cArIhcJunction4[] = {
+    C_GE("M", 1), C_LE("M", 128), C_GE("n", 8), C_LE("n", 16384), C_DIV("n", 8),
+    C_GE("hc", 2), C_LE("hc", 8), C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4), C_P2P,
+};
+static const RadConstraint cMlaAttnPagedSink[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_EQ("latent_dim", 512), C_EQ("rope_dim", 64),
+    C_GE("heads", 8), C_LE("heads", 64), C_DIV("heads", 8),
+    C_IN("block_size", "1 2 4 8 16 32 64 128 256"), C_GE("window", 0), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMlaAttnSelSink[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_EQ("latent_dim", 512), C_EQ("rope_dim", 64),
+    C_GE("heads", 8), C_LE("heads", 64), C_DIV("heads", 8), C_GE("blocks", 1),
+    C_IN("block_size", "1 2 4 8 16 32 64 128 256"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMlaProjectKv[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64), C_EQ("k_dim", 192),
+    C_EQ("v_dim", 256), C_EQ("latent_dim", 512), C_IN("mode", "absorb expand"),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMlaExpandGate[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64), C_EQ("k_dim", 192),
+    C_EQ("v_dim", 256), C_EQ("latent_dim", 512), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMlaExpandGateQuant[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64), C_EQ("k_dim", 192),
+    C_EQ("v_dim", 256), C_EQ("latent_dim", 512), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDflySel[] = {
+    C_GE("M", 1), C_GE("blocks_in", 1), C_GE("blocks", 1), C_GE("ratio", 1), C_GE("seqs", 1),
+};
+static const RadConstraint cQSplitRope[] = {
+    C_GE("M", 1), C_GE("n_head", 1), C_LE("n_head", 65535),
+    C_GE("nope_dim", 1), C_GE("rotary_dim", 2), C_DIV("rotary_dim", 2),
+    C_IN("mode", "gptj imrope_gptj"),
+};
+static const RadConstraint cSiluMulSplit[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLogitsGemmK128[] = {
+    C_GE("M", 1), C_EQ("n_embd", 128), C_GE("n_vocab", 1),
+    C_GE("R", 1), C_LE("R", 8), C_IN("dtype", "bf16"),
+};
 
 /* =================================================================================== tunables */
 
@@ -289,11 +468,25 @@ static const RadTunable tTopk[] = {
     { "pt1", kTopkPt1, NELEM(kTopkPt1), 8, "stage-1 partial depth in waves" },
 };
 
+static const int64_t kMlaKvMb[]    = { 0, 1, 2, 4, 8 };
+static const int64_t kMlaKvStage[] = { 0, 1 };
+static const RadTunable tMlaKv[] = {
+    { "mb",    kMlaKvMb,    NELEM(kMlaKvMb),    0, "16-token tiles per kv_b fragment; 0 = by M" },
+    { "stage", kMlaKvStage, NELEM(kMlaKvStage), 0, "expand at four token tiles: 0 = LDS staged, 1 = direct" },
+};
+
+static const int64_t kMlaSinkHg[] = { 0, 1, 2, 4 };
+static const int64_t kMlaSinkKb[] = { 1, 2 };
+static const RadTunable tMlaSink[] = {
+    { "hg", kMlaSinkHg, NELEM(kMlaSinkHg), 0, "sixteen-head groups per workgroup; 0 = auto" },
+    { "kb", kMlaSinkKb, NELEM(kMlaSinkKb), 1, "key buffers in LDS: 1 = <32 KiB 2 WG/CU default, 2 = double-buffered" },
+};
+
 /* ================================================================================= kernel table */
 
 static const RadKernelInfo kKernels[] = {
     { "dsa_score_fp8_h16", "dsa_score", "attn",
-      "16-head FP8 WMMA index scoring over paged keys (Hy4-flash)",
+      "16-head FP8 WMMA index scoring over paged keys (Hy4-flash, 16x128 tiled prefill)",
       "n=128, heads=16; ragged sequences and pitched tensors",
       "E4M3 codes, f32 scales and gates",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
@@ -301,7 +494,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_dsa_score, nullptr, nullptr, nullptr,
       r4d_shape_dsa_score },
     { "dsa_score_i8", "dsa_score", "attn",
-      "32-head INT8 WMMA index scoring over paged keys",
+      "32-head INT8 WMMA index scoring over paged keys (16x128 tiled prefill)",
       "n=128, heads=32; ragged sequences and pitched tensors",
       "int8 codes, f32 scales and gates",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
@@ -309,7 +502,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_dsa_score, nullptr, nullptr, nullptr,
       r4d_shape_dsa_score },
     { "dsa_score_i8_h16", "dsa_score", "attn",
-      "16-head INT8 WMMA index scoring over paged keys (Hy4-flash)",
+      "16-head INT8 WMMA index scoring over paged keys (Hy4-flash, 16x128 tiled prefill)",
       "n=128, heads=16; ragged sequences and pitched tensors",
       "int8 codes (iu8 WMMA, int32 sums), f32 scales and gates",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
@@ -404,6 +597,87 @@ static const RadKernelInfo kKernels[] = {
       ROW(cArIhcJunction2), ROW(tArIhc), nullptr,
       r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_ihc_junction, nullptr, nullptr, nullptr,
       r4d_shape_rmsnorm_ihc_junction, nullptr, r4d_fuse_ar_rmsnorm_ihc_junction },
+    { "mla_attn_paged_sink_bf16", "mla_attn_paged_sink", "attn",
+      "absorbed latent attention with window, sink, <32 KiB BQ=2 prefill and KB=1 decode LDS",
+      "latent_dim=512, rope_dim=64, heads 8..64 multiple of 8, block_size power of two <=256",
+      "bf16 Q/rotary/cache/output (or i8/fp8 latent cache), f32 sinks and softmax",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_HY4,
+      ROW(cMlaAttnPagedSink), ROW(tMlaSink), nullptr,
+      nullptr, nullptr, r4d_rad_mla_attn_paged_sink, r4d_rad_mla_attn_paged_sink_scratch, nullptr, nullptr,
+      r4d_shape_mla_attn_paged_sink },
+    { "mla_attn_sel_sink_bf16", "mla_attn_sel_sink", "attn",
+      "absorbed selected-page latent attention with sink, fused RoPE, and <32 KiB KB=1 LDS",
+      "latent_dim=512, rope_dim=64, heads 8..64 multiple of 8, block_size power of two <=256",
+      "bf16 Q/rotary/cache/output (or i8/fp8 latent cache), f32 sinks and softmax",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_HY4,
+      ROW(cMlaAttnSelSink), ROW(tMlaSink), nullptr,
+      nullptr, nullptr, r4d_rad_mla_attn_sel_sink, r4d_rad_mla_attn_sel_sink_scratch, nullptr, nullptr,
+      r4d_shape_mla_attn_sel_sink },
+    { "mla_project_kv_bf16", "mla_project_kv", "attn",
+      "0-spill rotated MB=1/MB=4 absorbed MLA per-head query/value projections",
+      "heads 1..64, k_dim 192, v_dim 256, latent_dim 512, M 1..65535",
+      "bf16",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_HY4,
+      ROW(cMlaProjectKv), ROW(tMlaKv), nullptr,
+      nullptr, nullptr, r4d_rad_mla_project_kv, nullptr, nullptr, nullptr,
+      r4d_shape_mla_project_kv },
+    { "mla_expand_gate_bf16", "mla_expand_gate", "attn",
+      "16 KiB LDS-staged MLA latent expansion fused with sigmoid gate multiplication",
+      "heads 1..64, k_dim 192, v_dim 256, latent_dim 512, M 1..65535",
+      "bf16",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_HY4,
+      ROW(cMlaExpandGate), ROW(tMlaKv), nullptr,
+      nullptr, nullptr, r4d_rad_mla_expand_gate, nullptr, nullptr, nullptr,
+      r4d_shape_mla_expand_gate },
+    { "mla_expand_gate_had_quant_i8g", "mla_expand_gate_had_quant_i8g", "attn",
+      "MLA latent expansion fused with sigmoid gate and 128-wide Hadamard int8 activation quant",
+      "heads 1..64, k_dim 192, v_dim 256, latent_dim 512, group 128, M 1..65535",
+      "bf16 in, int8 codes + f32 scale per (row, 128), optional bf16 product",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_HY4,
+      ROW(cMlaExpandGateQuant), NOTUNE,
+      nullptr, nullptr, r4d_rad_mla_expand_gate_had_quant_i8g, nullptr, nullptr, nullptr,
+      r4d_shape_mla_expand_gate_had_quant_i8g },
+    { "dfly_sel_i32", "dfly_sel", "attn",
+      "32-thread warp-shuffle DFly2/DFly2.1 draft row page table and length assembly",
+      "M >= 1, blocks_in >= 1, blocks >= blocks_in + 2, ratio >= 1, seqs >= 1",
+      "i32 page tables, lengths, and optional counts",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_HY4,
+      ROW(cDflySel), NOTUNE,
+      nullptr, nullptr, r4d_rad_dfly_sel, nullptr, nullptr, nullptr,
+      r4d_shape_dfly_sel },
+    { "q_split_rope_bf16", "q_split_rope", "attn",
+      "split q_b [M, H*(N+RO)] into q_nope [M, H*N] and rotary q_rope [M, H*RO] in one launch",
+      "any M, H 1..65535, N >= 1, even RO >= 2; gptj or imrope_gptj",
+      "bf16 in and out; i32/u32 pos [M] or [3, M]",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cQSplitRope), NOTUNE,
+      nullptr, nullptr, r4d_rad_q_split_rope, nullptr, nullptr, nullptr,
+      r4d_shape_q_split_rope },
+    { "silu_mul_split_bf16", "silu_mul_split", "elem",
+      "vectorized uint4 silu(gate) * up over separate [M, n] gate and up bf16 planes",
+      "M >= 1, n >= 1",
+      "bf16 gate, up, and y; bit-identical to silu_mul",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cSiluMulSplit), NOTUNE,
+      nullptr, nullptr, r4d_rad_silu_mul_split, nullptr, nullptr, nullptr,
+      r4d_shape_silu_mul_split },
+    { "logits_gemm_k128_scale_add_topk_bf16", "logits_gemm_k128_scale_add_topk", "vocab",
+      "DFly2.1 fused lc_slot_scale + K=128 lc_out GEMM + base_logits add + bf16 round + top-R",
+      "M >= 1 (chained <= 64), n_embd == 128, 1 <= R <= 8",
+      "bf16 x/lm_head, f32/bf16 scale[0], f32 base_logits -> i32 idx, f32 val, optional f32 pairs",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cLogitsGemmK128), NOTUNE,
+      nullptr, nullptr, r4d_rad_logits_gemm_k128_scale_add_topk,
+      r4d_rad_logits_gemm_k128_scale_add_topk_scratch, nullptr, nullptr,
+      r4d_shape_logits_gemm_k128_scale_add_topk },
+    { "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_ihc_junction", "norm",
+      "four-rank exact one-shot all-reduce over P2P IPC scratch fused with rmsnorm_ihc_junction",
+      "4 ranks, all peer-accessible; M 1..128; a unpitched; hc 2, 4 or 8, rows 2..16, n multiple of 8",
+      "bf16 activations, f32 gains and tables; byte-identical to exact all_reduce + rmsnorm_ihc_junction",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_HY4,
+      ROW(cArIhcJunction4), ROW(tArIhc), nullptr,
+      r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_ihc_junction_4rank, nullptr, nullptr, nullptr,
+      r4d_shape_rmsnorm_ihc_junction, nullptr, r4d_fuse_ar_rmsnorm_ihc_junction },
 };
 
 /* =================================================================================== exports */
@@ -411,10 +685,11 @@ static const RadKernelInfo kKernels[] = {
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_hy4flash",
-    "0.6.0",
-    "RDNA 4 (gfx1201) OOT delta kernel library for Hy4-flash: 16-head/INT8 DSA indexer, "
-    "Hy4 i8 latent KV store and QSA select, MLA row front, moe_gather_inv_i8g, cast_row_topk, "
-    "Engram dequant/small-group FP8 quant, had_quant_act_fp8, and 2-rank AR iHC junctions",
+    "0.7.9",
+    "RDNA 4 (gfx1201) kernel library for Hy4-flash and Hy4.1-flash: 16x128 tiled FP8/INT8 DSA "
+    "indexer, <32 KiB MLA paged/selected sink attention, 0-spill rotated MLA KV project/expand, "
+    "DFly2.1 dfly_sel/q_split_rope/silu_mul_split/logits_gemm_k128_scale_add_topk, i8 latent KV, "
+    "moe_gather_inv_i8g, cast_row_topk, Engram FP8 quant/dequant, and TP2/TP4 AR iHC junctions",
     "gfx1201",
 };
 
@@ -472,7 +747,8 @@ struct HostTwin {
 };
 
 RadInitFn host_init_for(RadInitFn f) {
-    if (f == r4d_rad_ar_ln_init) return r4d_rad_ar_ln_host_init;
+    if (f == r4d_rad_ar_ln_init)      return r4d_rad_ar_ln_host_init;
+    if (f == r4d_rad_ar_hc_wide_init) return r4d_rad_ar_hc_wide_host_init;
     return nullptr;
 }
 
@@ -561,6 +837,17 @@ extern "C" int rad_kernel_chain(int i) {
         "had_quant_act_fp8",
         "ar_rmsnorm_ihc_junction",
         "ar_rmsnorm_ihc_junction_host",
+        "mla_attn_paged_sink_bf16",
+        "mla_attn_sel_sink_bf16",
+        "mla_project_kv_bf16",
+        "mla_expand_gate_bf16",
+        "mla_expand_gate_had_quant_i8g",
+        "dfly_sel_i32",
+        "q_split_rope_bf16",
+        "silu_mul_split_bf16",
+        "logits_gemm_k128_scale_add_topk_bf16",
+        "ar_rmsnorm_ihc_junction_4rank",
+        "ar_rmsnorm_ihc_junction_4rank_host",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -571,8 +858,13 @@ extern "C" int rad_kernel_collective(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k || !k->init) return 0;
     const bool coll = host_init_for(k->init) != nullptr ||
-                      k->init == r4d_rad_ar_ln_host_init;
-    return coll ? 1 : 0;
+                      k->init == r4d_rad_ar_ln_host_init ||
+                      k->init == r4d_rad_ar_hc_wide_host_init;
+    if (!coll) return 0;
+    if (k->launch == r4d_rad_ar_rmsnorm_ihc_junction_4rank &&
+        k->init == r4d_rad_ar_hc_wide_init)
+        return 2;
+    return 1;
 }
 
 /* ========================================================================= tuned config access */
@@ -592,6 +884,10 @@ extern "C" void r4d_cfg_ar(const RadArgs* a, R4dArCfg* out) {
     out->drain    = TUNE(a, tArIhc, "drain");
     out->acq      = TUNE(a, tArIhc, "acq");
     out->pub      = 1;
+    long long explicit_drain = 0;
+    if (r4d_geti_or(a, "world_size", a ? a->world_size : 0) == 4 &&
+        !rad_args_geti(a, "drain", &explicit_drain))
+        out->drain = 1;
 }
 
 extern "C" void r4d_cfg_topk(const RadArgs* a, R4dTopkCfg* out) {

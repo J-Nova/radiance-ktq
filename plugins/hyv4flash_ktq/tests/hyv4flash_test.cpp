@@ -1636,6 +1636,7 @@ void test_dfly21_hy41_manifest_and_forward() {
             RadModelMeta* meta = make_hy41_meta(hm, 7);
             RadBuilder b{};
             b.kv_block = 4;
+            b.undeclared.insert("logits_gemm_k128_scale_add_topk");
             add_bf16_experts(b);
 
             RadBuildCtx ctx = rad_fake::spec_ctx(rank, world, 7);
@@ -2256,6 +2257,642 @@ void test_probe_ar_slots_bounded_and_kv_fp8() {
     }
 }
 
+void test_tail_layout_prefill_compaction() {
+    std::printf("[TEST] Stock TailLayout (prefill_tail / prefill_tail_anchors) and final-layer compaction...\n");
+    struct HookGuard {
+        const void* (*prev)(RadCtx*, rad_buf);
+        HookGuard(const void* (*fn)(RadCtx*, rad_buf)) : prev(hyv4flash::tail_host_ptr_hook()) {
+            hyv4flash::tail_host_ptr_hook() = fn;
+        }
+        ~HookGuard() { hyv4flash::tail_host_ptr_hook() = prev; }
+    };
+    static std::vector<int32_t> g_tail_meta;
+    auto fake_host_ptr = [](RadCtx*, rad_buf) -> const void* {
+        return g_tail_meta.empty() ? nullptr : g_tail_meta.data();
+    };
+    HookGuard hook(fake_host_ptr);
+
+    /* 1. prefill_tail (no DFly) vs prefill_tail_anchors (DFly served). */
+    {
+        Hy4Meta hm;
+        RadModelMeta* meta_nd = hm.build(false, false, false);
+        RadBuilder b_nd{};
+        b_nd.kv_block = 4;
+        add_bf16_experts(b_nd);
+        RadBuildCtx c_nd = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b_nd, meta_nd, &c_nd) == RAD_OK);
+        const RecBuf* tb_nd = rad_fake::find_b(b_nd, "prefill_tail");
+        assert(tb_nd && tb_nd->d.kind == RAD_BUF_DERIVED && tb_nd->d.derive &&
+               std::strcmp(tb_nd->d.derive, "prefill_tail") == 0);
+
+        Hy4Meta hm_df;
+        RadModelMeta* meta_df = hm_df.build(false, true, false);
+        RadBuilder b_df{};
+        b_df.kv_block = 4;
+        add_bf16_experts(b_df);
+        RadBuildCtx c_df = rad_fake::spec_ctx(0, 1, 5);
+        assert(hyv4flash::declare(&b_df, meta_df, &c_df) == RAD_OK);
+        const RecBuf* tb_df = rad_fake::find_b(b_df, "prefill_tail");
+        assert(tb_df && tb_df->d.kind == RAD_BUF_DERIVED && tb_df->d.derive &&
+               std::strcmp(tb_df->d.derive, "prefill_tail_anchors") == 0);
+    }
+
+    /* 2. Final-layer compaction when P > 0 and meta[0] < T, plus decode/zero-keep/fallback paths. */
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(false, false, false);
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_bf16_experts(b);
+    RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+    ctx.max_tok = 64;
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+    const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+    assert(mdl.tail_meta != 0 && mdl.pack_h != 0 && mdl.pack_post != 0 && mdl.unpack_hidden != 0);
+
+    auto collect_n = [&](const RadCtx& rc, const std::string& op_name) {
+        std::vector<int64_t> ns;
+        for (const RecIssue& is : rc.issues) {
+            const RecOp* ro = b.op_of(is.op);
+            if (ro && ro->op == op_name) ns.push_back(is.n);
+        }
+        return ns;
+    };
+
+    /* 2a. Compacted prefill: T=16, keep 2 anchors [5, 15]. */
+    {
+        auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+        const hyv4flash::TailLayout tl(1, 1, 2, false);
+        g_tail_meta.assign((size_t)tl.end, 0);
+        g_tail_meta[0] = 2;
+        g_tail_meta[1] = 0;
+        g_tail_meta[tl.cu] = 0;
+        g_tail_meta[tl.cu + 1] = 2;
+        g_tail_meta[tl.pf_cu] = 0;
+        g_tail_meta[tl.pf_cu + 1] = 2;
+        g_tail_meta[tl.ids] = 5;
+        g_tail_meta[tl.ids + 1] = 15;
+        g_tail_meta[tl.pos] = 5;
+        g_tail_meta[tl.pos + 1] = 15;
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        /* Layer 1 (sparse) runs mla_attn_sel_sink at M=16; final layer 3 runs at M=2. */
+        const auto attn_ns = collect_n(*v[0], "mla_attn_sel_sink");
+        assert(attn_ns.size() == 2 && attn_ns[0] == 16 && attn_ns[1] == 2);
+        RadCtx rc{};
+        rc.b = &b;
+        rc.rank = 0;
+        rc.world = 1;
+        rc.slot_base = rad_build_slot(&ctx);
+        assert(hyv4flash::pass_key(&rc, &pf->b, nullptr) == 0);
+    }
+
+    /* 2b. Uncompacted fallback when tail_keeps_decode fails (mixed DT=2, meta[1]=1 < DT). */
+    {
+        auto mix = rad_fake::kit(b, { 1, 1 }, { 16 }, 0);
+        const hyv4flash::TailLayout tl(3, 1, 3, false);
+        g_tail_meta.assign((size_t)tl.end, 0);
+        g_tail_meta[0] = 3;
+        g_tail_meta[1] = 1;  /* less than DT=2 -> tail_keeps_decode returns false */
+        g_tail_meta[tl.ids] = 0;
+        g_tail_meta[tl.ids + 1] = 1;
+        g_tail_meta[tl.ids + 2] = 17;
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { mix.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        const auto attn_ns = collect_n(*v[0], "mla_attn_sel_sink");
+        assert(attn_ns.size() == 4 && attn_ns[0] == 2 && attn_ns[1] == 16 &&
+               attn_ns[2] == 2 && attn_ns[3] == 16);
+    }
+
+    /* 2c. Zero kept query rows (meta[0] == 0, n_out == 0) skips final-layer core cleanly. */
+    {
+        auto pf0 = rad_fake::kit(b, {}, { 16 }, 0);
+        pf0->b.n_out = 0;
+        pf0->b.out_ids = nullptr;
+        const hyv4flash::TailLayout tl(1, 1, 0, false);
+        g_tail_meta.assign((size_t)tl.end, 0);
+        g_tail_meta[0] = 0;
+        g_tail_meta[1] = 0;
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { pf0.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        const auto attn_ns = collect_n(*v[0], "mla_attn_sel_sink");
+        assert(attn_ns.size() == 1 && attn_ns[0] == 16);
+    }
+    g_tail_meta.clear();
+}
+
+void test_tp4_junction_rows_128() {
+    std::printf("[TEST] TP4 kjRows4 == 128 ar_rmsnorm_ihc_junction up to M=128 and fallback at M=129...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(false, false, false);
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_bf16_experts(b);
+
+    RadBuildCtx ctx = rad_fake::build_ctx(0, 4);
+    ctx.max_tok = 256;
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+    int saw_128 = 0;
+    for (const auto& op : b.ops) {
+        if (op.op == "ar_rmsnorm_ihc_junction") {
+            const RecParam* mp = rad_fake::param(&op, "M");
+            assert(mp && mp->ihi == 128);
+            ++saw_128;
+        }
+    }
+    assert(saw_128 > 0);
+
+    auto pf128 = rad_fake::kit(b, {}, { 128 }, 0);
+    auto v128 = rad_fake::run_passes(b, hyv4flash::step, { pf128.get() }, 0, 4);
+    CHECK_PASSES(b, v128);
+    assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v128[0]), "ar_rmsnorm_ihc_junction") > 0);
+
+    auto pf129 = rad_fake::kit(b, {}, { 129 }, 0);
+    auto v129 = rad_fake::run_passes(b, hyv4flash::step, { pf129.get() }, 0, 4);
+    CHECK_PASSES(b, v129);
+    assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v129[0]), "ar_rmsnorm_ihc_junction") == 0);
+    assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v129[0]), "rmsnorm_ihc_junction") > 0);
+}
+
+void test_tp4_dsa_row_shard() {
+    std::printf("[TEST] TP4 RADIANCE_DSA_ROW_SHARD (BF16 + M-RoPE, ktqi cub, S>1 and env=0 fallbacks)...\n");
+    auto check_case = [](bool use_ktq, bool with_mrope) {
+        Hy4Meta hm;
+        hm.build(false, false, false);
+        if (with_mrope) {
+            hm.set("vision_config.num_hidden_layers", "1");
+            hm.set("vision_config.hidden_size", "128");
+            hm.set("vision_config.intermediate_size", "256");
+            hm.set("vision_config.patch_size", "16");
+            hm.set("vision_config.num_channels", "3");
+            hm.set("vision_config.spatial_merge_size", "2");
+            hm.set("vision_config.max_vit_seq_len", "16");
+            hm.set("vision_config.num_attention_heads", "2");
+            hm.set("rope_parameters.sliding_attention.mrope_section", "8 12 12");
+            hm.set("rope_parameters.deepseek_sparse_attention.mrope_section", "8 12 12");
+        }
+        if (use_ktq) {
+            hm.m.n_vocab = 120832;
+            hm.set("ktq.act.*", "fp8g128");
+            hm.set("ktq.act.output.weight", "f16");
+        }
+        RadModelMeta* meta = hm.refresh();
+
+        RadBuilder b{};
+        b.kv_block = 4;
+        if (use_ktq) {
+            add_cub_trunk_moe_head_encs(b, 120832, false, false);
+            RadEncoding e_qn{}, e_qr{}, e_hd{};
+            assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 256, 512, &e_qn) == RAD_OK);
+            assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 256, 512, &e_qr) == RAD_OK);
+            assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 128, 512, &e_hd) == RAD_OK);
+            b.encs.insert(b.encs.begin(), { ".index_head.", e_hd });
+            b.encs.insert(b.encs.begin(), { ".index_query_rope.", e_qr });
+            b.encs.insert(b.encs.begin(), { ".index_query_nope.", e_qn });
+            b.encs.insert(b.encs.begin(), { ".index_key.", e_hd });
+        } else {
+            add_bf16_experts(b);
+        }
+
+        const int rank = 3;
+        RadBuildCtx ctx = rad_fake::build_ctx(rank, 4);
+        ctx.max_tok = 256;
+        if (with_mrope) ctx.max_enc_patches = 4;
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+        assert(mdl.iw.shard_part == hyv4flash::ix_shard_run_rows(256));
+        assert(mdl.layers[1].ix.op_gather_sel != 0);
+        assert(!with_mrope || mdl.layers[1].ix.op_rpos_copy != 0);
+
+        /* M=128, S=1 -> Rp = 36, rank 3 runs rn = 128 - 3*36 = 20 rows while all_gather collects 36/rank. */
+        auto pf = rad_fake::kit(b, {}, { 128 }, 0);
+        for (size_t i = 0; i < pf->pos.size(); ++i) pf->pos[i] = 32 + (int32_t)i;
+        std::vector<int32_t> rpos(3 * 128, 7);
+        if (with_mrope) pf->b.rope_pos = rpos.data();
+
+        auto v1 = rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, rank, 4);
+        CHECK_PASSES(b, v1);
+        const auto ops1 = rad_fake::issued_ops(b, *v1[0]);
+        /* 2 sparse layers x 2 gathers (sel, len; nsel skipped when !stream && !sel_out) = 4 */
+        assert(rad_fake::count_issued(ops1, "all_gather") >= 4);
+        int saw_rn20_select = 0;
+        for (const RecIssue& is : v1[0]->issues) {
+            const RecOp* ro = b.op_of(is.op);
+            if (ro && ro->op == "hy4_qsa_select" && is.n == 20) ++saw_rn20_select;
+        }
+        assert(saw_rn20_select == 2);
+
+        /* S=2 falls back to unsharded indexer (M=128 across 2 sequences). */
+        auto pf2 = rad_fake::kit(b, {}, { 64, 64 }, 0);
+        for (size_t i = 0; i < pf2->pos.size(); ++i) pf2->pos[i] = 32 + (int32_t)i;
+        if (with_mrope) pf2->b.rope_pos = rpos.data();
+        auto v2 = rad_fake::run_passes(b, hyv4flash::step, { pf2.get() }, rank, 4);
+        CHECK_PASSES(b, v2);
+        int saw_full_128_select = 0;
+        for (const RecIssue& is : v2[0]->issues) {
+            const RecOp* ro = b.op_of(is.op);
+            if (ro && ro->op == "hy4_qsa_select" && is.n == 128) ++saw_full_128_select;
+        }
+        assert(saw_full_128_select == 2);
+    };
+
+    check_case(false, false);
+    check_case(false, true);
+    check_case(true, false);
+
+    /* RADIANCE_DSA_ROW_SHARD=0 disables declaration of row-shard gathers. */
+    {
+        ScopedEnv off("RADIANCE_DSA_ROW_SHARD", "0");
+        Hy4Meta hm;
+        RadModelMeta* meta = hm.build(false, false, false);
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 4);
+        ctx.max_tok = 256;
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+        assert(mdl.iw.shard_part == 0 && mdl.layers[1].ix.op_gather_sel == 0);
+    }
+}
+
+void test_dfly21_fusions_and_fallbacks() {
+    std::printf("[TEST] DFly2.1 q_split_rope, silu_mul_split, logits_gemm_k128_scale_add_topk + fallbacks...\n");
+    auto make_hy41_meta = [](Hy4Meta& hm) -> RadModelMeta* {
+        hm.build(false, true, false);
+        hm.set("dfly_block_size", "8");
+        hm.set("dfly_sample_from_anchor", "1");
+        hm.set("dfly_rms_norm_eps", "1e-5");
+        hm.set("dfly_mtp_fusion", "fuse012");
+        hm.set("dfly_use_mtp_fuse012", "1");
+        hm.set("dfly_enable_hidden_correction", "0");
+        hm.set("dfly_enable_logit_correction", "1");
+        hm.set("dfly_logit_correction_rank", "128");
+        hm.set("dfly_logit_correction_intermediate_size", "512");
+        hm.set("dfly_logit_correction_num_slots", "7");
+        hm.set("dfly_enable_confidence_head", "1");
+        hm.set("dfly_confidence_head_with_lc", "1");
+        hm.set("dfly_intermediate_size", "1536");
+        hm.set("dfly_mlp_type", "dense");
+        hm.set("dfly_attn_causal", "1");
+        hm.set("dfly_enable_ihc", "0");
+        hm.set("dfly_has_own_lm_head", "0");
+        return hm.refresh();
+    };
+
+    /* 1. All three DFly2.1 fusions ON (plain BF16 lc_out, R=8, TP1 & TP2). */
+    for (int world : { 1, 2 }) {
+        Hy4Meta hm;
+        RadModelMeta* meta = make_hy41_meta(hm);
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::spec_ctx(0, world, 7);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, "q_split_rope") == 1);
+        assert(rad_fake::count_op(b, "silu_mul_split") == 7);
+        assert(rad_fake::count_op(b, "logits_gemm_k128_scale_add_topk") == 7);
+        assert(rad_fake::count_op(b, "logits_gemm") == 1);  /* only hoisted op_head_all */
+
+        auto dec = rad_fake::kit(b, { 1, 1 }, {});
+        for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
+        auto d_ctx = rad_fake::context_pass(b, *dec);
+        auto d_qry = rad_fake::query_pass(b, 2, 7, 7);
+        std::vector<int32_t> anchors = { 0, 1 };
+        d_qry->b.anchor_rows = anchors.data();
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_qry.get() }, 0, world);
+        CHECK_PASSES(b, v);
+        const auto ops = rad_fake::issued_ops(b, *v[1]);
+        assert(rad_fake::count_issued(ops, "q_split_rope") == 1);
+        assert(rad_fake::count_issued(ops, "silu_mul_split") == 7);
+        assert(rad_fake::count_issued(ops, "logits_gemm_k128_scale_add_topk") == 7);
+        assert(rad_fake::count_issued(ops, "logits_gemm") == 1);
+        /* DFly mla_attn_sel_sink omits rpos when q_split_rope ran (7 operands vs 8). */
+        const RecIssue* attn_is = rad_fake::issue_of(b, *v[1], "mla_attn_sel_sink");
+        assert(attn_is && attn_is->opd.size() == 7);
+    }
+
+    /* 2. Fallback when q_split_rope & silu_mul_split undeclared: cast + rpos on mla_attn_sel_sink + cgu copies. */
+    {
+        Hy4Meta hm;
+        RadModelMeta* meta = make_hy41_meta(hm);
+        RadBuilder b{};
+        b.kv_block = 4;
+        b.undeclared.insert("q_split_rope");
+        b.undeclared.insert("silu_mul_split");
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 7);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, "q_split_rope") == 0);
+        assert(rad_fake::count_op(b, "silu_mul_split") == 0);
+
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
+        auto d_ctx = rad_fake::context_pass(b, *dec);
+        auto d_qry = rad_fake::query_pass(b, 1, 7, 7);
+        std::vector<int32_t> anchors = { 0 };
+        d_qry->b.anchor_rows = anchors.data();
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_qry.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        const RecIssue* attn_is = rad_fake::issue_of(b, *v[1], "mla_attn_sel_sink");
+        assert(attn_is && attn_is->opd.size() == 8);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "silu_mul") >= 8);
+    }
+
+    /* 3. Fallback when dfly.correct_out.weight is ktqi (cub): unfused lc_out runs cleanly. */
+    {
+        Hy4Meta hm;
+        RadModelMeta* meta = make_hy41_meta(hm);
+        hm.m.n_vocab = 256;
+        RadBuilder b{};
+        b.kv_block = 4;
+        RadEncoding lc_cub{};
+        assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 256, 128, &lc_cub) == RAD_OK);
+        b.encs.push_back({ "dfly.correct_out.weight", lc_cub });
+        b.encs.push_back({ ".", make_bf16_enc() });
+        RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 7);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, "logits_gemm_k128_scale_add_topk") == 0);
+
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
+        auto d_ctx = rad_fake::context_pass(b, *dec);
+        auto d_qry = rad_fake::query_pass(b, 1, 7, 7);
+        std::vector<int32_t> anchors = { 0 };
+        d_qry->b.anchor_rows = anchors.data();
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_qry.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), KTQI_OP_NT) == 7);
+    }
+}
+
+void test_engram_option_placement() {
+    std::printf("[TEST] -o engram-placement=ram|vram build option (meta->options and kv fallback)...\n");
+    ScopedEnv clear_env("RADIANCE_KTQ_EBLOCK_PLACEMENT", nullptr);
+
+    /* Exported option metadata includes "engram-placement". */
+    assert(hyv4flash::kPluginOptionsCount >= 1);
+    assert(std::strcmp(hyv4flash::kPluginOptions[0].key, "engram-placement") == 0);
+
+    auto run_opt = [](const char* opt_key, const char* opt_val, bool use_kv,
+                      int want_dom, const char* want_site) {
+        Hy4Meta hm;
+        hm.build(true, false, false);
+        hm.set("engram_n_embed_per_ngram", "96");
+        if (use_kv && opt_key && opt_val) hm.set(opt_key, opt_val);
+        RadModelMeta* meta = hm.refresh();
+        RadParam opt_p{};
+        if (!use_kv && opt_key && opt_val) {
+            opt_p = RAD_STR(opt_key, opt_val);
+            meta->options = &opt_p;
+            meta->n_options = 1;
+        }
+        RadEncoding eb{};
+        assert(ktq_eblock_encoding_make(48, 1024, &eb) == RAD_OK);
+        RadBuilder b{};
+        b.kv_block = 4;
+        b.encs.push_back({ "engram_table.weight", eb });
+        b.encs.push_back({ "engram_mult", make_bf16_enc() });
+        b.encs.push_back({ "ffn_gate_up_exps.", make_bf16_enc() });
+        b.encs.push_back({ "ffn_down_exps.", make_bf16_enc() });
+        b.encs.push_back({ ".", make_bf16_enc() });
+
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        for (const auto& bf : b.bufs) {
+            if (bf.name == "eg.ids" || bf.name == "eg.rows")
+                assert(bf.d.domain == want_dom);
+        }
+        bool checked = false;
+        for (const auto& op : b.ops) {
+            if (op.op != "embed_lookup_eblock") continue;
+            checked = true;
+            if (want_site) assert(rad_fake::pstr(&op, "site") == want_site);
+            else           assert(rad_fake::param(&op, "site") == nullptr);
+        }
+        assert(checked);
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { dec.get() });
+        CHECK_PASSES(b, v);
+    };
+
+    run_opt(nullptr, nullptr, false, RAD_DOMAIN_HOST, nullptr);
+    run_opt("engram-placement", "ram", false, RAD_DOMAIN_DEVICE, "ram");
+    run_opt(RAD_OPTION_PARAM_PREFIX "engram-placement", "vram", false, RAD_DOMAIN_DEVICE, "vram");
+    run_opt("engram-placement", "ram", true, RAD_DOMAIN_DEVICE, "ram");
+}
+
+void test_hy4_rework_ktq_features() {
+    std::printf("[TEST] xp_next, moe_ktq_down_gather, R16 TP2 span head, padded head + DFly2.1, KtqAq sites, Wave-3 prefetch, kernel_opts...\n");
+
+    /* 1. xp_next + moe_ktq_down_gather + kernel_opts int8_verify + Wave-3 cub prefetch + KtqAq(sigmoid_mul) on attn.out. */
+    {
+        ScopedEnv plain1("KTQI_PLAIN_DEC", "1");
+        ScopedEnv no_kb("RADIANCE_KTQ_PREFETCH_KB", nullptr);
+        ScopedEnv no_mad("RADIANCE_KTQ_PREFETCH_MAD", nullptr);
+
+        Hy4Meta hm;
+        hm.build(false, false, false);
+        hm.m.n_vocab = 120832;
+        hm.set("ktq.act.*", "a8g128");
+        hm.set("ktq.act.output.weight", "f16");
+        RadModelMeta* meta = hm.refresh();
+
+        RadBuilder b{};
+        b.kv_block = 4;
+        /* Mix cub (m=80, K5.0 <= 5.1 -> int8_verify=1) attn.output + mad (m=80) MoE. */
+        RadEncoding cub80{}, mad80{}, head96{};
+        assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 512, 512, &cub80) == RAD_OK);
+        assert(ktqi_encoding_make(80, KTQI_CB_MAD, 0, 512, 512, &mad80) == RAD_OK);
+        assert(ktqi_encoding_make(96, KTQI_CB_CUB, 0, 120832, 512, &head96) == RAD_OK);
+        RadEncoding exl_gu{}, exl_dn{};
+        assert(ktqi_encoding_make(80, KTQI_CB_MAD, 1, 1024, 512, &exl_gu) == RAD_OK);
+        assert(ktqi_encoding_make(80, KTQI_CB_MAD, 0, 512, 512, &exl_dn) == RAD_OK);
+        b.encs.push_back({ ".attn_output.", mad80 });
+        b.encs.push_back({ ".attn_q_a.", cub80 });
+        b.encs.push_back({ "ffn_gate_up_exps.", exl_gu });
+        b.encs.push_back({ "ffn_down_exps.", exl_dn });
+        b.encs.push_back({ "output.weight", head96 });
+        b.encs.push_back({ ".", make_bf16_enc() });
+
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 2);
+        ctx.max_tok = 128;
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+
+        /* xp_next chain across MoE layers 1 -> 2 -> 3. */
+        assert(mdl.layers[0].ffn.moe.xp_next == nullptr);
+        assert(mdl.layers[1].ffn.moe.xp_next == &mdl.layers[2].ffn.moe);
+        assert(mdl.layers[2].ffn.moe.xp_next == &mdl.layers[3].ffn.moe);
+        assert(mdl.layers[3].ffn.moe.xp_next == nullptr);
+
+        /* moe_ktq_down_gather declared for routed KTQ MoE layers (layers 1..3). */
+        assert(rad_fake::count_op(b, "moe_ktq_down_gather") == 3);
+
+        /* KtqAq("sigmoid_mul") on attn.out + int8_verify == 1 from hyv4flash_ktq survey (K5.0). */
+        bool saw_sigmul = false, saw_int8_v1 = false;
+        for (const auto& op : b.ops) {
+            if (op.op == KTQI_OP_ACTQ && rad_fake::pstr(&op, "pre") == "sigmoid_mul")
+                saw_sigmul = true;
+            if (op.op == KTQI_OP_NT && rad_fake::pint(&op, "int8_verify") == 1)
+                saw_int8_v1 = true;
+        }
+        assert(saw_sigmul && saw_int8_v1);
+
+        /* Wave-3 prefetch: l+1 q_a is cub (allowed at KTQI_PLAIN_DEC=1), head is cub (allowed). */
+        assert(rad_fake::count_op(b, "prefetch") > 0);
+
+        /* Prefill T=80 >= 65 uses moe_ktq_down_gather and sigmoid_mul KtqAq (skips gate_mul). */
+        auto pf = rad_fake::kit(b, {}, { 80 }, 0);
+        auto v_pf = rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, 0, 2);
+        CHECK_PASSES(b, v_pf);
+        const auto pf_ops = rad_fake::issued_ops(b, *v_pf[0]);
+        assert(rad_fake::count_issued(pf_ops, "moe_ktq_down_gather") == 3);
+        assert(rad_fake::count_issued(pf_ops, "gate_mul") == 0);
+    }
+
+    /* 2. Wave-3 skips nontemporal mad prefetch by default; RADIANCE_KTQ_PREFETCH_MAD=1 enables; KB=0 disables. */
+    {
+        ScopedEnv plain1("KTQI_PLAIN_DEC", "1");
+        Hy4Meta hm;
+        hm.build(false, false, false);
+        hm.m.n_vocab = 256;
+        RadModelMeta* meta = hm.refresh();
+        RadEncoding mad80{};
+        assert(ktqi_encoding_make(80, KTQI_CB_MAD, 0, 512, 512, &mad80) == RAD_OK);
+        RadEncoding mad_h{};
+        assert(ktqi_encoding_make(80, KTQI_CB_MAD, 0, 256, 512, &mad_h) == RAD_OK);
+
+        auto build_mad = [&](int want_min) {
+            RadBuilder b{};
+            b.kv_block = 4;
+            b.encs.push_back({ "output.weight", mad_h });
+            b.encs.push_back({ ".ffn_latent_in.", mad80 });
+            b.encs.push_back({ ".attn_q_a.", mad80 });
+            b.encs.push_back({ ".", make_bf16_enc() });
+            RadBuildCtx ctx = rad_fake::build_ctx(0, 2);
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+            assert(rad_fake::count_op(b, "prefetch") >= want_min);
+            if (want_min == 0) assert(rad_fake::count_op(b, "prefetch") == 0);
+        };
+        {
+            ScopedEnv m_off("RADIANCE_KTQ_PREFETCH_MAD", nullptr);
+            ScopedEnv kb_def("RADIANCE_KTQ_PREFETCH_KB", nullptr);
+            build_mad(0);
+        }
+        {
+            ScopedEnv m_on("RADIANCE_KTQ_PREFETCH_MAD", "1");
+            ScopedEnv kb_def("RADIANCE_KTQ_PREFETCH_KB", nullptr);
+            build_mad(1);
+        }
+        {
+            ScopedEnv m_on("RADIANCE_KTQ_PREFETCH_MAD", "1");
+            ScopedEnv kb0("RADIANCE_KTQ_PREFETCH_KB", "0");
+            build_mad(0);
+        }
+    }
+
+    /* 3. Replicated R16 ktqi output.weight at TP2 uses decl_ktq_proj_span + all_gather + pass_key bit 16. */
+    {
+        Hy4Meta hm;
+        hm.build(false, false, false);
+        hm.m.n_vocab = 2048;
+        hm.set("ktq.act.output.weight", "f16");
+        RadModelMeta* meta = hm.refresh();
+        RadEncoding head_r16{};
+        assert(ktqi_encoding_make_r16(96, KTQI_CB_CUB, 0, 2048, 512, &head_r16) == RAD_OK);
+
+        for (int rank : { 0, 1 }) {
+            RadBuilder b{};
+            b.kv_block = 4;
+            b.encs.push_back({ "output.weight", head_r16 });
+            b.encs.push_back({ ".", make_bf16_enc() });
+            RadBuildCtx ctx = rad_fake::build_ctx(rank, 2);
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+            const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+            assert(mdl.wt_head.replicated && mdl.op_head_span != 0 && mdl.op_head_gather != 0 &&
+                   mdl.logits_span != 0);
+
+            auto dec_all = rad_fake::kit(b, { 1, 1 }, {});
+            auto dec_one = rad_fake::kit(b, { 1, 1 }, {});
+            dec_one->b.n_out = 1;
+            auto v_all = rad_fake::run_passes(b, hyv4flash::step, { dec_all.get() }, rank, 2);
+            auto v_one = rad_fake::run_passes(b, hyv4flash::step, { dec_one.get() }, rank, 2);
+            CHECK_PASSES(b, v_all);
+            CHECK_PASSES(b, v_one);
+            assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v_all[0]), "gather_rows") == 0);
+            assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v_one[0]), "gather_rows") == 1);
+            assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v_all[0]), "all_gather") >= 1);
+
+            RadCtx rc{};
+            rc.b = &b;
+            rc.rank = rank;
+            rc.world = 2;
+            rc.slot_base = rad_build_slot(&ctx);
+            assert((hyv4flash::pass_key(&rc, &dec_all->b, nullptr) & 16u) != 0);
+        }
+    }
+
+    /* 4. Padded ktq.head_pad_rows (300 -> 384) with DFly2.1 served + {c_g, c_u} shared RAD_BUF_PERSIST KtqAq. */
+    {
+        Hy4Meta hm;
+        hm.build(false, true, false);
+        hm.m.n_vocab = 300;
+        hm.set("ktq.head_pad", "1");
+        hm.set("ktq.act.*", "a8g128");
+        hm.set("ktq.act.output.weight", "f16");
+        hm.set("dfly_block_size", "8");
+        hm.set("dfly_sample_from_anchor", "1");
+        hm.set("dfly_rms_norm_eps", "1e-5");
+        hm.set("dfly_mtp_fusion", "fuse012");
+        hm.set("dfly_use_mtp_fuse012", "1");
+        hm.set("dfly_enable_hidden_correction", "0");
+        hm.set("dfly_enable_logit_correction", "1");
+        hm.set("dfly_logit_correction_rank", "128");
+        hm.set("dfly_logit_correction_intermediate_size", "512");
+        hm.set("dfly_logit_correction_num_slots", "7");
+        hm.set("dfly_enable_confidence_head", "1");
+        hm.set("dfly_confidence_head_with_lc", "1");
+        hm.set("dfly_intermediate_size", "1536");
+        hm.set("dfly_mlp_type", "dense");
+        hm.set("dfly_attn_causal", "1");
+        hm.set("dfly_enable_ihc", "0");
+        hm.set("dfly_has_own_lm_head", "0");
+        RadModelMeta* meta = hm.refresh();
+
+        RadBuilder b{};
+        b.kv_block = 4;
+        RadEncoding head_pad{}, mad_gu{}, mad_dn{};
+        assert(ktqi_encoding_make(96, KTQI_CB_CUB, 0, 384, 512, &head_pad) == RAD_OK);
+        assert(ktqi_encoding_make(80, KTQI_CB_MAD, 0, 512, 1024, &mad_gu) == RAD_OK);
+        assert(ktqi_encoding_make(80, KTQI_CB_MAD, 0, 128, 512, &mad_dn) == RAD_OK);
+        b.encs.push_back({ "dfly.correct_gate.weight", mad_gu });
+        b.encs.push_back({ "dfly.correct_up.weight", mad_gu });
+        b.encs.push_back({ "dfly.correct_down.weight", mad_dn });
+        b.encs.push_back({ "dfly.correct_out.weight", make_bf16_enc() });
+        b.encs.push_back({ "output.weight", head_pad });
+        b.encs.push_back({ ".", make_bf16_enc() });
+
+        RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 7);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(b.drafter.kind == RAD_DRAFT_BLOCK && b.drafter_name == "dfly2.1");
+
+        const RecBuf* dp = rad_fake::find_b(b, "dfly.logits_pad");
+        const RecBuf* cka = rad_fake::find_b(b, "dfly.chain_ktqi_aq");
+        assert(dp && dp->d.shape[1] == 384);
+        assert(cka && cka->d.kind == RAD_BUF_PERSIST);
+
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
+        auto d_ctx = rad_fake::context_pass(b, *dec);
+        auto d_qry = rad_fake::query_pass(b, 1, 7, 7);
+        std::vector<int32_t> anchors = { 0 };
+        d_qry->b.anchor_rows = anchors.data();
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_qry.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -2280,6 +2917,12 @@ int main() {
     test_cub_fp8g128_trunk_moe_sharded_head_tp1_tp2_tp4();
     test_cub_dfly21_and_dfly2_ktqi_head_rerank();
     test_probe_ar_slots_bounded_and_kv_fp8();
+    test_tail_layout_prefill_compaction();
+    test_tp4_junction_rows_128();
+    test_tp4_dsa_row_shard();
+    test_dfly21_fusions_and_fallbacks();
+    test_engram_option_placement();
+    test_hy4_rework_ktq_features();
     assert(radtest::failures().load() == 0);
     std::printf("hyv4flash_test: all checks passed\n");
     return 0;
