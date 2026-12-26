@@ -46,9 +46,10 @@ void probe_arch(int (*probe_fn)(const RadModelMeta*, RadArchProbe*),
     const char* mv[] = { "1" };
     meta.n_kv = 1; meta.kv_key = mk; meta.kv_val = mv;
     RadArchProbe pm{};
-    check(probe_fn(&meta, &pm) == RAD_OK && pm.draft_depth == 3 && pm.draft_depth_fixed == 0 &&
-          pm.enc_merge == 0,
-          "probe(mtp): draft_depth == 3");
+    const int want_mtp_depth = is_moe ? 3 : 5;
+    check(probe_fn(&meta, &pm) == RAD_OK && pm.draft_depth == want_mtp_depth &&
+          pm.draft_depth_fixed == 0 && pm.enc_merge == 0,
+          "probe(mtp): draft_depth == 5 (dense) / 3 (MoE)");
 
     const char* d2k[] = {
         "draft.architectures", "draft.dflash_config.block_size",

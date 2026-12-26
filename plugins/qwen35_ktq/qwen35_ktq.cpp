@@ -263,283 +263,93 @@ static void step_relay(RadCtx* c, const Model& m, int64_t li, int64_t T) {
     RAD_ISSUE(c, m.op_relay_bias, brows(m.b_x, T), RAD_W(m.w_relay_b), brows(m.b_x, T));
 }
 
-/* The DFlash2 drafter: qwen35_fp8.cpp's declare_dflash2, unchanged but for what this trunk does not
- * have: no prefetch beside all-reduces (the trunk's ktqi weights are sharded by the loader's plane slices), and
- * candidates are rescored against a copy of the original lm_head the recipe adds (`dflash.rerank_head`, below)
- * instead of the target's head (logit_rerank reads an fp8 or int8 head; this one is ktqi or bf16) -- or, with
- * no copy and an ktqi head, against that head itself by ktqi_rerank (tp 1 only: its kernel reads the head where
- * ktqi_dense's layout put it, and a replicated R16 head's per-rank geometry it does not know). The draft head
- * (`dflash.draft_head`, the block's) maps the
- * checkpoint's lm_head too, so both come from the bf16 original whatever head the trunk imports. Its geometry, KV
- * group (the window, at absolute layers base_layer..), activations, the selector's planes and the drafter declaration
- * are stock's. */
+/* The DFlash2 drafter: delegates geometry, KV setup, activation buffers, block declaration, and
+ * drafter registration to shared declare_dflash2_from_meta, hooking KTQ-specific rescoring heads
+ * (`dflash.rerank_head` fp8/int8 copy or zero-copy `ktqi_rerank` against `output.weight`) and trellis
+ * token embeddings (`embed_ktqi` / `KtqHostTable`) through `on_wire`. */
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                            Model& m, int base_layer) {
     Names& nm = m.nm;
-    Geom   dg{};
-    /* Plain RMS norm: the drafter uses the ordinary norm where the trunk uses GemmaRMSNorm
-     * (rad_block_dflash2.h). */
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
+    struct RerankWireCtx {
+        Model* m        = nullptr;
+        bool   dh_shard = false;
+    } rw_ctx{ &m, false };
 
-    Dflash2::Config dc{};
-    dc.short_block = 1;   /* rad_drafter_short_block below */
-    /* Skip weight prefetch beside query collectives in the dense build, matching the dense trunk. */
-    dc.prefetch    = (QWEN35_KTQ_MOE && m.g.world > 1 && !ctx->weight_prefetch_off) ? kPrefetchBytes : 0;
-    dc.n_taps   = m.n_taps;
-    dc.block    = ctx->max_spec + 1;
-    {
-        const long long tb = dflash_block(meta);
-        if (m.tree && tb > 1) {
-            dc.block      = tb;
-            dc.tree_nodes = ctx->max_spec;
+    Dflash2MetaOpts o{};
+    o.tag                  = "DFlash2";
+    o.log_prefix           = QWEN35_KTQ_TAG;
+    o.ck_head              = "lm_head.weight";
+    o.base_layer           = base_layer;
+    o.n_taps               = m.n_taps;
+    o.prefetch             = kPrefetchBytes;
+    o.trained_blk          = dflash_block(meta);
+    o.src_buf              = m.b_dfsrc;
+    o.tok_embd             = m.embed.w_tok;
+    o.kv_repl_ok           = true;
+    o.repl_layers          = false;
+    o.short_block          = true;
+    o.short_half_on_tree16 = true;
+    o.allow_couple         = true;
+    o.tree                 = &m.tree;
+    o.on_wire_ctx          = &rw_ctx;
+    o.on_wire = [](RadBuilder* bb, const Geom& dg, int64_t qr, int64_t sr,
+                   Dflash2& df, Dflash2::Wire& dw, void* u) -> int {
+        RerankWireCtx* c = static_cast<RerankWireCtx*>(u);
+        Model& mdl = *c->m;
+        c->dh_shard = Dflash2::head_sharded(dg);
+        /* Rescoring head: prefer container's `dflash.rerank_head.weight` when stored in fp8 or int8;
+         * otherwise attach zero-copy `ktqi_rerank` over the trunk's `output.weight` when supported. */
+        const char* rn = mdl.nm.f("dflash.rerank_head.weight");
+        RAD_ARCH_TRY(map_copy(bb, rn, mdl.nm.ckpt("lm_head.weight")));
+        const uint32_t hd = weight_codes_dtype(bb, rn, RAD_BF16);
+        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (c->dh_shard || dg.world <= 1)) {
+            df.w_lm  = decl_w(bb, rn, hd, {dg.n_vocab, dg.n_embd}, RAD_ACCESS_VOCAB,
+                              RAD_SHARD_ROW, grp_model());
+            if (!df.w_lm) return RAD_E_INVAL;
+            df.top_w = Dflash2::kRerankR;
         }
-    }
-    dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
-    dc.group    = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
-    dc.sel_rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
-    dc.sel_topk = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
-    dc.causal   = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
-    if (rad_meta_geti(meta, "draft.use_sliding_window", 0))
-        dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
-                                  rad_meta_geti(meta, "draft.sliding_window", 0));
-    if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
-        fprintf(stderr, "radiance: the DFlash2 drafter states no selector geometry "
-                        "(rank %lld, top_k %lld). Without it the block of drafts has no path "
-                        "through it.\n", (long long)dc.sel_rank, (long long)dc.sel_topk);
-        return RAD_E_INVAL;
-    }
-    if (dc.sel_topk > Dflash2::kRerankR) {
-        fprintf(stderr, QWEN35_KTQ_TAG ": DFlash2 selector_top_k %lld exceeds ceiling %lld\n",
-                (long long)dc.sel_topk, (long long)Dflash2::kRerankR);
-        return RAD_E_UNSUPPORTED;
-    }
-    const long long trained = dflash_block(meta);
-    if (dc.block < 2 || (dc.block & (dc.block - 1))) {
-        fprintf(stderr, "radiance: DFlash2's convolution masks the block position with "
-                        "block_size - 1, so the query block has to be a power of two. This serve "
-                        "asks for %d draft tokens, which makes it %lld; the checkpoint was trained "
-                        "at %lld (%lld draft tokens).\n",
-                ctx->max_spec, (long long)dc.block, trained, trained - 1);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (dg.max_tok < dc.block) {
-        fprintf(stderr, QWEN35_KTQ_TAG ": DFlash2 max_tok %lld is smaller than block_size %lld\n",
-                (long long)dg.max_tok, (long long)dc.block);
-        return RAD_E_INVAL;
-    }
-    if (trained > 0 && trained != dc.block)
-        rad_note(b, "DFlash2 was trained at block_size %lld (%lld draft tokens) and runs at "
-                    "%lld; it accepts less away from its trained block length",
-                 trained, trained - 1, (long long)dc.block);
-    const double escale = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
-    const double omul   = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
-    const double scap   = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
-    if (escale != 1.0 || omul != 1.0 || scap != 0.0) {
-        fprintf(stderr, "radiance: this DFlash2 checkpoint scales its input embedding by %g and "
-                        "its draft logits by %g, and soft-caps them at %g. None of the three is "
-                        "implemented, and a drafter that ignored them would just accept less.\n",
-                escale, omul, scap);
-        return RAD_E_UNSUPPORTED;
-    }
-
-    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
-
-    const int64_t qd  = dg.n_head * dg.head_dim;
-    const int64_t kvd = dg.n_head_kv * dg.head_dim;
-    int64_t qr = dg.max_seqs * dc.block;
-    if (qr > dg.max_tok) qr = dg.max_tok;
-    const int64_t sr   = dg.max_seqs * dc.steps();
-    const int64_t spad = ((sr + 15) / 16) * 16;
-
-    Dflash2::Wire& dw = m.dfw;
-    dw.src     = m.b_dfsrc;
-    dw.c       = decl_b(b, nm.f("df_c"),    dg.act_dtype, {dg.max_tok, dg.n_embd});
-    dw.ck      = decl_b(b, nm.f("df_ck"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.cv      = decl_b(b, nm.f("df_cv"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.x       = decl_b(b, nm.f("df_x"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h       = decl_b(b, nm.f("df_h"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h2      = decl_b(b, nm.f("df_h2"),   dg.act_dtype, {qr, dg.n_embd});
-    dw.coef    = decl_b(b, nm.f("df_coef"), dg.act_dtype, {qr, dc.coef_dim(dg.n_embd)});
-    dw.q       = decl_b(b, nm.f("df_q"),    dg.act_dtype, {qr, qd});
-    dw.k       = decl_b(b, nm.f("df_k"),    dg.act_dtype, {qr, kvd});
-    dw.v       = decl_b(b, nm.f("df_v"),    dg.act_dtype, {qr, kvd});
-    dw.attn    = decl_b(b, nm.f("df_attn"), dg.act_dtype, {qr, qd});
-    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
-    dw.ffn     = decl_b(b, nm.f("df_ffn"),  dg.act_dtype, {qr, dg.n_ff});
-    RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
-    dc.fc_mapped = true;
-    const uint32_t dqt = dc.act_i8 ? RAD_I8 : RAD_F8E4M3;
-    const int64_t  dqg = dc.act_i8 ? dc.act_g8 : (int64_t)RAD_SCALE_GROUP;
-    if (dc.act_i8 && ((dc.n_taps * dg.n_embd) % dqg || dg.n_embd % dqg || qd % dqg ||
-                      dg.n_ff % dqg)) {
-        fprintf(stderr, "radiance: a rotated int8 drafter takes widths in whole %lld-column scale groups; "
-                        "this one is n_embd %lld, q %lld, n_ff %lld\n", (long long)dqg,
-                (long long)dg.n_embd, (long long)qd, (long long)dg.n_ff);
-        return RAD_E_INVAL;
-    }
-    auto dqs = [&](int64_t n) { return (n + dqg - 1) / dqg; };
-    dw.srcq    = decl_b(b, nm.f("df_srcq"), dqt,
-                        {dg.max_tok, dc.n_taps * dg.n_embd});
-    dw.srcs    = decl_b(b, nm.f("df_srcs"), RAD_F32,
-                        {dg.max_tok, dqs(dc.n_taps * dg.n_embd)});
-    dw.cq      = decl_b(b, nm.f("df_cq"),   dqt,     {dg.max_tok, dg.n_embd});
-    dw.cs      = decl_b(b, nm.f("df_cs"),   RAD_F32, {dg.max_tok, dqs(dg.n_embd)});
-    dw.h2q     = decl_b(b, nm.f("df_h2q"),  dqt,     {qr, dg.n_embd});
-    dw.h2s     = decl_b(b, nm.f("df_h2s"),  RAD_F32, {qr, dqs(dg.n_embd)});
-    dw.atq     = decl_b(b, nm.f("df_atq"),  dqt,     {qr, qd});
-    dw.ats     = decl_b(b, nm.f("df_ats"),  RAD_F32, {qr, dqs(qd)});
-    dw.ffq     = decl_b(b, nm.f("df_ffq"),  dqt,     {qr, dg.n_ff});
-    dw.ffs     = decl_b(b, nm.f("df_ffs"),  RAD_F32, {qr, dqs(dg.n_ff)});
-    dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
-    dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
-    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
-    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
-    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    /* The rescoring head: logit_rerank reads fp8 or int8 rows and this trunk's head is ktqi, so
-     * the container may carry its own copy, `dflash.rerank_head.weight`, made by the recipe from the checkpoint's
-     * lm_head -- the original bf16 one, never the trunk's quantised output.weight (which is an import of its own) --
-     * as `codes=i8 group=128 scale=f16 clamp=sym` or block fp8. Then the coarse head proposes kRerankR candidates and
-     * the selector reads the best sel_topk by the exact logits, as qwen35_fp8 does against its fp8 head. Mapped for
-     * every drafter and declared only when the recipe put it on one of those grids: a container without the line
-     * writes no copy (a mapped name nobody declares is not written) and keeps the coarse head's scores. */
-    {
-        const char* rn = nm.f("dflash.rerank_head.weight");
-        RAD_ARCH_TRY(map_copy(b, rn, nm.ckpt("lm_head.weight")));
-        const uint32_t hd = weight_codes_dtype(b, rn, RAD_BF16);
-        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
-            m.df.w_lm  = decl_w(b, rn, hd, {dg.n_vocab, dg.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-            if (!m.df.w_lm) return RAD_E_INVAL;
-            m.df.top_w = Dflash2::kRerankR;
+        if (!df.w_lm) {
+            const rad_op ro = decl_ktqi_rerank(bb, mdl.wt_head, mdl.g, sr,
+                                               Dflash2::kRerankR, c->dh_shard, df.rr_w);
+            if (ro) {
+                df.op_rr_ext = ro;
+                df.top_w     = Dflash2::kRerankR;
+            }
         }
-    }
-    /* No copy and an ktqi head: ktqi_rerank rescores the candidates against the trunk's own
-     * output.weight, read where ktqi_dense's layout put it (the same stored form, so no byte more of VRAM): the value
-     * ktqi_dense's decode form -- what scores the verify rows -- writes at that row, to f32 rounding
-     * (include/ktqi_rerank.h). Only where a kernel serves it (TP1, or TP2/TP4 when the draft head is
-     * vocab-sharded); the test pin rerank_off (KtqTestPins) keeps the coarse head's own scores. */
-    const bool dh_shard = Dflash2::head_sharded(dg);
-    if (!m.df.w_lm) {
-        const rad_op o = decl_ktqi_rerank(b, m.wt_head, m.g, sr, Dflash2::kRerankR,
-                                          dh_shard, m.df.rr_w);
-        if (o) {
-            m.df.op_rr_ext = o;
-            m.df.top_w = Dflash2::kRerankR;
+        if (mdl.embed.host_table.active()) {
+            df.emb_host = mdl.embed.host_table;
+        } else if (mdl.embed.tok_m) {
+            const rad_op eo = KtqEmbed::decl_ktqi(bb, mdl.g, qr, dw.x, mdl.embed.w_tok,
+                                                   mdl.embed.w_suh, mdl.embed.w_svh,
+                                                   mdl.embed.tok_m, mdl.embed.tok_cb,
+                                                   mdl.embed.tok_r16);
+            if (!eo) return RAD_E_INVAL;
+            df.op_embed_ext = eo;
+            df.emb_w[0]     = mdl.embed.w_tok;
+            df.emb_w[1]     = mdl.embed.w_suh;
+            df.emb_w[2]     = mdl.embed.w_svh;
         }
-    }
-    /* A trellis token table: the drafter embeds its block (the anchor and the mask tokens) through
-     * embed_ktqi, the rows the trunk's own embedding gives, decoded exactly from the stored record -- the mask token's
-     * row too, so no bf16 row is kept beside the trellis. */
-    if (m.embed.host_table.active()) {
-        m.df.emb_host = m.embed.host_table;
-    } else if (m.embed.tok_m) {
-        const rad_op o = KtqEmbed::decl_ktqi(b, m.g, qr, dw.x, m.embed.w_tok, m.embed.w_suh,
-                                               m.embed.w_svh, m.embed.tok_m, m.embed.tok_cb,
-                                               m.embed.tok_r16);
-        if (!o) return RAD_E_INVAL;
-        m.df.op_embed_ext = o;
-        m.df.emb_w[0] = m.embed.w_tok;
-        m.df.emb_w[1] = m.embed.w_suh;
-        m.df.emb_w[2] = m.embed.w_svh;
-    }
-    if ((m.df.w_lm || m.df.op_rr_ext) && m.df.top_w < dc.sel_topk) return RAD_E_INVAL;
-    const int64_t tw = m.df.w_lm || m.df.op_rr_ext ? m.df.top_w : dc.sel_topk;
-    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
-    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
-    if (dh_shard) {
-        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
-        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
-    }
-    if (m.df.op_rr_ext) {
-        const rad_buf rd[2] = { dw.sel_h, dw.cand };
-        const rad_buf wr[3] = { dw.cand, dw.unary, dw.dpair };
-        rad_op_reads (b, m.df.op_rr_ext, rd, 2);
-        rad_op_writes(b, m.df.op_rr_ext, wr, dh_shard ? 3 : 2);
-    }
-    const int64_t nodes = dc.tree_nodes > 0 ? dc.tree_nodes : dc.steps();
-    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, nodes});
-    if (m.tree) {
-        dc.tree      = true;
-        dc.tree_temp = 1.25;
-        dw.parents   = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
-    }
-    if (!dw.c || !dw.ck || !dw.cv || !dw.x || !dw.h || !dw.h2 || !dw.coef || !dw.q || !dw.k ||
-        !dw.v || !dw.attn || !dw.gate_up || !dw.ffn || !dw.srcq || !dw.srcs || !dw.cq || !dw.cs ||
-        !dw.h2q || !dw.h2s || !dw.atq || !dw.ats || !dw.ffq || !dw.ffs || !dw.sel_h || !dw.hp ||
-        !dw.dq || !dw.ds || !dw.dsum || !dw.dlog || !dw.cand || !dw.unary || !dw.tokens ||
-        (dh_shard && (!dw.dpair || !dw.dgath)) || (m.tree && !dw.parents))
-        return RAD_E_INVAL;
+        return RAD_OK;
+    };
 
-    if (ctx->draft_coupling) {   /* --draft-coupling: as qwen35_fp8 (abi/rad_spechub.h) */
-        if (!rad_op_declared(b, "dflash_couple_propose")) {
-            fprintf(stderr, QWEN35_KTQ_TAG ": --draft-coupling on with DFlash2 requires "
-                            "dflash_couple_propose\n");
-            return RAD_E_UNSUPPORTED;
-        }
-        if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
-            dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
-            rad_note(b, "--draft-coupling on: DFlash2's coupled walk takes at most %d drafts, %d "
-                        "candidates and a selector rank that is a multiple of %d up to %d",
-                     RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K, RAD_DFLASH_EDGE_PARTS,
-                     RAD_DFLASH_COUPLE_MAX_R);
-            return RAD_E_UNSUPPORTED;
-        }
-        dc.q_temp = 0.6;
-        dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
-                                 {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
-        dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
-                                 {dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
-                                 RAD_BUF_PERSIST);
-        if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
-    }
-
-    RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.embed.w_tok, "draft",
-                              nm.ckpt("lm_head.weight"), dw));
+    RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, m.g, o, &m.df, &m.dfw, &m.kv_draft));
     m.have_df = true;
     m.tree = m.df.cfg.tree;
-    if (!m.tree && nodes != dc.steps()) {
-        fprintf(stderr, "radiance: a DFlash2 tree of %lld nodes needs dflash_tree, which no library "
-                        "serves here; the block's chain is %lld\n", (long long)nodes,
-                (long long)dc.steps());
-        return RAD_E_UNSUPPORTED;
+    if (m.df.op_rr_ext) {
+        const rad_buf rd[2] = { m.dfw.sel_h, m.dfw.cand };
+        const rad_buf wr[3] = { m.dfw.cand, m.dfw.unary, m.dfw.dpair };
+        rad_op_reads (b, m.df.op_rr_ext, rd, 2);
+        rad_op_writes(b, m.df.op_rr_ext, wr, rw_ctx.dh_shard ? 3 : 2);
     }
-
-    RadDrafterDecl drf{};
-    drf.name           = "dflash2";
-    drf.kind           = RAD_DRAFT_BLOCK;
-    drf.depth          = ctx->max_spec;
-    drf.block          = dc.block;
-    drf.proposal       = dw.tokens;
-    drf.proposal_pitch = nodes;
-    drf.window         = dc.window;
-    drf.mask_token     = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id",
-                                                rad_meta_geti(meta, "draft.mask_token_id", -1));
-    if (drf.mask_token < 0) {
-        fprintf(stderr, "radiance: this DFlash2 checkpoint declares no "
-                        "dflash_config.mask_token_id, and every drafted position embeds it -- "
-                        "there is nothing to run.\n");
-        return RAD_E_FORMAT;
-    }
-    RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
-    if (m.tree) {
-        RAD_ARCH_TRY(rad_drafter_tree(b, dw.parents));
-        rad_note(b, "DFlash2 drafter: a tree of %lld nodes a step (softmax temperature %.3g) over "
-                    "the lattice of its %lld-row block, verified in %lld rows", (long long)nodes,
-                 dc.tree_temp, (long long)dc.block, (long long)nodes + 1);
-    }
-    if (m.df.block_lo > 0) RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
-
-    rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
-                "ffn %lld, %s attention with a %lld-token window, %d trunk tap(s); one forward "
-                "proposes %lld tokens through the candidate selector; %s head, %s; block embedded by %s",
-             (long long)dg.n_layer, base_layer, base_layer + (int)dg.n_layer - 1,
-             (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
-             (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
-             m.n_taps, (long long)dc.steps(), m.df.head_i8 ? "int8" : "2-bit",
+    const char* head_kind = m.df.head_bf16 ? "bf16" : m.df.head_i8 ? "int8" : "2-bit";
+    rad_note(b, "DFlash2 drafter (KTQ): %s head, %s; block embedded by %s",
+             head_kind,
              m.df.w_lm ? "its top 32 rescored against dflash.rerank_head"
              : m.df.op_rr_ext ? "its top 32 rescored against output.weight itself (ktqi_rerank, no copy)"
                               : "its own scores (no rescoring head)",
-             m.df.op_embed_ext ? "embed_ktqi (the trunk's trellis table)" : "embed_lookup");
+             m.df.emb_host.active() ? m.df.emb_host.form()
+             : m.df.op_embed_ext    ? "embed_ktqi (the trunk's trellis table)"
+                                    : "embed_lookup");
     return RAD_OK;
 }
 
@@ -553,7 +363,7 @@ static const char* meta_val(const RadModelMeta* m, const char* key) {
 
 /* The speculation depth the container's drafter supports, answered before declare (qwen35_fp8's probe): DFlash /
  * DFlash2 proposes its trained block in one pass, so the depth is block_size - 1 and fixed; the MTP head runs its
- * rounds serial, the depth capped at the family's 3; 0 without a drafter. A block_size under 2 that the meta states
+ * rounds serial (5 on dense, 3 on MoE); 0 without a drafter. A block_size under 2 that the meta states
  * is refused by name. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
@@ -565,7 +375,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->ckpt_snap_ok = 1;
     if (VisionTower::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     const int kind = dflash_kind(meta);
     if (kind == 2) {
@@ -594,7 +404,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 15;
         out->draft_depth_fixed = 1;
     } else if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0) {
+#if QWEN35_KTQ_MOE
         out->draft_depth = 3;
+#else
+        out->draft_depth = 5;
+#endif
     }
     return RAD_OK;
 }
@@ -836,7 +650,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (inner > 0 && n_head_v_all > 0) gc.head_v = inner / n_head_v_all;
     }
     if (n_head_k_all <= 0 || n_head_v_all <= 0 || gc.head_k <= 0 || gc.head_v <= 0 || gc.conv_width <= 0) {
-        fprintf(stderr, QWEN35_KTQ_TAG ": incomplete GDN parameters in metadata\n");
+        fprintf(stderr, QWEN35_KTQ_TAG ": incomplete GDN parameters in metadata "
+                        "(key heads %lld, value heads %lld, key width %lld, value width %lld, conv %lld)\n",
+                (long long)n_head_k_all, (long long)n_head_v_all, (long long)gc.head_k,
+                (long long)gc.head_v, (long long)gc.conv_width);
+        return RAD_E_INVAL;
+    }
+    if ((n_head_v_all % n_head_k_all) != 0) {
+        fprintf(stderr, QWEN35_KTQ_TAG ": linear_num_value_heads %lld is not a multiple of "
+                        "linear_num_key_heads %lld\n",
+                (long long)n_head_v_all, (long long)n_head_k_all);
+        return RAD_E_INVAL;
+    }
+    if ((gc.head_k % RAD_SCALE_GROUP) != 0 || (gc.head_v % RAD_SCALE_GROUP) != 0) {
+        fprintf(stderr, QWEN35_KTQ_TAG ": linear_key_head_dim %lld and linear_value_head_dim %lld "
+                        "must be multiples of %d\n",
+                (long long)gc.head_k, (long long)gc.head_v, (int)RAD_SCALE_GROUP);
         return RAD_E_INVAL;
     }
     gc.chunk = 64;
@@ -1074,26 +903,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_INVAL;
 #endif
 
-    /* AQ's widest row: the routed build has no dense MLP site -- the attention norm's three
-     * planes, o's, and the GDN's / gate_up's two measure the row (the routed experts read the
-     * bf16 input directly, no AQ site; the shared expert's dense arm is plain bf16 too) */
+    /* AQ's widest row: the attention norm's three planes, o's, the GDN's output, plus
+     * dense MLP intermediate width (or MoE shared-expert width when n_ff_shared > 0). */
     m.aq.name  = nm.f("aq");
     m.aq.rows  = g.max_tok;
-#if QWEN35_KTQ_MOE
-    m.aq.width = ktq_aq_row_width({ { g.n_embd, 3 }, { 2 * g.n_embd, 1 }, { gc.v_dim(), 1 }, { q_dim, 1 } });
-#else
-    m.aq.width = ktq_aq_row_width({ { g.n_embd, 3 }, { 2 * g.n_embd, 1 }, { gc.v_dim(), 1 }, { g.n_ff, 1 }, { q_dim, 1 } });
-#endif
     m.aq.name_xb  = nm.f("aq_xb");   /* the decode band's (mad, form xb) */
     m.aq.rows_xb  = std::min<int64_t>(g.max_tok, KTQI_AQ_XB_ISSUE_ROWS);
+    m.aq.name_f16 = nm.f("aq_f16");  /* form="f16": M <= ktq_aq_f16_max_rows() */
+    m.aq.rows_f16 = std::min<int64_t>(g.max_tok, ktq_aq_f16_max_rows());
+    m.aq.allow_f16_weights = true;
 #if QWEN35_KTQ_MOE
-    m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { 2 * g.n_embd, 1 }, { gc.v_dim(), 1 }, { q_dim, 1 } });
+    {
+        const int64_t sh_w = m.moecfg.n_ff_shared > 0 ? m.moecfg.n_ff_shared : g.n_embd;
+        m.aq.width     = ktq_aq_row_width({ { g.n_embd, 3 }, { gc.v_dim(), 1 }, { sh_w, 1 }, { q_dim, 1 } });
+        m.aq.width_xb  = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { gc.v_dim(), 1 }, { sh_w, 1 }, { q_dim, 1 } });
+        m.aq.width_f16 = ktq_aq_f16_row_width({ { g.n_embd, 3 }, { gc.v_dim(), 1 }, { sh_w, 1 }, { q_dim, 1 } });
+        m.nt_prep.name  = nm.f("nt_prep");
+        m.nt_prep.rows  = g.max_tok;
+        m.nt_prep.width = ktq_nt_prep_row_width({ { g.n_embd, 3 }, { sh_w, 1 } });
+    }
 #else
-    m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { 2 * g.n_embd, 1 }, { gc.v_dim(), 1 }, { g.n_ff, 1 }, { q_dim, 1 } });
-#endif
+    m.aq.width     = ktq_aq_row_width({ { g.n_embd, 3 }, { gc.v_dim(), 1 }, { g.n_ff, 1 }, { q_dim, 1 } });
+    m.aq.width_xb  = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { gc.v_dim(), 1 }, { g.n_ff, 1 }, { q_dim, 1 } });
+    m.aq.width_f16 = ktq_aq_f16_row_width({ { g.n_embd, 3 }, { gc.v_dim(), 1 }, { g.n_ff, 1 }, { q_dim, 1 } });
     m.nt_prep.name  = nm.f("nt_prep");
     m.nt_prep.rows  = g.max_tok;
     m.nt_prep.width = ktq_nt_prep_row_width({ { g.n_embd, 3 } });
+#endif
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
     if (!m.b_hout) return RAD_E_INVAL;
@@ -1262,6 +1098,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mow.sorted = m.b_sorted; mow.eoff = m.b_eoff; mow.ecnt = m.b_ecnt;
     mow.edn = m.b_edn;
     mow.sgu = m.b_sgu; mow.sff.x = m.b_sff; mow.sout = m.b_sout; mow.sgate = m.b_sgate;
+    mow.aq = &m.aq; mow.nt_prep = &m.nt_prep;
 #else
     MlpKTQ::Wire mw{};
     mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_mlp_gate_up; mw.ffn = m.b_ffn;
@@ -1390,7 +1227,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
         if (l == m.relay_layer) RAD_ARCH_TRY(declare_relay(b, m));
     }
-#if !QWEN35_KTQ_MOE
+#if QWEN35_KTQ_MOE
+    for (int64_t l = 0; l + 1 < m.n_main; ++l)
+        m.layers[(size_t)l].moe.xp_next = &m.layers[(size_t)l + 1].moe;
+#else
     if (m.pipe_on && m.nt_prep.buf) RAD_ARCH_TRY(rad_buf_concurrent(b, m.nt_prep.buf));
 #endif
     if (tree_want && !tree_all)
@@ -1416,9 +1256,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (lay.moe.op_add) continue;
         const Layer& nx = m.layers[(size_t)l + 1];
         const rad_op nx_arn = nx.full ? nx.attn.op_arn : nx.gdn.op_arn;
+        const KtqAq& nx_aq  = nx.full ? nx.attn.aq_in : nx.gdn.aq_in;
         if (nx_arn) {
             lay.moe.ar_out = true;
             lay.moe.ar_out_take = rad::ktq::kArOutExact;
+            if (nx_aq.op) {
+                lay.moe.ar_out_max_rows = nx_aq.min_rows > 1 ? nx_aq.min_rows - 1 : 0;
+                if (nx_aq.op_xb) lay.moe.ar_out_min_rows = KTQI_AQ_XB_ISSUE_ROWS + 1;
+                if (nx_aq.op_f16 && nx_aq.f16_max_rows > 0) lay.moe.ar_out = false;
+                if (lay.moe.ar_out_max_rows == 0 ||
+                    (lay.moe.ar_out_min_rows > 0 && lay.moe.ar_out_min_rows > lay.moe.ar_out_max_rows))
+                    lay.moe.ar_out = false;
+            } else if (nx_aq.op_f16 && nx_aq.f16_max_rows > 0) {
+                lay.moe.ar_out_min_rows = nx_aq.f16_max_rows + 1;
+                if (lay.moe.ar_out_min_rows > g.max_tok) lay.moe.ar_out = false;
+            }
         }
     }
     if (m.defer_add && !m.layers.empty() && !m.layers.back().moe.op_add && final_wadd == g.wadd) {
@@ -1471,11 +1323,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         }
                     }
                 }
-                bool ffn_folded = false;
-#if QWEN35_KTQ_MOE
-                ffn_folded = lay.moe.ar_out && g.wire_exact;
-#endif
-                if (!ffn_folded && l + 1 < m.n_main) {
+                if (l + 1 < m.n_main) {
                     const Layer& nx = m.layers[(size_t)l + 1];
                     const KtqDenseWeight& nx_wt = nx.full ? nx.attn.wt_qg : nx.gdn.wt_in;
                     if (!nx_wt.is_ktq) {
@@ -1883,7 +1731,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     }
 
     m.embed.issue_embed(c, batch, T);
-    if (m.embed.op_ar) {
+    if (m.embed.op_ar && !m.embed.unsharded()) {
         pipe_on1(c, [&] {
             RAD_ISSUE_N(c, m.embed.op_ar, T * g.n_embd, brows(m.b_x, T), RAD_NONE);
         });
@@ -2045,7 +1893,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         step_relay(c, m, li, T);
         l.proj.step(c, batch, 0, T);
         pend = (l.moe.op_add == 0);
-        pend_ar = pend && l.moe.ar_out && ar_wire_is_exact(m.g, T);
+        pend_ar = pend && l.moe.ar_folded(T, T);
+        if (pend_ar && l.op_pf_next && l.pf_next_w)
+            prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
 #else
         if (li + 1 == (int64_t)m.layers.size() && fv_takes(m, l, batch)) {
             const int64_t R = batch->n_out;

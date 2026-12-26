@@ -2784,6 +2784,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                               g.act_dtype, {&wt_sh_dn}, w.aq, w.sgu, 0, 0, 0));
                 if (aq_sh_dn.aq) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq));
                 if (aq_sh_dn.aq_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq_xb));
+                if (aq_sh_dn.aq_f16) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq_f16));
             }
             RAD_ARCH_TRY(i8_sh_dn.declare(b, nm.f("blk.%d.ffn_down_shexp_in", l), g.max_tok,
                                           c.n_ff_shared, w.sff.x, { &wt_sh_dn }));
@@ -3555,7 +3556,7 @@ inline void MoeQKTQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
                     gq_sh.want_x ? brow_slice(w.sff.x, r0, rows, c.n_ff_shared) : RAD_NONE);
     else if (sh_gu_ktq) {
         /* w.aq_in stores step-wide rows from offset 0, so only a single-pass step can read it here. */
-        const KtqAq* aq_gu = (r0 == 0 && rows == T && w.aq_in && w.aq_in->op &&
+        const KtqAq* aq_gu = (r0 == 0 && rows == T && w.aq_in && w.aq_in->any() &&
                               wt_sh_gu.is_ktqi && w.aq_in->takes(rows)) ? w.aq_in : nullptr;
         const KtqNtPrep* prep_gu = aq_gu ? nullptr : prep_sh_gu.issue_rows(c_, r0, rows);
         i8_sh_gu.issue_rows(c_, r0, rows);
@@ -3823,7 +3824,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     }
     const KtqAq* aq_sh = nullptr;
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) {
-        if (sh_dn_ktq && aq_sh_dn.op) {
+        if (sh_dn_ktq && aq_sh_dn.any()) {
             aq_sh = (r0 == 0) ? aq_sh_dn.issue(c_, rows) : aq_sh_dn.issue_rows(c_, r0, rows);
         }
         if (!aq_sh) gq_sh.step(c_, w.sgu, T, r0, rows);
