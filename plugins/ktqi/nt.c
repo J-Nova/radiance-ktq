@@ -97,7 +97,7 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
     if (!rad_ptr_aligned((*x)->data, 8) || ((*x)->stride[0] * 2) % 8) return RAD_E_ALIGN;
     if (!rad_ptr_aligned((*y)->data, 16) || rad_dtype_bytes((*y)->dtype, (*y)->stride[0]) % 16) return RAD_E_ALIGN;
     /* The record, as the layout hook stored it. KTQI_DT_TILES_R16 (rows in R16 order) is the f16
-     * row's; a mad R16 weight also takes a8g128 or two-pass fp8*/i8* below the two-pass threshold. */
+     * row's; a mad R16 weight also takes a8g128 or two-pass fp8g/i8g below the two-pass threshold. */
     const int mad_a8g128 = g->cb == KTQI_CB_MAD && g->act.kind == KTQ_ACT_A8G &&
                            g->act.group == 128;
     const int cb_twopass = (g->cb == KTQI_CB_MAD || g->cb == KTQI_CB_CUB) && act_is_twopass(g->act.kind);
