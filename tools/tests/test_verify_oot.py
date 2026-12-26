@@ -182,8 +182,8 @@ echo "rad-info stub OK"
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         configures = [l for l in logs if l.startswith("CMAKE:-S ")]
-        # 1 full build + 16 isolated per-plugin builds.
-        self.assertEqual(len(configures), 17, configures)
+        # 1 full build + 17 isolated per-plugin builds.
+        self.assertEqual(len(configures), 18, configures)
         for cfg in configures:
             self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=", cfg)
             self.assertIn("-DCMAKE_HIP_COMPILER_LAUNCHER=", cfg)

@@ -7,9 +7,9 @@
 
 CFG-aware GFX12 scalar D-cache coherence audit for OOT chained (`r4dchain`) HIP kernels.
 
-This audit compiles every non-test OOT HIP translation unit under /plugins/ktqi/ or
-/plugins/libr4d_*/ to gfx1201 assembly using compile_commands.json and enforces two rules on
-every `r4dchain` kernel symbol via forward CFG basic-block dataflow:
+This audit compiles every non-test OOT HIP translation unit under /plugins/ktqi/,
+/plugins/ktqi_heph/ or /plugins/libr4d_*/ to gfx1201 assembly using compile_commands.json and
+enforces two rules on every `r4dchain` kernel symbol via forward CFG basic-block dataflow:
 
 RULE 1 (kernarg and chain-record entry flush, upstream PR #1104 + pre-wait kernarg guard):
   Under GFX12 chained kernarg-ring reuse, the CU scalar data cache (K$) can retain lines from a
@@ -173,7 +173,7 @@ def select_audit_units(cc):
             continue
         if "/tests/" in f:
             continue
-        if "/plugins/ktqi/" not in f and "/plugins/libr4d_" not in f:
+        if "/plugins/ktqi/" not in f and "/plugins/ktqi_heph/" not in f and "/plugins/libr4d_" not in f:
             continue
         cmd = e.get("command", "")
         is_pic = ("-fPIC" in cmd) or ("-fpic" in cmd)
@@ -721,7 +721,7 @@ def main(argv=None):
     units = select_audit_units(cc)
     if not units:
         print(
-            "ERROR: no OOT HIP translation units found under /plugins/ktqi/ or /plugins/libr4d_*/ in %s"
+            "ERROR: no OOT HIP translation units found under /plugins/ktqi/, /plugins/ktqi_heph/ or /plugins/libr4d_*/ in %s"
             % os.path.join(bd, "compile_commands.json"),
             file=sys.stderr,
         )

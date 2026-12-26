@@ -265,6 +265,7 @@ KNOWN_DELTA_KERNELS = frozenset({
 })
 KNOWN_KERNELS = frozenset({
     "ktqi",
+    "ktqi_heph",
     "libr4d",
     "libgeneric",
     "libavx",
