@@ -7041,12 +7041,9 @@ void test_v2130_kvstream_dflash2_repl_parity_and_host_table() {
         assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_E_UNSUPPORTED);
 
         NanoMetaFixture fx_sm(2);
-        fx_sm.kvs.push_back({ "mtp.shortcut_moe", "maybe" });
-        fx_sm.kk.clear(); fx_sm.vv.clear();
-        for (const auto& kv : fx_sm.kvs) { fx_sm.kk.push_back(kv.first.c_str()); fx_sm.vv.push_back(kv.second.c_str()); }
-        fx_sm.meta.n_kv = (int)fx_sm.kk.size();
-        fx_sm.meta.kv_key = fx_sm.kk.data();
-        fx_sm.meta.kv_val = fx_sm.vv.data();
+        for (auto& kv : fx_sm.kvs)
+            if (kv.first == "mtp.shortcut_moe") kv.second = "maybe";
+        refresh_fx(fx_sm);
         RadBuilder bsm{};
         NanoMetaFixture::fill_encs(bsm, 128, true);
         ctx.max_spec = 3;
