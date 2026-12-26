@@ -1662,15 +1662,17 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
     MetaPack mp = make_meta(true);
     const RadModelMeta* meta = mp.build();
 
-    RadEncoding ktq_gu{}, ktq_dn{}, cub_qa{}, mad_qb{}, cub_o{}, mad_ekv{}, cub_head{}, cub_head_nat{}, mad_dhead{};
+    RadEncoding ktq_gu{}, ktq_dn{}, cub_qa{}, cub_kv{}, cub_qb{}, mad_qb{}, cub_o{}, mad_ekv{}, cub_head{}, cub_head_nat{}, mad_dhead{};
     assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
     assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
-    assert(ktqi_encoding_make(48, KTQI_CB_CUB, 0, kQLora, kEmbd, &cub_qa) == RAD_OK);
+    assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kQLora, kEmbd, &cub_qa) == RAD_OK);
+    assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kHeadDim, kEmbd, &cub_kv) == RAD_OK);
+    assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kHeads * kHeadDim, kQLora, &cub_qb) == RAD_OK);
     assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kHeads * kHeadDim, kQLora, &mad_qb) == RAD_OK);
-    assert(ktqi_encoding_make(48, KTQI_CB_CUB, 0, kEmbd, kORank, &cub_o) == RAD_OK);
+    assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kEmbd, kORank, &cub_o) == RAD_OK);
     assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 3 * kEmbd, 2 * 128, &mad_ekv) == RAD_OK);
-    assert(ktqi_encoding_make_r16(48, KTQI_CB_CUB, 0, kVocab, kEmbd, &cub_head) == RAD_OK);
-    assert(ktqi_encoding_make(48, KTQI_CB_CUB, 0, kVocab, kEmbd, &cub_head_nat) == RAD_OK);
+    assert(ktqi_encoding_make_r16(80, KTQI_CB_CUB, 0, kVocab, kEmbd, &cub_head) == RAD_OK);
+    assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kVocab, kEmbd, &cub_head_nat) == RAD_OK);
     assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kVocab, kEmbd, &mad_dhead) == RAD_OK);
     const RadEncoding mxfp4 = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
 
@@ -1681,10 +1683,12 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
             { "blk.2.output.weight",       mad_dhead },
             { "output.weight",             cub_head },
             { "blk.0.attn_q_a.weight",     cub_qa },
-            { "blk.0.attn_q_b.weight",     mad_qb },
-            { "blk.0.attn_o_b.weight",     cub_o },
+            { "blk.0.attn_kv.weight",      cub_kv },
+            { "blk.0.attn_q_b.weight",     cub_qb },
+            { "blk.0.attn_output_b.weight", cub_o },
+            { "blk.1.attn_q_b.weight",     mad_qb },
             { "blk.1.engram_kv.weight",    mad_ekv },
-            { "blk.2.attn_q_a.weight",     cub_qa },
+            { "blk.2.attn_kv.weight",      cub_kv },
             { "blk.0.ffn_gate_up_exps.",   ktq_gu },
             { "blk.0.ffn_down_exps.",      ktq_dn },
             { "blk.1.ffn_gate_up_exps.",   ktq_gu },
@@ -1694,7 +1698,7 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
         };
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 2;
-        bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 5;
+        bctx.max_tok = 256; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 5;
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
 
         const deepseek41::Model* m = deepseek41::models[0].get();
@@ -1702,11 +1706,12 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
         assert(m->layers[0].moe.xp_next == &m->layers[1].moe);
         assert(m->layers[1].moe.xp_next == nullptr);
         assert(m->layers[1].e_kv_rows != 0);
-        assert(m->head_st.r16 && m->head_st.op != 0 && m->head_st.gather_op != 0);
+        assert(m->head_ktq.r16 && m->head_st.op != 0 && m->head_st.span_op != 0 && m->head_st.gather_op != 0);
         assert(m->dsp.on && m->dsp.head_st.slice_op != 0);
-        assert(m->layers[0].xn_aq.active() && m->layers[0].xn_prep.active());
-        assert(m->layers[0].qb_aq.active() && m->layers[0].qb_prep.active());
-        assert(m->dsp.ctx_aq.active() && m->dsp.ctx_prep.active());
+        assert(m->layers[0].xn_prep.op != 0);
+        assert(m->layers[0].qb_aq.any() && m->layers[0].qb_prep.op != 0);
+        assert(m->layers[1].qb_aq.any());
+        assert(m->dsp.ctx_aq.any() && m->dsp.ctx_prep.op != 0);
 
         /* Verify dead IQR q8/s8 scratch buffers were removed. */
         for (const auto& bf : fb.bufs) {
@@ -1959,7 +1964,7 @@ static void test_expert_rates_custom_order_and_ktq_host_table() {
     {
         RadEncoding ktq_gu3{}, ktq_gu4{}, ktq_dn{};
         assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu3) == RAD_OK);
-        assert(ktqi_encoding_make(64, KTQI_CB_CUB, 1, 2 * kFFExp, kEmbd, &ktq_gu4) == RAD_OK);
+        assert(ktqi_encoding_make(80, KTQI_CB_CUB, 1, 2 * kFFExp, kEmbd, &ktq_gu4) == RAD_OK);
         assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
 
         RadBuilder fb{};
