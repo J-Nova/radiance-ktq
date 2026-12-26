@@ -487,7 +487,8 @@ static int check_gather_opt_tensors(const RadTensor* ew, const RadTensor* sh, co
     if (sg) {
         if (sg->dtype != RAD_BF16) return RAD_E_DTYPE;
         if (sg->rank < 1 || sg->stride[sg->rank - 1] != 1) return RAD_E_STRIDE;
-        if (rad_tensor_rows(sg) < M) return RAD_E_SHAPE;
+        const int64_t sg_rows = sg->rank >= 2 ? rad_tensor_rows(sg) : sg->shape[0];
+        if (sg_rows < M) return RAD_E_SHAPE;
     }
     if (hc > 0) {
         if (!inj || !hc_h) return RAD_E_INVAL;

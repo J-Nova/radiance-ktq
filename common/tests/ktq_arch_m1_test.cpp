@@ -1823,12 +1823,14 @@ static void test_m1_hardening_contracts() {
 
     /* 6. MoeQKTQ shared-expert aq_sh_dn with f16-only band (op == 0 && op_f16 != 0) */
     {
-        RadEncoding enc_gu{}, enc_dn{};
+        RadEncoding enc_exp_gu{}, enc_exp_dn{}, enc_gu{}, enc_dn{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 512, 256, &enc_exp_gu) == RAD_OK);
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 256, &enc_exp_dn) == RAD_OK);
         assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 1024, 256, &enc_gu) == RAD_OK);
         assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 512, &enc_dn) == RAD_OK);
         RadBuilder b{};
-        b.encs.push_back({ "blk.0.ffn_gate_up_exps.", enc_gu });
-        b.encs.push_back({ "blk.0.ffn_down_exps.", enc_dn });
+        b.encs.push_back({ "blk.0.ffn_gate_up_exps.", enc_exp_gu });
+        b.encs.push_back({ "blk.0.ffn_down_exps.", enc_exp_dn });
         b.encs.push_back({ "blk.0.ffn_gate_up_shexp.", enc_gu });
         b.encs.push_back({ "blk.0.ffn_down_shexp.", enc_dn });
         Names nm;
