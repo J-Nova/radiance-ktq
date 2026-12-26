@@ -4409,7 +4409,14 @@ int main() {
         }
         /* 3. attn_paged_quant_i8 (op_attn_q8) on unfused w4a8 attention across T=1, FV-A3 T=64, and overlap T=2048 */
         {
-            g_v3.clear();
+            fill_container(0, 12, 40);
+            g_v3.erase(std::remove_if(g_v3.begin(), g_v3.end(),
+                                      [](const V3Weight& w) {
+                                          const std::string suf = ".attn_o.weight";
+                                          return w.name.size() >= suf.size() &&
+                                                 w.name.compare(w.name.size() - suf.size(), suf.size(), suf) == 0;
+                                      }),
+                       g_v3.end());
             RadModelMeta meta = base_meta();
             const RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_F16, 1, 128);
             for (int world : { 1, 2 }) {
