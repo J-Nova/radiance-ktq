@@ -33,6 +33,7 @@
 #include "ktqi_moe.h"
 #include "ktqi_dev.h"
 #include "ktqi_a8_dev.h"
+#include "ktqi_fp8_dev.h"
 #include "rad_abi_layout.h"
 
 #include <dirent.h>
@@ -72,8 +73,8 @@ static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
 
 static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
-    RAD_CIN("act", "f16"),      /* the f16 WMMA row; int8 activation modes belong to ktqi_gemm_nt_a8 */
+    RAD_CIN("codebook", "mad cub"),
+    RAD_CIN("act", "f16 fp8t fp8g128 fp8g256 fp8g512 fp8g1024"),   /* f16/fp8 WMMA row; int8 activation modes belong to ktqi_gemm_nt_a8 */
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -118,7 +119,7 @@ static const RadConstraint c_rr[] = {
     RAD_CGE("M", 1),
     RAD_CGE("R", 1),
     RAD_CLE("R", KTQI_RERANK_MAX_R),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -283,11 +284,13 @@ static const RadKernelInfo k_rows[] = {
     {
         .name = "ktqi_gemm_nt", .op = KTQI_OP_NT, .family = "gemm",
         .computes = "KTQ dense linear: the dense GEMM's arithmetic (a x suh / suh.1 rotated, trellis decode in "
-                    "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill) with the "
+                    "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill for f16; "
+                    "two-pass RDNA 4 FP8 E4M3 prefill from 129 rows for fp8t / fp8g<N>) with the "
                     "decode at any rate m / 16 (integer K Plan<BITS>, fractional and sub-1 the plan table) in "
-                    "IQR's computed code mad (on the int8 grid)",
-        .shape = "any M; K % 128, N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps",
-        .dtypes = "ktqi (rate=, codebook= mad); a f16 or bf16; y bf16, f16 or f32",
+                    "codebook mad (K0.125 .. K8) or cub (K4.5 .. K8)",
+        .shape = "any M (FP8 from 129 rows); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps (cub 4.5 .. 8)",
+        .dtypes = "ktqi (rate=, codebook= mad | cub); act f16 | fp8t | fp8g128 | fp8g256 | fp8g512 | fp8g1024; a f16 or bf16; "
+                  "y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_nt, .n_constraints = N_NT,
         .launch = ktqi_nt_launch, .scratch = ktqi_nt_scratch,
@@ -345,10 +348,12 @@ static const RadKernelInfo k_rows[] = {
     {
         .name = "ktqi_nt_prep", .op = KTQI_OP_PREP, .family = "quant",
         .computes = "KTQ single-read multi-suh f16 input rotation for up to six dense consumers sharing one x: "
-                    "reads each (row, 128-K block) of x once and writes f16(had128(f16(x * s_i)) / sqrt(128)) "
-                    "for each plane i into [M, planes * K] f16, consumed by ktqi_dense via aq",
+                    "reads each (row, 128-K block) of x once and writes f16(had128(f16(pre(x) * s_i)) / sqrt(128)) "
+                    "for each plane i into [M, planes * K] f16, consumed by ktqi_dense via aq; supports optional "
+                    "fused pre-stages (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul, swiglu_clamped), residual "
+                    "add (res = 1), and sandwich post-norm + layer scalar (post = 1, scale = 1)",
         .shape = "any M; K % 128; planes 1 .. 6",
-        .dtypes = "x f16 or bf16; s0 .. s5 f16; out f16",
+        .dtypes = "x f16 or bf16; s0 .. s5 f16; optional x2/h/res/xo bf16, g/w_post/scalar bf16 or f32; out f16",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_prep, .n_constraints = N_PREP,
         .launch = ktqi_prep_launch, .opd_shape = ktqi_prep_shape,
@@ -713,6 +718,7 @@ const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_coun
 void rad_plugin_freed(const void* base, int64_t bytes) {
     ktqi_nt_freed(base, bytes);
     ktqi_a8_freed(base, bytes);
+    ktqi_fp8_freed(base, bytes);
     ktqi_moe_ssuh_freed(base, bytes);
     ktqi_wcache_freed(base, bytes);
 }

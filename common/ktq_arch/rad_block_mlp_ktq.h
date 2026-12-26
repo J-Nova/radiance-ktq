@@ -29,6 +29,7 @@ struct MlpKTQ {
         rad_buf gate_up = 0; /* [max_tok, 2*n_ff] the stacked gate | up */
         rad_buf ffn  = 0;   /* [max_tok, n_ff] */
         KtqAqBuf* aq = nullptr;   /* AQ's shared row buffer (ktq_dense_op.h) */
+        KtqNtPrepBuf* nt_prep = nullptr;   /* shared multi-plane f16 rotation buffer */
     };
 
     struct Src {
@@ -45,6 +46,7 @@ struct MlpKTQ {
     rad_weight w_norm = 0;
     KtqDenseWeight wt_gate_up{}, wt_down{};
     KtqAq aq_in{}, aq_down{};   /* AQ: the norm for gate_up (its two planes), silu_mul for down */
+    KtqNtPrep prep_in{};        /* fused rmsnorm + multi-plane f16 rotation for gate_up */
     KtqI8In i8_in{}, i8_down{};   /* int8 weights (ktq_dense_op.h): gate_up's pair from h, down's from ffn */
 
     rad_op op_norm = 0, op_gate_up = 0, op_act = 0, op_down = 0, op_ar = 0, op_add = 0;
@@ -113,9 +115,16 @@ inline int MlpKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
     RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_gate_up}, w.aq, w.x,
                                0, w_norm, 0));
     if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
+    if (!aq_in.op && w.nt_prep) {
+        RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype, {&wt_gate_up}, w.nt_prep, w.x,
+                                     &aq_in, "rmsnorm", g.eps, g.wadd, 0, w_norm, 0));
+        if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+        prep_in.declare_plain(b, w.h);
+    }
     if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
     RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ffn_in", l), g.max_tok, g.n_embd, w.h, {&wt_gate_up}));
-    op_gate_up = decl_ktq_proj(b, g.max_tok, 2 * g.n_ff, g.n_embd, g.dtype, wt_gate_up, w.h, w.gate_up, &aq_in, 0);
+    op_gate_up = decl_ktq_proj(b, g.max_tok, 2 * g.n_ff, g.n_embd, g.dtype, wt_gate_up, w.h, w.gate_up, &aq_in, 0,
+                               prep_in.op ? &prep_in : nullptr);
 
     op_act = rw(b, RAD_OP(b, "silu_mul",
                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff),
@@ -166,12 +175,15 @@ inline void MlpKTQ::step_rows(RadCtx* c, int64_t T, bool pend, bool defer,
                               const Beside* beside, bool pend_ar, bool skip_ar) const {
     /* AQ: from KTQI_AQ_MIN_ROWS rows the norm writes gate_up's planes, silu_mul down's */
     const KtqAq* aqi = nullptr;
-    if (pend && pend_ar && arn_at(T))
+    const KtqNtPrep* prepi = nullptr;
+    if (pend && pend_ar && arn_at(T)) {
         RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-    else
-        aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+        prepi = prep_in.issue_plain(c, T);
+    } else {
+        aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in, w.x, w.h, w_norm, &prepi);
+    }
     i8_in.issue(c, T);
-    issue_ktq_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi);
+    issue_ktq_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi, prepi);
     const KtqAq* aqd = aq_down.issue(c, T);
     if (!aqd) RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
     i8_down.issue(c, T);

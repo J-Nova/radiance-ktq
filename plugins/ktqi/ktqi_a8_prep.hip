@@ -689,7 +689,13 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
                        : (const void*)ktqi_aq_rmsnorm_kernel<false, R4dUnchained>;
       }
       q.psplit = a->M <= KTQI_AQ_PSPLIT_MAX_ROWS && a->planes > 1;
-      grid = dim3((unsigned)a->M, a->M <= KTQI_AQ_SPLIT_MAX_ROWS ? (unsigned)((a->K / 128 * (q.psplit ? a->planes : 1) + 7) / 8) : 1u);
+      {
+        /* Above 32 rows for sandwich (dual RMSNorm + LDS cache) or 64 rows for res=1, 1 WG/row already fills
+         * gfx1201's 64 CUs (>= 256..512 waves) without 6-7x redundant global reads and last-arriver xo rewrites. */
+        const int split_max = (a->res && (a->gp || a->scl)) ? 32 : (a->res ? 64 : KTQI_AQ_SPLIT_MAX_ROWS);
+        grid = dim3((unsigned)a->M,
+                    a->M <= split_max ? (unsigned)((a->K / 128 * (q.psplit ? a->planes : 1) + 7) / 8) : 1u);
+      }
       if (a->res && grid.y > 1) {   // no counters (or the test pin KTQI_PIN_AQ_RES_SPLIT_OFF): one workgroup a row
         if (ktqi_pins[KTQI_PIN_AQ_RES_SPLIT_OFF] || !(q.rctr = ktqi_aq_rctr_for(stream, a->xo))) grid.y = 1;
       }

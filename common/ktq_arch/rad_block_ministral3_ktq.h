@@ -83,6 +83,7 @@ struct Ministral3LayerKTQ {
     rad_weight norm = 0, ff_norm = 0;
     KtqDenseWeight wt_q{}, wt_k{}, wt_v{}, wt_o{}, wt_gate_up{}, wt_down{};
     KtqAq aq_qkv{}, aq_o{}, aq_gu{}, aq_down{};
+    KtqNtPrep prep_qkv{}, prep_gu{};
     KtqI8In i8_qkv{}, i8_o{}, i8_gu{}, i8_down{};
     rad_op in_norm = 0, in_gain = 0;
     rad_op op_q = 0, op_pack_q = 0, op_k = 0, op_pack_k = 0, op_v = 0;
@@ -103,6 +104,7 @@ struct Ministral3TrunkKTQ {
     Geom g{};
     Names nm{""}, source{""};
     KtqAqBuf aq_buf{};
+    KtqNtPrepBuf prep_buf{};
     rad_buf x = 0, h = 0, q = 0, k = 0, v = 0, qkv = 0, attn = 0, o = 0, gu = 0, ff = 0;
     rad_weight tok = 0, norm = 0;
     rad_op embed = 0, final_norm = 0, final_gain = 0;
@@ -153,6 +155,14 @@ struct Ministral3TrunkKTQ {
         aq_buf.name_xb = nm.f("ktq_aq_xb");
         aq_buf.rows_xb = std::min<int64_t>(T, KTQI_AQ_XB_MAX_ROWS);
         aq_buf.width_xb = ktq_aq_xb_row_width({{E, 3}, {Q, 1}, {F, 1}});
+        const char* nm_aq_f16 = nm.f("ktq_aq_f16");
+        aq_buf.name_f16 = nullptr;
+        aq_buf.rows_f16 = T;
+        aq_buf.width_f16 = ktq_aq_f16_row_width({{F, 1}});
+
+        prep_buf.name = nm.f("ktq_nt_prep");
+        prep_buf.rows = T;
+        prep_buf.width = ktq_nt_prep_row_width({{E, 3}, {E, 2}});
 
         auto bf16_weight = [&](const char* dest, const char* src,
                                std::initializer_list<int64_t> shape, RadWeightGroup group) {
@@ -254,21 +264,35 @@ struct Ministral3TrunkKTQ {
             RAD_ARCH_TRY(
                 l.i8_qkv.declare(b, nm.f("blk.%lld.attn_in", n), T, E, h,
                                  {&l.wt_q, &l.wt_k, &l.wt_v}));
-            l.op_q = decl_ktq_proj(b, T, Q, E, "bf16", l.wt_q, h, q, &l.aq_qkv, 0);
-            l.op_pack_q = rw(b,
-                             RAD_OP(b, "cast",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", Q),
-                                               RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
-                                    RAD_NOWEIGHTS),
-                             {q}, {qkv});
-            l.op_k = decl_ktq_proj(b, T, K, E, "bf16", l.wt_k, h, k, &l.aq_qkv, 1);
-            l.op_pack_k = rw(b,
-                             RAD_OP(b, "cast",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", K),
-                                               RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
-                                    RAD_NOWEIGHTS),
-                             {k}, {qkv});
-            l.op_v = decl_ktq_proj(b, T, K, E, "bf16", l.wt_v, h, v, &l.aq_qkv, 2);
+            if (!l.i8_qkv.op_q) {
+                RAD_ARCH_TRY(l.prep_qkv.declare(b, T, E, RAD_BF16,
+                                                {&l.wt_q, &l.wt_k, &l.wt_v}, &prep_buf, h,
+                                                &l.aq_qkv));
+            }
+            const KtqNtPrep* pqkv = l.prep_qkv.op ? &l.prep_qkv : nullptr;
+            if (l.wt_q.is_ktqi) {
+                l.op_q = decl_ktq_proj(b, T, Q, E, "bf16", l.wt_q, h, qkv, &l.aq_qkv, 0, pqkv);
+            } else {
+                l.op_q = decl_ktq_proj(b, T, Q, E, "bf16", l.wt_q, h, q, &l.aq_qkv, 0, pqkv);
+                l.op_pack_q = rw(b,
+                                 RAD_OP(b, "cast",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", Q),
+                                                   RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
+                                        RAD_NOWEIGHTS),
+                                 {q}, {qkv});
+            }
+            if (l.wt_k.is_ktqi) {
+                l.op_k = decl_ktq_proj(b, T, K, E, "bf16", l.wt_k, h, qkv, &l.aq_qkv, 1, pqkv);
+            } else {
+                l.op_k = decl_ktq_proj(b, T, K, E, "bf16", l.wt_k, h, k, &l.aq_qkv, 1, pqkv);
+                l.op_pack_k = rw(b,
+                                 RAD_OP(b, "cast",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", K),
+                                                   RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
+                                        RAD_NOWEIGHTS),
+                                 {k}, {qkv});
+            }
+            l.op_v = decl_ktq_proj(b, T, K, E, "bf16", l.wt_v, h, v, &l.aq_qkv, 2, pqkv);
 
             l.rope = rw(b,
                         decl_rotary(b, g, "ministral_rope",
@@ -311,7 +335,12 @@ struct Ministral3TrunkKTQ {
             if (l.aq_gu.op) ++n_aq_sites;
             RAD_ARCH_TRY(
                 l.i8_gu.declare(b, nm.f("blk.%lld.ffn_in", n), T, E, h, {&l.wt_gate_up}));
-            l.op_gate_up = decl_ktq_proj(b, T, 2 * F, E, "bf16", l.wt_gate_up, h, gu, &l.aq_gu, 0);
+            if (!l.i8_gu.op_q) {
+                RAD_ARCH_TRY(l.prep_gu.declare(b, T, E, RAD_BF16, {&l.wt_gate_up}, &prep_buf, h,
+                                               &l.aq_gu));
+            }
+            l.op_gate_up = decl_ktq_proj(b, T, 2 * F, E, "bf16", l.wt_gate_up, h, gu, &l.aq_gu, 0,
+                                         l.prep_gu.op ? &l.prep_gu : nullptr);
 
             l.act = rw(b,
                        RAD_OP(b, "silu",
@@ -325,9 +354,13 @@ struct Ministral3TrunkKTQ {
                                               RAD_STR("dtype", "bf16")),
                                    RAD_NOWEIGHTS),
                             {gu}, {ff});
+            aq_buf.name_f16 = nm_aq_f16;
+            aq_buf.allow_f16_weights = true;
             RAD_ARCH_TRY(l.aq_down.declare(b, T, F, "silu_mul", 0.0, 0.0, RAD_BF16, {&l.wt_down},
                                            &aq_buf, gu, 0, 0, 0));
-            if (l.aq_down.op) ++n_aq_sites;
+            aq_buf.allow_f16_weights = false;
+            aq_buf.name_f16 = nullptr;
+            if (l.aq_down.any()) ++n_aq_sites;
             RAD_ARCH_TRY(
                 l.i8_down.declare(b, nm.f("blk.%lld.ffn_down_in", n), T, F, ff, {&l.wt_down}));
             l.op_down = decl_ktq_proj(b, T, E, F, "bf16", l.wt_down, ff, o, &l.aq_down, 0);
@@ -360,13 +393,22 @@ struct Ministral3TrunkKTQ {
             RAD_ISSUE_N(c, l.in_norm, T, brows(x, T), brows(h, T));
             RAD_ISSUE_N(c, l.in_gain, T, brows(h, T), RAD_W(l.norm), brows(h, T));
 
-            const KtqAq* aq_qkv = l.aq_qkv.issue(c, T);
+            const KtqAq* aq_qkv = l.aq_qkv.op ? l.aq_qkv.issue(c, T) : nullptr;
+            const KtqNtPrep* prep_qkv = aq_qkv ? nullptr : l.prep_qkv.issue(c, T);
             l.i8_qkv.issue(c, T);
-            issue_ktq_proj(c, l.op_q, T, l.wt_q, h, q, aq_qkv);
-            RAD_ISSUE_N(c, l.op_pack_q, T, brows(q, T), bcol(qkv, 0, Q, T));
-            issue_ktq_proj(c, l.op_k, T, l.wt_k, h, k, aq_qkv);
-            RAD_ISSUE_N(c, l.op_pack_k, T, brows(k, T), bcol(qkv, Q, K, T));
-            issue_ktq_proj(c, l.op_v, T, l.wt_v, h, v, aq_qkv);
+            if (l.wt_q.is_ktqi) {
+                issue_ktq_proj_out_opd(c, l.op_q, T, l.wt_q, h, bcol(qkv, 0, Q, T), aq_qkv, prep_qkv);
+            } else {
+                issue_ktq_proj(c, l.op_q, T, l.wt_q, h, q, aq_qkv, prep_qkv);
+                RAD_ISSUE_N(c, l.op_pack_q, T, brows(q, T), bcol(qkv, 0, Q, T));
+            }
+            if (l.wt_k.is_ktqi) {
+                issue_ktq_proj_out_opd(c, l.op_k, T, l.wt_k, h, bcol(qkv, Q, K, T), aq_qkv, prep_qkv);
+            } else {
+                issue_ktq_proj(c, l.op_k, T, l.wt_k, h, k, aq_qkv, prep_qkv);
+                RAD_ISSUE_N(c, l.op_pack_k, T, brows(k, T), bcol(qkv, Q, K, T));
+            }
+            issue_ktq_proj(c, l.op_v, T, l.wt_v, h, v, aq_qkv, prep_qkv);
 
             RAD_ISSUE_N(c, l.rope, T, brows(qkv, T), pos);
             RAD_ISSUE_N(c, l.qscale, T, bcol(qkv, 0, Q, T), pos);
@@ -381,9 +423,10 @@ struct Ministral3TrunkKTQ {
             RAD_ISSUE_N(c, l.pre_ff, T, brows(x, T), brows(h, T));
             RAD_ISSUE_N(c, l.ff_gain, T, brows(h, T), RAD_W(l.ff_norm), brows(h, T));
 
-            const KtqAq* aq_gu = l.aq_gu.issue(c, T);
+            const KtqAq* aq_gu = l.aq_gu.op ? l.aq_gu.issue(c, T) : nullptr;
+            const KtqNtPrep* prep_gu = aq_gu ? nullptr : l.prep_gu.issue(c, T);
             l.i8_gu.issue(c, T);
-            issue_ktq_proj(c, l.op_gate_up, T, l.wt_gate_up, h, gu, aq_gu);
+            issue_ktq_proj(c, l.op_gate_up, T, l.wt_gate_up, h, gu, aq_gu, prep_gu);
 
             const KtqAq* aq_dn = l.aq_down.issue(c, T);
             if (!aq_dn) {

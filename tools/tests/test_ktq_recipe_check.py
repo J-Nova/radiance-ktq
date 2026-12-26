@@ -2241,12 +2241,23 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertNotEqual(res_split.returncode, 0)
             self.assertIn("shared-input activation mismatch on blk.0 attn", res_split.stderr)
 
+            # Valid FP8 activation modes MUST pass validation.
+            for good_kv in ("ktq.act.*=fp8g128", "ktq.act.*=fp8t"):
+                res_fp8 = _run_cli(
+                    "--validate-only", "--arch", "museglimmer",
+                    "--act-set", good_kv, str(base_recipe),
+                )
+                self.assertEqual(res_fp8.returncode, 0, f"expected acceptance for --act-set {good_kv}: {res_fp8.stderr}")
+
             # Malformed activation modes, embedded wildcards, and unknown stems MUST be refused.
             for bad_kv in (
                 "ktq.act.*=a8g0128",
                 "ktq.act.*=a8g64",
                 "ktq.act.*=A8G128",
                 "ktq.act.*=int8",
+                "ktq.act.*=fp8g0128",
+                "ktq.act.*=fp8g100",
+                "ktq.act.*=FP8T",
                 "ktq.act.blk.*.ffn_down.weight=f16",
                 "ktq.act.blk.0.ffn_dwon.weight=f16",
                 "bad.prefix.blk.0.ffn_down.weight=f16",
@@ -2256,6 +2267,152 @@ class KtqRecipeCheckTest(unittest.TestCase):
                     "--act-set", bad_kv, str(base_recipe),
                 )
                 self.assertNotEqual(res_bad.returncode, 0, f"expected refusal for --act-set {bad_kv}")
+
+    def test_cub_codebook_gemma4_mtp_and_ministral3_layouts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. codebook=cub accepted for 4.5..8 and refused below 4.5 (e.g. 4.25).
+            good_cub = Path(tmp) / "good-cub.recipe"
+            good_cub.write_text(
+                "blk.*.attn_q.weight       ktqi src=<level> codebook=cub rate=5.5\n"
+                "blk.*.attn_k.weight       ktqi src=<level> codebook=cub rate=6\n"
+                "blk.*.attn_v.weight       ktqi src=<level> codebook=cub rate=6\n"
+                "blk.*.attn_o.weight       ktqi src=<level> codebook=cub rate=5.5\n"
+                "blk.*.ffn_gate_up.weight  ktqi src=<level> codebook=cub rate=4.5\n"
+                "blk.*.ffn_down.weight     ktqi src=<level> codebook=cub rate=5.25\n"
+                "mtp.blk.*.attn_q.weight   ktqi src=<level> codebook=cub\n"
+                "mtp.blk.*.attn_o.weight   ktqi src=<level> codebook=cub\n"
+                "mtp.blk.*.ffn_gate_up.weight ktqi src=<level> codebook=cub\n"
+                "mtp.blk.*.ffn_down.weight ktqi src=<level> codebook=cub\n"
+                "mtp.pre_proj.weight       ktqi src=<level> codebook=cub\n"
+                "mtp.post_proj.weight      ktqi src=<level> codebook=cub\n"
+                "mtp.output.weight         ktqi src=<level> codebook=cub rate=7\n"
+                "mtp.output_norm.weight    cast dtype=bf16\n"
+                "mtp.blk.*.attn_norm.weight cast dtype=bf16\n"
+                "output.weight             ktqi src=<level> codebook=cub rate=7\n"
+                "token_embd.weight         cast dtype=bf16\n"
+                "output_norm.weight        cast dtype=bf16\n"
+                "blk.*.attn_norm.weight    cast dtype=bf16\n"
+                "blk.*.layer_scalar        cast dtype=bf16\n",
+                encoding="utf-8",
+            )
+            res_ok = _run_cli(
+                "--validate-only", "--arch", "gemma4",
+                "--act-set", "ktq.act.*=fp8g128",
+                "--act-set", "ktq.act.mtp.blk.0.attn_q.weight=f16",
+                str(good_cub),
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+
+            g4_lvl_bases = [
+                "model.language_model.layers.0.self_attn.q_proj",
+                "model.language_model.layers.0.self_attn.k_proj",
+                "model.language_model.layers.0.self_attn.v_proj",
+                "model.language_model.layers.0.self_attn.o_proj",
+                "model.language_model.layers.0.mlp.gate_proj",
+                "model.language_model.layers.0.mlp.up_proj",
+                "model.language_model.layers.0.mlp.down_proj",
+                "draft.model.layers.0.self_attn.q_proj",
+                "draft.model.layers.0.self_attn.o_proj",
+                "draft.model.layers.0.mlp.gate_proj",
+                "draft.model.layers.0.mlp.up_proj",
+                "draft.model.layers.0.mlp.down_proj",
+                "draft.pre_projection",
+                "draft.post_projection",
+                "draft.lm_head",
+                "lm_head",
+            ]
+            g4_lvl = [t for b in g4_lvl_bases for t in _roles(b)]
+            g4_ckpt = [
+                "model.language_model.embed_tokens.weight",
+                "model.language_model.norm.weight",
+                "model.language_model.layers.0.input_layernorm.weight",
+                "model.language_model.layers.0.layer_scalar",
+                "draft.model.norm.weight",
+                "draft.model.layers.0.input_layernorm.weight",
+            ]
+            d_g4 = Path(tmp) / "g4"
+            d_g4.mkdir()
+            lvl_g4, ckpt_g4 = _write_pair(d_g4, g4_lvl, g4_ckpt)
+            res_g4 = _run_cli("--strict", "--recipe", str(good_cub), lvl_g4, ckpt_g4)
+            self.assertEqual(res_g4.returncode, 0, res_g4.stderr + res_g4.stdout)
+            self.assertIn("layout:     gemma4\n", res_g4.stdout)
+
+            bad_cub = Path(tmp) / "bad-cub.recipe"
+            bad_cub.write_text("blk.*.ffn_down.weight ktqi src=<level> codebook=cub rate=4.25\n", encoding="utf-8")
+            res_bad_cub = _run_cli("--validate-only", "--arch", "gemma4", str(bad_cub))
+            self.assertNotEqual(res_bad_cub.returncode, 0)
+            self.assertIn("codebook=cub supports 4.5..8", res_bad_cub.stderr)
+
+            # 2. mistral3 / ministral3 (Nemotron-3.5-Embed/Rerank/Decision) layout + Pixtral + score.weight.
+            m3_recipe = Path(tmp) / "ministral3.recipe"
+            m3_recipe.write_text(
+                "blk.*.attn_q.weight       ktqi src=<level> codebook=cub rate=6\n"
+                "blk.*.attn_k.weight       ktqi src=<level> codebook=cub rate=6\n"
+                "blk.*.attn_v.weight       ktqi src=<level> codebook=cub rate=6\n"
+                "blk.*.attn_o.weight       ktqi src=<level> codebook=cub rate=6\n"
+                "blk.*.ffn_gate_up.weight  ktqi src=<level> codebook=cub rate=5.5\n"
+                "blk.*.ffn_down.weight     ktqi src=<level> codebook=cub rate=5.5\n"
+                "token_embd.weight         cast dtype=bf16\n"
+                "output_norm.weight        cast dtype=bf16\n"
+                "score.weight              cast dtype=bf16\n"
+                "blk.*.attn_norm.weight    cast dtype=bf16\n"
+                "blk.*.ffn_norm.weight     cast dtype=bf16\n"
+                "v.patch.weight            cast dtype=bf16\n"
+                "v.pre.weight              cast dtype=bf16\n"
+                "v.post.weight             cast dtype=bf16\n"
+                "v.merger.weight           cast dtype=bf16\n"
+                "v.linear1.weight          cast dtype=bf16\n"
+                "v.linear2.weight          cast dtype=bf16\n"
+                "v.blk.*.n1.weight         cast dtype=bf16\n"
+                "v.blk.*.n2.weight         cast dtype=bf16\n"
+                "v.blk.*.qkv.weight        cast dtype=bf16\n"
+                "v.blk.*.out.weight        cast dtype=bf16\n"
+                "v.blk.*.gate_up.weight    cast dtype=bf16\n"
+                "v.blk.*.down.weight       cast dtype=bf16\n",
+                encoding="utf-8",
+            )
+            m3_lvl_bases = [
+                "language_model.layers.0.self_attn.q_proj",
+                "language_model.layers.0.self_attn.k_proj",
+                "language_model.layers.0.self_attn.v_proj",
+                "language_model.layers.0.self_attn.o_proj",
+                "language_model.layers.0.mlp.gate_proj",
+                "language_model.layers.0.mlp.up_proj",
+                "language_model.layers.0.mlp.down_proj",
+            ]
+            m3_lvl = [t for b in m3_lvl_bases for t in _roles(b)]
+            m3_ckpt = [
+                "language_model.embed_tokens.weight",
+                "language_model.norm.weight",
+                "language_model.score.weight",
+                "language_model.layers.0.input_layernorm.weight",
+                "language_model.layers.0.post_attention_layernorm.weight",
+                "vision_tower.patch_conv.weight",
+                "vision_tower.ln_pre.weight",
+                "multi_modal_projector.norm.weight",
+                "multi_modal_projector.patch_merger.merging_layer.weight",
+                "multi_modal_projector.linear_1.weight",
+                "multi_modal_projector.linear_2.weight",
+                "vision_tower.transformer.layers.0.attention_norm.weight",
+                "vision_tower.transformer.layers.0.ffn_norm.weight",
+                "vision_tower.transformer.layers.0.attention.q_proj.weight",
+                "vision_tower.transformer.layers.0.attention.k_proj.weight",
+                "vision_tower.transformer.layers.0.attention.v_proj.weight",
+                "vision_tower.transformer.layers.0.attention.o_proj.weight",
+                "vision_tower.transformer.layers.0.feed_forward.gate_proj.weight",
+                "vision_tower.transformer.layers.0.feed_forward.up_proj.weight",
+                "vision_tower.transformer.layers.0.feed_forward.down_proj.weight",
+            ]
+            d_m3 = Path(tmp) / "m3"
+            d_m3.mkdir()
+            lvl_m3, ckpt_m3 = _write_pair(d_m3, m3_lvl, m3_ckpt)
+            res_m3 = _run_cli(
+                "--strict", "--arch", "mistral3",
+                "--act-set", "ktq.act.*=fp8g128",
+                "--recipe", str(m3_recipe), lvl_m3, ckpt_m3,
+            )
+            self.assertEqual(res_m3.returncode, 0, res_m3.stderr + res_m3.stdout)
+            self.assertIn("layout:     ministral3\n", res_m3.stdout)
 
 
 if __name__ == "__main__":

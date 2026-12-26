@@ -2176,6 +2176,70 @@ void test_ktq_eblock(const RadQuantizerInfo* const* all, int n_all) {
               "the other decoders pass on eblock");
 }
 
+void test_cub_and_gemma4_mtp_blk() {
+    std::string dir = make_dir_raw(
+        "{ \"quantization_config\": { \"quant_method\": \"ktq\" }, \"text_config\": { \"num_hidden_layers\": 1 } }",
+        "[{\"stamp\": \"cub\", \"args\": {\"codebook\": \"cub\"}}]");
+    std::vector<char> tr_dn = proj_i("language_model.model.layers.0.mlp.down_proj", 256, 128, 84, 7301);
+    std::vector<char> tr_mq = proj_i("draft.model.layers.0.self_attn.q_proj", 128, 256, 80, 7302);
+    std::vector<char> tr_mhd = proj_i("draft.lm_head", 128, 256, 112, 7303);
+    std::vector<char> tr_mpre = proj_i("draft.pre_projection", 256, 128, 96, 7304);
+    std::vector<char> tr_low = proj_i("model.language_model.layers.0.self_attn.k_proj", 128, 128, 64, 7305);
+    write_st_file(dir);
+    DIRNH_BAD.push_back(dir);
+
+    Opts op = base(dir);
+    op.s("codebook", "cub");
+
+    struct Case {
+        const char* wname;
+        int64_t rows;
+        int64_t cols;
+        int want_m;
+        const std::vector<char>* src;
+        const char* label;
+    } cases[] = {
+        { "blk.0.ffn_down.weight",   128, 256,  84, &tr_dn,   "cub mistral3 ffn_down K5.25" },
+        { "mtp.blk.0.attn_q.weight", 256, 128,  80, &tr_mq,   "cub gemma4 mtp.blk.0.attn_q K5" },
+        { "mtp.output.weight",       256, 128, 112, &tr_mhd,  "cub gemma4 mtp.output K7" },
+        { "mtp.pre_proj.weight",     128, 256,  96, &tr_mpre, "cub gemma4 mtp.pre_proj K6" },
+    };
+
+    for (const auto& c : cases) {
+        RadEncoding e{};
+        int m = 0, cb = 0, stk = 0;
+        int64_t r = 0, col = 0;
+        check(enc_i(c.wname, c.rows, c.cols, op, &e) == RAD_OK &&
+              ktqi_encoding_read(&e, &m, &cb, &stk, &r, &col) == RAD_OK &&
+              m == c.want_m && cb == KTQI_CB_CUB && !stk && r == c.rows && col == c.cols,
+              (std::string("ktqi: ") + c.label + " encodes").c_str());
+
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, c.wname, c.rows, c.cols, op, &pl) == RAD_OK,
+              (std::string("ktqi: ") + c.label + " quantizes").c_str());
+
+        KtqiView v{};
+        v.rows = c.rows; v.cols = c.cols; v.m = c.want_m; v.cb = KTQI_CB_CUB;
+        v.record = reinterpret_cast<const uint32_t*>(pl[KTQI_PLANE_RECORD].data());
+        std::vector<float> got((size_t)(c.rows * c.cols));
+        check(ktqi_decode_what_rows(&v, 0, c.rows, got.data()) == 0 &&
+              got == what_from_source(*c.src, c.cols, c.rows, c.want_m, KTQI_CB_CUB),
+              (std::string("ktqi: ") + c.label + " W_hat matches cub source tiles").c_str());
+    }
+
+    RadEncoding ebad{};
+    check(enc_i("blk.0.attn_k.weight", 128, 128, op, &ebad) == RAD_E_DTYPE,
+          "ktqi: cub rejects source trellis below K4.5 (K4)");
+    Opts op_bad_rate = base(dir);
+    op_bad_rate.s("codebook", "cub").s("rate", "4.25");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, op_bad_rate, &ebad) == RAD_E_INVAL,
+          "ktqi: cub rejects recipe rate=4.25");
+    Opts op_mismatch = base(dir);
+    op_mismatch.s("codebook", "mad");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, op_mismatch, &ebad) == RAD_E_DTYPE,
+          "ktqi: stamp codebook=cub rejects recipe codebook=mad");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2244,6 +2308,7 @@ int main(int argc, char** argv) {
     test_m7_ple_token_embd();
     test_gemma4_ple_and_mtp_stems();
     test_language_model_layers_prefix();
+    test_cub_and_gemma4_mtp_blk();
     test_ktq_hpack(q_hp);
     {
         const RadQuantizerInfo* const all[] = { QI, q_leg, q_hp, q_eb };

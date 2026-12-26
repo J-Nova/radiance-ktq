@@ -63,6 +63,7 @@ struct GdnKTQ {
         rad_buf kkt  = 0;   /* [max_tok, n_head_v, chunk]  the within-chunk inverse */
         rad_buf o    = 0;   /* [max_tok, n_head_v, head_v] */
         KtqAqBuf* aq = nullptr;   /* AQ's shared row buffer (ktq_dense_op.h) */
+        KtqNtPrepBuf* nt_prep = nullptr;   /* shared multi-plane f16 rotation buffer */
     };
 
     struct Src {
@@ -87,6 +88,7 @@ struct GdnKTQ {
     KtqDenseWeight wt_in{}, wt_z{}, wt_out{};
     KtqDenseWeight wt_ab{};   /* fused layers: a | b | padding, a trellis weight in the qkv / z group */
     KtqAq aq_in{};   /* AQ: the norm for qkv / z (and ssm_ab); h still written when plain a / b read it */
+    KtqNtPrep prep_in{};   /* fused rmsnorm + multi-plane f16 rotation for qkv / z (/ ab) */
     KtqI8In i8_in{}, i8_out{};   /* int8 groups (ktq_dense_op.h): qkv / z (/ ab)'s pair from h, out's from o */
     rad_weight w_a = 0, w_b = 0;   /* the plain gate and beta projections */
 
@@ -231,20 +233,35 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                    {&wt_in, &wt_z, &wt_ab}, w.aq, w.x, 0, w_norm, 0));
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
+        if (!aq_in.op && w.nt_prep) {
+            const bool need_h = !ktq_aq_f16_weight(wt_in) || !ktq_aq_f16_weight(wt_z) || !ktq_aq_f16_weight(wt_ab);
+            RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype, {&wt_in, &wt_z, &wt_ab}, w.nt_prep,
+                                         w.x, &aq_in, "rmsnorm", g.eps, g.wadd, 0, w_norm, need_h ? w.h : 0));
+            if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+            prep_in.declare_plain(b, w.h);
+        }
+        const KtqNtPrep* prepi = prep_in.op ? &prep_in : nullptr;
         RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h, {&wt_in, &wt_z, &wt_ab}));
         op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
-                               KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_in));
+                               KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_in), prepi);
         op_ab = decl_ktq_proj(b, g.max_tok, cfg.ab_rows, g.n_embd, g.dtype, wt_ab, w.h, w.ab, &aq_in,
-                               KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_ab));
+                               KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_ab), prepi);
         op_z  = decl_ktq_proj(b, g.max_tok, v_dim, g.n_embd, g.dtype, wt_z,  w.h, w.z, &aq_in,
-                               KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_z));
+                               KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_z), prepi);
     } else {
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_in, &wt_z}, w.aq,
                                    w.x, 0, w_norm, w.h));
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
+        if (!aq_in.op && w.nt_prep) {
+            RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype, {&wt_in, &wt_z}, w.nt_prep, w.x,
+                                         &aq_in, "rmsnorm", g.eps, g.wadd, 0, w_norm, w.h));
+            if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+            prep_in.declare_plain(b, w.h);
+        }
+        const KtqNtPrep* prepi = prep_in.op ? &prep_in : nullptr;
         RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h, {&wt_in, &wt_z}));
         op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
-                               KtqAq::plane_of({&wt_in, &wt_z}, &wt_in));
+                               KtqAq::plane_of({&wt_in, &wt_z}, &wt_in), prepi);
         /* a/b: plain bf16 projections, the GDN ops' separate gate and beta operands. */
         op_a = rw(b, RAD_OP(b, "gemm_nt",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.a_rows),
@@ -257,7 +274,7 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                             RAD_WEIGHTS(w_b)),
                      {w.h}, {w.b});
         op_z  = decl_ktq_proj(b, g.max_tok, v_dim, g.n_embd, g.dtype, wt_z,  w.h, w.z, &aq_in,
-                               KtqAq::plane_of({&wt_in, &wt_z}, &wt_z));
+                               KtqAq::plane_of({&wt_in, &wt_z}, &wt_z), prepi);
     }
     if (want_arn && (!aq_in.op || arn_aq)) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
     /* the gate and beta as the GDN ops read them: ssm_ab's output (column views at issue) or the plain pair */
@@ -391,21 +408,23 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
     /* AQ: from KTQI_AQ_MIN_ROWS rows the norm writes qkv / z's planes (and ssm_ab's, or h for plain a / b) in one
      * launch */
     const KtqAq* aqi = nullptr;
+    const KtqNtPrep* prepi = nullptr;
     if (pend && pend_ar && arn_at(T)) {
         RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+        prepi = prep_in.issue_plain(c, T);
     } else {
-        aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+        aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in, w.x, w.h, w_norm, &prepi);
     }
     i8_in.issue(c, T);
-    issue_ktq_proj(c, op_in, T, wt_in, w.h, w.in, aqi);
+    issue_ktq_proj(c, op_in, T, wt_in, w.h, w.in, aqi, prepi);
     const bool fused = cfg.ab_rows > 0;
     if (fused) {
-        issue_ktq_proj(c, op_ab, T, wt_ab, w.h, w.ab, aqi);
+        issue_ktq_proj(c, op_ab, T, wt_ab, w.h, w.ab, aqi, prepi);
     } else {
         RAD_ISSUE(c, op_a, brows(w.h, T), RAD_W(w_a), brows(w.a, T));
         RAD_ISSUE(c, op_b, brows(w.h, T), RAD_W(w_b), brows(w.b, T));
     }
-    issue_ktq_proj(c, op_z,  T, wt_z,  w.h, w.z, aqi);
+    issue_ktq_proj(c, op_z,  T, wt_z,  w.h, w.z, aqi, prepi);
     /* the gate and beta over n rows: column views of ssm_ab's output (the rank's own value heads: a's rows at
      * rank * a_rows, b's at n_head_v_all + rank * b_rows; world 1: 0 / a_rows), or the plain buffers */
     const int64_t av0 = g.rank * cfg.a_rows;
@@ -557,20 +576,21 @@ inline void GdnKTQ::step_pieces(RadCtx* c, const RadBatch* batch, ArPieces* piec
         const int64_t n  = p == 0 ? R : T - R;
         const int32_t* cu = pieces->cu + p;
         const KtqAq* aqi = aq_in.issue_rows(c, r0, n);
-        if (!aqi)
+        const KtqNtPrep* prepi = aqi ? nullptr : prep_in.issue_rows(c, r0, n);
+        if (!aqi && !prepi)
             RAD_ISSUE_N(c, op_norm, n, brow_slice(w.x, r0, n, g.n_embd), RAD_W(w_norm),
                         brow_slice(w.h, r0, n, g.n_embd));
         i8_in.issue_rows(c, r0, n);
-        issue_ktq_proj_rows(c, op_in, n, r0, wt_in, w.h, g.n_embd, w.in, conv_dim, aqi);
+        issue_ktq_proj_rows(c, op_in, n, r0, wt_in, w.h, g.n_embd, w.in, conv_dim, aqi, -1, prepi);
         if (fused) {
-            issue_ktq_proj_rows(c, op_ab, n, r0, wt_ab, w.h, g.n_embd, w.ab, cfg.ab_rows, aqi);
+            issue_ktq_proj_rows(c, op_ab, n, r0, wt_ab, w.h, g.n_embd, w.ab, cfg.ab_rows, aqi, -1, prepi);
         } else {
             RAD_ISSUE_N(c, op_a, n, brow_slice(w.h, r0, n, g.n_embd), RAD_W(w_a),
                         brow_slice(w.a, r0, n, cfg.a_rows));
             RAD_ISSUE_N(c, op_b, n, brow_slice(w.h, r0, n, g.n_embd), RAD_W(w_b),
                         brow_slice(w.b, r0, n, cfg.b_rows));
         }
-        issue_ktq_proj_rows(c, op_z, n, r0, wt_z, w.h, g.n_embd, w.z, v_dim, aqi);
+        issue_ktq_proj_rows(c, op_z, n, r0, wt_z, w.h, g.n_embd, w.z, v_dim, aqi, -1, prepi);
         RAD_ISSUE_N(c, op_conv_prep, n,
                     brows(w.in, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
                     kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),

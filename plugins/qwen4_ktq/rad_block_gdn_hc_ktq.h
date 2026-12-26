@@ -73,6 +73,7 @@ struct GdnHcKTQ {
         rad_buf   kkt  = 0;             /* [max_tok, n_head_v, chunk] bf16 */
         ActQ      o{};                  /* [max_tok, n_head_v, head_v] */
         KtqAqBuf* aq   = nullptr;       /* shared KTQ AQ row buffer (pure-KTQ a8g128 containers) */
+        KtqNtPrepBuf* nt_prep = nullptr; /* shared multi-plane f16 rotation buffer */
     };
 
     struct Src {
@@ -101,6 +102,7 @@ struct GdnHcKTQ {
     LinearQ        in_lin{}, z_lin{}, out_lin{};
     QuantAct       q_o{};
     KtqAq          aq_in{}, aq_out{};
+    KtqNtPrep      prep_in{};
     KtqI8In        i8_in{}, i8_out{};
     bool           cr_codes = false;
 
@@ -260,21 +262,31 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         if (cfg.ab_rows > 0) {
             RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
                                        {&wt_in, &wt_z, &wt_ab}, w.aq, w.h.x, 0, 0, 0));
+            if (w.nt_prep)
+                RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                             {&wt_in, &wt_z, &wt_ab}, w.nt_prep, w.h.x,
+                                             aq_in.op ? &aq_in : nullptr));
+            const KtqNtPrep* prepi = prep_in.op ? &prep_in : nullptr;
             RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h.x,
                                        {&wt_in, &wt_z, &wt_ab}));
             op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h.x, w.in,
-                                  &aq_in, KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_in));
+                                  &aq_in, KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_in), prepi);
             op_ab = decl_ktq_proj(b, g.max_tok, cfg.ab_rows, g.n_embd, g.dtype, wt_ab, w.h.x, w.ab,
-                                  &aq_in, KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_ab));
+                                  &aq_in, KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_ab), prepi);
             op_z  = decl_ktq_proj(b, g.max_tok, v_dim, g.n_embd, g.dtype, wt_z, w.h.x, w.z,
-                                  &aq_in, KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_z));
+                                  &aq_in, KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_z), prepi);
         } else {
             RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
                                        {&wt_in, &wt_z}, w.aq, w.h.x, 0, 0, 0));
+            if (w.nt_prep)
+                RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                             {&wt_in, &wt_z}, w.nt_prep, w.h.x,
+                                             aq_in.op ? &aq_in : nullptr));
+            const KtqNtPrep* prepi = prep_in.op ? &prep_in : nullptr;
             RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h.x,
                                        {&wt_in, &wt_z}));
             op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h.x, w.in,
-                                  &aq_in, KtqAq::plane_of({&wt_in, &wt_z}, &wt_in));
+                                  &aq_in, KtqAq::plane_of({&wt_in, &wt_z}, &wt_in), prepi);
             if (bf16_fused_ab) {
                 op_ab = rw(b, RAD_OP(b, "gemm_nt",
                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
@@ -295,7 +307,7 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                           {w.h.x}, {w.b});
             }
             op_z  = decl_ktq_proj(b, g.max_tok, v_dim, g.n_embd, g.dtype, wt_z, w.h.x, w.z,
-                                  &aq_in, KtqAq::plane_of({&wt_in, &wt_z}, &wt_z));
+                                  &aq_in, KtqAq::plane_of({&wt_in, &wt_z}, &wt_z), prepi);
         }
     }
 
@@ -457,17 +469,18 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         }
     } else {
         const KtqAq* aqi = aq_in.issue(c, T);
+        const KtqNtPrep* prepi = aqi ? nullptr : prep_in.issue(c, T);
         i8_in.issue(c, T);
-        issue_ktq_proj(c, op_in, T, wt_in, w.h.x, w.in, aqi);
+        issue_ktq_proj(c, op_in, T, wt_in, w.h.x, w.in, aqi, prepi);
         if (cfg.ab_rows > 0) {
-            issue_ktq_proj(c, op_ab, T, wt_ab, w.h.x, w.ab, aqi);
+            issue_ktq_proj(c, op_ab, T, wt_ab, w.h.x, w.ab, aqi, prepi);
         } else if (cfg.fused_ab_bf16) {
             RAD_ISSUE(c, op_ab, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
         } else {
             RAD_ISSUE(c, op_a, brows(w.h.x, T), RAD_W(w_a), brows(w.a, T));
             RAD_ISSUE(c, op_b, brows(w.h.x, T), RAD_W(w_b), brows(w.b, T));
         }
-        issue_ktq_proj(c, op_z, T, wt_z, w.h.x, w.z, aqi);
+        issue_ktq_proj(c, op_z, T, wt_z, w.h.x, w.z, aqi, prepi);
     }
 
     auto gqkv = [&](int64_t n) {

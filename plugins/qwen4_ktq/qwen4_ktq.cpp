@@ -320,6 +320,7 @@ struct Model {
     rad_buf          b_gq = 0, b_gk = 0, b_gv = 0, b_gdec = 0, b_gbeta = 0, b_gkkt = 0;
     ActQ             a_go{};
     KtqAqBuf         aq{};
+    KtqNtPrepBuf     nt_prep{};
 #if QWEN4_KTQ_DENSE
     rad_buf          b_ffn_gu = 0, b_ffn = 0;
 #else
@@ -1910,6 +1911,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.name_xb  = nm.f("aq_xb");
     m.aq.rows_xb  = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
     m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { g.n_ff, 1 } });
+    m.nt_prep.name  = nm.f("nt_prep");
+    m.nt_prep.rows  = T;
+    m.nt_prep.width = ktq_nt_prep_row_width({ { g.n_embd, 3 } });
 #else
     m.b_rlogits = decl_b(b, nm.f("moe_logits"), m.moecfg.f32_router ? RAD_F32 : g.act_dtype,
                          {T, m.moecfg.n_expert_all});
@@ -1949,6 +1953,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.aq.name_xb  = nm.f("aq_xb");
         m.aq.rows_xb  = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
         m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { sh_w, 1 } });
+        m.nt_prep.name  = nm.f("nt_prep");
+        m.nt_prep.rows  = T;
+        m.nt_prep.width = ktq_nt_prep_row_width({ { g.n_embd, 3 } });
     }
 #endif
 
@@ -2007,6 +2014,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     aw.attn    = m.a_attn;
     aw.cos_sin = m.b_rope_cs;
     aw.aq      = m.trunk_i8 ? nullptr : &m.aq;
+    aw.nt_prep = m.trunk_i8 ? nullptr : &m.nt_prep;
 
     GdnHcKTQ::Wire gw{};
     gw.h    = m.a_x;
@@ -2023,6 +2031,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     gw.kkt  = m.b_gkkt;
     gw.o    = m.a_go;
     gw.aq   = m.trunk_i8 ? nullptr : &m.aq;
+    gw.nt_prep = m.trunk_i8 ? nullptr : &m.nt_prep;
 
 #if QWEN4_KTQ_DENSE
     MlpHcKTQ::Wire mw{};
@@ -2030,6 +2039,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.gate_up = m.b_ffn_gu;
     mw.ffn     = m.b_ffn;
     mw.aq      = &m.aq;
+    mw.nt_prep = &m.nt_prep;
 #else
     MoeQKTQ::Wire mw{};
     mw.h          = m.a_x;
@@ -2049,6 +2059,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.sff        = m.a_sff;
     mw.sout       = m.b_sout;
     mw.aq         = m.trunk_i8 ? nullptr : &m.aq;
+    mw.nt_prep    = m.trunk_i8 ? nullptr : &m.nt_prep;
 #endif
 
     const int pipe_overlap = m.pipe_on ? 1 : 0;
@@ -2357,6 +2368,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, (int)l,
                                       ctx->cvec, proj_on, m.b_h, m.hccfg.hc, 0, row_gates));
     }
+    if ((m.pipe_on || m.has_qsa) && m.nt_prep.buf) RAD_ARCH_TRY(rad_buf_concurrent(b, m.nt_prep.buf));
 
 #if !QWEN4_KTQ_DENSE
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) {

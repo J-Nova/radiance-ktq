@@ -440,6 +440,7 @@ struct MoeQKTQ {
         KtqAqBuf* aq    = nullptr; /* optional shared KTQ AQ row buffer for KTQ shared experts */
         const KtqAq* aq_in = nullptr; /* optional caller KtqAq site on w.h.x for KTQ op_sh_gu */
         int     aq_in_plane = 0;   /* plane index inside w.aq_in for op_sh_gu */
+        KtqNtPrepBuf* nt_prep = nullptr; /* optional shared multi-plane f16 rotation buffer */
     };
 
     /* Checkpoint names. `experts` is a prefix ("....mlp.experts") from which per-expert names are
@@ -517,6 +518,7 @@ struct MoeQKTQ {
     LinearQ         sh_gate_up{}, sh_down{};
     KtqDenseWeight wt_sh_gu{}, wt_sh_dn{};
     KtqAq           aq_sh_dn{};
+    KtqNtPrep       prep_sh_gu{};
     KtqI8In         i8_sh_gu{}, i8_sh_dn{};
     rad_op          op_sh_gu = 0, op_sh_dn = 0;
     bool            sh_gu_ktq = false, sh_dn_ktq = false;
@@ -2727,12 +2729,18 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             RAD_ARCH_TRY(decl_ktq_weight_span(b, gu_wn, 2 * c.n_ff_shared, g.n_embd,
                                                RAD_SHARD_ROW, grp_layer(l), 2, sh_parts, &wt_sh_gu,
                                                g.world, sh_lo, sh_hi, sh_tot));
+            if (w.nt_prep && wt_sh_gu.is_ktqi && wt_sh_gu.w_suh1 && !w.aq_in) {
+                RAD_ARCH_TRY(prep_sh_gu.declare(b, c.rows, g.n_embd, g.act_dtype,
+                                                { &wt_sh_gu }, w.nt_prep, w.h.x, nullptr));
+                if (prep_sh_gu.buf) RAD_ARCH_TRY(rad_buf_concurrent(b, prep_sh_gu.buf));
+            }
             RAD_ARCH_TRY(i8_sh_gu.declare(b, nm.f("blk.%d.ffn_gate_up_shexp_in", l), g.max_tok,
                                           g.n_embd, w.h.x, { &wt_sh_gu }));
             if (i8_sh_gu.q8) RAD_ARCH_TRY(rad_buf_concurrent(b, i8_sh_gu.q8));
             if (i8_sh_gu.s8) RAD_ARCH_TRY(rad_buf_concurrent(b, i8_sh_gu.s8));
             op_sh_gu = decl_ktq_proj(b, c.rows, 2 * c.n_ff_shared, g.n_embd, g.dtype,
-                                      wt_sh_gu, w.h.x, w.sgu, w.aq_in, w.aq_in_plane);
+                                      wt_sh_gu, w.h.x, w.sgu, w.aq_in, w.aq_in_plane,
+                                      prep_sh_gu.op ? &prep_sh_gu : nullptr);
             if (!op_sh_gu) return RAD_E_INVAL;
         } else {
             Geom sh_gu_g = g;
@@ -3553,9 +3561,10 @@ inline void MoeQKTQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
         /* w.aq_in stores step-wide rows from offset 0, so only a single-pass step can read it here. */
         const KtqAq* aq_gu = (r0 == 0 && rows == T && w.aq_in && w.aq_in->op &&
                               wt_sh_gu.is_ktqi && w.aq_in->takes(rows)) ? w.aq_in : nullptr;
+        const KtqNtPrep* prep_gu = aq_gu ? nullptr : prep_sh_gu.issue_rows(c_, r0, rows);
         i8_sh_gu.issue_rows(c_, r0, rows);
         issue_ktq_proj_rows(c_, op_sh_gu, rows, r0, wt_sh_gu, w.h.x, g.n_embd, w.sgu,
-                            2 * c.n_ff_shared, aq_gu);
+                            2 * c.n_ff_shared, aq_gu, -1, prep_gu);
     }
     else
         sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);

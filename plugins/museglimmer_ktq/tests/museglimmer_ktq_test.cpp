@@ -695,7 +695,7 @@ void test_mixed_bf16_kv_attention_group() {
         ctx.max_spec = 15;
         ctx.tp_wire_lossy = 0;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
-        assert(count_op(b, "ktqi_nt_prep") == kLayers);
+        assert(count_op(b, "ktqi_nt_prep") == 6 * kLayers - 2);
         assert(count_op(b, "ktqi_actq") > 0);
         assert(count_op(b, "gemm_nt") >= 2 * kLayers);  /* trunk k/v + DFlash-2 conv/selector */
         assert(count_op(b, "ktqi_dense") == 5 * kLayers);
@@ -760,6 +760,44 @@ void test_mixed_bf16_kv_attention_group() {
             auto pk = kit(b, {}, { 200 });
             pk->b.n_out = 0;
             pk->b.out_ids = nullptr;
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+        }
+    }
+
+    /* 3. Mixed f16 (q_proj/gate_proj) + a8g128 (k_proj/v_proj) attention group: aq_attn stays off,
+     * 2-plane fused prep_attn covers q_proj+gate_proj across all T and emits normalized m.b_h for a8g128 k/v. */
+    for (int world : { 1, 4 }) {
+        fill_mixed_bf16_kv_trunk(48);
+        for (int l = 0; l < kLayers; ++l) {
+            char b0[64], b1[64];
+            std::snprintf(b0, sizeof b0, "blk.%d.attn_k.weight", l);
+            std::snprintf(b1, sizeof b1, "blk.%d.attn_v.weight", l);
+            g_weights.push_back({ b0, 48, KTQI_CB_MAD, 0, 2 * kHd, kEmbd, 0, 0 });
+            g_weights.push_back({ b1, 48, KTQI_CB_MAD, 0, 2 * kHd, kEmbd, 0, 0 });
+        }
+        add_dflash2_i8_weights();
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.m.n_head = 32;
+        for (int l = 0; l < kLayers; ++l) {
+            mk.set(("ktq.act.blk." + std::to_string(l) + ".attn_k.weight").c_str(), "a8g128");
+            mk.set(("ktq.act.blk." + std::to_string(l) + ".attn_v.weight").c_str(), "a8g128");
+        }
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_tok = 1024;
+        ctx.max_spec = 15;
+        ctx.tp_wire_lossy = 0;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "ktqi_nt_prep") == 6 * kLayers - 2);
+        for (int l = 0; l < kLayers; ++l) {
+            const auto& lay = museglimmer_ktq::g_model[0].layers[(size_t)l];
+            assert(lay.prep_attn.op != 0 && lay.prep_attn.planes == 2 && lay.prep_attn.has_non_prep);
+            assert(lay.prep_attn.h == museglimmer_ktq::g_model[0].b_h);
+        }
+        for (int T : { 1, 16, 128, 200 }) {
+            auto pk = (T >= 128) ? kit(b, {}, { T }) : kit(b, { T }, {});
             auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
             assert(passes.size() == 1 && passes[0]->step_fail.empty());
             assert(report_lint(lint_step(b, view(passes))) == 0);
@@ -1141,7 +1179,7 @@ void test_optimize_to_death_paths() {
         {
             RadBuilder bdef;
             assert(museglimmer_ktq::declare(&bdef, mk.meta(), &ctx) == RAD_OK);
-            assert(count_op(bdef, "ktqi_nt_prep") == kLayers);
+            assert(count_op(bdef, "ktqi_nt_prep") == 6 * kLayers - 2);
             assert(count_op(bdef, "ktqi_actq") >= 4 * kLayers);
         }
 
@@ -1150,16 +1188,17 @@ void test_optimize_to_death_paths() {
         setenv("RADIANCE_MUSE_PREFILL_PIPE", "1", 1);
         RadBuilder b;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
-        assert(count_op(b, "ktqi_nt_prep") == kLayers);
+        assert(count_op(b, "ktqi_nt_prep") == 6 * kLayers - 2);
 
-        /* T=1024 mid-chunk prefill on f16: 2 slices per overlapped layer (0..6), skipped on FV-A3 layer 7. */
+        /* T=1024 mid-chunk prefill on f16: 2 slices x (prep_attn + prep_ffn) per overlapped layer (0..6),
+         * plus 1 whole prep_attn on FV-A3 layer 7 (k/v only). */
         auto pk_mid = kit(b, {}, { 1024 });
         pk_mid->b.n_out = 0;
         pk_mid->b.out_ids = nullptr;
         auto p_mid = run_passes(b, museglimmer_ktq::step, { pk_mid.get() }, 0, 2);
         assert(p_mid.size() == 1 && p_mid[0]->step_fail.empty());
         assert(report_lint(lint_step(b, view(p_mid))) == 0);
-        assert(count_issued(b, *p_mid[0], "ktqi_nt_prep") == 2 * (kLayers - 1));
+        assert(count_issued(b, *p_mid[0], "ktqi_nt_prep") == 4 * (kLayers - 1) + 1);
 
         /* KTQ_FUSE_NT_PREP=0 disables ktqi_nt_prep declaration cleanly. */
         setenv("KTQ_FUSE_NT_PREP", "0", 1);
@@ -2091,8 +2130,8 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
              * Only the last-layer fv_last_rows (R=1) takes aq_o(f16) + muse_ar_sandwich_norm_rot + aq_down(f16). */
             assert(count_issued(bon, *p256[0], "muse_ar_sandwich_norm_rot") == 1);
             assert(count_issued(bon, *p256[0], "muse_sandwich_norm_rot") == 0);
-            assert(count_issued(bon, *p256[0], "muse_sandwich_norm") == 2 * kLayers - 2);
-            assert(count_issued(bon, *p256[0], "ktqi_nt_prep") == kLayers);
+            assert(count_issued(bon, *p256[0], "muse_sandwich_norm") == 0);
+            assert(count_issued(bon, *p256[0], "ktqi_nt_prep") == 2 * kLayers - 1);
             assert(count_issued(bon, *p256[0], "muse_sigmoid_mul") == kLayers - 1);
             assert(count_issued(bon, *p256[0], "silu_mul") == kLayers - 1);
             assert(count_issued(bon, *p256[0], "ktqi_actq") == 2);  /* last-layer R=1 o + down */
@@ -2706,6 +2745,131 @@ void test_mixed_ktqi_i8_attention_group() {
     std::printf("  -> OK\n");
 }
 
+void test_hybrid_cub_and_mad_a8g128() {
+    std::printf("[TEST] hybrid mad (a8g128) + cub (f16) container, cub output.weight, and rerank disable...\n");
+
+    auto find_w = [](const std::string& name) -> TestWeight& {
+        for (auto& w : g_weights)
+            if (w.name == name) return w;
+        assert(false && "weight not found");
+        return g_weights[0];
+    };
+
+    /* 1. Hybrid trunk (layer 0 mixed mad+cub at K4.5/K5.0/K5.25, layers 1..7 mad) + cub R16 head + DFlash2, with ktq.act.*=a8g128. */
+    {
+        fill_ktq_trunk(48);
+        find_w("blk.0.attn_k.weight").cb = KTQI_CB_CUB;
+        find_w("blk.0.attn_k.weight").m  = 72;   /* K4.500 (RateFrac MODE 0) */
+        find_w("blk.0.attn_v.weight").cb = KTQI_CB_CUB;
+        find_w("blk.0.attn_v.weight").m  = 80;   /* K5.000 (RateInt<5>) */
+        find_w("blk.0.ffn_down.weight").cb = KTQI_CB_CUB;
+        find_w("blk.0.ffn_down.weight").m  = 84; /* K5.250 (RateFrac MODE 0) */
+        g_weights.push_back({ "output.weight", 120, KTQI_CB_CUB, 0, kVocab, kEmbd, 1, 0 });
+        add_dflash2_i8_weights(1);
+
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.set("ktq.act.*", "a8g128");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+
+        const auto& mm = museglimmer_ktq::g_model[0];
+        const auto& l0 = mm.layers[0];
+        const auto& l1 = mm.layers[1];
+        assert(std::strcmp(l0.wq.act, "a8g128") == 0);
+        assert(std::strcmp(l0.wk.act, "f16") == 0 && l0.wk.codebook == KTQI_CB_CUB);
+        assert(std::strcmp(l0.wv.act, "f16") == 0 && l0.wv.codebook == KTQI_CB_CUB);
+        assert(std::strcmp(l0.wdown.act, "f16") == 0 && l0.wdown.codebook == KTQI_CB_CUB);
+        assert(std::strcmp(mm.wt_head.act, "f16") == 0 && mm.wt_head.codebook == KTQI_CB_CUB);
+        assert(!l0.aq_attn.any() && l0.aq_down.op == 0 && l0.aq_down.op_f16 != 0);
+        assert(l1.aq_attn.op != 0 && l1.aq_down.op != 0);
+        assert(mm.df2.op_rr_ext != 0);
+        const RecOp* rr = b.op_of(mm.df2.op_rr_ext);
+        assert(rr && rr->op == "ktqi_rerank" && param_s(*rr, "codebook") == "cub");
+
+        bool saw_cub_f16 = false, saw_mad_a8 = false;
+        for (const auto& op : b.ops) {
+            if (op.op != "ktqi_dense") continue;
+            if (param_s(op, "codebook") == "cub") {
+                assert(param_s(op, "act") == "f16");
+                saw_cub_f16 = true;
+            } else if (param_s(op, "codebook") == "mad") {
+                assert(param_s(op, "act") == "a8g128");
+                saw_mad_a8 = true;
+            }
+        }
+        assert(saw_cub_f16 && saw_mad_a8);
+
+        for (int T : { 1, 16, 128 }) {
+            auto pk = (T == 128) ? kit(b, {}, { T }) : kit(b, { T }, {});
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+        }
+    }
+
+    /* 2. Natural 128-row padded cub output.weight on TP2 (rerank active) and TP4 keeps PR #487 sharding. */
+    {
+        const int64_t kUnpaddedV = 202048;
+        const int64_t kPad128V   = 202112;
+        {
+            fill_ktq_trunk(48);
+            g_weights.push_back({ "output.weight", 104, KTQI_CB_CUB, 0, kPad128V, kEmbd, 0, 0 });
+            add_dflash2_i8_weights(1);
+            MetaKV mk = with_dflash2(muse_meta());
+            mk.m.n_vocab = kUnpaddedV;
+            mk.set("ktq.act.*", "a8g128");
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(1, 2);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            const auto& mr = museglimmer_ktq::g_model[1];
+            assert(!mr.wt_head.replicated && mr.wt_head.codebook == KTQI_CB_CUB);
+            assert(std::strcmp(mr.wt_head.act, "f16") == 0);
+            assert(mr.wt_head.span_lo == 100992 && mr.head_rows == 101120 && mr.head_col_off == 32);
+            assert(mr.df2.op_rr_ext != 0);
+            const RecOp* rr = b.op_of(mr.df2.op_rr_ext);
+            assert(rr && rr->op == "ktqi_rerank" && param_s(*rr, "codebook") == "cub" &&
+                   param_i(*rr, "N", 0) == 101120 && param_i(*rr, "vocab_off", -1) == 100992);
+        }
+        {
+            fill_ktq_trunk(48);
+            g_weights.push_back({ "output.weight", 104, KTQI_CB_CUB, 0, kPad128V, kEmbd, 0, 0 });
+            add_dflash2_i8_weights(1);
+            MetaKV mk = with_dflash2(muse_meta());
+            mk.m.n_vocab = kUnpaddedV;
+            mk.set("ktq.act.*", "a8g128");
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(1, 4);
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            const auto& mr = museglimmer_ktq::g_model[1];
+            assert(!mr.wt_head.replicated && mr.wt_head.codebook == KTQI_CB_CUB);
+            assert(std::strcmp(mr.wt_head.act, "f16") == 0);
+            assert(mr.wt_head.span_lo == 50432 && mr.head_rows == 50688 && mr.head_col_off == 80);
+            assert(mr.df2.op_rr_ext == 0);
+        }
+    }
+
+    /* 3. cub below K4.5 (m=70) is refused cleanly at load. */
+    {
+        fill_ktq_trunk(48);
+        RadEncoding bad_cub{};
+        /* Build a syntactically valid mad K4.375 encoding then rewrite transform to cub/h128/k4.375. */
+        assert(ktqi_encoding_make(70, KTQI_CB_MAD, 0, kVocab, kEmbd, &bad_cub) == RAD_OK);
+        rad_enc_copy_str(bad_cub.transform, "cub/h128/k4.375");
+        TestWeight tw{};
+        tw.name = "output.weight"; tw.rows = kVocab; tw.cols = kEmbd; tw.has_enc = true; tw.enc = bad_cub;
+        g_weights.push_back(tw);
+        MetaKV mk = muse_meta();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_FORMAT);
+    }
+
+    std::printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -2728,6 +2892,7 @@ int main() {
     test_hybrid_w8h_trellis_tp1_tp2_tp4();
     test_padded_ktqi_lm_head_and_rerank();
     test_mixed_ktqi_i8_attention_group();
+    test_hybrid_cub_and_mad_a8g128();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }

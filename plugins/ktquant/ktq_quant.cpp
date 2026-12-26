@@ -51,6 +51,7 @@ struct Name {
     int layer = -1;
     long long expert = -1;
     bool stacked = false;
+    bool mtp_blk = false;  /* mtp.blk.<L>.* (Gemma 4 assistant MTP layers under draft.model.layers.<L>) */
     bool fused = false;    /* ssm_in: recognised, refused by name in front_i() */
     bool slice = false;    /* reading a row slice of a fused source tensor (e.g. in_proj) */
     bool qkvfg_split = false; /* 3-way KDA concat: qkv_proj (3u) + f_proj (u) + g_proj (u) */
@@ -58,7 +59,7 @@ struct Name {
     int64_t row_lo = 0;
     int64_t expect_rows = 0;
     const char* part[2] = { nullptr, nullptr };   /* dense: the checkpoint projection(s) */
-    const char* alt[4] = { nullptr, nullptr, nullptr, nullptr };   /* alternate part[0] names */
+    const char* alt[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };   /* alternate part[0] names */
 };
 
 struct DenseRule {
@@ -129,6 +130,7 @@ void take(Name* out, Name::Kind kind, const DenseRule& r) {
     out->alt[1] = r.alt[1];
     out->alt[2] = r.alt[2];
     out->alt[3] = nullptr;
+    out->alt[4] = nullptr;
 }
 
 bool parse_name(const char* s, Name* out) {
@@ -139,6 +141,28 @@ bool parse_name(const char* s, Name* out) {
         out->kind = Name::kHead;
         out->part[0] = "lm_head";
         out->alt[0] = "language_model.lm_head";
+        out->alt[1] = "model.language_model.embed_tokens";
+        out->alt[2] = "model.embed_tokens";
+        return true;
+    }
+    if (std::strcmp(s, "mtp.output.weight") == 0) {
+        out->kind = Name::kHead;
+        out->part[0] = "draft.lm_head";
+        out->alt[0] = "lm_head";
+        out->alt[1] = "draft.model.embed_tokens";
+        out->alt[2] = "model.language_model.embed_tokens";
+        return true;
+    }
+    if (std::strcmp(s, "mtp.pre_proj.weight") == 0) {
+        out->kind = Name::kTop;
+        out->part[0] = "draft.pre_projection";
+        out->alt[0] = "mtp.pre_projection";
+        return true;
+    }
+    if (std::strcmp(s, "mtp.post_proj.weight") == 0) {
+        out->kind = Name::kTop;
+        out->part[0] = "draft.post_projection";
+        out->alt[0] = "mtp.post_projection";
         return true;
     }
     if (std::strcmp(s, "token_embd.weight") == 0) {
@@ -148,6 +172,7 @@ bool parse_name(const char* s, Name* out) {
         out->alt[1] = "language_model.backbone.embeddings";
         out->alt[2] = "backbone.embeddings";
         out->alt[3] = "model.embed_tokens";
+        out->alt[4] = "language_model.embed_tokens";
         return true;
     }
     if (std::strcmp(s, "ple_token_embd.weight") == 0) {
@@ -211,6 +236,14 @@ bool parse_name(const char* s, Name* out) {
         for (const auto& r : kDense) {
             if (std::strcmp(part, r.name)) continue;
             take(out, Name::kDense, r);
+            return out->layer >= 0;
+        }
+    if (at = -1, std::sscanf(s, "mtp.blk.%d.%4095[^.\n\t]%n", &out->layer, part, &at) == 2 && at > 0 &&
+        std::strcmp(s + at, ".weight") == 0)
+        for (const auto& r : kDense) {
+            if (std::strcmp(part, r.name)) continue;
+            take(out, Name::kDense, r);
+            out->mtp_blk = true;
             return out->layer >= 0;
         }
     if (at = -1, std::sscanf(s, "mtp.%4095[^.\n\t]%n", part, &at) == 1 && at > 0 &&
@@ -292,26 +325,34 @@ int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_
         std::snprintf(prefix, n, "%s", p0);
         return RAD_OK;
     }
-    char p0[192], p1[192], p2[192] = {}, p3[192] = {}, p4[192] = {};
-    if (nm->layer < s->n_layers()) {
+    char p0[192], p1[192], p2[192] = {}, p3[192] = {}, p4[192] = {}, p5[192] = {};
+    if (nm->mtp_blk) {
+        std::snprintf(p0, sizeof p0, "draft.model.layers.%d", nm->layer);
+        std::snprintf(p1, sizeof p1, "draft.layers.%d", nm->layer);
+        std::snprintf(p2, sizeof p2, "mtp.layers.%d", nm->layer);
+    } else if (nm->layer < s->n_layers()) {
         std::snprintf(p0, sizeof p0, "model.language_model.layers.%d", nm->layer);
+        std::snprintf(p1, sizeof p1, "model.layers.%d", nm->layer);
         std::snprintf(p2, sizeof p2, "language_model.layers.%d", nm->layer);
         std::snprintf(p3, sizeof p3, "language_model.backbone.layers.%d.mixer", nm->layer);
         std::snprintf(p4, sizeof p4, "backbone.layers.%d.mixer", nm->layer);
+        std::snprintf(p5, sizeof p5, "language_model.model.layers.%d", nm->layer);
     }
-    else if (nm->layer == s->n_layers())
+    else if (nm->layer == s->n_layers()) {
         /* The MTP virtual layer: the head's attention and feed-forward names ride the ordinary
          * naming at the source's layer count. */
         std::snprintf(p0, sizeof p0, "mtp.layers.0");
+        std::snprintf(p1, sizeof p1, "model.layers.%d", nm->layer);
+    }
     else {
         say(weight, "layer " + std::to_string(nm->layer) + " is past the source's " +
                     std::to_string(s->n_layers()) + " layers and its MTP head (layer " +
                     std::to_string(s->n_layers()) + ")");
         return RAD_E_NOTFOUND;
     }
-    std::snprintf(p1, sizeof p1, "model.layers.%d", nm->layer);
-    const char* prefs[5] = {
-        p0, p1, p2[0] ? p2 : nullptr, p3[0] ? p3 : nullptr, p4[0] ? p4 : nullptr
+    const char* prefs[6] = {
+        p0, p1, p2[0] ? p2 : nullptr, p3[0] ? p3 : nullptr, p4[0] ? p4 : nullptr,
+        p5[0] ? p5 : nullptr
     };
     const bool check_alts = !nm->stacked && nm->slice_kind != 4;
     const char* parts[4] = {
@@ -469,8 +510,8 @@ const RadQuantOption kOptionsI[] = {
      "the level directory the planes are imported from: ourq.py's output (or any exllamav3 "
      "layout): config.json, model.safetensors.index.json and safetensors shards"},
     {"codebook", RAD_P_STR, nullptr,
-     "mad (required: the trellis does not say which; checked against src/stamp.json when "
-     "present)"},
+     "mad | cub (required: the trellis does not say which; checked against src/stamp.json when "
+     "present; cub supports rates 4.5 .. 8)"},
     {"rate", RAD_P_STR, nullptr,
      "K as text (2.25, 0.5, 4): every imported trellis must be at this rate"},
     {"rows", RAD_P_STR, nullptr,
@@ -491,7 +532,7 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
         else if (!std::strcmp(k, "codebook") && str) {
             out->cb = ktqi_codebook_from_name(o[i].sval);
             if (out->cb < 0) {
-                *why = std::string("codebook=") + o[i].sval + " is not mad (the one codebook)";
+                *why = std::string("codebook=") + o[i].sval + " is not mad or cub";
                 return false;
             }
         } else if (!std::strcmp(k, "rate") && str) {
@@ -523,7 +564,13 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
     }
     if (out->src.empty()) { *why = "src=DIR (the level) is required"; return false; }
     if (out->cb < 0) {
-        *why = "codebook= is required (mad: the trellis does not say)";
+        *why = "codebook= is required (mad or cub: the trellis does not say)";
+        return false;
+    }
+    if (out->m > 0 && !ktqi_cb_rate_ok(out->cb, out->m)) {
+        char rbuf[16];
+        *why = std::string("rate=") + ktqi_rate_str(out->m, rbuf) + " is not served by codebook=" +
+               ktqi_codebook_name(out->cb) + " (cub requires 4.5 .. 8)";
         return false;
     }
     return true;
@@ -591,7 +638,8 @@ bool stamp_agrees(ktq::Source* s, int cb, int strict_stamp, std::string* why) {
                      "readable)";
         return false;
     }
-    const int hc = have == "mad" || have == "hash" ? KTQI_CB_MAD : -1;   /* else: none here */
+    const int hc = (have == "mad" || have == "hash") ? KTQI_CB_MAD
+                 : (have == "cub" ? KTQI_CB_CUB : -1);
     if (hc == KTQI_CB_MAD && args) {
         /* The code's constants where the level records them -- rxq: args.mad {a, b} as hex text;
          * ourq --codebook mad: args.mad_a / mad_b; ourq --codebook hash: args.hash "A-B[-map]" --
@@ -838,6 +886,12 @@ int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, ktq::Sou
                "rate=" + ktqi_rate_str(op.m, b);
         return RAD_E_DTYPE;
     }
+    if (!ktqi_cb_rate_ok(op.cb, *m)) {
+        char a[16];
+        *why = std::string("is K=") + ktqi_rate_str(*m, a) + " in the source; codebook=" +
+               ktqi_codebook_name(op.cb) + " requires 4.5 .. 8";
+        return RAD_E_DTYPE;
+    }
     return RAD_OK;
 }
 
@@ -854,6 +908,10 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
     if (!read_opts_i(o, n_o, op, &why)) { say(w->name, why); return RAD_E_INVAL; }
     if (nm->kind == Name::kMoE && op->r16) {
         say(w->name, "rows=r16: the experts' rows are natural (the R16 order is the output head's)");
+        return RAD_E_UNSUPPORTED;
+    }
+    if (nm->kind == Name::kMoE && op->cb != KTQI_CB_MAD) {
+        say(w->name, "routed MoE experts require codebook=mad");
         return RAD_E_UNSUPPORTED;
     }
     if (w->rank != 2 || w->rows <= 0 || w->cols <= 0 || w->rows % KTQ_HAD ||

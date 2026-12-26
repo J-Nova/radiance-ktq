@@ -183,6 +183,7 @@ endif()
 if(KTQ_OOT_HIP)
   set(KTQI_TARGETS "${KTQ_OOT_GFX12_TARGETS}")
   set_source_files_properties(ktqi_a8_prep.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  set_source_files_properties(ktqi_fp8_prep.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   rad_add_plugin(ktqi kernels
     SOURCES
       rows.c nt.c rerank.c pin.c moe.c moe_ref.c
@@ -191,10 +192,13 @@ if(KTQ_OOT_HIP)
     HIP_SOURCES
       ktqi_nt_mad_int.hip
       ktqi_nt_mad_frac.hip
+      ktqi_nt_cub.hip
       ktqi_moe_mad_int.hip
       ktqi_moe_mad_frac.hip
       ktqi_a8_prep.hip
       ktqi_a8_gemm.hip
+      ktqi_fp8_prep.hip
+      ktqi_fp8_gemm.hip
       ktqi_rerank.hip
       embed_ktqi.hip
       embed_tq.hip
@@ -261,7 +265,7 @@ if(KTQ_OOT_HIP AND KTQ_BUILD_TESTS)
   set_source_files_properties(moe_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   target_include_directories(test_moe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
-  add_executable(bench_twopass tests/bench_twopass.hip ktqi_a8_prep.hip ktqi_a8_gemm.hip pin.c)
+  add_executable(bench_twopass tests/bench_twopass.hip ktqi_a8_prep.hip ktqi_a8_gemm.hip ktqi_fp8_prep.hip ktqi_fp8_gemm.hip pin.c)
   set_source_files_properties(tests/bench_twopass.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(bench_twopass PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   rad_hipify(bench_twopass ${KTQI_TARGETS})

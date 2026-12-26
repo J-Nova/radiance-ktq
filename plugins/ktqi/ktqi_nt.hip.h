@@ -24,6 +24,8 @@
 #include "ktqi_pin.h"
 #include "ktqi_chain.hip.h"
 #include "ktqi_a8q.hip.h"
+#include "ktqi_abi.h"
+#include "ktqi_a8_dev.h"
 #ifndef KTQI_A8_ROW_BYTES
 #define KTQI_A8_ROW_BYTES(K) (((int64_t)(K) + 4 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* ktqi_moe_dev.h's */
 #endif
@@ -253,9 +255,9 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   [[maybe_unused]] float dacc[NPW];                     /* DOT: this lane's column (n = lane % 16) over its k half */
 #pragma unroll
   for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
-  // DQ (mad, KTQI_DEC_Q): WMMAs take exact fp16 grid indices q and scale sums once by step after the K loop
-  // (ktqi_fin16q), skipping per-weight fp16 multiply across all nt_pass forms (decode, verify slab, and BM=128).
-  constexpr bool DQ = KTQI_DEC_Q && R::CBV == KTQI_DEV_CB_MAD;
+  // DQ (KTQI_DEC_Q): WMMAs take unscaled values (mad: grid q; cub: w = a^3 + a) and scale sums once by
+  // ktqi_dq_step<CB>() after the K loop, skipping per-weight fp16 multiply across all nt_pass forms.
+  constexpr bool DQ = KTQI_DEC_Q;
 
   // The K loop: the buffer form with KTQR4D_NT_PF stages; K = 4 takes three words a run, every other K four.
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =
@@ -497,7 +499,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
     }
   }
   if constexpr (DQ) {
-    const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)KTQI_I8_STEP);
+    const float step = ktqi_dq_step<R::CBV>();
 #pragma unroll
     for (int t = 0; t < MT; t++)
 #pragma unroll
@@ -1208,6 +1210,40 @@ static const void* ktqi_prep_multi_fn(int planes) {
 
 extern "C" int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* stream) {
   if (!a || a->M < 1 || a->K < 128 || (a->K % 128) != 0 || a->planes < 1 || a->planes > 6) return RAD_E_SHAPE;
+  if (a->pre != KTQI_AQ_PRE_NONE) {
+    KtqiAqArgs aq{};
+    aq.x = a->x;
+    for (int i = 0; i < KTQI_AQ_MAX_PLANES; ++i) aq.s[i] = a->s[i];
+    aq.out = (uint8_t*)a->out;
+    aq.x2 = a->x2;
+    aq.g = a->g;
+    aq.h = a->h;
+    aq.x_pitch = a->x_pitch;
+    aq.out_ld = a->out_pitch * 2;
+    aq.x2_pitch = a->x2_pitch;
+    aq.h_pitch = a->h_pitch;
+    aq.eps = a->eps;
+    aq.wadd = a->wadd;
+    aq.limit = a->limit;
+    aq.post_eps = a->post_eps;
+    aq.M = a->M;
+    aq.K = a->K;
+    aq.planes = a->planes;
+    aq.x_bf16 = a->x_bf16;
+    aq.pre = a->pre;
+    aq.g_f32 = a->g_f32;
+    aq.form = KTQI_AQ_FORM_F16;
+    aq.chain = a->chain;
+    aq.res = a->res;
+    aq.xo = a->xo;
+    aq.res_pitch = a->res_pitch;
+    aq.xo_pitch = a->xo_pitch;
+    aq.gp = a->gp;
+    aq.scl = a->scl;
+    aq.gp_f32 = a->gp_f32;
+    aq.scl_f32 = a->scl_f32;
+    return ktqi_aq_actq(&aq, stream);
+  }
   const long long tasks = (long long)a->M * (a->K / 128);
   if (tasks <= 0 || tasks > 0x3FFFFFFFLL) return RAD_E_SHAPE;
   const bool use_chain = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
@@ -1518,6 +1554,8 @@ static const void* nt_i8_fn_ch(int mt, bool ks, bool xl) {
 }
 template <class R>
 static const void* nt_i8_fn(int mt, bool ks, bool xl, bool chain) {
+  if constexpr (R::CBV == KTQI_DEV_CB_CUB) return nullptr;   // no int8 grid
+  else
   return chain ? nt_i8_fn_ch<R, r4dchain>(mt, ks, xl) : nt_i8_fn_ch<R, R4dUnchained>(mt, ks, xl);
 }
 

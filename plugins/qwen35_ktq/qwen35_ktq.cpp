@@ -149,6 +149,7 @@ struct Model {
 #endif
     /* AQ: the producers' int8 rows for their ktqi A8 consumers (declared by the first site that turns on) */
     KtqAqBuf aq{};
+    KtqNtPrepBuf nt_prep{};
 
     /* ---- media (arch/common/rad_block_vit.h), as qwen35_bf16: the vision tower and the scatter of its rows */
     bool        media = false;
@@ -1090,6 +1091,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #else
     m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { 2 * g.n_embd, 1 }, { gc.v_dim(), 1 }, { g.n_ff, 1 }, { q_dim, 1 } });
 #endif
+    m.nt_prep.name  = nm.f("nt_prep");
+    m.nt_prep.rows  = g.max_tok;
+    m.nt_prep.width = ktq_nt_prep_row_width({ { g.n_embd, 3 } });
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
     if (!m.b_hout) return RAD_E_INVAL;
@@ -1238,13 +1242,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Trunk layers */
     AttnGatedKTQ::Wire aw{};
     aw.x = m.b_x; aw.h = m.b_h; aw.qg = m.b_qg; aw.k = m.b_k; aw.v = m.b_v;
-    aw.q = m.b_q; aw.gate = m.b_gate; aw.attn = m.b_attn; aw.aq = &m.aq;
+    aw.q = m.b_q; aw.gate = m.b_gate; aw.attn = m.b_attn; aw.aq = &m.aq; aw.nt_prep = &m.nt_prep;
     aw.cos_sin = m.op_rope_cs ? m.b_rope_cs : 0;
 
     GdnKTQ::Wire gw{};
     gw.x = m.b_x; gw.h = m.b_h; gw.in = m.b_in; gw.a = m.b_ga; gw.b = m.b_gb; gw.ab = m.b_gab; gw.z = m.b_z;
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
-    gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.b_go; gw.aq = &m.aq;
+    gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.b_go;
+    gw.aq = &m.aq; gw.nt_prep = &m.nt_prep;
 
 #if QWEN35_KTQ_MOE
     /* the routed arm's wire (the block's field set the ktqi build serves): the bf16 h carries
@@ -1259,7 +1264,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mow.sgu = m.b_sgu; mow.sff.x = m.b_sff; mow.sout = m.b_sout; mow.sgate = m.b_sgate;
 #else
     MlpKTQ::Wire mw{};
-    mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_mlp_gate_up; mw.ffn = m.b_ffn; mw.aq = &m.aq;
+    mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_mlp_gate_up; mw.ffn = m.b_ffn;
+    mw.aq = &m.aq; mw.nt_prep = &m.nt_prep;
 #endif
 
     m.defer_add = ktq_fuse_on(KTQ_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm");
@@ -1384,6 +1390,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
         if (l == m.relay_layer) RAD_ARCH_TRY(declare_relay(b, m));
     }
+#if !QWEN35_KTQ_MOE
+    if (m.pipe_on && m.nt_prep.buf) RAD_ARCH_TRY(rad_buf_concurrent(b, m.nt_prep.buf));
+#endif
     if (tree_want && !tree_all)
         rad_note(b, "DFlash2 tree: no library serves tree attention or GDN tree fold for every layer; proposing a chain");
     m.tree = tree_all && !ctx->draft_coupling;
@@ -1771,12 +1780,13 @@ static void pipe_taps(RadCtx* c, const Model& m, int64_t li, int64_t r0, int64_t
 static void pipe_mlp_piece(RadCtx* c, const Model& m, const Layer& l, int64_t r0, int64_t n) {
     const Geom& g = m.g;
     const KtqAq* aqi = l.mlp.aq_in.issue_rows(c, r0, n);
-    if (!aqi)
+    const KtqNtPrep* prepi = aqi ? nullptr : l.mlp.prep_in.issue_rows(c, r0, n);
+    if (!aqi && !prepi)
         RAD_ISSUE_N(c, l.mlp.op_norm, n, brow_slice(m.b_x, r0, n, g.n_embd),
                     RAD_W(l.mlp.w_norm), brow_slice(m.b_h, r0, n, g.n_embd));
     l.mlp.i8_in.issue_rows(c, r0, n);
     issue_ktq_proj_rows(c, l.mlp.op_gate_up, n, r0, l.mlp.wt_gate_up, m.b_h, g.n_embd,
-                        m.b_mlp_gate_up, 2 * g.n_ff, aqi);
+                        m.b_mlp_gate_up, 2 * g.n_ff, aqi, -1, prepi);
     const KtqAq* aqd = l.mlp.aq_down.issue_rows(c, r0, n);
     if (!aqd)
         RAD_ISSUE_N(c, l.mlp.op_act, n, brow_slice(m.b_mlp_gate_up, r0, n, 2 * g.n_ff),

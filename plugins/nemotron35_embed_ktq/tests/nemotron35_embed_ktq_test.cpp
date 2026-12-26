@@ -263,7 +263,8 @@ void test_embed_ktq_f16_and_a8g128() {
                m.layers[0].aq_gu.op != 0 && m.layers[0].aq_down.op != 0);
         assert(m.layers[0].aq_qkv.min_rows == KTQI_AQ_MIN_ROWS);
 
-        /* T=32: below 129, AQ inactive -> silu + mul issued, ktqi_actq not issued. */
+        /* T=32: below 129, int8 AQ stays inactive while form="f16" fuses silu_mul on ffn_down +
+         * KtqNtPrep shares f16 rotation across {q, k, v} and gate_up. */
         {
             std::vector<int32_t> tok(32, 1), pos(32), cu = {0, 32};
             for (int i = 0; i < 32; ++i) pos[(size_t)i] = i;
@@ -273,8 +274,9 @@ void test_embed_ktq_f16_and_a8g128() {
             RadCtx rc{}; rc.b = &b; rc.world = 1; rc.batch = &bt;
             nemotron35_embed_ktq::step(&rc, &bt);
             assert(rc.step_fail.empty() && report_lint(lint_step(b, {&rc})) == 0);
-            assert(count_issued(b, &rc, "ktqi_actq") == 0);
-            assert(count_issued(b, &rc, "silu") == 2);
+            assert(count_issued(b, &rc, "ktqi_actq") == 2);
+            assert(count_issued(b, &rc, "ktqi_nt_prep") == 4);
+            assert(count_issued(b, &rc, "silu") == 0);
             assert(count_issued(b, &rc, "ktqi_dense") == 12);
         }
         /* T=200: >= 129, AQ active -> 8 ktqi_actq (4 sites x 2 layers), 0 separate silu/mul. */
@@ -313,6 +315,49 @@ void test_embed_ktq_f16_and_a8g128() {
         nemotron35_embed_ktq::step(&rc, &bt);
         assert(rc.step_fail.empty() && report_lint(lint_step(b, {&rc})) == 0);
         assert(count_issued(b, &rc, "ktqi_actq") == 4);
+    }
+
+    /* 4. CUB + fp8g128: KtqNtPrep ({q,k,v} + gate_up) & KtqAq(form="f16", pre="silu_mul") fire at T<=128,
+     * step aside for FP8 two-pass prefill at T>=129, and direct qkv packing eliminates cast copies. */
+    {
+        g_v3.clear();
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            g_v3[p + "attn_q.weight"]      = {96, KTQI_CB_CUB, 0, 256, 256};
+            g_v3[p + "attn_k.weight"]      = {96, KTQI_CB_CUB, 0, 128, 256};
+            g_v3[p + "attn_v.weight"]      = {96, KTQI_CB_CUB, 0, 128, 256};
+            g_v3[p + "attn_o.weight"]      = {96, KTQI_CB_CUB, 0, 256, 256};
+            g_v3[p + "ffn_gate_up.weight"] = {88, KTQI_CB_CUB, 1, 1024, 256};
+            g_v3[p + "ffn_down.weight"]    = {88, KTQI_CB_CUB, 0, 256, 512};
+        }
+        MetaBuild mb;
+        RadModelMeta* meta = mb.finish(2, /*rerank=*/false, /*vision=*/false);
+        mb.kv("ktq.act.*", "fp8g128");
+        mb.rebuild_ptrs();
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(256, 4096, 4, 0);
+        assert(nemotron35_embed_ktq::declare(&b, meta, &ctx) == RAD_OK);
+        const auto& m = nemotron35_embed_ktq::g_model[0];
+        assert(std::strcmp(m.layers[0].wt_q.act, "fp8g128") == 0);
+        assert(m.layers[0].prep_qkv.op != 0 && m.layers[0].prep_qkv.max_rows == 128);
+        assert(m.layers[0].prep_gu.op != 0 && m.layers[0].prep_gu.max_rows == 128);
+        assert(m.layers[0].aq_down.op_f16 != 0 && m.layers[0].aq_down.f16_max_rows == 128);
+        assert(m.layers[0].op_pack_q == 0 && m.layers[0].op_pack_k == 0);
+
+        for (int T : {64, 200}) {
+            std::vector<int32_t> tok((size_t)T, 1), pos((size_t)T), cu = {0, T};
+            for (int i = 0; i < T; ++i) pos[(size_t)i] = i;
+            RadBatch bt{};
+            bt.phase = RAD_PHASE_PREFILL; bt.n_tok = T; bt.n_seq = 1; bt.max_q_len = T;
+            bt.token_ids = tok.data(); bt.positions = pos.data(); bt.cu_seqlens = cu.data();
+            RadCtx rc{}; rc.b = &b; rc.world = 1; rc.batch = &bt;
+            nemotron35_embed_ktq::step(&rc, &bt);
+            assert(rc.step_fail.empty() && report_lint(lint_step(b, {&rc})) == 0);
+            assert(count_issued(b, &rc, "ktqi_nt_prep") == (T <= 128 ? 4 : 0));
+            assert(count_issued(b, &rc, "ktqi_actq") == (T <= 128 ? 2 : 0));
+            assert(count_issued(b, &rc, "silu") == (T <= 128 ? 0 : 2));
+            assert(count_issued(b, &rc, "ktqi_dense") == 12);
+        }
     }
 }
 

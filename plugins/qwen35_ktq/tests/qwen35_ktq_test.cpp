@@ -409,6 +409,41 @@ void test_act_modes() {
         assert(qwen35_ktq::declare(&b, &m, &ctx) != RAD_OK);
         printf("  -> OK (a8g100 refused)\n");
     }
+    {
+        RadModelMeta mh = make_qwen35_meta(4);
+        const char* hkeys[] = { "ktq.act.*" };
+        const char* hvals[] = { "a8g128" };
+        mh.n_kv = 1; mh.kv_key = hkeys; mh.kv_val = hvals;
+        reg_all_ktqi(mh);
+        for (auto& w : V3_ALL) {
+            if (!std::strcmp(w.name, "blk.0.ssm_z.weight"))  { w.cb = KTQI_CB_CUB; w.m = 72; }
+            if (!std::strcmp(w.name, "blk.0.ffn_down.weight")) { w.cb = KTQI_CB_CUB; w.m = 80; }
+            if (!std::strcmp(w.name, "output.weight"))       { w.cb = KTQI_CB_CUB; w.m = 104; w.r16 = 1; }
+        }
+        V3_WEIGHTS = V3_ALL.data(); N_V3 = (int)V3_ALL.size();
+        RadBuilder b{};
+        assert(qwen35_ktq::declare(&b, &mh, &ctx) == RAD_OK);
+        bool saw_z = false, saw_dn = false, saw_head = false, saw_qkv = false;
+        for (const auto& op : b.ops) {
+            if (op.op != qwen35_ktq::kKtqiDenseOp || op.w.empty()) continue;
+            std::string act, cb;
+            for (const auto& p : op.p) {
+                if (p.key == "act") act = p.sval;
+                if (p.key == "codebook") cb = p.sval;
+            }
+            const std::string wn = b.weights[op.w[0] - 1].name;
+            if (wn == "blk.0.ssm_z.weight.record")    { assert(cb == "cub" && act == "f16"); saw_z = true; }
+            if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "f16"); saw_dn = true; }
+            if (wn == "output.weight.record")         { assert(cb == "cub" && act == "f16"); saw_head = true; }
+            if (wn == "blk.0.ssm_qkv.weight.record")  { assert(cb == "mad" && act == "a8g128"); saw_qkv = true; }
+        }
+        assert(saw_z && saw_dn && saw_head && saw_qkv);
+        const auto kd = kit(b, { 1 }, {});
+        const auto kp = kit(b, {}, { 32 });
+        const auto v = run_passes(b, qwen35_ktq::step, { kd.get(), kp.get() }, 0, 1);
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+        printf("  -> OK (qwen35_ktq hybrid cub+f16 / mad+a8g128 + R16 cub head)\n");
+    }
 }
 
 /* The trunk (and the head) as ktqi weights: each declares its record plane (u32 [rows/16, (cols/16) m/2], a stacked
@@ -914,6 +949,7 @@ void test_kernel_opts() {
  * site after the first, at 16 rows inside add_rmsnorm. */
 void test_fuse() {
     printf("[TEST] Checking the step's fusions (addnorm, gdn conv + recurrent, qk prologue)...\n");
+    qwen35_ktq::ktq_test_pins().nt_prep_off = true;
     RadModelMeta m = make_qwen35_meta(4);
     reg_all_ktqi(m);
     auto build = [&](RadBuilder& b) {
@@ -1025,6 +1061,7 @@ void test_fuse() {
         assert(nis(b3, c, "kv_store") == 1 && nis(b3, c, "rope_table") == 0 && nis(b3, c, "sigmoid") == 1);
         printf("  -> OK (no library resolves the fused ops: adds alone before the norms, the GDN pair, the chain)\n");
     }
+    qwen35_ktq::ktq_test_pins().nt_prep_off = false;
 }
 
 /* The GDN's a | b as one trellis weight: ssm_ab ktqi K4 mad [128, 5120] in layers 0 and 2 (layer 1 keeps its
@@ -1928,7 +1965,7 @@ void test_moe_ktqi() {
         for (const auto& issue : c.issues) {
             const RecOp* d = b.op_of(issue.op);
             if (!d) continue;
-            if (d->op == "rmsnorm") saw_norm = true;
+            if (d->op == "rmsnorm" || d->op == "add_rmsnorm" || d->op == "ktqi_nt_prep") saw_norm = true;
             else if (d->op == "moe_ktq_gate_up") saw_gu = true;
             else if (d->op == "moe_ktq_down") saw_dn = true;
             else if (d->op == "gemm_nt") {
@@ -5288,6 +5325,92 @@ void test_relay_after_layer() {
     printf("  -> OK (dense + MoE TP1/TP2, pipe/FV-A3 guards, nested key, refusals, lint clean)\n");
 }
 
+static void test_nt_prep_f16_and_mixed() {
+    printf("[TEST] qwen35_ktq fused ktqi_nt_prep across f16 trunk (TP1/TP2) and mixed a8g128+f16 layers...\n");
+    auto count_decl = [](const RadBuilder& b, const char* op) {
+        int n = 0;
+        for (const auto& o : b.ops) if (o.op == op) ++n;
+        return n;
+    };
+
+    /* 1. Pure act="f16" trunk at TP1 and TP2: fused rmsnorm + res ktqi_nt_prep across GDN, Attn, and MLP. */
+    {
+        RadModelMeta m = make_qwen35_meta(4);
+        reg_all_ktqi(m);
+        for (int world : { 1, 2 }) {
+            RadBuilder b{};
+            RadBuildCtx ctx = make_ctx(0, world, 128, 262144);
+            assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+            assert(count_decl(b, KTQI_OP_ACTQ) == 0);
+            assert(count_decl(b, "ktqi_nt_prep") > 0);
+            for (int T : { 1, 8, 32 }) {
+                auto pk = kit(b, {}, { T });
+                auto passes = run_passes(b, qwen35_ktq::step, { pk.get() }, 0, world);
+                assert(passes.size() == 1 && passes[0]->step_fail.empty());
+                assert(report_lint(lint_step(b, view(passes))) == 0);
+                assert(rad_fake::count_issued(issued_ops(b, *passes[0]), "ktqi_nt_prep") >= 8);
+                if (world == 1 && T == 8) {
+                    assert(rad_fake::count_issued(issued_ops(b, *passes[0]), "add") == 0);
+                    assert(rad_fake::count_issued(issued_ops(b, *passes[0]), "add_rmsnorm") == 1);
+                    assert(rad_fake::count_issued(issued_ops(b, *passes[0]), "rmsnorm") == 0);
+                }
+            }
+        }
+        /* KTQ_FUSE_NT_PREP=0 cleanly turns ktqi_nt_prep off. */
+        setenv("KTQ_FUSE_NT_PREP", "0", 1);
+        RadBuilder boff{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        assert(qwen35_ktq::declare(&boff, &m, &ctx) == RAD_OK);
+        assert(count_decl(boff, "ktqi_nt_prep") == 0);
+        unsetenv("KTQ_FUSE_NT_PREP");
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+    }
+
+    /* 2. Mixed layer activation modes: blk.0/1/2 a8g128 + blk.3 f16 attn & mlp (with blk.3.attn_k BF16 fallback). */
+    {
+        RadModelMeta m = make_qwen35_meta(4);
+        reg_all_ktqi(m);
+        std::vector<V3Weight> v3(V3_WEIGHTS, V3_WEIGHTS + N_V3);
+        v3.erase(std::remove_if(v3.begin(), v3.end(), [](const V3Weight& w) {
+            return std::strcmp(w.name, "blk.3.attn_k.weight") == 0;
+        }), v3.end());
+        V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+
+        std::vector<std::string> keys_s, vals_s;
+        std::vector<const char*> keys, vals;
+        for (int l = 0; l < 3; ++l) {
+            const char* nms[] = { "ssm_qkv.weight", "ssm_z.weight", "ssm_out.weight",
+                                  "ffn_gate_up.weight", "ffn_down.weight" };
+            for (const char* nm : nms) {
+                keys_s.push_back("ktq.act.blk." + std::to_string(l) + "." + nm);
+                vals_s.push_back("a8g128");
+            }
+        }
+        for (size_t i = 0; i < keys_s.size(); ++i) {
+            keys.push_back(keys_s[i].c_str());
+            vals.push_back(vals_s[i].c_str());
+        }
+        m.n_kv = (int)keys.size(); m.kv_key = keys.data(); m.kv_val = vals.data();
+
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 262144);
+        assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        assert(count_decl(b, KTQI_OP_ACTQ) > 0);
+        assert(count_decl(b, "ktqi_nt_prep") > 0);
+        const auto& l3 = qwen35_ktq::g_model[0].layers[3];
+        assert(l3.attn.prep_in.op != 0 && l3.attn.prep_in.has_non_prep && l3.attn.prep_in.h == qwen35_ktq::g_model[0].b_h);
+        for (int T : { 1, 16, 128 }) {
+            auto pk = kit(b, {}, { T });
+            auto passes = run_passes(b, qwen35_ktq::step, { pk.get() }, 0, 1);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+        }
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+    }
+
+    printf("  -> OK (pure f16 TP1/TP2 + mixed a8g128/f16/BF16 ktqi_nt_prep, lint clean)\n");
+}
+
 int main() {
     qwen35_ktq::fv_test_off() = true;   /* the tests below count the step's issues with every row through
                                                   * the last layer; test_fv has FV-A3 on */
@@ -5321,6 +5444,7 @@ int main() {
     test_mainline_sync_and_p0_fixes();
     test_host_tables_i8_per_row_and_hpack();
     test_relay_after_layer();
+    test_nt_prep_f16_and_mixed();
     qwen35_ktq::fv_test_off() = false;
     test_fv();
     printf("ALL TESTS PASSED.\n");
