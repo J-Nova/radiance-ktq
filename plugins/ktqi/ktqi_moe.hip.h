@@ -1970,15 +1970,13 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
   const int nrows = r1 - rc;
   const int width = MATS == 2 ? w.rows / 2 : w.rows;
   if (cb * 128 >= width) {
-    if constexpr (!ACC_OUT) {
-      if ((!KS || z_slice == 0) && cb * 128 < p.y_cols) {
-        const gi32 sorted_d = (gi32)ktqi_uniform_ptr(p.sorted);
-        uint16_t* const y16 = (uint16_t*)p.y;
-        const int c0 = cb * 128, c1 = min(c0 + 128, p.y_cols);
-        for (int r = rc; r < r1; ++r)
-          if (sorted_d[r] < 0)
-            for (int c = c0 + tid; c < c1; c += (int)blockDim.x) y16[(size_t)r * p.y_pitch + c] = 0;
-      }
+    if ((!KS || z_slice == 0) && cb * 128 < p.y_cols) {
+      const gi32 sorted_d = (gi32)ktqi_uniform_ptr(p.sorted);
+      uint16_t* const y16 = (uint16_t*)p.y;
+      const int c0 = cb * 128, c1 = min(c0 + 128, p.y_cols);
+      for (int r = rc; r < r1; ++r)
+        if (sorted_d[r] < 0)
+          for (int c = c0 + tid; c < c1; c += (int)blockDim.x) y16[(size_t)r * p.y_pitch + c] = 0;
     }
     return;
   }
