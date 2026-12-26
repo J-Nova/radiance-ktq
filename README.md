@@ -1,8 +1,10 @@
 # radiance-ktq
 
 **KTQuant** - Made of bits and pixels.
+A quantization and inference research project by Hero and keptn42
+[Hugging Face](https://huggingface.co/ktquant) | [Radiance KTQ Plugins](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq)
 
-[Models (Hugging Face)](https://huggingface.co/ktquant) | [Releases](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/releases) | [Quantization Tooling](https://git.radiance.stilldeadco.de/ktquant/ktq-tooling) | [Radiance](https://git.radiance.stilldeadco.de/radiance/radiance-ro)
+[Releases](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/releases) | [Quantization Tooling](https://git.radiance.stilldeadco.de/ktquant/ktq-tooling) | [Radiance](https://git.radiance.stilldeadco.de/radiance/radiance-ro)
 
 Out-of-tree **KTQ** (**Knapsack Trellis Quant**) plugins for unmodified stock [Radiance](https://git.radiance.stilldeadco.de/radiance/radiance-ro) on AMD RDNA 4 (`gfx12`) GPUs.
 `main` targets stock Radiance **`v2.13.0`** (**Plugin ABI 53**) with zero core patches, full BF16 multimodal towers, speculative decoding, and backward compatibility with legacy EXL3-V3 `.rad` containers.
