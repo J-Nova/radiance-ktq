@@ -2575,6 +2575,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         }
         L.q_a = linear(b, m, T, L.wq_a, c.q_lora, D, m.xn, m.qr, &L.xn_aq,
                        ktq_plane_of(xn_ws, ktq_ptr(L.wq_a)), &L.xn_prep);
+        L.kv_g = linear(b, m, T, L.wkv, hd, D, m.xn, m.kv, &L.xn_aq,
+                        ktq_plane_of(xn_ws, ktq_ptr(L.wkv)), &L.xn_prep);
+        L.q_kv = linear_pair(b, m, T, L.wq_a, L.wkv, c.q_lora, hd, D, m.xn, m.qr, m.kv);
         L.q_an = rmsnorm(b, m, T, L.q_norm, c.q_lora, m.qr, m.qrn);
         L.q_b = linear(b, m, T, L.wq_b, HD, c.q_lora, m.qrn, m.q, &L.qb_aq,
                        ktq_plane_of(qb_ws, ktq_ptr(L.wq_b)), &L.qb_prep);
@@ -2582,10 +2585,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             L.qb_f = query_norm_pair(b, m, L, T, m.qr, m.qrn);
         const rad_buf cs = L.r > 0 ? m.cs_b : m.cs_a;
         L.q_rope = rope_rows(b, m, T, g.n_head, hd, 0, m.q, cs);
-        L.kv_g = linear(b, m, T, L.wkv, hd, D, m.xn, m.kv, &L.xn_aq,
-                        ktq_plane_of(xn_ws, ktq_ptr(L.wkv)), &L.xn_prep);
         if (!L.q_a || !L.q_b || !L.kv_g) return RAD_E_INVAL;
-        L.q_kv = linear_pair(b, m, T, L.wq_a, L.wkv, c.q_lora, hd, D, m.xn, m.qr, m.kv);
         L.kv_f = norm_rope_rt(b, m, T, L.kv_norm, hd, 32, "fp8_e4m3", "ue8m0", m.kv, m.kvn, cs);
         if (!L.kv_f) {
             L.kv_n = rmsnorm(b, m, T, L.kv_norm, hd, m.kv, m.kvn);
@@ -3155,15 +3155,15 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int s_idx) {
         }
         L.q_a = linear(b, m, Q, L.wq_a, c.q_lora, D, d.xn, d.qr, &L.xn_aq,
                        ktq_plane_of(xn_ws, ktq_ptr(L.wq_a)), &L.xn_prep);
+        L.kv_g = linear(b, m, Q, L.wkv, hd, D, d.xn, d.kv_, &L.xn_aq,
+                        ktq_plane_of(xn_ws, ktq_ptr(L.wkv)), &L.xn_prep);
+        L.q_kv = linear_pair(b, m, Q, L.wq_a, L.wkv, c.q_lora, hd, D, d.xn, d.qr, d.kv_);
         L.q_an = rmsnorm(b, m, Q, L.q_norm, c.q_lora, d.qr, d.qrn);
         L.q_b = linear(b, m, Q, L.wq_b, HD, c.q_lora, d.qrn, d.q, &L.qb_aq,
                        ktq_plane_of(qb_ws, ktq_ptr(L.wq_b)), &L.qb_prep);
         if (!L.qb_aq.any() && !L.qb_prep.op)
             L.qb_f = query_norm_pair(b, m, L, Q, d.qr, d.qrn);
         L.q_rope = rope_rows(b, m, Q, g.n_head, hd, 0, d.q, m.cs_a);
-        L.kv_g = linear(b, m, Q, L.wkv, hd, D, d.xn, d.kv_, &L.xn_aq,
-                        ktq_plane_of(xn_ws, ktq_ptr(L.wkv)), &L.xn_prep);
-        L.q_kv = linear_pair(b, m, Q, L.wq_a, L.wkv, c.q_lora, hd, D, d.xn, d.qr, d.kv_);
         L.kv_f = norm_rope_rt(b, m, Q, L.kv_norm, hd, 32, "fp8_e4m3", "ue8m0", d.kv_, d.kvn, m.cs_a);
         if (!L.kv_f) {
             L.kv_n = rmsnorm(b, m, Q, L.kv_norm, hd, d.kv_, d.kvn);

@@ -1743,11 +1743,10 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
         };
         RadCtx fc_pf    = run(RAD_PHASE_PREFILL, 0, 8, 1);
         RadCtx fc_dec   = run(RAD_PHASE_DECODE, 0, 1, 1);
-        RadCtx fc_ctx   = run(RAD_PHASE_DECODE, -1, 8, 0);
+        RadCtx fc_ctx   = run(RAD_PHASE_DECODE, -1, 1, 0);
         RadCtx fc_draft = run(RAD_PHASE_DECODE, 1, 5, 5);
         assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc_pf })) == 0);
-        assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc_dec })) == 0);
-        assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc_ctx, &fc_draft })) == 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc_dec, &fc_ctx, &fc_draft })) == 0);
     }
 
     /* 2. TP8: head_padded=true (32 rows/rank -> 128-row span) and unaligned ktqi e_kv_rows fallback. */
@@ -1939,6 +1938,13 @@ static void test_glp_control_vector_and_dspark_coupling() {
         deepseek41::step(&fc_noseq, &b_noseq);
         assert(!fc_noseq.step_fail.empty());
 
+        RadCtx fc_dec{};
+        fc_dec.b = &fb_ok; fc_dec.slot_base = 0; fc_dec.rank = 0; fc_dec.world = 2;
+        RadBatch b_dec = b_noseq;
+        b_dec.seq_ids = seq; b_dec.draft_pass = 0; b_dec.n_out = 1;
+        deepseek41::step(&fc_dec, &b_dec);
+        assert(fc_dec.step_fail.empty());
+
         RadCtx fc_ctx{};
         fc_ctx.b = &fb_ok; fc_ctx.slot_base = 0; fc_ctx.rank = 0; fc_ctx.world = 2;
         RadBatch b_ctx = b_noseq;
@@ -1952,7 +1958,7 @@ static void test_glp_control_vector_and_dspark_coupling() {
         deepseek41::step(&fc, &b_noseq);
         assert(fc.step_fail.empty());
         assert(count_issued(fc, "dflash_couple_propose") == 1);
-        assert(rad_fake::report_lint(rad_fake::lint_step(fb_ok, { &fc_ctx, &fc })) == 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(fb_ok, { &fc_dec, &fc_ctx, &fc })) == 0);
 
         unsetenv("RADIANCE_DS41_DSPARK_CAND");
         unsetenv("RADIANCE_DS41_COUPLE_QTEMP");
