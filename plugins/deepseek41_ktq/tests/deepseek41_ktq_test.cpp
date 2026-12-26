@@ -1739,12 +1739,15 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
             b.n_kv_groups = (int)kvs.size(); b.kv = kvs.data();
             deepseek41::step(&fc, &b);
             assert(fc.step_fail.empty());
-            assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc })) == 0);
+            return fc;
         };
-        run(RAD_PHASE_PREFILL, 0, 8, 1);
-        run(RAD_PHASE_DECODE, 0, 1, 1);
-        run(RAD_PHASE_DECODE, -1, 8, 0);
-        run(RAD_PHASE_DECODE, 1, 5, 5);
+        RadCtx fc_pf    = run(RAD_PHASE_PREFILL, 0, 8, 1);
+        RadCtx fc_dec   = run(RAD_PHASE_DECODE, 0, 1, 1);
+        RadCtx fc_ctx   = run(RAD_PHASE_DECODE, -1, 8, 0);
+        RadCtx fc_draft = run(RAD_PHASE_DECODE, 1, 5, 5);
+        assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc_pf })) == 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc_dec })) == 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc_ctx, &fc_draft })) == 0);
     }
 
     /* 2. TP8: head_padded=true (32 rows/rank -> 128-row span) and unaligned ktqi e_kv_rows fallback. */
@@ -1936,13 +1939,20 @@ static void test_glp_control_vector_and_dspark_coupling() {
         deepseek41::step(&fc_noseq, &b_noseq);
         assert(!fc_noseq.step_fail.empty());
 
+        RadCtx fc_ctx{};
+        fc_ctx.b = &fb_ok; fc_ctx.slot_base = 0; fc_ctx.rank = 0; fc_ctx.world = 2;
+        RadBatch b_ctx = b_noseq;
+        b_ctx.seq_ids = seq; b_ctx.draft_pass = -1; b_ctx.n_out = 0;
+        deepseek41::step(&fc_ctx, &b_ctx);
+        assert(fc_ctx.step_fail.empty());
+
         RadCtx fc{};
         fc.b = &fb_ok; fc.slot_base = 0; fc.rank = 0; fc.world = 2;
         b_noseq.seq_ids = seq;
         deepseek41::step(&fc, &b_noseq);
         assert(fc.step_fail.empty());
         assert(count_issued(fc, "dflash_couple_propose") == 1);
-        assert(rad_fake::report_lint(rad_fake::lint_step(fb_ok, { &fc })) == 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(fb_ok, { &fc_ctx, &fc })) == 0);
 
         unsetenv("RADIANCE_DS41_DSPARK_CAND");
         unsetenv("RADIANCE_DS41_COUPLE_QTEMP");
