@@ -6,19 +6,20 @@
 /* r4d_muse_attn_gate.hip -- chained split-KV paged attention for Meta Muse Glimmer 1.0 / 1.5
  * (head_dim=128, block_size=16, bf16 and i8 KV caches, wave32 / gfx1201):
  *
- *   1. muse_attn_paged_gate      (gqa=16 TP1/TP2, gqa=8 TP4; causal=1, window >= 0, q_len <= 32):
- *      Closes all 52 trunk unchained attention drains, eliminates all 52 standalone sigmoid_mul
- *      launches + HBM round-trips, and replaces the unsplit 1-WG/2-WG prefill fallback on all 13
- *      full layers (and all 52 TP4 layers) at DFlash-2 verify (q_len=16) with split-KV.
- *   2. muse_attn_paged_gate_tree (gqa=16, gqa=8; causal=1, window >= 0, q_len <= 64):
- *      Same fused sigmoid output gate over a DFlash-2 tree verify block (spec_parent ancestor mask).
- *   3. attn_paged_qrow_tree      (gqa=16, gqa=8; causal=1, window >= 0, q_len <= 64):
- *      Stock-schema tree verify attention without output gate (used when fused gate is disabled
- *      or aq_o quantises the attention output).
- *   4. attn_paged                (gqa=16, gqa=8; causal=1, window >= 0, q_len <= 32):
- *      Chained split-KV + WMMA decode/verify fallback when aq_o disables fused attention gate.
+ *   1. muse_attn_paged_gate          (gqa=16/8; causal=1, window >= 0, q_len <= 32):
+ *      Closes all 52 trunk unchained attention drains and eliminates standalone sigmoid_mul.
+ *   2. muse_attn_paged_gate_rot      (gqa=16/8; causal=1, window >= 0, q_len <= 32):
+ *      Same fused sigmoid output gate plus suh FWHT128 rotation -> aq_f16 for ktqi_dense o_proj.
+ *   3. muse_attn_paged_gate_tree     (gqa=16/8; causal=1, window >= 0, q_len <= 64):
+ *      Same fused sigmoid output gate over a DFlash-2 tree verify block (spec_parent mask).
+ *   4. muse_attn_paged_gate_tree_rot (gqa=16/8; causal=1, window >= 0, q_len <= 64):
+ *      Same fused tree verify plus suh FWHT128 rotation -> aq_f16.
+ *   5. attn_paged_qrow_tree          (gqa=16/8; causal=1, window >= 0, q_len <= 64):
+ *      Stock-schema tree verify attention without output gate.
+ *   6. attn_paged                    (gqa=16/8 causal=1, gqa=16/8/4 causal=0; q_len <= 32):
+ *      Chained split-KV + WMMA fallback for causal prefill/decode and DFlash-2 bidirectional pass.
  *
- * Split-KV budget stays inside v2.11.0 chain_room() (<= 48 blocks / <= 384 waves; static LDS is
+ * Split-KV budget stays inside v2.13.0 chain_room() (<= 48 blocks / <= 384 waves; static LDS is
  * ~16.7 KiB on BF16 KV and ~8.7 KiB on i8 KV, fitting 3+ WGs per 64 KiB CU) by default, and lifts
  * to kWPartBudgetUnbound (128 blocks / 1024 waves) when RADIANCE_CHAIN_UNBOUNDED=1.
  */
@@ -1314,7 +1315,7 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     if (nt <= 0) return RAD_OK;
     if (nt > 0x7fffffff) return R4D_NO(RAD_E_SHAPE);
 
-    /* Keep chained split-KV launches inside v2.11.0 chain_room() (<= 384 waves / <= 128 blocks
+    /* Keep chained split-KV launches inside v2.13.0 chain_room() (<= 384 waves / <= 128 blocks
      * on 64-CU gfx1201) by default: 32 blocks (256 waves) for sliding window chains directly
      * behind 16-block muse_qk_norm_rope_kv (128 + 256 = 384 waves); 48 blocks (384 waves) for
      * full attention. When RADIANCE_CHAIN_UNBOUNDED=1, lift the cap to part_cap (128 WMMA blocks /

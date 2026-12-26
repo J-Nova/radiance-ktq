@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* museglimmer_ktq_test.cpp -- host graph and step tests for museglimmer_ktq (ABI 52):
+/* museglimmer_ktq_test.cpp -- host graph and step tests for museglimmer_ktq (ABI 53):
  *   - KTQ trunk declarations and steps (8 layers, [sliding RoPE x3, full NoPE], gated attention,
  *     four Gemma-2 centered norms, weightless embed and Q/K norms, final norm + softcap)
  *   - TP2 even sharding and TP4 KV-head replication (2 KV heads over 4 ranks via shard spans)
