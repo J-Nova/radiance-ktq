@@ -2782,7 +2782,7 @@ void test_hybrid_cub_and_mad_a8g128() {
         assert(std::strcmp(l0.wv.act, "f16") == 0 && l0.wv.codebook == KTQI_CB_CUB);
         assert(std::strcmp(l0.wdown.act, "f16") == 0 && l0.wdown.codebook == KTQI_CB_CUB);
         assert(std::strcmp(mm.wt_head.act, "f16") == 0 && mm.wt_head.codebook == KTQI_CB_CUB);
-        assert(!l0.aq_attn.any() && !l0.aq_down.any());
+        assert(!l0.aq_attn.any() && l0.aq_down.op == 0 && l0.aq_down.op_f16 != 0);
         assert(l1.aq_attn.op != 0 && l1.aq_down.op != 0);
         assert(mm.df2.op_rr_ext != 0);
         const RecOp* rr = b.op_of(mm.df2.op_rr_ext);

@@ -4229,42 +4229,31 @@ int main() {
         for (auto& w : g_v3) w.cb = KTQI_CB_CUB;
         /* Natural-order sharded cub output.weight and mtp.output.weight (262144 % 256 == 0). */
         g_v3.push_back({ "output.weight",     112, KTQI_CB_CUB, 0, 262144, kEmbd, 0, 0 });
-        g_v3.push_back({ "mtp.output.weight", 112, KTQI_CB_CUB, 0, 262144, 256,   0, 0 });
-        g_v3.push_back({ "mtp.pre_proj.weight",  96, KTQI_CB_CUB, 0, 256, 2 * kEmbd, 0, 0 });
-        g_v3.push_back({ "mtp.post_proj.weight", 96, KTQI_CB_CUB, 0, kEmbd, 256,     0, 0 });
+        g_v3.push_back({ "mtp.output.weight", 112, KTQI_CB_CUB, 0, 262144, 1024,  0, 0 });
+        g_v3.push_back({ "mtp.pre_proj.weight",  96, KTQI_CB_CUB, 0, 1024, 2 * kEmbd, 0, 0 });
+        g_v3.push_back({ "mtp.post_proj.weight", 96, KTQI_CB_CUB, 0, kEmbd, 1024,     0, 0 });
         for (int ml = 0; ml < 2; ++ml) {
             const std::string p = "mtp.blk." + std::to_string(ml) + ".";
-            const int64_t qd = (ml == 1) ? 4 * 512 : 4 * 256;
-            g_v3.push_back({ p + "attn_q.weight",      88, KTQI_CB_CUB, 0, qd,   256, 0, 0 });
-            g_v3.push_back({ p + "attn_o.weight",      88, KTQI_CB_CUB, 0, 256,  qd,  0, 0 });
-            g_v3.push_back({ p + "ffn_gate_up.weight", 88, KTQI_CB_CUB, 1, 2048, 256, 0, 0 });
-            g_v3.push_back({ p + "ffn_down.weight",    88, KTQI_CB_CUB, 0, 256, 1024, 0, 0 });
+            const int64_t qd = (ml == 1) ? 32 * 512 : 32 * 256;
+            g_v3.push_back({ p + "attn_q.weight",      88, KTQI_CB_CUB, 0, qd,   1024, 0, 0 });
+            g_v3.push_back({ p + "attn_o.weight",      88, KTQI_CB_CUB, 0, 1024, qd,   0, 0 });
+            g_v3.push_back({ p + "ffn_gate_up.weight", 88, KTQI_CB_CUB, 1, 8192, 1024, 0, 0 });
+            g_v3.push_back({ p + "ffn_down.weight",    88, KTQI_CB_CUB, 0, 1024, 4096, 0, 0 });
         }
         std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
         std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
-        keys.push_back("ktq.act.*");                         vals.push_back("fp8g128");
-        keys.push_back("draft.architectures");               vals.push_back("Gemma4AssistantForCausalLM");
-        keys.push_back("draft.backbone_hidden_size");        vals.push_back("512");
-        keys.push_back("draft.text_config.hidden_size");     vals.push_back("256");
-        keys.push_back("draft.text_config.num_hidden_layers"); vals.push_back("2");
-        keys.push_back("draft.text_config.num_attention_heads"); vals.push_back("4");
-        keys.push_back("draft.text_config.num_key_value_heads"); vals.push_back("4");
-        keys.push_back("draft.text_config.num_global_key_value_heads"); vals.push_back("2");
-        keys.push_back("draft.text_config.head_dim");        vals.push_back("256");
-        keys.push_back("draft.text_config.global_head_dim"); vals.push_back("512");
-        keys.push_back("draft.text_config.intermediate_size"); vals.push_back("1024");
-        keys.push_back("draft.text_config.sliding_window");  vals.push_back("1024");
-        keys.push_back("draft.text_config.vocab_size");      vals.push_back("262144");
-        keys.push_back("draft.text_config.rms_norm_eps");    vals.push_back("1e-6");
-        keys.push_back("draft.text_config.final_logit_softcapping"); vals.push_back("30.0");
-        keys.push_back("draft.text_config.layer_types");
-        vals.push_back("[\"sliding_attention\",\"full_attention\"]");
-        keys.push_back("draft.text_config.rope_parameters.sliding_attention.rope_theta");
-        vals.push_back("10000.0");
-        keys.push_back("draft.text_config.rope_parameters.full_attention.rope_theta");
-        vals.push_back("1000000.0");
-        keys.push_back("draft.text_config.rope_parameters.full_attention.partial_rotary_factor");
-        vals.push_back("0.25");
+        keys.push_back("ktq.act.*"); vals.push_back("fp8g128");
+        const char* dk[] = { "draft.architectures", "draft.hidden_size", "draft.backbone_hidden_size",
+                             "draft.num_hidden_layers", "draft.num_attention_heads", "draft.num_key_value_heads",
+                             "draft.num_global_key_value_heads", "draft.head_dim", "draft.global_head_dim",
+                             "draft.intermediate_size", "draft.sliding_window", "draft.vocab_size", "draft.rms_norm_eps",
+                             "draft.rope_parameters.sliding_attention.rope_theta",
+                             "draft.rope_parameters.full_attention.rope_theta",
+                             "draft.rope_parameters.full_attention.partial_rotary_factor", "draft.layer_types" };
+        const char* dv[] = { "Gemma4AssistantForCausalLM", "1024", "5376", "2", "32", "16", "4", "256", "512", "4096",
+                             "1024", "262144", "1e-06", "10000", "1000000", "0.25",
+                             "sliding_attention full_attention" };
+        for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
         RadModelMeta meta = make_meta(keys, vals);
         for (int world : { 1, 2 }) {
             for (int rk = 0; rk < world; ++rk) {

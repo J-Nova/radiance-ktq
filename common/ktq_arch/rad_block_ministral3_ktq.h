@@ -155,9 +155,10 @@ struct Ministral3TrunkKTQ {
         aq_buf.name_xb = nm.f("ktq_aq_xb");
         aq_buf.rows_xb = std::min<int64_t>(T, KTQI_AQ_XB_MAX_ROWS);
         aq_buf.width_xb = ktq_aq_xb_row_width({{E, 3}, {Q, 1}, {F, 1}});
-        aq_buf.name_f16 = nm.f("ktq_aq_f16");
+        const char* nm_aq_f16 = nm.f("ktq_aq_f16");
+        aq_buf.name_f16 = nullptr;
         aq_buf.rows_f16 = T;
-        aq_buf.width_f16 = ktq_aq_f16_row_width({{E, 3}, {Q, 1}, {F, 1}});
+        aq_buf.width_f16 = ktq_aq_f16_row_width({{F, 1}});
 
         prep_buf.name = nm.f("ktq_nt_prep");
         prep_buf.rows = T;
@@ -353,10 +354,12 @@ struct Ministral3TrunkKTQ {
                                               RAD_STR("dtype", "bf16")),
                                    RAD_NOWEIGHTS),
                             {gu}, {ff});
+            aq_buf.name_f16 = nm_aq_f16;
             aq_buf.allow_f16_weights = true;
             RAD_ARCH_TRY(l.aq_down.declare(b, T, F, "silu_mul", 0.0, 0.0, RAD_BF16, {&l.wt_down},
                                            &aq_buf, gu, 0, 0, 0));
             aq_buf.allow_f16_weights = false;
+            aq_buf.name_f16 = nullptr;
             if (l.aq_down.any()) ++n_aq_sites;
             RAD_ARCH_TRY(
                 l.i8_down.declare(b, nm.f("blk.%lld.ffn_down_in", n), T, F, ff, {&l.wt_down}));
