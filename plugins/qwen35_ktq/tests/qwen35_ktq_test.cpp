@@ -5593,7 +5593,7 @@ void test_v2130_parity_and_fixes() {
             const auto v16 = run_passes(bm, qwen35moe_ktq::step, { k16.get() }, 0, 2);
             assert(steps_ok(v16) && report_lint(lint_step(bm, view(v16))) == 0);
             assert(count_issued(bm, *v16[0], "ar_rmsnorm") == (off ? 8 : 5));
-            assert(count_issued(bm, *v16[0], "all_reduce") == (off ? 0 : 3));
+            assert(count_issued(bm, *v16[0], "all_reduce") == (off ? 1 : 4));
         }
         qwen35_ktq::ktq_test_pins().aq_f16_off = false;
     }
