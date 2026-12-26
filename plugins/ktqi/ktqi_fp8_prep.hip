@@ -193,9 +193,6 @@ static int fp8_wdec_go(const KtqiFp8Args* a, void* stream) {
 template <int CB>
 static int fp8_wdec_cb(const KtqiFp8Args* a, void* stream) {
   const int m = a->m;
-template <int CB>
-static int fp8_wdec_cb(const KtqiFp8Args* a, void* stream) {
-  const int m = a->m;
   if (!ktqi_cb_rate_ok(CB == KTQI_DEV_CB_CUB ? KTQI_CB_CUB : KTQI_CB_MAD, m)) return RAD_E_DTYPE;
   if constexpr (CB == KTQI_DEV_CB_MAD) {
     if (m % 16 == 0) switch (m / 16) {

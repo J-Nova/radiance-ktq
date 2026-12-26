@@ -4293,24 +4293,19 @@ int main() {
                     assert(n_rot == 23);  /* 12 j_am + 11 j_ma on CUB trunk layers! */
                 }
                 /* Also step Assistant MTP draft passes (-1 history + +1 draft) on CUB + #502 rot. */
-                int32_t dtok = 7, dpos = 5, dcu[2] = { 0, 1 }, dout = 0, dslot = 5, dtab = 0, dused = 6;
-                RadKVGroupBatch dkv[2]{};
-                for (int k = 0; k < 2; ++k) {
-                    dkv[k].slot_mapping = &dslot; dkv[k].block_table = &dtab;
-                    dkv[k].block_table_pitch = 1; dkv[k].seqused = &dused;
-                }
-                for (int dp : { -1, 1 }) {
-                    RadBatch bm{};
-                    bm.phase = RAD_PHASE_DECODE; bm.n_tok = 1; bm.n_seq = 1; bm.n_out = 1;
-                    bm.n_draft_out = 1; bm.max_q_len = 1; bm.draft_pass = dp;
-                    bm.token_ids = &dtok; bm.positions = &dpos; bm.cu_seqlens = dcu;
-                    bm.out_ids = &dout; bm.kv_groups = dkv; bm.n_kv_groups = 2;
-                    RadCtx cm; cm.b = &b; cm.rank = rk; cm.world = world; cm.batch = &bm;
-                    gemma4_ktq::step(&cm, &bm);
-                    assert(cm.step_fail.empty() && report_lint(lint_step(b, { &cm })) == 0);
-                    if (world == 2) {
+                RadBatch hb = decode_batch(), rb = decode_batch();
+                hb.draft_pass = -1; hb.n_draft_out = hb.n_tok;
+                rb.draft_pass = 1;
+                RadCtx ch; ch.b = &b; ch.rank = rk; ch.world = world; ch.batch = &hb;
+                RadCtx cr; cr.b = &b; cr.rank = rk; cr.world = world; cr.batch = &rb;
+                gemma4_ktq::step(&ch, &hb);
+                gemma4_ktq::step(&cr, &rb);
+                assert(ch.step_fail.empty() && cr.step_fail.empty());
+                assert(report_lint(lint_step(b, { &cd, &ch, &cr })) == 0);
+                if (world == 2) {
+                    for (const RadCtx* cm : { &ch, &cr }) {
                         int n_mrot = 0;
-                        for (const auto& is : cm.issues) {
+                        for (const auto& is : cm->issues) {
                             const auto* d = b.op_of(is.op);
                             if (d && d->op == "g4_ar_sandwich_rmsnorm_rot") ++n_mrot;
                         }
