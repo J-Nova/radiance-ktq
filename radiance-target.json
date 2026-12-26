@@ -44,10 +44,6 @@
     {
       "local": "plugins/deepseek41_ktq/ggml/lq_ggml_planes.cpp",
       "upstream": "quant/libquant/lq_ggml_planes.cpp"
-    },
-    {
-      "local": "plugins/libr4d_ricursive/r4d_dflash_conv_body.h",
-      "upstream": "libr4d/r4d_dflash_conv_body.h"
     }
   ]
 }

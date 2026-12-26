@@ -54,8 +54,8 @@ jobs:
           bash tools/smoke_docker_oot.sh --dry-run
           bash tools/release_oot.sh --dry-run --version ktq-2.13.0-r0.7.0-ci
           bash tools/auto_release_gate.sh --dry-run --version ktq-2.13.0-r0.7.0-ci
-          python3 -B tools/check_release_ready.py --version ktq-2.11.0-r0.7.0 --offline --skip-artifact-check
-          python3 -B tools/create_draft_release.py --version ktq-2.11.0-r0.7.0 --dry-run --offline --skip-artifact-check
+          python3 -B tools/check_release_ready.py --version ktq-2.13.0-r0.7.8 --offline --skip-artifact-check
+          python3 -B tools/create_draft_release.py --version ktq-2.13.0-r0.7.8 --dry-run --offline --skip-artifact-check
           if [ -f tools/gpu_gate_oot.sh ]; then
             bash tools/gpu_gate_oot.sh --dry-run
           fi
@@ -180,6 +180,7 @@ jobs:
             build-host/plugins/ktqi/ktqi_schema_probe.so \
             build-host/plugins/libr4d_bailing/libr4d_bailing_schema_probe.so \
             build-host/plugins/libr4d_deepseek41/libr4d_deepseek41_schema_probe.so \
+            build-host/plugins/libr4d_gemma4/libr4d_gemma4_schema_probe.so \
             build-host/plugins/libr4d_hy4flash/libr4d_hy4flash_schema_probe.so \
             build-host/plugins/libr4d_museglimmer/libr4d_museglimmer_schema_probe.so \
             build-host/plugins/libr4d_qwen4moe/libr4d_qwen4moe_schema_probe.so \

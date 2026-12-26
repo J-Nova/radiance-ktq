@@ -2,14 +2,14 @@
 
 ## Development Workflow
 
-All plugin work happens publicly on Codeberg through issues, milestones, topic branches, and pull requests.
+All plugin work happens publicly on [`git.radiance.stilldeadco.de/ktquant/radiance-ktq`](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq) through issues, milestones, topic branches, and pull requests.
 
 ### Claim an Issue First
 
 1. Check if the issue already has an assignee or an open PR.
-2. Maintainers assign themselves before creating a branch or editing code.
-3. External contributors post a short comment (for example `Picking this up`) and open a Draft PR early.
-4. If you stop work, unassign yourself or leave a note on the issue.
+2. Assign yourself (maintainers) or post a short note such as `Picking this up` (external contributors) before starting work.
+3. Open a Draft PR early using `.gitea/PULL_REQUEST_TEMPLATE.md`.
+4. Unassign yourself or leave a note if you pause or drop the issue.
 
 ### Branches
 
@@ -25,8 +25,8 @@ All plugin work happens publicly on Codeberg through issues, milestones, topic b
 
 ### Issues, Labels, and Milestones
 
-- Track release work under Radiance-agnostic milestones (`r0.7.0`, `r0.9.0`, `r1.0.0`, `backlog`).
-- Link active PRs with `Ref: #<N>`. Use `Closes #<N>` only after every acceptance checkbox on the issue is verified and ticked.
+- Track release work under Radiance-agnostic milestones (`r0.8.0`, `r0.9.0`, `r1.0.0`, `backlog`).
+- Link active PRs with `Ref: #<N>`. Use `Closes #<N>` only after you verify and tick every acceptance checkbox on the issue.
 - Attach at least one type label (`bug`, `feature`, `perf`, `docs`, `packaging`) and matching `area:*` labels to every issue and PR.
 - Use `.gitea/ISSUE_TEMPLATE/` for new bug reports and feature requests.
 
@@ -35,11 +35,11 @@ All plugin work happens publicly on Codeberg through issues, milestones, topic b
 - Submit changes against `main` using `.gitea/PULL_REQUEST_TEMPLATE.md`.
 - Prefer **Rebase / Merge** with clean Conventional Commits so every contributor keeps commit authorship.
 - **Tag format:** `ktq-<radiance>-r<MAJOR>.<MINOR>.<PATCH>`:
-  - Feature and optimization releases bump `MINOR` (for example `ktq-2.11.0-r0.7.0`).
-  - Bug-fix and ABI compatibility patches bump `PATCH` (for example `ktq-2.11.0-r0.7.1`).
-  - An unchanged rebuild for a patch Radiance release keeps the same OOT SemVer.
+  - Feature and optimization releases bump `MINOR` (for example `ktq-2.13.0-r0.7.8`).
+  - Bug-fix and ABI compatibility patches bump `PATCH` (for example `ktq-2.13.0-r0.7.9`).
+  - Unchanged rebuilds for a patch Radiance release keep the same OOT SemVer.
 - **Zero open issues gate:** Never cut a release while open issues remain on its milestone. Close verified issues or move deferred items before tagging.
-- **Release credits:** List and link every contributor with a concrete change summary in `CHANGELOG.md` and release notes, update `CONTRIBUTORS.md`, and link `CONTRIBUTORS.md` plus `Full Changelog`.
+- **Release credits:** List and link every contributor with a concrete summary in `CHANGELOG.md` and release notes, update `CONTRIBUTORS.md`, and link `CONTRIBUTORS.md` plus `Full Changelog`.
 
 ## Commit Messages (Conventional Commits)
 
@@ -52,17 +52,17 @@ All plugin work happens publicly on Codeberg through issues, milestones, topic b
 ```
 
 - **Types:** `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `chore`. Mark breaking changes with `!` after `<scope>` and a `BREAKING CHANGE:` footer.
-- **Scopes:** `ktqi`, `ktquant`, `hyv4flash`, `libr4d_hy4flash`, `libr4d_bailing`, `ricursive_ktq`, `libr4d_ricursive`, `qwen4_ktq`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `qwen35_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `deepseek41_ktq`, `museglimmer_ktq`, `libr4d_museglimmer`, `nemochonk_ktq`, `libr4d_nemochonk`, `docker`, `tools`, `examples`, `docs`, `release`, `repo`.
+- **Scopes:** `ktqi`, `ktquant`, `hyv4flash`, `libr4d_hy4flash`, `libr4d_bailing`, `ricursive_ktq`, `libr4d_ricursive`, `qwen4_ktq`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `qwen35_ktq`, `gemma4_ktq`, `libr4d_gemma4`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `deepseek41_ktq`, `libr4d_deepseek41`, `museglimmer_ktq`, `libr4d_museglimmer`, `nemochonk_ktq`, `libr4d_nemochonk`, `docker`, `tools`, `examples`, `docs`, `release`, `repo`.
 
 ## Required Verification Before Merging
 
-1. Keep unmodified stock Radiance `v2.11.0` (Plugin ABI 52) compatibility with zero core patches.
-2. Keep every decode/verify GPU kernel ABI 52 chain-safe (`r4dchain` wrappers, `0` scalar loads after chain acquire) and pass `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check`. Verify `0` VGPR spills with `tools/spill_audit_oot.py`.
+1. Keep compatibility with unmodified stock Radiance `v2.13.0` (Plugin ABI 53) and zero core patches.
+2. Keep every decode/verify GPU kernel ABI 53 chain-safe (`r4dchain` wrappers, `0` scalar loads after chain acquire) and pass `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check`. Verify `0` VGPR spills with `tools/spill_audit_oot.py`.
 3. Pass `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated plugin builds). Use `--skip-isolated` for fast PR iteration, and run the full pass before tagging.
-4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.11.0` when changing packaging, Dockerfiles, or schemas.
+4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.13.0` when changing packaging, Dockerfiles, or schemas.
 5. Pass CPU CI checks (`.forgejo/workflows/ci.yml`: unit tests, syntax checks, dry-runs, `tools/validate_ci_configs.py`, and `tools/lint_repo.py --privacy`).
 6. Include greedy parity, full-vocab KL, and A/B speed numbers for kernel or architecture hot-path changes. Run `tools/gpu_gate_oot.sh --suite quick|full` on RDNA 4 hardware.
-7. Write clear English prose and plain ASCII Markdown. Do not let style polish delay a useful fix.
+7. Write clear English prose and plain ASCII Markdown.
 
 Release helper commands (see [`docs/AUTOMATION.md`](docs/AUTOMATION.md)):
 - `tools/release_oot.sh --version <tag> --prefix <sdk-prefix>` (or `--dry-run`)
@@ -71,10 +71,10 @@ Release helper commands (see [`docs/AUTOMATION.md`](docs/AUTOMATION.md)):
 
 ## Quantization Tooling and Shared Artifacts
 
-`radiance-ktq` holds C++/HIP engine plugins, recipes, and serving configs. Quantization tooling and large model artifacts live in two companion locations (maintainer/contributor access):
+`radiance-ktq` holds C++/HIP engine plugins, recipes, and serving configs. Quantization tooling and large model artifacts live in two companion locations:
 
-- **Tooling repository ([`keptn42/ktq-tooling`](https://codeberg.org/keptn42/ktq-tooling)):** calibration corpus builders (`calibration/`), Hessian/quantizer patches (`patches/`), local ladder runner (`ktq_ladder/`), QAT tooling (`ktq_qat/`), evaluation harness (`eval/`), and hygiene checks (`tools/check_hygiene.py`).
-- **Shared artifact workspace (`ktq-shared/`):** frozen calibration tensors (`calibration/<model>/`), evaluation corpora and Radiance-native BF16 KLD references (`eval/`), and per-model basis ladders and sanitized reports (`models/<model>/`). Calibration datasets and evaluation benchmarks stay strictly separated.
+- **Tooling repository ([`ktquant/ktq-tooling`](https://git.radiance.stilldeadco.de/ktquant/ktq-tooling)):** calibration corpus builders (`calibration/`), Hessian/quantizer patches (`patches/`), local ladder runner (`ktq_ladder/`), QAT tooling (`ktq_qat/`), evaluation harness (`eval/`), and hygiene checks (`tools/check_hygiene.py`).
+- **Shared artifact workspace (`ktq-shared/`):** frozen calibration tensors (`calibration/<model>/`), evaluation corpora and Radiance-native BF16 KLD references (`eval/`), and per-model basis ladders and sanitized reports (`models/<model>/`). Keep calibration datasets and evaluation benchmarks strictly separated.
 
 ## Plugin and Model Maturity Policy
 
@@ -82,7 +82,7 @@ Model families in `README.md` use four tiers (`Tier 1`, `Tier 2`, `Tier 3`, `Tie
 
 ### Tier 4
 
-- Builds against unmodified stock Radiance `v2.11.0` (Plugin ABI 52).
+- Builds against unmodified stock Radiance `v2.13.0` (Plugin ABI 53).
 - Passes `tools/verify_oot.sh` (including `0` schema disagreements and isolated builds) and `tools/smoke_docker_oot.sh`.
 - Passes `tools/chain_scalar_audit_oot.py --check` (`0` violations) and `tools/spill_audit_oot.py` (`0` spills) for HIP plugins.
 - Wired into `tools/package_release.sh`, docs, and `NOTICE`. Synthetic host test weights are allowed while a public checkpoint is in progress.
@@ -110,8 +110,8 @@ Model families in `README.md` use four tiers (`Tier 1`, `Tier 2`, `Tier 3`, `Tie
 
 ### Delta Kernel Shadowing and Upstream Policy
 
-- **Tier 1 and Tier 2:** Shadowing stock `libr4d` ops in an OOT `libr4d_*` delta plugin is allowed when it delivers a verified speed or quality advantage. Submit general, non-KTQ RDNA 4 kernels upstream to `StillDeadcode/radiance` in small PRs and drop the OOT override once upstream ships an equal or faster implementation.
-- **Tier 3 and Tier 4:** Target zero custom HIP (`libr4d_*`) plugins. Keep architecture plugins thin over stock `libr4d` and `ktqi`, and push missing general RDNA 4 ops upstream to `StillDeadcode/radiance`.
+- **Tier 1 and Tier 2:** Shadowing stock `libr4d` ops in an OOT `libr4d_*` delta plugin is allowed when it delivers a verified speed or quality advantage. Submit general, non-KTQ RDNA 4 kernels upstream to [`radiance/radiance-ro`](https://git.radiance.stilldeadco.de/radiance/radiance-ro) in small PRs and drop the OOT override once upstream ships an equal or faster implementation.
+- **Tier 3 and Tier 4:** Target zero custom HIP (`libr4d_*`) plugins. Keep architecture plugins thin over stock `libr4d` and `ktqi`, and push missing general RDNA 4 ops upstream.
 
 ### Outside the 4 Model Tiers
 
