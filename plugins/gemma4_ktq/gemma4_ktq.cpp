@@ -2956,9 +2956,15 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                                     L.cls.q_dim(), n, RAD_SHARD_ROW, grp_layer(gl), b_h, L.q,
                                     {}, nullptr, true));
         if (L.ln_q.ktq) {
-            RAD_ARCH_TRY(L.aq_q.declare(b, rows, n, "none", 0.0, 0.0, g.act_dtype,
-                                        { &L.ln_q.xw }, &mtp_aq, b_h, 0, 0, 0,
-                                        /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true));
+            if (l == 0) {
+                RAD_ARCH_TRY(L.aq_q.declare(b, rows, n, "rmsnorm", eps, 0.0, g.act_dtype,
+                                            { &L.ln_q.xw }, &mtp_aq, b_x, 0, L.w_norm, 0,
+                                            /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true));
+            } else {
+                RAD_ARCH_TRY(L.aq_q.declare(b, rows, n, "none", 0.0, 0.0, g.act_dtype,
+                                            { &L.ln_q.xw }, &mtp_aq, b_h, 0, 0, 0,
+                                            /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true));
+            }
         }
         RAD_ARCH_TRY(L.ln_q.finalize_ktq_proj(b, g, b_h, L.q, L.aq_q.any() ? &L.aq_q : nullptr, 0));
 
@@ -3315,14 +3321,14 @@ void Gemma4Head::step(RadCtx* c, const RadBatch* batch) const {
         const HLayer& L = layers[li];
         const bool last = li + 1 == layers.size();
         const RadKVGroupBatch* kvb = kv_batch(batch, L.kv);
+        const rad::ktq::KtqAq* aqq = aq_q_in;
         if (!fuse || (li == 0 && !l0_norm_done)) {
-            RAD_ISSUE(c, L.op_norm, brows(b_x, T), RAD_W(L.w_norm), brows(b_h, T));
-            aq_q_in = nullptr;
             prep_q_in = nullptr;
+            aqq = (li == 0 && L.aq_q.g != 0) ? L.aq_q.issue(c, T) : nullptr;
+            if (!aqq) RAD_ISSUE(c, L.op_norm, brows(b_x, T), RAD_W(L.w_norm), brows(b_h, T));
+        } else if (!aqq && !prep_q_in && L.aq_q.g == 0) {
+            aqq = L.aq_q.issue(c, T);
         }
-        const rad::ktq::KtqAq* aqq = aq_q_in ? aq_q_in
-                                             : (prep_q_in ? nullptr
-                                                          : ((L.aq_q.op != 0 && L.aq_q.g == 0) ? L.aq_q.issue(c, T) : nullptr));
         L.ln_q.step(c, b_h, L.q, T, aqq, prep_q_in);
         aq_q_in = nullptr;
         prep_q_in = nullptr;
