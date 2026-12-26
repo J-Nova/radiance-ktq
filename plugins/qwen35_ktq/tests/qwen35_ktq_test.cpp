@@ -5633,16 +5633,17 @@ void test_v2130_parity_and_fixes() {
             V3_WEIGHTS = nullptr; N_V3 = 0;
 
             assert(find_buf(bd, "df_aq_f16") != nullptr);
-            assert(qwen35_ktq::g_model[0].df.kwt_fc.is_ktqi);
-            assert(qwen35_ktq::g_model[0].df.kwt_q[0].is_ktqi);
-            assert(qwen35_ktq::g_model[0].df.kwt_dn[0].is_ktqi);
-            assert(world == 1 ? (qwen35_ktq::g_model[0].df.cfg.prefetch == 0)
-                              : (qwen35_ktq::g_model[0].df.cfg.prefetch > 0));
+            const int slot = rad_build_slot(&ctx);
+            assert(qwen35_ktq::g_model[slot].df.kwt_fc.is_ktqi);
+            assert(qwen35_ktq::g_model[slot].df.kwt_q[0].is_ktqi);
+            assert(qwen35_ktq::g_model[slot].df.kwt_dn[0].is_ktqi);
+            assert(world == 1 ? (qwen35_ktq::g_model[slot].df.cfg.prefetch == 0)
+                              : (qwen35_ktq::g_model[slot].df.cfg.prefetch > 0));
             assert(has_op(bd, "had_quant_act_i8g") == 0);
             if (world == 2) {
-                assert(qwen35_ktq::g_model[0].df.fc_rows == 2560);
-                assert(qwen35_ktq::g_model[0].df.cfg.ff_lo == 384 &&
-                       qwen35_ktq::g_model[0].df.cfg.ff_hi == 640);
+                assert(qwen35_ktq::g_model[slot].df.fc_rows == 2560);
+                assert(qwen35_ktq::g_model[slot].df.cfg.ff_lo == 384 &&
+                       qwen35_ktq::g_model[slot].df.cfg.ff_hi == 640);
                 assert(n_drafter_gathers(bd) >= 1);
             }
             const auto ver = kit(bd, { 8, 8 }, {});
