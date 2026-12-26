@@ -6737,13 +6737,13 @@ void test_v2130_kvstream_dflash2_repl_parity_and_host_table() {
         ctx.kv_stream_ok = 1;
         assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
         const auto& m = *nemochonk_ktq::models[0];
-        assert(m.layers[4].sdsa.core_bs == 1);
-        assert(m.layers[4].sdsa.op_kv_store_stream != 0);
-        assert(m.layers[4].sdsa.op_resolve != 0);
-        assert(m.layers[4].sdsa.op_dense_prep == 0);
-        assert(m.layers[4].sdsa.op_sparse_prep == 0);
-        assert(op_param_i(*b.op_of(m.layers[4].sdsa.op_kv_store), "block_size") == 1);
-        assert(op_param_i(*b.op_of(m.layers[4].sdsa.op_kv_store_stream), "block_size") == 1);
+        assert(m.layers[2].sdsa.core_bs == 1);
+        assert(m.layers[2].sdsa.op_kv_store_stream != 0);
+        assert(m.layers[2].sdsa.op_resolve != 0);
+        assert(m.layers[2].sdsa.op_dense_prep == 0);
+        assert(m.layers[2].sdsa.op_sparse_prep == 0);
+        assert(op_param_i(*b.op_of(m.layers[2].sdsa.op_kv_store), "block_size") == 1);
+        assert(op_param_i(*b.op_of(m.layers[2].sdsa.op_kv_store_stream), "block_size") == 1);
         assert(m.mtp_sdsa.core_bs == 1);
         assert(m.mtp_sdsa.op_kv_store_stream != 0 && m.mtp_sdsa.op_resolve != 0);
 
@@ -7002,7 +7002,7 @@ void test_v2130_kvstream_dflash2_repl_parity_and_host_table() {
         assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
         const auto& m = *nemochonk_ktq::models[0];
         assert(m.sdsa_cfg.idx_heads == 64 && !m.sdsa_cfg.fp8_kv);
-        assert(m.layers[0].sdsa.op_idx_k_store == 0 && m.layers[0].sdsa.op_sparse_prep == 0);
+        assert(m.layers[2].sdsa.op_idx_k_store == 0 && m.layers[2].sdsa.op_sparse_prep == 0);
         {
             RadCtx c0 = step_model_once(b, 1, 0, 4, 1, 0, 0);
             assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c0 })) == 0);
