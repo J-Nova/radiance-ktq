@@ -965,8 +965,20 @@ static void test_gather_refs() {
     if (max_ref == 0.0 || max_err > max_ref / 64.0) { fail("L: ref_dng mismatch vs ref_down gather"); return; }
 
     /* Ragged down_gather ref against ragged down */
-    std::vector<int64_t> widths((size_t)ne, W);
-    std::vector<uint8_t> rk_dn = build_rk_blob(c.dn, widths, 48, 0, D, W, false);
+    std::vector<int32_t> widths((size_t)ne, (int32_t)W);
+    std::vector<const Expert*> ed_ptrs((size_t)ne);
+    for (int64_t e = 0; e < ne; ++e) ed_ptrs[(size_t)e] = &c.dn[(size_t)e];
+    RkBlobBuf rk_dn = pack_rk_chunk_test(0, D, 48, widths, ed_ptrs);
+    RadTensor rk_dn_t{};
+    rk_dn_t.data = rk_dn.ptr;
+    rk_dn_t.dtype = RAD_U32;
+    rk_dn_t.rank = 3;
+    rk_dn_t.shape[0] = rk_dn.shape[0];
+    rk_dn_t.shape[1] = rk_dn.shape[1];
+    rk_dn_t.shape[2] = rk_dn.shape[2];
+    rk_dn_t.stride[2] = 1;
+    rk_dn_t.stride[1] = rk_dn.shape[2];
+    rk_dn_t.stride[0] = rk_dn.shape[1] * rk_dn.shape[2];
     std::vector<uint16_t> hc_rkg = hc_in, y_rkg((size_t)(M * D), 0);
     RadParam prkg[] = {
         RAD_INT("n_expert", ne), RAD_INT("n_chunks", 1), RAD_INT("chunk_exp", ne),
@@ -978,7 +990,7 @@ static void test_gather_refs() {
     trkg[KTQI_DNRKG_SORTED] = o_dn.t[KTQI_DN_SORTED];
     trkg[KTQI_DNRKG_OFF] = o_dn.t[KTQI_DN_OFFSET];
     trkg[KTQI_DNRKG_EW] = mat_t(ew.data(), RAD_F32, M, k);
-    trkg[KTQI_DNRKG_DN0] = vec_t(rk_dn.data(), RAD_U8, (int64_t)rk_dn.size());
+    trkg[KTQI_DNRKG_DN0] = rk_dn_t;
     trkg[KTQI_DNRKG_SOUT] = mat_t(sh.data(), RAD_BF16, M, D);
     trkg[KTQI_DNRKG_SGATE] = vec_t(sg.data(), RAD_BF16, M);
     trkg[KTQI_DNRKG_HC_INJ] = mat_t(inj.data(), RAD_BF16, M, 2);
