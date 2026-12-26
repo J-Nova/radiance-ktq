@@ -137,7 +137,7 @@ static const RadOperandSpec oKvStoreStreamed[] = {
     { "v",            RAD_OPD_IN,    0 },
     { "slot_mapping", RAD_OPD_IN,    0 },
     { "kv_cache",     RAD_OPD_INOUT, 0 },
-    { "res",          RAD_OPD_IN,    0 },
+    { "res",          RAD_OPD_INOUT, 0 },
     { "host",         RAD_OPD_INOUT, 0 },
     { "slot_block",   RAD_OPD_INOUT, 1 },
 };
