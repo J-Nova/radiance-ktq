@@ -379,6 +379,13 @@ static int check_mtp(const RadModelMeta* m, int64_t idx_heads) {
     return RAD_OK;
 }
 
+/* Asymmetric Ping-Pong TBO (2x2048) for TP prefill is opt-in via RADIANCE_NEMO_TBO=1 so default
+ * runs allocate zero extra VRAM (protecting Nano True-1M) while allowing controlled A/B on TP4/TP8. */
+static bool want_tbo() {
+    const char* e = std::getenv("RADIANCE_NEMO_TBO");
+    return e && e[0] == '1' && !e[1];
+}
+
 /* One all-reduce of [rows, n_embd] in place, or 0 at one rank. */
 static rad_op reduce(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false) {
     if (g.world <= 1) return 0;
@@ -453,6 +460,14 @@ struct Model {
     bool    need_dense_ff_x = true;
     bool    need_shared_ff_x = true;
     bool    dual_lane = false;
+    bool    tbo_enabled = false;
+    rad_buf tbo_cu = 0;
+    int32_t* tbo_cu_h = nullptr;
+    bool    tbo_cu_tried = false;
+    Model() = default;
+    ~Model() {
+        if (tbo_cu_h) rad_dev_free(tbo_cu_h, RAD_MEM_HOST_PINNED);
+    }
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
     rad_buf logits_pad = 0, logits_span = 0;
     ActQ    act{}, ffn_act{}, route{};
@@ -1306,6 +1321,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     RAD_ARCH_TRY(buffers(b, m));
     if (s.n_gdp) RAD_ARCH_TRY(declare_gdp_groups(b, m));
+    const bool lane1_win = g.world > 1 && s.n_moe > 0 && NemoChonkMoe::want_prefill_overlap();
+    const bool tbo_want = lane1_win && want_tbo() && g.max_tok >= 4096;
+    if (tbo_want) {
+        m.tbo_cu = decl_b(b, nm.f("tbo_cu"), RAD_I32, { 3 }, RAD_BUF_PERSIST);
+        if (!m.tbo_cu) return RAD_E_INVAL;
+    }
 
     m.embed = rw(b,
                  RAD_OP(b, "embed_lookup",
@@ -1321,6 +1342,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * not the deployment speculates, as hyv4flash puts its ViT after the draft layers. */
     RAD_ARCH_TRY(m.vision.declare(b, meta, ctx, nm, g.n_embd, (int)s.n_sub + kMtpLayers));
     if (m.vision.on) RAD_ARCH_TRY(m.inject.declare(b, g.max_tok, g.n_embd, m.embd));
+    if (tbo_want) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     m.embed_ar = reduce(b, g, m.embd, true);
     if (!m.embed || (g.world > 1 && !m.embed_ar)) return RAD_E_INVAL;
     RAD_ARCH_TRY(m.enter.declare(b, g, s.wr, m.embd, m.S));
@@ -1370,8 +1392,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          (rad_op_declared(b, "ar_wres_write") ||
           rad_op_declared(b, "ar_wres_write_read_norm_had_quant_i8g") ||
           rad_op_declared(b, "ar_wres_write_read_wht6_had_quant_i8g")));
-    const bool lane1_win = g.world > 1 && s.n_moe > 0 && NemoChonkMoe::want_prefill_overlap();
-    if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
+    if (lane1_win && !tbo_want) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     bool l1_uses_rd = false, l1_uses_ffn_x = false, l1_uses_ffn_q8 = false;
     bool l1_uses_ln_x = false, l1_uses_ln_q8 = false, l1_uses_ln_fp8 = false;
     bool any_gdp_moe_ov = false, l1_uses_route_q8 = false, l1_uses_lat_fp8 = false;
@@ -1491,7 +1512,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.mix_write.declare(b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
                                            write_src(nm, i, "attention_connection"), m.y, 0,
                                            m.S, can_ar_write, mix_nr_p, false,
-                                           lane1_win && bl.ffn == 'E'));
+                                           lane1_win && (bl.ffn == 'E' || tbo_want)));
         if (lay.mix_write.fused_read_rows() > 0) {
             if (bl.ffn) lay.ffn_read_fused_rows = lay.mix_write.fused_read_rows();
             else if (k + 1 < m.layers.size())
@@ -1582,7 +1603,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(lay.ffn_write.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
                                            write_src(nm, j, "ffn_connection"), u1, u2, m.S,
-                                           ffn_fuse_ar, ffn_nr_p, ffn_reduce_u2));
+                                           ffn_fuse_ar, ffn_nr_p, ffn_reduce_u2, tbo_want));
         if (lay.ffn_write.fused_read_rows() > 0) {
             if (k + 1 < m.layers.size())
                 m.layers[k + 1].mix_read_fused_rows = lay.ffn_write.fused_read_rows();
@@ -1590,11 +1611,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 m.readout_fused_rows = lay.ffn_write.fused_read_rows();
         }
     }
-    if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
+    if (lane1_win && !tbo_want) RAD_ARCH_TRY(rad_lane1_window_end(b));
+    m.tbo_enabled = tbo_want && m.dual_lane && m.tbo_cu != 0;
+    if (m.tbo_enabled) {
+        for (size_t k = 0; k < m.layers.size(); ++k) {
+            const Layer& lay = m.layers[k];
+            if (lay.bl.ffn && !lay.mix_write.all_rows_fused_read() && !lay.ffn_read.op_fused_i8)
+                l1_uses_rd = true;
+            if (k + 1 < m.layers.size()) {
+                const WideWrite& bw = lay.bl.ffn ? lay.ffn_write : lay.mix_write;
+                const Layer& nxt = m.layers[k + 1];
+                if (!bw.all_rows_fused_read() && !nxt.read2.op &&
+                    (!nxt.mix_read.op_fused_i8 || (nxt.bl.ffn == 'E' && !nxt.route_read.op_fused_i8)))
+                    l1_uses_rd = true;
+            }
+        }
+    }
     if (m.dual_lane) {
         /* Mark only buffers genuinely touched concurrently by lane 1 (Overlap #0 GDP route-ahead,
-         * Overlap #1 mix_write/ffn_read, Overlap #2 lat AR/norm) to trim prefill-overlap VRAM tax. */
-        rad_buf cbufs[32];
+         * Overlap #1 mix_write/ffn_read, Overlap #2 lat AR/norm, plus opt-in TBO) to trim VRAM. */
+        rad_buf cbufs[64];
         size_t ncb = 0;
         if (any_gdp_moe_ov) {
             /* Overlap #0: only what fc1 and the router actually read and write on GDP+MoE blocks. */
@@ -1620,6 +1656,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (l1_uses_ln_q8 && m.moe_wire.ln.s8) cbufs[ncb++] = m.moe_wire.ln.s8;
         if (l1_uses_ln_fp8 && m.moe_wire.ln.q) cbufs[ncb++] = m.moe_wire.ln.q;
         if (l1_uses_ln_fp8 && m.moe_wire.ln.s) cbufs[ncb++] = m.moe_wire.ln.s;
+        if (m.tbo_enabled) {
+            /* TBO overlaps write(A)+read(A) on lane 1 beside compute(B) on lane 0: keep the
+             * block-boundary wires and transient final_hidden non-aliasable across the window. */
+            for (const rad_buf rb : { m.act.x, m.act.q8, m.act.s8,
+                                      m.route.x, m.route.q8, m.route.s8,
+                                      m.ffn_act.x, m.ffn_act.q8, m.ffn_act.s8,
+                                      (!m.want_mtp) ? m.final_hidden : (rad_buf)0 })
+                if (rb) cbufs[ncb++] = rb;
+        }
         for (size_t ci = 0; ci < ncb; ++ci) {
             const rad_buf cb = cbufs[ci];
             if (!cb) continue;
@@ -1692,6 +1737,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                        { m.logit_input }, { m.logits });
     }
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
+    if (tbo_want) RAD_ARCH_TRY(rad_lane1_window_end(b));
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
     else if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
 
@@ -1723,7 +1769,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     rad_note(b,
              "NemoChonk (nemochonk_ktq): TP%d, dim=%lld, %zu blocks over %lld sublayers: %d GDP (lb=%g), %d "
              "SDSA (idx_h=%lld), %d dense FFN, %d shortcut MoE (bias=%s, pass_rows=%lld, %s ff=%lld, "
-             "pruned=%zu, exp_wires=%zu, prefill_overlap=%s); %lld-stream wide residual; "
+             "pruned=%zu, exp_wires=%zu, prefill_overlap=%s, tbo=%s); %lld-stream wide residual; "
              "%s trunk (sff_g8=%lld, head=%s); drafter %s%s%s; Pixtral %s",
              world, (long long)s.n_embd, s.blocks.size(), (long long)s.n_sub, s.n_gdp,
              s.gdp.decay_lower_bound, s.n_sdsa, (long long)s.idx_heads, s.n_dense, s.n_moe,
@@ -1732,7 +1778,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              NemoChonkMoe::local_expert_ff(s.moe, m.moe_cfg) < s.moe.expert_ff ? "width-split" : "ep",
              (long long)NemoChonkMoe::local_expert_ff(s.moe, m.moe_cfg),
              s.expert_ff_by_layer.size(), m.moe_exp_wires.size(),
-             m.dual_lane ? "on" : "off",
+             m.dual_lane ? "on" : "off", m.tbo_enabled ? "on" : "off",
              (long long)s.wr.streams, g.w_bf16 ? "bf16" : "int8", (long long)m.sff_g8,
              m.wt_head.is_ktqi ? (m.wt_head.replicated ? "ktqi-repl" : "ktqi-sharded") : "stock",
              m.have_df ? "DFlash2" : (m.have_mtp ? "MTP" : "disabled"),
@@ -1797,6 +1843,221 @@ struct RouteAhead {
     }
 };
 
+/* Constant device cu_seqlens = { 0, 2048, 4096 } for 2x2048 TBO GDP pieces; uploaded lazily once
+ * per step into m.tbo_cu (RAD_BUF_PERSIST, 12 bytes). */
+static const int32_t* tbo_bounds(RadCtx* c, Model& m) {
+    if (!m.tbo_cu) return nullptr;
+    if (!m.tbo_cu_h && !m.tbo_cu_tried) {
+        m.tbo_cu_tried = true;
+        m.tbo_cu_h = (int32_t*)rad_dev_alloc(3 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (m.tbo_cu_h) {
+            m.tbo_cu_h[0] = 0;
+            m.tbo_cu_h[1] = 2048;
+            m.tbo_cu_h[2] = 4096;
+        }
+    }
+    if (!m.tbo_cu_h) return nullptr;
+    void* dst = rad_buf_ptr(c, m.tbo_cu);
+    if (!dst) return nullptr;
+    rad_memcpy_async(dst, m.tbo_cu_h, 3 * (int64_t)sizeof(int32_t), rad_stream(c));
+    return (const int32_t*)dst;
+}
+
+static bool can_run_tbo(const Model& m, const RadBatch* batch) {
+    if (!m.tbo_enabled || !batch || m.g.world <= 1) return false;
+    /* Constraint 4: T = 4096 split into 2x2048 keeps both sizes inside the (1024, 4096] band. */
+    if (batch->n_tok != 4096 || batch->n_seq != 1) return false;
+    if (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode != 0) return false;
+    if (batch->ckpt_cut > 0 && batch->ckpt_cut < batch->n_tok) return false;
+    if (!batch->positions || !batch->cu_seqlens || !batch->ctx_lens) return false;
+    if (m.moe_cfg.rows > 0 && m.moe_cfg.rows < 2048) return false;
+    for (const Layer& l : m.layers) {
+        if (l.bl.ffn != 'E') continue;
+        if (!l.moe.can_overlap() || l.moe.takes_pack_ar3840(2048)) return false;
+        if (l.moe.moe.c.rows < 2048 || l.moe.moe.c.calib ||
+            (l.moe.lat_tap_on && !l.moe.lat_tap_done))
+            return false;
+    }
+    return true;
+}
+
+/* Asymmetric Ping-Pong TBO (2x2048) for TP prefill:
+ * - Lane 1 runs ALL collectives exclusively (Constraint 1): embed_ar, mix_write, lat_ar/ln_nq,
+ *   ffn_write, SDSA exchanges, and any fallback AR/gather.
+ * - Lane 0 runs ALL compute exclusively: mixers (GDP piece A strictly before piece B so recurrent
+ *   and conv states advance in sequence order), MoE routed/shared/fc2, and dense FFN. */
+static void step_tbo(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* cu_piece) {
+    const int64_t T = 4096, H = 2048, E = m.g.n_embd;
+    auto wait_l1 = [&]() { rad_lane_join(c, 1, 0); };
+    auto issue_block_read = [&](const Layer& l, int64_t r0, int64_t rn) {
+        if (l.read2.op) {
+            l.read2.step_slice(c, T, r0, rn);
+        } else {
+            l.mix_read.step_slice(c, T, r0, rn);
+            if (l.bl.ffn == 'E') l.route_read.step_slice(c, T, r0, rn);
+        }
+    };
+    auto issue_mixer = [&](const Layer& l, int64_t r0, bool warm_init) {
+        if (l.bl.mixer == 'M') l.gdp.step_piece(c, batch, r0, H, cu_piece, warm_init, true);
+        else                   l.sdsa.step_slice(c, batch, r0, H, true);
+    };
+    auto launch_l1 = [&](auto&& fn) -> bool {
+        if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+            fn(true);
+            rad_lane(c, 0);
+            return true;
+        }
+        rad_lane(c, 0);
+        fn(false);
+        return false;
+    };
+
+    RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
+                brows(m.embd, T));
+    m.inject.step(c, batch, T, E);
+    if (m.embed_ar) {
+        const bool on_l1 = launch_l1([&](bool) {
+            RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
+        });
+        if (on_l1) wait_l1();
+    }
+    m.enter.step(c, m.embd, m.S, T);
+    if (!m.layers.empty()) issue_block_read(m.layers[0], 0, T);
+
+    bool prev_b_on_l1 = false;
+    auto drain_prev_b = [&]() {
+        if (prev_b_on_l1) {
+            wait_l1();
+            prev_b_on_l1 = false;
+        }
+    };
+
+    for (size_t bi = 0; bi < m.layers.size(); ++bi) {
+        const Layer& l = m.layers[bi];
+        const bool has_next = (bi + 1 < m.layers.size());
+        if (m.have_df && bi > 0) {
+            for (int ti = 0; ti < m.n_taps; ++ti) {
+                if (m.tap_block[ti] == (int)(bi - 1)) {
+                    drain_prev_b();
+                    RAD_ISSUE_N(c, m.op_tap_copy, T, brows(m.act.x, T),
+                                bcol(m.b_dfsrc, (int64_t)ti * E, E, T));
+                }
+            }
+        }
+        auto finish_block_write = [&](const WideWrite& ww, rad_op extra_ar, int64_t r0, bool ov) {
+            if (extra_ar) RAD_ISSUE_N(c, extra_ar, H * E, brow_slice(m.y, r0, H, E), RAD_NONE);
+            ww.step_slice(c, T, r0, H, ov);
+            if (has_next && H > m.layers[bi + 1].mix_read_fused_rows)
+                issue_block_read(m.layers[bi + 1], r0, H);
+        };
+
+        /* Piece A mixer runs on lane 0 while previous block's piece B write finishes on lane 1. */
+        issue_mixer(l, 0, false);
+        drain_prev_b();
+
+        if (!l.bl.ffn) {
+            const bool a_l1 = launch_l1([&](bool ov) { finish_block_write(l.mix_write, 0, 0, ov); });
+            issue_mixer(l, H, true);
+            if (a_l1) wait_l1();
+            prev_b_on_l1 = launch_l1([&](bool ov) { finish_block_write(l.mix_write, 0, H, ov); });
+            continue;
+        }
+
+        auto do_mix_write = [&](int64_t r0, bool ov) {
+            l.mix_write.step_slice(c, T, r0, H, ov);
+            if (H > l.ffn_read_fused_rows) l.ffn_read.step_slice(c, T, r0, H);
+        };
+        const bool mw_a_l1 = launch_l1([&](bool ov) { do_mix_write(0, ov); });
+        issue_mixer(l, H, true);
+        if (mw_a_l1) wait_l1();
+
+        if (l.bl.ffn == '-') {
+            const bool mw_b_l1 = launch_l1([&](bool ov) { do_mix_write(H, ov); });
+            l.dense.step_slice(c, T, 0, H, true);
+            if (mw_b_l1) wait_l1();
+            const bool fw_a_l1 = launch_l1([&](bool ov) {
+                finish_block_write(l.ffn_write, l.dense.mlp.op_ar, 0, ov);
+            });
+            l.dense.step_slice(c, T, H, H, true);
+            if (fw_a_l1) wait_l1();
+            prev_b_on_l1 = launch_l1([&](bool ov) {
+                finish_block_write(l.ffn_write, l.dense.mlp.op_ar, H, ov);
+            });
+            continue;
+        }
+
+        /* Shortcut MoE ('E'): overlap mix_write(B) with routed(A), lat_ar(A) with routed(B),
+         * lat_ar(B) with fc2(A)+shared(A), ffn_write(A) with fc2(B)+shared(B), and ffn_write(B)
+         * with the next block's mixer(A). */
+        const bool mw_b_l1 = launch_l1([&](bool ov) { do_mix_write(H, ov); });
+        l.moe.step_pre_ar_slice(c, batch, 0, H, false);
+        if (mw_b_l1) wait_l1();
+
+        const bool la_a_l1 = launch_l1([&](bool ov) {
+            l.moe.step_routed_ar_norm_slice(c, T, 0, H, ov);
+        });
+        l.moe.step_pre_ar_slice(c, batch, H, H, true);
+        if (la_a_l1) wait_l1();
+
+        const bool la_b_l1 = launch_l1([&](bool ov) {
+            l.moe.step_routed_ar_norm_slice(c, T, H, H, ov);
+        });
+        l.moe.step_routed_finish_slice(c, T, 0, H, true);
+        l.moe.step_shared_slice(c, T, 0, H);
+        if (la_b_l1) wait_l1();
+
+        const bool fw_a_l1 = launch_l1([&](bool ov) {
+            finish_block_write(l.ffn_write, l.moe.op_fc2_ar, 0, ov);
+        });
+        l.moe.step_routed_finish_slice(c, T, H, H, true);
+        l.moe.step_shared_slice(c, T, H, H);
+        if (fw_a_l1) wait_l1();
+
+        prev_b_on_l1 = launch_l1([&](bool ov) {
+            finish_block_write(l.ffn_write, l.moe.op_fc2_ar, H, ov);
+        });
+    }
+
+    drain_prev_b();
+    if (H > m.readout_fused_rows) m.readout.step(c, T);
+    if (m.have_df) {
+        for (int ti = 0; ti < m.n_taps; ++ti) {
+            if (m.tap_block[ti] == (int)(m.layers.size() - 1))
+                RAD_ISSUE_N(c, m.op_tap_final_copy, T, brows(m.final_hidden, T),
+                            bcol(m.b_dfsrc, (int64_t)ti * E, E, T));
+        }
+    }
+    if (batch->n_out > 0) {
+        RAD_ISSUE_N(c, m.gather, batch->n_out, brows(m.final_hidden, T),
+                    praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.logit_input, batch->n_out));
+        if (m.wt_head.is_ktqi) {
+            const rad_buf logits_dst = m.logits_pad ? m.logits_pad : m.logits;
+            if (m.op_logits_span && batch->n_out <= m.head_span_rows) {
+                const int64_t span_v = (m.logits_pad ? m.head_rows : m.g.n_vocab_all) / m.g.world;
+                issue_ktq_proj(c, m.op_logits_span, batch->n_out, m.wt_head, m.logit_input,
+                               m.logits_span);
+                const bool lg_l1 = launch_l1([&](bool) {
+                    RAD_ISSUE_N(c, m.op_logits_gather, batch->n_out * span_v,
+                                brows(m.logits_span, batch->n_out),
+                                brows(logits_dst, batch->n_out));
+                });
+                if (lg_l1) wait_l1();
+            } else {
+                issue_ktq_proj(c, m.head_op, batch->n_out, m.wt_head, m.logit_input, logits_dst);
+            }
+            if (m.op_logits_slice) {
+                RAD_ISSUE_N(c, m.op_logits_slice, batch->n_out,
+                            bcol(m.logits_pad, m.head_col_off, m.head_vocab, batch->n_out),
+                            brows(m.logits, batch->n_out));
+            }
+        } else {
+            RAD_ISSUE_N(c, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out),
+                        RAD_W(m.head), brows(m.logits, batch->n_out));
+        }
+    }
+}
+
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
@@ -1816,6 +2077,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (!m.inject.ok(batch, T)) {
         rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
         return;
+    }
+    if (can_run_tbo(m, batch)) {
+        if (const int32_t* cu_piece = tbo_bounds(c, m)) {
+            step_tbo(c, batch, m, cu_piece);
+            return;
+        }
     }
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
                 brows(m.embd, T));
