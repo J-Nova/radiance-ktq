@@ -669,7 +669,7 @@ static void test_matrix() {
         }
         test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
     }
-    // Upgraded ktqi_8a8 (v2.12.0 sched_group_barrier, peeled tail, dynamic kGroupM=16 for K<=8192):
+    // Upgraded ktqi_8a8 (sched_group_barrier, peeled tail, dynamic kGroupM=16 for K<=8192):
     // K=128 single-block peel edge case + Muse-Glimmer K=6656 at M=256/512 (fused & unfused).
     for (int fuse_off : { 0, 1 }) {
         test_pin(KTQI_PIN_A8_FUSE_OFF, fuse_off);
