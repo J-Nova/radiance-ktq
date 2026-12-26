@@ -2541,6 +2541,11 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     }
 
     if (o.allow_couple && ctx->draft_coupling) {
+        if (!rad_op_declared(b, "dflash_couple_propose")) {
+            fprintf(stderr, "%s: --draft-coupling on with DFlash2 requires "
+                            "dflash_couple_propose\n", o.log_prefix);
+            return RAD_E_UNSUPPORTED;
+        }
         if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
             dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
             rad_note(b, "--draft-coupling on: DFlash2's coupled walk takes at most %d drafts, %d "
