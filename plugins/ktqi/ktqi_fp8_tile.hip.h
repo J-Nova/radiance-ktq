@@ -15,6 +15,7 @@ namespace ktqi_fp8_tile {
 
 typedef int   i2v __attribute__((ext_vector_type(2)));
 typedef float f8v __attribute__((ext_vector_type(8)));
+typedef int   i8v __attribute__((ext_vector_type(8)));
 typedef float f4v __attribute__((ext_vector_type(4)));
 
 constexpr uint32_t kWave = 32, kBlock = 128, kK = 16;
@@ -29,6 +30,11 @@ __device__ __forceinline__ void lds_barrier() {
 
 __device__ __forceinline__ f8v mma_fp8(i2v a, i2v b, f8v c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+
+__device__ __forceinline__ f8v mma_i8(i2v a, i2v b, f8v c) {
+    return __builtin_bit_cast(f8v, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                                       true, a, true, b, __builtin_bit_cast(i8v, c), false));
 }
 
 __device__ __forceinline__ uint32_t frag_c(uint32_t lane) { return lane & 15u; }
@@ -195,7 +201,7 @@ __device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn, uint32_t gn) 
     bn = __builtin_amdgcn_readfirstlane(bn);
 }
 
-template <uint32_t PWA = kPWA>
+template <uint32_t PWA = kPWA, bool I8 = false>
 __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint32_t bn) {
     constexpr uint32_t kPBM_ = PWA * kPTA * 16u;
     constexpr uint32_t kPWaves_ = kPWW * PWA;
@@ -274,8 +280,14 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
             for (uint32_t i = 0; i < kPTW; ++i) {
                 const i2v af = frag_of(cur[i], ks);
 #pragma unroll
-                for (uint32_t j = 0; j < kPTA; ++j)
-                    raw[i][j] = mma_fp8(af, bf[j], (half == 0u && ks == 0u) ? acc_zero() : raw[i][j]);
+                for (uint32_t j = 0; j < kPTA; ++j) {
+                    const f8v acc_in = (half == 0u && ks == 0u) ? acc_zero() : raw[i][j];
+                    if constexpr (I8) {
+                        raw[i][j] = mma_i8(af, bf[j], acc_in);
+                    } else {
+                        raw[i][j] = mma_fp8(af, bf[j], acc_in);
+                    }
+                }
             }
         }
     };
@@ -294,8 +306,10 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
                 const float as = as_kb[j * 16u];
 #pragma unroll
                 for (uint32_t t = 0; t < 4; ++t) {
-                    out[i][j][t] = __builtin_fmaf(raw[i][j][t], as * ws0[t], out[i][j][t]);
-                    out[i][j][4u + t] = __builtin_fmaf(raw[i][j][4u + t], as * ws1[t], out[i][j][4u + t]);
+                    const float r0 = I8 ? (float)__builtin_bit_cast(int, raw[i][j][t]) : raw[i][j][t];
+                    const float r1 = I8 ? (float)__builtin_bit_cast(int, raw[i][j][4u + t]) : raw[i][j][4u + t];
+                    out[i][j][t] = __builtin_fmaf(r0, as * ws0[t], out[i][j][t]);
+                    out[i][j][4u + t] = __builtin_fmaf(r1, as * ws1[t], out[i][j][4u + t]);
                 }
             }
         }
@@ -359,12 +373,12 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
     }
 }
 
-template <uint32_t PWA = kPWA>
+template <uint32_t PWA = kPWA, bool I8 = false>
 __device__ __forceinline__ void ktq_fp8_body(const Tile& p) {
     if (blockIdx.y >= p.gn) return;
     uint32_t bm, bn;
     raster(bm, bn, p.gn);
-    ktq_fp8_body_at<PWA>(p, bm, bn);
+    ktq_fp8_body_at<PWA, I8>(p, bm, bn);
 }
 
 }  // namespace ktqi_fp8_tile

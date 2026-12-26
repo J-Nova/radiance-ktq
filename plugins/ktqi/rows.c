@@ -74,7 +74,7 @@ static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
 static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
     RAD_CIN("codebook", "mad cub"),
-    RAD_CIN("act", "f16 fp8t fp8g128 fp8g256 fp8g512 fp8g1024"),   /* f16/fp8 WMMA row; int8 activation modes belong to ktqi_gemm_nt_a8 */
+    RAD_CIN("act", "f16 fp8t fp8g128 fp8g256 fp8g512 fp8g1024 i8t i8g128 i8g256 i8g512 i8g1024"),   /* f16 and two-pass fp8/i8 WMMA row; mad all-M a8* modes belong to ktqi_gemm_nt_a8 */
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),

@@ -13,14 +13,16 @@
 #include "ktqi_fp8.h"
 #include "ktqi_fp8_dev.h"
 
+template <bool I8 = false>
 __global__ __launch_bounds__(ktqi_fp8_tile::kPWaves * ktqi_fp8_tile::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void ktqi_fp8_gemm_kernel(ktqi_fp8_tile::Tile p) {
-  ktqi_fp8_tile::ktq_fp8_body<2>(p);
+  ktqi_fp8_tile::ktq_fp8_body<2, I8>(p);
 }
 
+template <bool I8 = false>
 __global__ __launch_bounds__(ktqi_fp8_tile::kPWW * ktqi_fp8_tile::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void ktqi_fp8_gemm_64_kernel(ktqi_fp8_tile::Tile p) {
-  ktqi_fp8_tile::ktq_fp8_body<1>(p);
+  ktqi_fp8_tile::ktq_fp8_body<1, I8>(p);
 }
 
 extern "C" int ktqi_fp8_gemm(const KtqiFp8Args* a, void* stream) {
@@ -56,12 +58,16 @@ extern "C" int ktqi_fp8_gemm(const KtqiFp8Args* a, void* stream) {
     unsigned gn_pad = cliff_rows(gn, gm64, kPWW);
     if (gn_pad > 65535u) gn_pad = gn;
     const dim3 grid64(gm64, gn_pad);
-    return hipLaunchKernel((const void*)ktqi_fp8_gemm_64_kernel, grid64, dim3(kPWW * kWave), args, 0,
+    const void* fn64 = a->i8 ? (const void*)ktqi_fp8_gemm_64_kernel<true>
+                             : (const void*)ktqi_fp8_gemm_64_kernel<false>;
+    return hipLaunchKernel(fn64, grid64, dim3(kPWW * kWave), args, 0,
                            (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
   }
   unsigned gn_pad = cliff_rows(gn, gm128, kPWaves);
   if (gn_pad > 65535u) gn_pad = gn;
   const dim3 grid(gm128, gn_pad);
-  return hipLaunchKernel((const void*)ktqi_fp8_gemm_kernel, grid, dim3(kPWaves * kWave), args, 0,
+  const void* fn128 = a->i8 ? (const void*)ktqi_fp8_gemm_kernel<true>
+                            : (const void*)ktqi_fp8_gemm_kernel<false>;
+  return hipLaunchKernel(fn128, grid, dim3(kPWaves * kWave), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
