@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
         const int coll = k_coll(i);
         if (coll) {
             ++n_coll;
-            assert(coll == 2);  /* ABI 52 early DMA link-gate release via r4d_ar_link_landed */
+            assert(coll == 2);  /* ABI 53 early DMA link-gate release via r4d_ar_link_landed */
             assert(k->init != nullptr && k->fini != nullptr);
             assert(k_conc(i) == 0);
             assert(p2p != nullptr && p2p->op == RAD_C_EQ);
@@ -346,7 +346,7 @@ int main(int argc, char** argv) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr);
             const RadConstraint* cm = find_constraint(k, "M");
-            (void)cm;
+            assert(cm != nullptr && cm->op == RAD_C_GE && cm->ival == 1);
             const int ws = std::strstr(nm, "4rank") ? 4 : 2;
             const RadConstraint* cw = find_constraint(k, "world_size");
             assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == ws);
@@ -496,6 +496,6 @@ int main(int argc, char** argv) {
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_museglimmer_claim_test (18 schemas, 49 chained kernels [43+6 host], 12 collectives [abi=2])\n");
+    std::printf("PASS libr4d_museglimmer_claim_test (18 schemas, 55 chained kernels [49+6 host], 12 collectives [abi=2])\n");
     return 0;
 }
