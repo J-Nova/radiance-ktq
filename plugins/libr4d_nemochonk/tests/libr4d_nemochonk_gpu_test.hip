@@ -7964,9 +7964,10 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
     const int K = 128, V = 64, HN = 3;
     const float scale = 1.0f / std::sqrt((float)K), l2_eps = 1e-6f, norm_eps = 1e-5f;
 
-    /* Part A: 22-operand fused nemo_gdp_update_rsplit at H=10, M in {1,4}, N in {1,2,4}, dlb=-20. */
-    {
-        const int H = 10, K_in = 256, cslen = 8, width = 6;
+    /* Part A: 22-operand fused nemo_gdp_update_rsplit against the CPU reference. H = 10: Flash-422B at TP4, split into slices of V by default. H = 12: Nano at TP2, whole heads by default, with a form of
+     * its own for one user's few rows (two memory trips) and one for several users; 3072 is its real width. */
+    for (const auto& shape : { std::pair<int, int>{ 10, 256 }, std::pair<int, int>{ 12, 256 }, std::pair<int, int>{ 12, 3072 } }) {
+        const int H = shape.first, K_in = shape.second, cslen = 8, width = 6;
         const int qd = H * K, kd = H * HN * K, vd = H * HN * V, conv_dim = qd + kd + vd;
         const int zd = H * V, in_w = conv_dim + zd, ng = zd / 128;
         const int R = 1 + HN * (K + V + 1);
@@ -7981,8 +7982,9 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
         ScopedEnv env_vsp("RADIANCE_NEMO_GDP_FUSED22_VSPLIT");
         env_vs.unset();
 
-        for (int M_seq : {1, 4}) {
-            for (int N : {1, 2, 4}) {
+        for (int M_seq : {1, 2, 3, 4, 5}) {
+            for (int N : {1, 2, 4, 8}) {
+                if (H == 10 && (M_seq == 2 || M_seq == 3 || M_seq == 5 || N == 8)) continue;
                 const int T = N * M_seq;
                 const int slots = 2 * N + 2, cslots = N + 2;
                 auto hin_raw = flash_rbf((size_t)T * in_w, -0.7f, 0.7f);
@@ -8162,12 +8164,17 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
                     std::vector<int8_t> oq;
                 };
                 F22Snap base_snap;
+                /* H = 12: the default, then slices of V asked for with RADIANCE_NEMO_GDP_VS */
                 const std::vector<const char*> vsp_modes =
-                    (N == 1) ? std::vector<const char*>{ "1", "0", "8" }
-                             : std::vector<const char*>{ "1", "0" };
+                    H == 12 ? (N <= 2 ? std::vector<const char*>{ "1", "vs1", "vs8" } : std::vector<const char*>{ "1", "vs1" })
+                    : (N == 1) ? std::vector<const char*>{ "1", "0", "8" }
+                               : std::vector<const char*>{ "1", "0" };
 
                 for (size_t mi = 0; mi < vsp_modes.size(); ++mi) {
-                    env_vsp.set(vsp_modes[mi]);
+                    const bool by_vs = vsp_modes[mi][0] == 'v';
+                    if (by_vs) env_vs.set(vsp_modes[mi] + 2);
+                    else       env_vs.unset();
+                    env_vsp.set(by_vs ? "1" : vsp_modes[mi]);
                     DevBuf<uint16_t> dcs0(hcs), dcs1(hcs), do0((size_t)T * zd), do1((size_t)T * zd);
                     DevBuf<float> dst0(hstate), dst1(hstate), dos0((size_t)T * ng), dos1((size_t)T * ng);
                     DevBuf<int8_t> doq0((size_t)T * zd), doq1((size_t)T * zd);
@@ -8236,12 +8243,15 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
                          * parity to 1 BF16 ULP (evo < 5e-4, md_vs <= 1, ms_vs < 1.5e-3f). */
                         vs_match = (gcs0 == base_snap.cs && evo < 5e-4 && evs < 1e-5 &&
                                     md_vs <= 1 && ms_vs < 1.5e-3f);
+                        if (vsp_modes[mi][0] == 'v' && vsp_modes[mi][2] == '1')      /* whole heads are what H = 12 runs by default */
+                            vs_match = vs_match && go0 == base_snap.o && gst0 == base_snap.st && goq0 == base_snap.oq && gos0 == base_snap.os;
+                        std::printf("     against the default: o %.2e state %.2e q8 %d scales %.2e\n", evo, evs, md_vs, ms_vs);
                     }
                     check(floored > 0 && unfloored > 0 && ch_eq && cs_eq && vs_match &&
                           eo < 6e-3 && es < 2e-3 && md_q <= 3 && ms_r < 5e-3f,
                           "flash gdp fused22 parity, vsplit & chain");
-                    std::printf("  ok flash_gdp_f22 (M=%d,N=%d,vsp=%s,flr=%2d) eo=%.2e es=%.2e cs=%d vs=%d qd=%d ch=%d\n",
-                                M_seq, N, vsp_modes[mi], floored, eo, es, (int)cs_eq, (int)vs_match, md_q, (int)ch_eq);
+                    std::printf("  ok gdp_f22 (H=%d,K_in=%d,M=%d,N=%d,vsp=%s,flr=%2d) eo=%.2e es=%.2e cs=%d vs=%d qd=%d ch=%d\n",
+                                H, K_in, M_seq, N, vsp_modes[mi], floored, eo, es, (int)cs_eq, (int)vs_match, md_q, (int)ch_eq);
                 }
             }
         }
