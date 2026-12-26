@@ -145,8 +145,8 @@ static int build_dev(const Case& c, int op, bool stacked, bool one_class, const 
     d->t[(size_t)at->sorted] = vec_t(ar.up(c.rt.sorted.data(), (size_t)c.rt.T * 4), RAD_I32, c.rt.T);
     d->t[(size_t)at->offset] = vec_t(ar.up(c.rt.off.data(), (size_t)(ne + 1) * 4), RAD_I32, ne + 1);
     RadEncoding enc_gu, enc_dn;
-    if (ktqi_encoding_make(c.m, KTQI_CB_MAD, gate_up ? 1 : 0, gate_up ? 2 * enc_W : enc_W, c.D, &enc_gu) != RAD_OK ||
-        ktqi_encoding_make(c.m, KTQI_CB_MAD, 0, c.D, enc_W, &enc_dn) != RAD_OK)
+    if (ktqi_encoding_make(c.m, c.cb, gate_up ? 1 : 0, gate_up ? 2 * enc_W : enc_W, c.D, &enc_gu) != RAD_OK ||
+        ktqi_encoding_make(c.m, c.cb, 0, c.D, enc_W, &enc_dn) != RAD_OK)
         return RAD_E_INVAL;
     const int n_class = one_class ? 1 : 2;
     for (int cl = 0; cl < n_class; ++cl)
@@ -4847,6 +4847,58 @@ static void run_bench() {
     }
 }
 
+static void test_cub_suite() {
+    std::printf("[CUB] testing KTQI_CB_CUB routed MoE (K4.5..K8.0, gated & ungated, decode & prefill, chain=0/1)...\n");
+    for (int m : { 72, 80, 92, 128 }) {
+        for (bool ungated : { false, true }) {
+            for (int n_tok : { 1, 8, 48 }) {
+                for (int h_rot : { 0, 1 }) {
+                    Case c = make_case(m, 256, 512, 8, 2, n_tok, h_rot, 1, 0, 16, 1, true, ungated);
+                    c.cb = KTQI_CB_CUB;
+                    std::vector<uint16_t> rh, ry;
+                    if (ref_pair(c, false, false, &rh, &ry) != RAD_OK) {
+                        fail("cub ref_pair failed");
+                        continue;
+                    }
+                    const DevRun d0 = run_dev(c, false, false, nullptr, false);
+                    if (d0.rc != RAD_OK) {
+                        fail(std::string("cub run_dev failed m=") + std::to_string(m) +
+                             " rc=" + std::to_string(d0.rc));
+                        continue;
+                    }
+                    const Err eh = cmp(d0.h, rh, c, c.W, false);
+                    const Err ey = cmp(d0.y, ry, c, c.D, true);
+                    if (eh.nbad || ey.nbad || eh.zbad || ey.zbad ||
+                        eh.rel_rms() > 0.004 || ey.rel_rms() > 0.008) {
+                        fail("cub parity mismatch vs moe_ref");
+                    }
+                    if (n_tok <= 8) {
+                        const DevRun d1 = run_dev(c, false, false, nullptr, true);
+                        if (d1.rc != RAD_OK || d1.h != d0.h || d1.y != d0.y) {
+                            fail("cub chain=1 != chain=0");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /* K4.0 (m=64) cub must be refused with RAD_E_DTYPE. */
+    {
+        Case bad = make_case(64, 256, 512, 4, 2, 2, 1);
+        bad.cb = KTQI_CB_CUB;
+        Arena ar;
+        void* dx = ar.up(bad.a.data(), bad.a.size() * 2);
+        void* dh = ar.get((size_t)(bad.rt.T * bad.W * 2));
+        HostOp hg;
+        const RadTensor tx = mat_t(dx, RAD_BF16, bad.rt.n_tok, bad.D);
+        const RadTensor th = mat_t(dh, RAD_F16, bad.rt.T, bad.W);
+        build_op(bad, KTQI_MOE_GATE_UP, false, false, tx, th, &hg);
+        RadArgs a = args_of(hg);
+        if (PI.gu->scratch(&a) >= 0) fail("cub K4.0 scratch should return < 0");
+        if (PI.gu->launch(&a, nullptr) != RAD_E_DTYPE) fail("cub K4.0 launch should return RAD_E_DTYPE");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..] [--rate K] [--cold N] [--shared-suh]] [--mode <f16|auto|dot|i8>]\n");
@@ -4930,6 +4982,7 @@ int main(int argc, char** argv) {
         test_i8_wide_units();
         test_shared_suh_suite();
         test_down_gather_suite();
+        test_cub_suite();
     }
 
     set_env_opt("KTQI_MOE_MODE", orig_mode.empty() ? nullptr : orig_mode.c_str());

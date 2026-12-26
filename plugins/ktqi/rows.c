@@ -149,7 +149,7 @@ static const RadConstraint c_embed_ktqi[] = {
  * implemented), f16 rows; the output width in 128s (gate_up: N / 2). */
 static const RadConstraint c_moe_gu[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CEQ("a_rot", 0),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -161,7 +161,7 @@ static const RadConstraint c_moe_gu[] = {
 #define N_MOE_GU (int)(sizeof c_moe_gu / sizeof c_moe_gu[0])
 static const RadConstraint c_moe_dn[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -170,9 +170,20 @@ static const RadConstraint c_moe_dn[] = {
     RAD_CGE("top_k", 1),
 };
 #define N_MOE_DN (int)(sizeof c_moe_dn / sizeof c_moe_dn[0])
-static const RadConstraint c_moe_up[] = {
+static const RadConstraint c_moe_dng[] = {
     RAD_CGE("M", 1),
     RAD_CIN("codebook", "mad"),
+    RAD_CGE("K", 128),
+    RAD_CDIV("K", 128),
+    RAD_CGE("N", 128),
+    RAD_CDIV("N", 128),
+    RAD_CGE("n_expert", 1),
+    RAD_CGE("top_k", 1),
+};
+#define N_MOE_DNG (int)(sizeof c_moe_dng / sizeof c_moe_dng[0])
+static const RadConstraint c_moe_up[] = {
+    RAD_CGE("M", 1),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CIN("act", "relu2"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -184,7 +195,7 @@ static const RadConstraint c_moe_up[] = {
 #define N_MOE_UP (int)(sizeof c_moe_up / sizeof c_moe_up[0])
 static const RadConstraint c_moe_gu4[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CEQ("a_rot", 0),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -202,7 +213,7 @@ static const RadConstraint c_moe_gu4[] = {
 #define N_MOE_GU4 (int)(sizeof c_moe_gu4 / sizeof c_moe_gu4[0])
 static const RadConstraint c_moe_dn4[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("K_1", 128),
@@ -219,7 +230,7 @@ static const RadConstraint c_moe_dn4[] = {
 #define N_MOE_DN4 (int)(sizeof c_moe_dn4 / sizeof c_moe_dn4[0])
 static const RadConstraint c_moe_up4[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CIN("act", "relu2"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -238,7 +249,7 @@ static const RadConstraint c_moe_up4[] = {
 
 static const RadConstraint c_moe_up_rk[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CIN("act", "relu2"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -251,7 +262,7 @@ static const RadConstraint c_moe_up_rk[] = {
 #define N_MOE_UP_RK (int)(sizeof c_moe_up_rk / sizeof c_moe_up_rk[0])
 static const RadConstraint c_moe_dn_rk[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -275,6 +286,11 @@ static const RadConstraint c_moe_dn_rkg[] = {
     RAD_CDIV("m", 2),
 };
 #define N_MOE_DN_RKG (int)(sizeof c_moe_dn_rkg / sizeof c_moe_dn_rkg[0])
+
+static const RadConstraint c_embed_eblock_dev[] = {
+    RAD_CIN("site", "device ram vram"),
+};
+#define N_EMBED_EBLOCK_DEV (int)(sizeof c_embed_eblock_dev / sizeof c_embed_eblock_dev[0])
 
 /* rows 0 .. 4 are the dense, quant, rerank, and multi-suh prep rows; 5 .. 8 the embedding gathers (embed_tq and
  * embed_ktqi, device then host) */
@@ -486,7 +502,7 @@ static const RadKernelInfo k_rows[] = {
         .shape = "any M; K % 128, N % 128; hc 0..8; experts whole, two parity tables or one; rates 0.125 .. 8",
         .dtypes = "ktqi (rate in dtype, codebook= mad); h f16; ew f32/bf16; y/sh/sg/inj/hc_h bf16",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
-        .constraints = c_moe_dn, .n_constraints = N_MOE_DN,
+        .constraints = c_moe_dng, .n_constraints = N_MOE_DNG,
         .init = ktqi_moe_init, .fini = ktqi_moe_fini,
         .launch = ktqi_moe_dng_launch, .scratch = ktqi_moe_dng_scratch,
         .layout = ktqi_moe_dng_layout, .relayout = ktqi_moe_dng_relayout, .opd_shape = ktqi_moe_dng_shape,
@@ -612,6 +628,16 @@ static const RadKernelInfo k_rows[] = {
         .init = embed_eblock_init, .fini = embed_eblock_fini,
         .launch = embed_eblock_host_launch, .layout = embed_eblock_layout, .opd_shape = embed_eblock_shape,
     },
+    {
+        .name = "embed_eblock_gather", .op = EMBED_EBLOCK_OP, .family = "vocab",
+        .computes = "lossless block-packed BF16 device / zero-copy pinned lookup (ktq_eblock), 4 Wave32 warps per WG",
+        .shape = "n_embd a multiple of 16 in 48..1024; negative or out-of-range id writes zero row",
+        .dtypes = "i32/i64 tokens, u11 codes, u8 header, u8 exc, bf16/f32 x, optional i32 ahead",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_embed_eblock_dev, .n_constraints = N_EMBED_EBLOCK_DEV,
+        .init = embed_eblock_init, .fini = embed_eblock_fini,
+        .launch = embed_eblock_device_launch, .layout = embed_eblock_layout, .opd_shape = embed_eblock_shape,
+    },
 };
 
 #ifndef KTQI_BUILD_TARGET
@@ -672,7 +698,7 @@ int rad_plugin_open(void) {
 
 static const char* const k_opt_h_a8_vals[] = { "auto", "on", "off" };
 static const char* const k_opt_mode_vals[] = { "auto", "f16", "dot", "i8" };
-static const char* const k_opt_place_vals[] = { "auto", "disk", "ram" };
+static const char* const k_opt_place_vals[] = { "auto", "disk", "ram", "vram" };
 static const char* const k_opt_ksn_vals[]  = { "auto", "1", "2", "4", "8" };
 
 static const RadOptionSpec k_options[] = {
@@ -686,8 +712,8 @@ static const RadOptionSpec k_options[] = {
       "MoE decode K-split slice count (auto selects by workgroups and K)" },
     { "moe-shared-suh", RAD_OPT_ENUM, "auto", k_opt_h_a8_vals, 3,
       "auto-detect layer-shared suh == suh1 on MoE I8 prefill (auto follows KTQI_MOE_SHARED_SUH)" },
-    { "engram-placement", RAD_OPT_ENUM, "auto", k_opt_place_vals, 3,
-      "packed n-gram table (ktq_eblock): read from the container (disk) or locked in memory (ram); "
+    { "engram-placement", RAD_OPT_ENUM, "auto", k_opt_place_vals, 4,
+      "packed n-gram table (ktq_eblock): container mmap (disk), pinned RAM (ram), or VRAM (vram); "
       "auto follows RADIANCE_KTQ_EBLOCK_PLACEMENT, default disk" },
 };
 
@@ -721,6 +747,7 @@ void rad_plugin_freed(const void* base, int64_t bytes) {
     ktqi_fp8_freed(base, bytes);
     ktqi_moe_ssuh_freed(base, bytes);
     ktqi_wcache_freed(base, bytes);
+    embed_eblock_freed(base, bytes);
 }
 
 /* Concurrent (the engine may overlap launches with disjoint operands and scratch): the dense rows,
