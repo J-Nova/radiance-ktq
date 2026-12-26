@@ -16,7 +16,7 @@
  *   RAD_TEST_STRICT      1: a missing in-tree artifact fails instead of skipping
  *   RAD_TEST_TMPDIR      where tmpdir() is made, before $TMPDIR and /tmp
  *   RAD_TEST_CPU_BUDGET  seconds of process CPU time the binary may spend; over it, it fails
- * tests/CMakeLists.txt sets the last three for every ctest entry.
+ * Set the last three in CTest entries or via environment variables as needed.
  *   RAD_TEST_CPU_BUDGET_SCALE  a factor on that budget, for a host slower per thread than the
  *                        one the budgets were set on; unset or 0 is 1
  *

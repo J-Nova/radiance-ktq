@@ -5,16 +5,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Nunze
 // SPDX-FileCopyrightText: Copyright 2026 eddie168
 // Derived from StillDeadcode/radiance arch/common/rad_block_moe_q.h (v2.10.1) and Dyluhn/radiance-exl3, modified for KTQ.
-/* rad_block_moe_q_ktq.h -- the MoE block of this branch's core (arch/common/rad_block_moe_q.h,
- * MoeQ), carried in the plugin as MoeQKTQ.
+/* rad_block_moe_q_ktq.h -- the routed feed-forward block over quantised experts (MoeQKTQ).
  *
- * The standalone plugin build compiles against the installed release core, whose MoeQ has no
- * expert_ktqi form; the routed translation unit carries the block's own copy instead, the
- * plugin's own way (rad_block_gdn_ktq.h's). The class and its free helpers are renamed, so
- * the copy's inline definitions take the plugin's own symbols and the installed core's MoeQ
- * is never mixed with them. Keep it in step with arch/common/rad_block_moe_q.h on this branch.
- */
-/* rad_block_moe_q.h -- the routed feed-forward block over quantised experts.
+ * This out-of-tree copy of Radiance's MoeQ adds KTQ (ktqi) expert and shared-expert paths and
+ * renames the class and helpers (as in rad_block_gdn_ktq.h) so symbols stay separate from the
+ * installed Radiance SDK.
  *
  *   rmsnorm -> quant_act_fp8 -> router gemm -> router_topk -> moe_scatter
  *                            -> gate_up moe_gemm_q -> silu_mul + quant -> down moe_gemm_q
@@ -22,8 +17,8 @@
  *                            -> [shared expert: gate_up -> silu_mul + quant -> down -> gate]
  *                            -> add -> [all_reduce] -> residual add
  *
- * rad_block_mlp_q.h with the feed-forward routed; that header covers the gate/up fusion, the
- * fused norm/residual/collective and the bf16 activations. This one covers what routing changes.
+ * Extends rad_block_mlp_ktq.h with routed experts; that header covers the gate/up fusion, the
+ * fused norm/residual/collective, and the bf16 activations. This one covers what routing changes.
  *
  * ============================== THE SHARED EXPERT ==============================
  *
@@ -560,7 +555,7 @@ struct MoeQKTQ {
      * E4M3 FP8 quantization for MXFP4 experts (eliminates intermediate BF16 round-trip). */
     rad_op  op_exp_relu2_fp8 = 0;
     /* Optional fused MXFP4 up + clamped ReLU^2 + per-32 UE8M0 E4M3 quantization
-     * (stock v2.11.0 moe_gemm_q_relu2_fp8). */
+     * (stock Radiance moe_gemm_q_relu2_fp8). */
     rad_op  op_up_relu2_fp8 = 0;
     int64_t up_relu2_min_rows = 1;
     /* Persistent chained MXFP4 direct-dot decode kernels (libr4d_nemochonk).
@@ -1219,7 +1214,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
 
     /* `src.norm == nullptr`: the architecture prepares the input (rad_block_hc.h's `hc_read`), so
      * `wire.h` is already normed and quantised and no norm weight is declared. `ar_in` is then
-     * refused, since the fused all-reduce lives inside the norm. See rad_block_attn_gated_q.h. */
+     * refused, since the fused all-reduce lives inside the norm. See rad_block_attn_gated_ktq.h. */
     ext_in = (src.norm == nullptr);
     if (ext_in) {
         if (!w.h.x || (!g.w_bf16 && !act_bf16() && (!w.h.cq() || !w.h.cs())) || ar_in != kArNone)
@@ -2247,7 +2242,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                     c.swiglu_step != 0));
     }
     /* Optional fused routed MXFP4 up + clamped ReLU^2 + per-32 UE8M0 E4M3 quantization
-     * (stock v2.11.0 moe_gemm_q_relu2_fp8). Eliminates the intermediate BF16 write/read and
+     * (stock Radiance moe_gemm_q_relu2_fp8). Eliminates the intermediate BF16 write/read and
      * separate relu2_clamped_quant_fp8 launch; unfused op_gu + op_exp_relu2_fp8 stay declared
      * for split_tok, decode override, or RADIANCE_NEMO_MXFP4_PF_FUSED_UP=0 A/B comparison. */
     if (op_exp_relu2_fp8 && want_mxfp4_prefill_fused_up() && cohorts.size() == 1 &&
@@ -3163,7 +3158,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
  * in the scatter's order and writes the bf16 `edn` rows the gather sums. The silu(gate) * up and the swiglu_limit
  * clamp are the op's (the shared stock schema's `limit` slot, gate_up only).
  *
- * Stock Radiance v2.5.0 loader and tiering behavior for width-sharded views (RAD_ACCESS_CONDITIONAL +
+ * Stock Radiance loader and tiering behavior for width-sharded views (RAD_ACCESS_CONDITIONAL +
  * RAD_SHARD_ROW / RAD_SHARD_COL):
  *   1. Single-plane decl_view declarations slice cleanly in share.cpp in element units: gate_up record and svh
  *      use RAD_SHARD_ROW with 2 row_parts ({F/16, F/16} and {F, F} when !ep && world > 1) so each half slices
