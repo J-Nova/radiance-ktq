@@ -11,7 +11,7 @@
  *   g   = attn_gate(x)                    heads * v wide, acting after the expansion
  *   o   = rmsnorm(o_proj(ao * sigmoid(g)))
  *
- * The attention itself takes one of two paths (PLAN sec. 1.2):
+ * The attention itself takes one of two paths:
  *   absorbed      q_nope through kv_b's key rows into the latent (mla_project_kv absorb), the
  *                 latent attention over the paged cache (mla_attn_paged_sink, or mla_attn_sel_sink
  *                 over the indexer's table), the latent expanded through kv_b's value rows
@@ -19,7 +19,7 @@
  *                 values (mla_kv_split), dense attention with the sink (attn_kv_sink)
  * Decode and verify rows are absorbed, through an instance of the latent attention declared with
  * `stable 1` (a row's bytes independent of the step's other rows and streams: verify == decode at
- * any stream count, WP16 perf.md 3.4.1); the absorbed prefill rows use a second, `stable 0`. A step whose prefill sequences all start at position 0
+ * any stream count); the absorbed prefill rows use a second, `stable 0`. A step whose prefill sequences all start at position 0
  * (nothing of them cached) runs those rows non-absorbed, unless the sparse layers select (context
  * past the dense limit), which is absorbed for every row. RADIANCE_HY4_PREFILL=absorbed sends every
  * row down the absorbed path. A prefill row with a cached prefix is absorbed too: gathering the
@@ -33,8 +33,8 @@
  * the block is resident (kv_store_streamed), and on a pass bound to the ring (a decode or verify
  * pass) the selection is resolved between qsa_select and the attention (kv_resolve: misses copied
  * in from the mirror, `sel` rewritten from block ids to ring slots). Such a pass always attends
- * through the selection, also at or below the dense limit: there every closed group is selected
- * (kernels/indexer.md sec. 1), which is the dense result, and the dense kernel would read block ids as
+ * through the selection, also at or below the dense limit: there every closed group is selected,
+ * which is the dense result, and the dense kernel would read block ids as
  * ring slots. A pass on the stage (prefill, mixed) reads block ids as the resident path does. The
  * sliding group is a window and never streams; the indexer's key cache is read whole every step
  * and stays resident (rad_kv_group_dense_read). */
@@ -166,8 +166,8 @@ struct Attn {
     ActFP8 qcodes{};
     rad_buf qa_out = 0;   /* q_a's output: w.qa (normed in place) or, behind the fused norm, qa_raw */
     rad_op op_store_stream = 0, op_resolve = 0;   /* a streamed sparse group (--kv-resident) */
-    rad_op op_row_front = 0;   /* the cache row's norm, rotary and store in one launch (WP16.5) */
-    /* The latent attention twice (WP16 perf.md 3.4.1): decode-class rows (decode and verify,
+    rad_op op_row_front = 0;   /* the cache row's norm, rotary and store in one launch */
+    /* The latent attention twice: decode-class rows (decode and verify,
      * [0, DT)) with `stable 1`, whose bytes do not depend on the step's other rows or streams, and
      * prefill rows ([DT, T)) with `stable 0`, the fast form. */
     rad_op op_absorb = 0, op_paged = 0, op_paged_pf = 0, op_sel = 0, op_sel_pf = 0, op_expand = 0;
@@ -383,7 +383,7 @@ struct Attn {
             return RAD_E_INVAL;
         }
 
-        /* kv_b stays plain bf16 (DECISIONS U2): the absorbed ops read its per-head blocks. */
+        /* kv_b stays plain bf16: the absorbed ops read its per-head blocks. */
         const char* bn = nm.f("blk.%d.attn_kv_b.weight", l);
         RAD_ARCH_TRY(map_copy(b, bn, nm.ckpt("%s.kv_b_proj.weight", ap)));
         if (!is_plain_bf16(b, bn)) {
@@ -391,8 +391,8 @@ struct Attn {
             char en[256] = "";
             if (weight_enc(b, bn, &e)) rad_enc_format(&e, en, sizeof en);
             fprintf(stderr, "radiance: hyv4flash: '%s' is %s; kv_b must stay plain bf16, because "
-                            "the absorbed attention reads its per-head key and value blocks "
-                            "(DECISIONS U2). Convert it without a recipe rule.\n", bn, en);
+                            "the absorbed attention reads its per-head key and value blocks. "
+                            "Convert it without a recipe rule.\n", bn, en);
             return RAD_E_UNSUPPORTED;
         }
         /* A head's key rows then its value rows, head after head: a rank's heads are a
@@ -419,7 +419,7 @@ struct Attn {
         RAD_ARCH_TRY(t_in_norm.declare(b, nm, T, "attn_in_norm", l, RAD_BF16, s.n_embd, xa));
         RAD_ARCH_TRY(t_q_resid.declare(b, nm, T, "attn_q_resid", l, RAD_BF16, s.q_lora, w.qa));
         RAD_ARCH_TRY(t_kv_latent.declare(b, nm, T, "attn_kv_latent", l, RAD_BF16, L, w.row));
-        /* The cache row's rotated key part (what a DFly2 draft layer reads back, WP13). */
+        /* The cache row's rotated key part (what a DFly2 draft layer reads back). */
         RAD_ARCH_TRY(t_kv_rope.declare(b, nm, T, "attn_kv_rope", l, RAD_BF16, R, w.row));
         /* The gate's logits are the rank's heads only: tapped at one rank. */
         if (s.world == 1)

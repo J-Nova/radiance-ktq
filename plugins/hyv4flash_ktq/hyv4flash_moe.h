@@ -15,7 +15,7 @@
  * The routed arm is MoeFP8 at the latent's width (nemotronh's LatentMoe arrangement): its input is
  * latent_in's output, its router reads x over Config::router_k, and its gather writes the routed
  * sum back into the latent plane, which latent_out widens. Its router is GlmRouter's, so it
- * declares the router as `blk.<l>.glm_router.weight` / `.correction` (PLAN D10). */
+ * declares the router as `blk.<l>.glm_router.weight` / `.correction`. */
 #ifndef HYV4FLASH_MOE_H
 #define HYV4FLASH_MOE_H
 
@@ -297,7 +297,7 @@ struct Ffn {
         t_out{};
 
     /* The routed arm's format, read from layer l's first expert this rank maps before any buffer
-     * is declared (Ffn::arm then picks the codes the arm reads). */
+     * is declared. */
     static int probe(RadBuilder* b, Names& nm, const Shape& s, int l, MoeFP8::Src* src) {
         const char* mp = nm.ckpt("model.layers.%d.mlp", l);
         MoeFP8::Config& c = src->cfg;

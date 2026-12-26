@@ -7,13 +7,11 @@
 // GEMMs. The checkpoint's activation_scheme is "dynamic" (no stored activation scale), and a GEMM
 // cannot compute one without a reduction across every M block.
 //
-// Output is plain row-major, unlike r4d_quant_act_i8 (which writes gemm_w4a8_nt_m64's register
-// fragment order): the fp8a8 GEMMs stage both operands through the same `stage8` copy and fragment
-// read, and row-major lets the activation be the B operand of the narrow instantiation.
+// Output is plain row-major: the fp8a8 GEMMs stage both operands through the same `stage8` copy and
+// fragment read, and row-major lets the activation be the B operand of the narrow instantiation.
 //
-// The group is fixed at 128, the checkpoint's weight-scale block width (unlike
-// R4D_GEMM_W4A8_GROUP); another group would make the GEMM's fold read the wrong scale. No LDS: the
-// input is already row-major per token.
+// The group is fixed at 128, the checkpoint's weight-scale block width; another group would make
+// the GEMM's fold read the wrong scale. No LDS: the input is already row-major per token.
 //
 // Not obvious:
 //   - The scale is `amax / 448` (E4M3's largest finite value), a dequant multiplier like the
@@ -23,7 +21,7 @@
 //     returns NaN for out-of-range input instead of saturating, so every block's maximum would
 //     become NaN.
 //
-// Returns a negative code rather than throwing, for the reason given in r4d_gemm_fp8a8.hip.
+// Returns a negative RAD status code rather than throwing.
 
 #include "r4d_args.h"
 #include "r4d_emit.h"
@@ -263,8 +261,7 @@ extern "C" int r4d_rad_dequant_fp8(const RadArgs* a, RadStream stream) {
     if (!r4d_contig(q) || !r4d_contig(sc) || !r4d_contig(y)) return R4D_NO(RAD_E_STRIDE);
     const long long n = r4d_geti_or(a, "n", 0);
     if (n <= 0) return R4D_NO(RAD_E_SHAPE);
-    /* libref's rule: the rows are y's, the group count the scale's extent a row; `group` 0
-     * derives the group from it. */
+    /* The rows are y's, the group count the scale's extent a row; `group` 0 derives the group from it. */
     const long long rows = r4d_numel(y) / n;
     if (rows <= 0 || r4d_numel(q) < rows * n) return R4D_NO(RAD_E_SHAPE);
     const long long ngrp = r4d_numel(sc) / rows > 0 ? r4d_numel(sc) / rows : 1;

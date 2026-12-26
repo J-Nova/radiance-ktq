@@ -5,9 +5,8 @@
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 #pragma once
 // r4d_ar_arc.h: the lossless chunk codec of the coded all-reduce pushes, ~12.1 bits a bf16 value
-// instead of 16. Shared by the four-rank coded two-shot (r4d_ar_twoshot_Nrank_exact.hip, where the
-// format and its measurements are described) and the two-rank coded fused writes
-// (r4d_ar_oneshot_2rank_exact.hip); each lays the coded words out in its own slot.
+// instead of 16. Shared by stock libr4d.so's four-rank coded two-shot and two-rank coded fused
+// writes as well as r4d_ar_ihc_junction.hip; each lays the coded words out in its own slot.
 //
 // A chunk is one int4 word (8 bf16 values); 8 consecutive chunks (64 values, 8 adjacent lanes of a
 // wave) form a group that shares a base exponent, and each value keeps its sign, its 7 mantissa
