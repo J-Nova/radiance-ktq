@@ -1088,34 +1088,42 @@ static bool fp8_case(const Fp8Case& c, const std::string& tag, double* worst_rel
     const KtqiFp8Plan p = fp8_plan_of(M, w, c.group);
     bool ok = true;
     if (M >= a8_min_rows()) {
+        const bool is_i8g = std::strncmp(c.act, "i8", 2) == 0;
         const int mats = c.stacked ? 2 : 1;
         std::vector<uint16_t> xr = x_rows(x, M, c.K);
         std::vector<uint8_t> aq((size_t)mats * M * c.K);
         std::vector<float> sa((size_t)mats * M * (c.K / 128));
-        ktqi_ref_fp8_actq(xr.data(), c.K, c.r.xdt == RAD_BF16, w.suh.data(), w.suh1.data(), mats, M, c.K, c.group,
-                          aq.data(), sa.data());
+        if (is_i8g) {
+            ktqi_ref_actq(xr.data(), c.K, c.r.xdt == RAD_BF16, w.suh.data(), w.suh1.data(), mats, M, c.K, c.group,
+                          (int8_t*)aq.data(), sa.data());
+        } else {
+            ktqi_ref_fp8_actq(xr.data(), c.K, c.r.xdt == RAD_BF16, w.suh.data(), w.suh1.data(), mats, M, c.K, c.group,
+                              aq.data(), sa.data());
+        }
         std::vector<uint8_t> wq((size_t)c.N * c.K);
         std::vector<float> ws((size_t)c.N * (c.K / 128));
         KtqiView v = w.view();
-        ktqi_ref_fp8_wdec(&v, 0, c.N, wq.data(), ws.data());
+        if (is_i8g) ktqi_ref_i8g_wdec(&v, 0, c.N, (int8_t*)wq.data(), ws.data());
+        else ktqi_ref_fp8_wdec(&v, 0, c.N, wq.data(), ws.data());
         if (c.planes) {
             const char* s = o.scratch.data();
-            ok &= expect(!std::memcmp(s + p.sa_off, sa.data(), sa.size() * 4), tag + ": fp8 sa scales differ");
+            ok &= expect(!std::memcmp(s + p.sa_off, sa.data(), sa.size() * 4), tag + ": twopass sa scales differ");
             size_t aq_diff = 0;
             for (size_t i = 0; i < aq.size(); ++i)
                 if ((uint8_t)s[p.aq_off + i] != aq[i]) ++aq_diff;
-            ok &= expect(aq_diff == 0, tag + ": fp8 aq differs in " + std::to_string(aq_diff) + " bytes");
+            ok &= expect(aq_diff == 0, tag + ": twopass aq differs in " + std::to_string(aq_diff) + " bytes");
             if (p.chunk >= c.N) {
-                ok &= expect(!std::memcmp(s + p.ws_off, ws.data(), ws.size() * 4), tag + ": fp8 ws scales differ");
+                ok &= expect(!std::memcmp(s + p.ws_off, ws.data(), ws.size() * 4), tag + ": twopass ws scales differ");
                 size_t wq_diff = 0;
                 for (size_t i = 0; i < wq.size(); ++i)
                     if ((uint8_t)s[p.w_off + i] != wq[i]) ++wq_diff;
-                ok &= expect(wq_diff == 0, tag + ": fp8 wq differs in " + std::to_string(wq_diff) + " bytes");
+                ok &= expect(wq_diff == 0, tag + ": twopass wq differs in " + std::to_string(wq_diff) + " bytes");
             } else {
                 const int64_t c0 = (c.N - 1) / p.chunk * p.chunk, nc = c.N - c0;
                 std::vector<uint8_t> last_w((size_t)(nc * c.K));
                 std::vector<float> last_ws((size_t)(nc * (c.K / 128)));
-                ktqi_ref_fp8_wdec(&v, c0, nc, last_w.data(), last_ws.data());
+                if (is_i8g) ktqi_ref_i8g_wdec(&v, c0, nc, (int8_t*)last_w.data(), last_ws.data());
+                else ktqi_ref_fp8_wdec(&v, c0, nc, last_w.data(), last_ws.data());
                 ok &= expect(!std::memcmp(s + p.ws_off, last_ws.data(), last_ws.size() * 4), tag + ": last chunk ws differs");
                 size_t wq_diff = 0;
                 for (size_t i = 0; i < last_w.size(); ++i)
@@ -1124,7 +1132,12 @@ static bool fp8_case(const Fp8Case& c, const std::string& tag, double* worst_rel
             }
         }
         std::vector<double> ref((size_t)M * c.N);
-        ktqi_ref_fp8_gemm(aq.data(), sa.data(), wq.data(), ws.data(), w.svh.data(), mats, M, c.N, c.K, ref.data());
+        if (is_i8g) {
+            ktqi_ref_i8g_gemm((const int8_t*)aq.data(), sa.data(), (const int8_t*)wq.data(), ws.data(),
+                              w.svh.data(), mats, M, c.N, c.K, ref.data());
+        } else {
+            ktqi_ref_fp8_gemm(aq.data(), sa.data(), wq.data(), ws.data(), w.svh.data(), mats, M, c.N, c.K, ref.data());
+        }
         const Cmp q = compare(o.y, c.r.ydt, ref, 6e-3);
         const double cos_q = cosine_sim(o.y, c.r.ydt, ref);
         const double lim = c.r.ydt == RAD_BF16 ? 4e-3 : 1.5e-3;
@@ -1228,10 +1241,25 @@ static void test_fp8() {
             Fp8Case c;
             c.m = m; c.cb = KTQI_CB_CUB; c.N = 512; c.K = 512; c.stacked = true;
             c.r = Run{256, RAD_BF16, RAD_BF16, 0, false}; c.planes = true; c.exact = true;
-            go(c, "F cub rate K" + rate_s(m) + " fused");
+            go(c, "F cub fp8g128 rate K" + rate_s(m) + " fused");
             test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
-            go(c, "F cub rate K" + rate_s(m) + " unfused");
+            go(c, "F cub fp8g128 rate K" + rate_s(m) + " unfused");
             test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+
+            Fp8Case ci = c;
+            ci.act = "i8g128";
+            go(ci, "F cub i8g128 rate K" + rate_s(m) + " fused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
+            go(ci, "F cub i8g128 rate K" + rate_s(m) + " unfused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+        }
+        for (auto g : std::initializer_list<std::pair<const char*, int64_t>>{
+                 { "i8t", 1024 }, { "i8g256", 256 }, { "i8g512", 512 } }) {
+            Fp8Case ci;
+            ci.m = 128; ci.cb = KTQI_CB_CUB; ci.N = 256; ci.K = 1024;
+            ci.act = g.first; ci.group = g.second;
+            ci.r = Run{300, RAD_BF16, RAD_F32, 0, false}; ci.planes = true; ci.exact = true;
+            go(ci, std::string("F cub ") + g.first + " K 1024");
         }
     }
     // Multi-chunk with 1 MiB chunk pin

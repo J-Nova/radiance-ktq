@@ -32,7 +32,7 @@ typedef struct KtqiFp8Args {
     int32_t      y_dt;      /* 0 bf16, 1 f32, 2 f16 */
     int32_t      c0, nc;    /* current column chunk [c0, c0 + nc), multiples of 128 */
     int32_t      cb;        /* KTQI_CB_* */
-    int32_t      pad_;
+    int32_t      i8;        /* 0: fp8_e4m3 (fp8_fp8 WMMA), 1: signed int8 [-127..127] (iu8 WMMA) */
 } KtqiFp8Args;
 
 int ktqi_fp8_actq(const KtqiFp8Args* a, void* stream);

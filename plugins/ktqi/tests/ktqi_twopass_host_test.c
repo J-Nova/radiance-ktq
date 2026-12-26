@@ -5005,6 +5005,13 @@ static void test_fp8_host(void) {
     check(ktq_act_parse("fp8g100", &act_m) != 0 && ktq_act_parse("fp8g0128", &act_m) != 0 && ktq_act_parse("FP8G128", &act_m) != 0,
           "FP8: reject invalid fp8g spellings");
 
+    check(ktq_act_parse("i8t", &act_m) == 0 && act_m.kind == KTQ_ACT_I8T && act_m.group == 0, "I8G: parse i8t");
+    check(strcmp(ktq_act_str(&act_m, buf), "i8t") == 0, "I8G: str i8t");
+    check(ktq_act_parse("i8g128", &act_m) == 0 && act_m.kind == KTQ_ACT_I8G && act_m.group == 128, "I8G: parse i8g128");
+    check(strcmp(ktq_act_str(&act_m, buf), "i8g128") == 0, "I8G: str i8g128");
+    check(ktq_act_parse("i8g100", &act_m) != 0 && ktq_act_parse("i8g0128", &act_m) != 0 && ktq_act_parse("I8G128", &act_m) != 0,
+          "I8G: reject invalid i8g spellings");
+
     check(ktqi_fp8_plan(128, 512, 512, 1, 128, KTQI_FP8_CHUNK_BYTES, KTQI_FP8_MIN_ROWS, &pl) == 0 && pl.fp8_bytes == 0 &&
           pl.total == pl.f16_bytes, "FP8: plan M=128 sizes f16 region only");
     check(ktqi_fp8_plan(512, 34816, 5120, 1, 128, KTQI_FP8_CHUNK_BYTES, KTQI_FP8_MIN_ROWS, &pl) == 0 &&
@@ -5050,9 +5057,64 @@ static void test_fp8_host(void) {
 
         rc = run(rf, 2048, 129, 512, 512, "5.25", 84, "cub", "fp8g128", 1, RAD_BF16, -1, &o);
         check(rc == RAD_OK && n_nt_cub == 0 && n_fp8_actq == 1 && n_fp8_gemmd == 1 && n_fp8_wdec == 1 &&
-              n_fp8_gemm == 1 && last_fp8_actq.cb == KTQI_CB_CUB && last_fp8_actq.mats == 2,
+              n_fp8_gemm == 1 && last_fp8_actq.cb == KTQI_CB_CUB && last_fp8_actq.mats == 2 && last_fp8_actq.i8 == 0,
               "FP8: cub M=129 routes to fused FP8 two-pass prefill");
         free_ops(&o);
+
+        /* cub + i8g128: M=128 takes exact f16 nt_cub, M=129 takes fused INT8 (iu8) two-pass prefill. */
+        rc = run(rf, 2048, 128, 512, 512, "8", 128, "cub", "i8g128", 1, RAD_BF16, -1, &o);
+        check(rc == RAD_OK && n_nt_cub == 1 && n_fp8_actq == 0 && last_nt.cb == KTQI_CB_CUB && last_nt.g.raw == 0,
+              "I8G: cub M=128 routes to exact f16 nt_cub");
+        free_ops(&o);
+
+        rc = run(rf, 2048, 129, 512, 512, "8", 128, "cub", "i8g128", 1, RAD_BF16, -1, &o);
+        check(rc == RAD_OK && n_nt_cub == 0 && n_fp8_actq == 1 && n_fp8_gemmd == 1 && n_fp8_wdec == 1 &&
+              n_fp8_gemm == 1 && last_fp8_actq.cb == KTQI_CB_CUB && last_fp8_actq.mats == 2 && last_fp8_actq.i8 == 1,
+              "I8G: cub M=129 routes to fused INT8 two-pass prefill");
+        free_ops(&o);
+    }
+
+    /* Reference math check on CUB K8.0: verify i8g128 beats fp8g128 by >3x lower relative RMSE! */
+    {
+        Wt w = make_w(128, KTQI_CB_CUB, 256, 512, 1);
+        KtqiView v = view_of(&w);
+        const int64_t M = 16, N = 256, K = 512;
+        uint16_t* x = (uint16_t*)malloc((size_t)(M * K) * 2);
+        uint8_t* aq_fp8 = (uint8_t*)malloc((size_t)(2 * M * K));
+        int8_t* aq_i8 = (int8_t*)malloc((size_t)(2 * M * K));
+        float* sa_fp8 = (float*)malloc((size_t)(2 * M * (K / 128)) * 4);
+        float* sa_i8 = (float*)malloc((size_t)(2 * M * (K / 128)) * 4);
+        uint8_t* wq_fp8 = (uint8_t*)malloc((size_t)(N * K));
+        int8_t* wq_i8 = (int8_t*)malloc((size_t)(N * K));
+        float* ws_fp8 = (float*)malloc((size_t)(N * (K / 128)) * 4);
+        float* ws_i8 = (float*)malloc((size_t)(N * (K / 128)) * 4);
+        float* what = (float*)malloc((size_t)(N * K) * 4);
+        double* out_fp8 = (double*)malloc((size_t)(M * N) * sizeof(double));
+        double* out_i8 = (double*)malloc((size_t)(M * N) * sizeof(double));
+        int64_t i, m_i, n_i, k_i;
+        double se_fp8 = 0.0, se_i8 = 0.0, sr = 0.0;
+        for (i = 0; i < M * K; ++i) x[i] = f2h(rndn());
+        ktqi_ref_fp8_actq(x, K, 0, w.suh, w.suh1, 2, M, K, 128, aq_fp8, sa_fp8);
+        ktqi_ref_actq(x, K, 0, w.suh, w.suh1, 2, M, K, 128, aq_i8, sa_i8);
+        check(ktqi_ref_fp8_wdec(&v, 0, N, wq_fp8, ws_fp8) == 0, "I8G: ref fp8 wdec");
+        check(ktqi_ref_i8g_wdec(&v, 0, N, wq_i8, ws_i8) == 0, "I8G: ref i8g wdec");
+        ktqi_ref_fp8_gemm(aq_fp8, sa_fp8, wq_fp8, ws_fp8, w.svh, 2, M, N, K, out_fp8);
+        ktqi_ref_i8g_gemm(aq_i8, sa_i8, wq_i8, ws_i8, w.svh, 2, M, N, K, out_i8);
+        ktqi_decode_rows(&v, 0, N, what);
+        for (m_i = 0; m_i < M; ++m_i)
+            for (n_i = 0; n_i < N; ++n_i) {
+                double s = 0.0;
+                for (k_i = 0; k_i < K; ++k_i) s += (double)h2f(x[m_i * K + k_i]) * (double)what[n_i * K + k_i];
+                se_fp8 += (out_fp8[m_i * N + n_i] - s) * (out_fp8[m_i * N + n_i] - s);
+                se_i8  += (out_i8[m_i * N + n_i] - s) * (out_i8[m_i * N + n_i] - s);
+                sr += s * s;
+            }
+        const double rms_fp8 = sqrt(se_fp8 / sr), rms_i8 = sqrt(se_i8 / sr);
+        check(rms_i8 < 0.012 && rms_fp8 / rms_i8 > 3.0,
+              "I8G: cub K8.0 i8g128 rel rms < 0.012 and >3.0x more accurate than fp8g128");
+        free(x); free(aq_fp8); free(aq_i8); free(sa_fp8); free(sa_i8);
+        free(wq_fp8); free(wq_i8); free(ws_fp8); free(ws_i8); free(what); free(out_fp8); free(out_i8);
+        free_w(&w);
     }
 
     /* Reference math check: E4M3 encode/decode + ktqi_ref_fp8_gemm vs double x . W^T. */
