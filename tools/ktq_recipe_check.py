@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Hero422
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-"""ktq_recipe_check.py -- check an ktq recipe against a level directory and a checkpoint.
+"""ktq_recipe_check.py - check a KTQ recipe against a level directory and a checkpoint.
 
-Reads the level's and the checkpoint's model.safetensors.index.json, expands each recipe rule to
-the source tensor names the code reads, prints how many tensors each rule takes, and lists every
-tensor nothing takes. CPU only, standard library only; run with `python3 -B -I`.
+Reads the level and checkpoint model.safetensors.index.json files. Expands each recipe rule to
+the source tensor names, prints matched tensor counts, and lists unmatched tensors.
+CPU only, standard library only. Run with `python3 -B -I`.
 
 Supports all seven layouts:
 - qwen35 (Ornith / Qwen3.5 / Qwen4): model.language_model.layers.<L>, mtp.layers.0, draft.*, and

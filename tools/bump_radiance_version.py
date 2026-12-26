@@ -268,8 +268,8 @@ def main(argv: list[str]) -> int:
         description="Sync or check Radiance target version and plugin ABI across radiance-ktq."
     )
     ap.add_argument("--repo", default=str(REPO_ROOT))
-    ap.add_argument("--version", default="", help="Target Radiance SemVer (e.g. 2.11.0)")
-    ap.add_argument("--abi", type=int, default=0, help="Target Radiance plugin ABI integer (e.g. 52)")
+    ap.add_argument("--version", default="", help="Target Radiance SemVer (e.g. 2.13.0)")
+    ap.add_argument("--abi", type=int, default=0, help="Target Radiance plugin ABI integer (e.g. 53)")
     ap.add_argument("--check", action="store_true", help="Verify all files match radiance-target.json")
     ap.add_argument("--dry-run", action="store_true", help="Show files that would change without editing")
     args = ap.parse_args(argv[1:])

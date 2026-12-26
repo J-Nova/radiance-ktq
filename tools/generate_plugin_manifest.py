@@ -339,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Generate or validate plugin-manifest.json for radiance-ktq releases."
     )
     ap.add_argument("--repo", default=str(REPO_ROOT), help="Repository root containing radiance-target.json")
-    ap.add_argument("--version", default="", help="Release version tag (e.g. ktq-2.11.0-r0.7.0)")
+    ap.add_argument("--version", default="", help="Release version tag (e.g. ktq-2.13.0-r0.7.8)")
     ap.add_argument("--tarball", default="", help="Path to packaged .tar.gz archive")
     ap.add_argument("--sha256", default="", help="Optional path to .tar.gz.sha256 checksum file")
     ap.add_argument("--arch", default="linux-x86_64-gfx1201", help="Archive arch tag (<os>-<arch>-<gpu>)")

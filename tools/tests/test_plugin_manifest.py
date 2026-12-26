@@ -67,8 +67,8 @@ class TestPluginManifest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             tb_gpu = _make_tarball(
-                td / "radiance-ktq-ktq-2.9.0-r0.6.7-linux-x86_64-gfx1201.tar.gz",
-                "radiance-ktq-ktq-2.9.0-r0.6.7-linux-x86_64-gfx1201",
+                td / "radiance-ktq-2.9.0-r0.6.7-linux-x86_64-gfx1201.tar.gz",
+                "radiance-ktq-2.9.0-r0.6.7-linux-x86_64-gfx1201",
                 EXPECTED_PLUGINS,
             )
             m1 = generate_plugin_manifest.build_manifest(
@@ -93,8 +93,8 @@ class TestPluginManifest(unittest.TestCase):
 
             # Merge a second host-only asset into the same release manifest.
             tb_host = _make_tarball(
-                td / "radiance-ktq-ktq-2.9.0-r0.6.7-linux-x86_64-host.tar.gz",
-                "radiance-ktq-ktq-2.9.0-r0.6.7-linux-x86_64-host",
+                td / "radiance-ktq-2.9.0-r0.6.7-linux-x86_64-host.tar.gz",
+                "radiance-ktq-2.9.0-r0.6.7-linux-x86_64-host",
                 ["quantizers/ktqquant.so", "architectures/qwen4_ktq.so"],
             )
             m2 = generate_plugin_manifest.build_manifest(
