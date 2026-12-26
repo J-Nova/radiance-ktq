@@ -116,7 +116,9 @@ inline int MlpKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
     op_addnorm = decl_addnorm(b, g, g.wadd, w_norm, w.x, w.h);
 
     if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
-    if (op_arn && g.world == 2 && g.wire_exact && w.aq) {
+    const bool suppress_f16_for_arn =
+        op_arn && g.world == 2 && g.wire_exact && w.aq && w.aq->name_f16 != nullptr;
+    if (suppress_f16_for_arn) {
         const char* saved_f16 = w.aq->name_f16;
         w.aq->name_f16 = nullptr;
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_gate_up}, w.aq, w.x,
@@ -127,7 +129,7 @@ inline int MlpKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
                                    0, w_norm, 0));
     }
     if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
-    if (w.nt_prep) {
+    if ((!aq_in.op || suppress_f16_for_arn) && w.nt_prep) {
         RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype, {&wt_gate_up}, w.nt_prep, w.x,
                                      aq_in.op ? &aq_in : nullptr, "rmsnorm", g.eps, g.wadd, 0, w_norm, 0));
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);

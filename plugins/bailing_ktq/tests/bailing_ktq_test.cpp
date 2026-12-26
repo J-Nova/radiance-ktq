@@ -1091,7 +1091,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[1].get(), "all_reduce") == 85);
         assert(count_issued(b, v[1].get(), "add") == 0);
-        assert(count_issued(b, v[1].get(), "add_rmsnorm") == 84);
+        assert(count_issued(b, v[1].get(), "add_rmsnorm") == 48);
+        assert(count_issued(b, v[1].get(), "ktqi_nt_prep") == 37);
 
         assert(count_issued(b, v[2].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[2].get(), "all_reduce") == 85);
@@ -1119,7 +1120,8 @@ void test_tp2_prime_and_tp4_optimizations() {
             /* 1 embed + 42 attn + 2 dense MLP + 40 MoE * 2 passes = 125 */
             assert(count_issued(b, v[0].get(), "all_reduce") == 125);
             assert(count_issued(b, v[0].get(), "add") == 0);
-            assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
+            assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
+            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
         }
     }
 
@@ -1188,7 +1190,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[0].get(), "all_reduce") == 85);
         assert(count_issued(b, v[0].get(), "add") == 0);
-        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
+        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
         assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[1].get(), "all_reduce") == 3);
     }
@@ -1271,7 +1274,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[0].get(), "all_reduce") == 85);
         assert(count_issued(b, v[0].get(), "add") == 0);
-        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
+        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
         assert(count_issued(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
         assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 0);
         assert(count_issued(b, v[0].get(), "gemm_nt_f32") == 0);
@@ -1295,7 +1299,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         CHECK_PASSES(b, v);
         assert(count_issued(b, v[0].get(), "fill") == 1);
         assert(count_issued(b, v[0].get(), "add") == 0);
-        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
+        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
         assert(count_issued(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
         assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 0);
         assert(count_issued(b, v[0].get(), "gemm_nt_f32") == 0);
@@ -2015,7 +2020,8 @@ void test_control_vector() {
             assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 83);
             assert(count_issued(b, v[0].get(), "all_reduce") == 2);
         } else {
-            assert(count_issued(b, v[0].get(), "add_rmsnorm") == 82);
+            assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
+            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
         }
         assert(count_issued(b, v[4].get(), "all_reduce") == (world == 4 ? 3 : world == 2 ? 1 : 0));
     }
@@ -3429,7 +3435,8 @@ void test_issue_255_router_f16_adaptive_mla() {
             assert(cnt_op(b2, v2[0].get(), "ar_rmsnorm") == 85);
             assert(cnt_op(b2, v2[0].get(), "ktqi_actq") == 0);
             assert(cnt_op(b2, v2[1].get(), "ktqi_actq") == 40);
-            assert(cnt_op(b2, v2[1].get(), "add_rmsnorm") == 44);
+            assert(cnt_op(b2, v2[1].get(), "add_rmsnorm") == 8);
+            assert(cnt_op(b2, v2[1].get(), "ktqi_nt_prep") == 37);
             assert(cnt_op(b2, v2[2].get(), "ktqi_actq") == 1);
             assert(cnt_op(b2, v2[3].get(), "ar_rmsnorm") == 2);
             assert(cnt_op(b2, v2[3].get(), "ktqi_actq") == 0);
