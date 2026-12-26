@@ -824,7 +824,7 @@ static __device__ __forceinline__ void ktqi_a8_gemmd_body(ktqi_8a8::Tile p, Ktqi
   if (blockIdx.y >= p.gn) return;
   constexpr int kWaves = (int)(PWA * ktqi_8a8::kPWW);
   uint32_t bm, bn;
-  ktqi_8a8::raster(bm, bn, p.gn);
+  ktqi_8a8::raster(bm, bn, p.gn, p.group_m);
   unsigned* const c = ctl + 3u * bn;
   __shared__ unsigned s_v;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
@@ -912,6 +912,7 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   p.mats = (uint32_t)a->mats;
   p.y_pitch = (uint32_t)a->y_pitch;
   p.y_dt = (uint32_t)a->y_dt;
+  p.group_m = a8_group_m(p.K, p.mats);
   p.C = KTQI_A8_WS * 0.08838834764831845f;
   // the activation planes: the arena's [mats][M][K] / [mats][M][K / 128], or AQ's packed rows (a_ld set)
   p.a_ld = a->a_ld ? (uint64_t)a->a_ld : (uint64_t)a->K;

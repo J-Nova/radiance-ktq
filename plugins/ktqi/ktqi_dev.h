@@ -52,6 +52,7 @@ typedef struct KtqiGemm {
      * the span's first row; 0: N / 16 (the launch is the whole weight) */
     int32_t     cnt;
     int32_t     xr_ext;   /* 1: g.xr already holds pre-rotated f16 plane(s) from ktqi_nt_prep (skip internal prep/GSCR) */
+    int32_t     raw_hit;  /* 1: g.raw already holds decoded T2 f16 weight plane from scratch plane cache (skip wdec) */
     const void* kctr_key; /* optional base output key for sequential row-sliced launches (0: use g.y) */
 } KtqiGemm;
 

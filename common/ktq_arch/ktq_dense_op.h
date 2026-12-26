@@ -1323,10 +1323,11 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
             RAD_STR("codebook", wt.cb_name),
             RAD_STR("act", wt.act),         /* ktqi_abi.h: every declaration, f16 included */
             RAD_INT("int8_verify", ktq_kernel_opts().int8_verify),   /* version 8: the model's kernel options */
+            RAD_INT("wcache", 1),
             RAD_INT("aq_plane", aq_plane),
             RAD_INT("aq_planes", n_planes)
         };
-        rad_op op = rad_decl_op(b, kKtqiDenseOp, params, n_planes > 0 ? 9 : 7, wts.data(), (int)wts.size());
+        rad_op op = rad_decl_op(b, kKtqiDenseOp, params, n_planes > 0 ? 10 : 8, wts.data(), (int)wts.size());
         if (!op) return 0;
         /* with aq the rows `a` names are the site's input (KtqAq::rows): read for its row count only */
         rad_buf reads[6];

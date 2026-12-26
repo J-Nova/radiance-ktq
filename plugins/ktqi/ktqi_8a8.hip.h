@@ -165,6 +165,7 @@ struct Tile {
     uint32_t mats;
     uint32_t y_pitch;    // elements
     uint32_t y_dt;       // 0 bf16, 1 f32, 2 f16
+    uint32_t group_m;    // activation-tile swizzle group height (0 -> kGroupM)
     float C;             // WS / sqrt(128)
     // the activation planes' addressing: row pitches (A in bytes, Sa in floats) and the second plane's offset
     // (ktqi_a8_dev.h a_ld .. sa_ms: the arena's [mats][M][K] or the producer's packed rows)
@@ -207,16 +208,26 @@ __device__ __forceinline__ void ktq_store(const TileT& p, uint32_t m, uint32_t n
     ktq_store_sv(p, m, n, r, sv);
 }
 
-// The block's (activation tile bm, weight tile bn) under the raster grouping (kGroupM activation tiles a group).
+// Choose activation-tile swizzle group height so active A rows (<= 28 MiB) plus active decoded
+// weight tiles stay inside RDNA 4's 64 MiB Infinity Cache without re-streaming 110-190 MiB planes.
+static __host__ __device__ __forceinline__ uint32_t a8_group_m(uint32_t K, uint32_t mats) {
+    const uint64_t row_b = (uint64_t)(mats > 0u ? mats : 1u) * (uint64_t)(K > 0u ? K : 1u);
+    const uint64_t max_rows = (28ull << 20) / row_b;
+    const uint32_t gm = (uint32_t)(max_rows / kPBM);
+    return gm < kGroupM ? kGroupM : (gm > 32u ? 32u : gm);
+}
+
+// The block's (activation tile bm, weight tile bn) under the raster grouping (group_m activation tiles a group).
 // Callers return early on blockIdx.y >= gn before calling raster so [0, gridDim.x) x [0, gn) maps bijectively.
-__device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn, uint32_t gn) {
+__device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn, uint32_t gn, uint32_t group_m = kGroupM) {
+    const uint32_t gm_cap = __builtin_amdgcn_readfirstlane(group_m >= 1u ? group_m : kGroupM);
     bm = blockIdx.x;
     bn = blockIdx.y;
-    if (gridDim.x > kGroupM) {
-        const uint32_t per = kGroupM * gn;
+    if (gridDim.x > gm_cap) {
+        const uint32_t per = gm_cap * gn;
         const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
-        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
-        const uint32_t gm = min(gridDim.x - first, kGroupM);
+        const uint32_t first = (lin / per) * gm_cap, r = lin % per;
+        const uint32_t gm = min(gridDim.x - first, gm_cap);
         bm = first + r % gm;
         bn = r / gm;
     }
@@ -501,7 +512,7 @@ template <uint32_t PWA = kPWA>
 __device__ __forceinline__ void ktq_8a8_body(const Tile& p) {
     if (blockIdx.y >= p.gn) return;
     uint32_t bm, bn;
-    raster(bm, bn, p.gn);
+    raster(bm, bn, p.gn, p.group_m);
     ktq_8a8_body_at<PWA>(p, bm, bn);
 }
 

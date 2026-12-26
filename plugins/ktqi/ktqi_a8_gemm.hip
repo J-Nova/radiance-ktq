@@ -49,6 +49,7 @@ extern "C" int ktqi_a8_gemm(const KtqiA8Args* a, void* stream) {
   p.mats = (uint32_t)a->mats;
   p.y_pitch = (uint32_t)a->y_pitch;
   p.y_dt = (uint32_t)a->y_dt;
+  p.group_m = a8_group_m(p.K, p.mats);
   // the int8 grid's step / sqrt(128): WS (mad's int8 grid)
   p.C = KTQI_A8_WS * 0.08838834764831845f;
   // the activation planes: the arena's [mats][M][K] / [mats][M][K / 128], or AQ's packed rows (a_ld set)
