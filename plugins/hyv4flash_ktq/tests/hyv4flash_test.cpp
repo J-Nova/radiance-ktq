@@ -2518,10 +2518,10 @@ void test_tp4_dsa_row_shard() {
         assert(mdl.layers[1].ix.op_gather_sel != 0);
         assert(!with_mrope || mdl.layers[1].ix.op_rpos_copy != 0);
 
-        /* M=128, S=1 -> Rp = 36, rank 3 runs rn = 128 - 3*36 = 20 rows while all_gather collects 36/rank. */
-        auto pf = rad_fake::kit(b, {}, { 128 }, 0);
+        /* M=132, S=1 -> Rp = 36, rank 3 runs rn = 132 - 3*36 = 24 rows while all_gather collects 36/rank. */
+        auto pf = rad_fake::kit(b, {}, { 132 }, 0);
         for (size_t i = 0; i < pf->pos.size(); ++i) pf->pos[i] = 32 + (int32_t)i;
-        std::vector<int32_t> rpos(3 * 128, 7);
+        std::vector<int32_t> rpos(3 * 132, 7);
         if (with_mrope) pf->b.rope_pos = rpos.data();
 
         auto v1 = rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, rank, 4);
@@ -2529,12 +2529,12 @@ void test_tp4_dsa_row_shard() {
         const auto ops1 = rad_fake::issued_ops(b, *v1[0]);
         /* 2 sparse layers x 2 gathers (sel, len; nsel skipped when !stream && !sel_out) = 4 */
         assert(rad_fake::count_issued(ops1, "all_gather") >= 4);
-        int saw_rn20_select = 0;
+        int saw_rn24_select = 0;
         for (const RecIssue& is : v1[0]->issues) {
             const RecOp* ro = b.op_of(is.op);
-            if (ro && ro->op == "hy4_qsa_select" && is.n == 20) ++saw_rn20_select;
+            if (ro && ro->op == "hy4_qsa_select" && is.n == 24) ++saw_rn24_select;
         }
-        assert(saw_rn20_select == 2);
+        assert(saw_rn24_select == 2);
 
         /* S=2 falls back to unsharded indexer (M=128 across 2 sequences). */
         auto pf2 = rad_fake::kit(b, {}, { 64, 64 }, 0);
