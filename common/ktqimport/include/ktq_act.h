@@ -16,6 +16,8 @@
  *          "a8g<N>"  int8, one scale a token row and N inputs, N a multiple of 128 (a8g128: the measured one)
  *          "fp8t"    fp8 e4m3, one scale a token row (RDNA 4 two-pass prefill from 129 rows; f16 below)
  *          "fp8g<N>" fp8 e4m3, one scale a token row and N inputs, N a multiple of 128 (fp8g128: the measured one)
+ *          "i8t"     signed int8 [-127..127], one scale a token row (RDNA 4 two-pass prefill from 129 rows; f16 below)
+ *          "i8g<N>"  signed int8 [-127..127], one scale a token row and N inputs, N a multiple of 128 (i8g128: per-128 iu8 WMMA)
  *
  * (The int4 modes are not served: any other spelling is refused like any unknown value.)
  *
@@ -39,11 +41,19 @@ extern "C" {
 #define KTQ_ACT_LEGACY_KEY_PREFIX "exl3.act."
 enum { KTQ_ACT_STR = 16 };   /* the longest canonical value, "fp8g" + digits, with room */
 
-enum { KTQ_ACT_F16 = 0, KTQ_ACT_A8T = 1, KTQ_ACT_A8G = 2, KTQ_ACT_FP8T = 3, KTQ_ACT_FP8G = 4 };
+enum {
+    KTQ_ACT_F16  = 0,
+    KTQ_ACT_A8T  = 1,
+    KTQ_ACT_A8G  = 2,
+    KTQ_ACT_FP8T = 3,
+    KTQ_ACT_FP8G = 4,
+    KTQ_ACT_I8T  = 5,
+    KTQ_ACT_I8G  = 6
+};
 
 typedef struct KtqAct {
     int kind;    /* KTQ_ACT_* */
-    int group;   /* a8g / fp8g: inputs a scale (a multiple of 128); 0 otherwise */
+    int group;   /* a8g / fp8g / i8g: inputs a scale (a multiple of 128); 0 otherwise */
 } KtqAct;
 
 static inline int ktq_act_parse_group(const char* digits, int kind, KtqAct* out) {
@@ -68,6 +78,8 @@ static inline int ktq_act_parse(const char* s, KtqAct* out) {
     if (!strncmp(s, "a8g", 3)) return ktq_act_parse_group(s + 3, KTQ_ACT_A8G, out);
     if (!strcmp(s, "fp8t")) { a.kind = KTQ_ACT_FP8T; if (out) *out = a; return 0; }
     if (!strncmp(s, "fp8g", 4)) return ktq_act_parse_group(s + 4, KTQ_ACT_FP8G, out);
+    if (!strcmp(s, "i8t")) { a.kind = KTQ_ACT_I8T; if (out) *out = a; return 0; }
+    if (!strncmp(s, "i8g", 3)) return ktq_act_parse_group(s + 3, KTQ_ACT_I8G, out);
     return -1;
 }
 
@@ -77,6 +89,8 @@ static inline const char* ktq_act_str(const KtqAct* a, char* buf) {
     else if (a->kind == KTQ_ACT_A8G) snprintf(buf, KTQ_ACT_STR, "a8g%d", a->group);
     else if (a->kind == KTQ_ACT_FP8T) snprintf(buf, KTQ_ACT_STR, "fp8t");
     else if (a->kind == KTQ_ACT_FP8G) snprintf(buf, KTQ_ACT_STR, "fp8g%d", a->group);
+    else if (a->kind == KTQ_ACT_I8T) snprintf(buf, KTQ_ACT_STR, "i8t");
+    else if (a->kind == KTQ_ACT_I8G) snprintf(buf, KTQ_ACT_STR, "i8g%d", a->group);
     else snprintf(buf, KTQ_ACT_STR, "f16");
     return buf;
 }

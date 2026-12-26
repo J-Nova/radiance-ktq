@@ -2241,8 +2241,8 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertNotEqual(res_split.returncode, 0)
             self.assertIn("shared-input activation mismatch on blk.0 attn", res_split.stderr)
 
-            # Valid FP8 activation modes MUST pass validation.
-            for good_kv in ("ktq.act.*=fp8g128", "ktq.act.*=fp8t"):
+            # Valid FP8 and INT8 two-pass activation modes MUST pass validation.
+            for good_kv in ("ktq.act.*=fp8g128", "ktq.act.*=fp8t", "ktq.act.*=i8g128", "ktq.act.*=i8t"):
                 res_fp8 = _run_cli(
                     "--validate-only", "--arch", "museglimmer",
                     "--act-set", good_kv, str(base_recipe),
@@ -2258,6 +2258,9 @@ class KtqRecipeCheckTest(unittest.TestCase):
                 "ktq.act.*=fp8g0128",
                 "ktq.act.*=fp8g100",
                 "ktq.act.*=FP8T",
+                "ktq.act.*=i8g0128",
+                "ktq.act.*=i8g100",
+                "ktq.act.*=I8T",
                 "ktq.act.blk.*.ffn_down.weight=f16",
                 "ktq.act.blk.0.ffn_dwon.weight=f16",
                 "bad.prefix.blk.0.ffn_down.weight=f16",

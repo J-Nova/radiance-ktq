@@ -90,6 +90,10 @@ struct KtqDenseWeight {
 inline bool ktq_grid_cb(int cb) { return cb == KTQI_CB_MAD; }
 inline bool ktq_f16_or_fp8_cb(int cb) { return cb == KTQI_CB_MAD || cb == KTQI_CB_CUB; }
 inline bool ktq_act_is_fp8_str(const char* act) { return act && std::strncmp(act, "fp8", 3) == 0; }
+inline bool ktq_act_is_i8_str(const char* act) { return act && std::strncmp(act, "i8", 2) == 0; }
+inline bool ktq_act_is_twopass_prefill_str(const char* act) {
+    return ktq_act_is_fp8_str(act) || ktq_act_is_i8_str(act);
+}
 
 /* The container metadata the weights' activation modes are read from (ktq_act.h keys), set for the length of one
  * declare by KtqActScope: the block helpers declare weights without the model metadata in hand. */
@@ -123,9 +127,9 @@ inline bool ktq_is_head_or_score_weight(const char* name) {
 }
 
 /* The mode of weight `name`: its key's value ("ktq.act.<name>", or legacy "exl3.act.<name>" until r0.9.0, issue #71),
- * "f16" when absent. When RADIANCE_KTQ_FP8_PREFILL is set to fp8t or fp8g<N>, non-head weights whose container mode is
- * "f16" upgrade to two-pass RDNA 4 FP8 prefill at M >= 129 while keeping exact f16 at M <= 128. RAD_E_FORMAT for any
- * value ktq_act.h does not parse. */
+ * "f16" when absent. When RADIANCE_KTQ_PREFILL (or compatibility alias RADIANCE_KTQ_FP8_PREFILL) is set to i8t, i8g<N>,
+ * fp8t, or fp8g<N>, non-head weights whose container mode is "f16" upgrade to two-pass RDNA 4 INT8/FP8 prefill at
+ * M >= 129 while keeping exact f16 at M <= 128. RAD_E_FORMAT for any value ktq_act.h does not parse. */
 inline int ktq_act_of(const char* name, char* out) {
     char key[320];
     KtqAct a{};
@@ -167,22 +171,28 @@ inline int ktq_act_of(const char* name, char* out) {
         if (v) {
             if (ktq_act_parse(v, &a) != 0) {
                 std::fprintf(stderr,
-                             "radiance: %s: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>, fp8t, fp8g<N>)\n",
+                             "radiance: %s: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>, fp8t, fp8g<N>, i8t, i8g<N>)\n",
                              ktq_log_tag(), key, v);
                 return RAD_E_FORMAT;
             }
             ktq_act_str(&a, out);
         }
     }
-    const char* fp8_env = std::getenv("RADIANCE_KTQ_FP8_PREFILL");
-    if (fp8_env && fp8_env[0] != '\0' && std::strcmp(fp8_env, "0") != 0 &&
-        std::strcmp(fp8_env, "off") != 0 && std::strcmp(fp8_env, "f16") != 0) {
+    const char* pre_env_name = "RADIANCE_KTQ_PREFILL";
+    const char* pre_env = std::getenv("RADIANCE_KTQ_PREFILL");
+    if (!pre_env || pre_env[0] == '\0') {
+        pre_env_name = "RADIANCE_KTQ_FP8_PREFILL";
+        pre_env = std::getenv("RADIANCE_KTQ_FP8_PREFILL");
+    }
+    if (pre_env && pre_env[0] != '\0' && std::strcmp(pre_env, "0") != 0 &&
+        std::strcmp(pre_env, "off") != 0 && std::strcmp(pre_env, "f16") != 0) {
         KtqAct a_env{};
-        if (ktq_act_parse(fp8_env, &a_env) != 0 ||
-            (a_env.kind != KTQ_ACT_FP8T && a_env.kind != KTQ_ACT_FP8G)) {
+        if (ktq_act_parse(pre_env, &a_env) != 0 ||
+            (a_env.kind != KTQ_ACT_FP8T && a_env.kind != KTQ_ACT_FP8G &&
+             a_env.kind != KTQ_ACT_I8T && a_env.kind != KTQ_ACT_I8G)) {
             std::fprintf(stderr,
-                         "radiance: %s: RADIANCE_KTQ_FP8_PREFILL='%s': expected fp8t or fp8g<N> (or off)\n",
-                         ktq_log_tag(), fp8_env);
+                         "radiance: %s: %s='%s': expected i8t, i8g<N>, fp8t, or fp8g<N> (or off)\n",
+                         ktq_log_tag(), pre_env_name, pre_env);
             return RAD_E_FORMAT;
         }
         if (std::strcmp(out, "f16") == 0 && !ktq_is_head_or_score_weight(name)) {
@@ -440,9 +450,9 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         out->codebook = cb;
         out->cb_name = ktqi_codebook_name(cb);
         if (ktq_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
-        if (!ktq_grid_cb(cb) && (r16 || !ktq_act_is_fp8_str(out->act))) {
+        if (!ktq_grid_cb(cb) && (r16 || !ktq_act_is_twopass_prefill_str(out->act))) {
             /* Non-grid codebooks (cub) have no int8 grid: clamp integer a8* (and R16 heads) to f16,
-             * while preserving explicit fp8t / fp8g<N> two-pass prefill modes. */
+             * while preserving explicit i8t / i8g<N> / fp8t / fp8g<N> two-pass prefill modes. */
             std::snprintf(out->act, sizeof out->act, "f16");
         }
 
@@ -624,9 +634,9 @@ inline bool ktq_aq_weight(const KtqDenseWeight& w) {
     return w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook) && std::strcmp(w.act, "a8g128") == 0;
 }
 inline bool ktq_aq_f16_weight(const KtqDenseWeight& w) {
-    /* MAD and CUB weights on f16 (at all T >= 1) or fp8* (at T < KTQI_FP8_MIN_ROWS) accept form="f16" aq_f16. */
+    /* MAD and CUB weights on f16 (at all T >= 1) or i8g/fp8g (at T < KTQI_FP8_MIN_ROWS) accept form="f16" aq_f16. */
     return w.is_ktqi && !w.r16 && ktq_f16_or_fp8_cb(w.codebook) &&
-           (std::strcmp(w.act, "f16") == 0 || ktq_act_is_fp8_str(w.act));
+           (std::strcmp(w.act, "f16") == 0 || ktq_act_is_twopass_prefill_str(w.act));
 }
 inline bool ktq_aq_enabled() { return !ktq_test_pins().aq_off; }
 /* The decode band's AQ (form xb, mad consumers). */
@@ -743,7 +753,7 @@ struct KtqAq {
             if (!ab->allow_f16_weights || !ktq_aq_f16_enabled() || !ab->name_f16) return RAD_OK;
             int64_t hi = std::min<int64_t>(max_tok, ab->rows_f16);
             for (const KtqDenseWeight* w : ws) {
-                if (w && ktq_act_is_fp8_str(w->act))
+                if (w && ktq_act_is_twopass_prefill_str(w->act))
                     hi = std::min<int64_t>(hi, (int64_t)KTQI_FP8_MIN_ROWS - 1);
             }
             if (hi < 1) return RAD_OK;
@@ -1233,10 +1243,10 @@ struct KtqNtPrep {
                 continue;
             }
             const int wp = w->w_suh1 ? 2 : 1;
-            if (std::strcmp(w->act, "f16") == 0 || ktq_act_is_fp8_str(w->act)) {
+            if (std::strcmp(w->act, "f16") == 0 || ktq_act_is_twopass_prefill_str(w->act)) {
                 if (nf16 < KTQI_AQ_MAX_PLANES) f16_ws[nf16++] = w;
                 f16_planes += wp;
-                if (ktq_act_is_fp8_str(w->act)) any_fp8 = true;
+                if (ktq_act_is_twopass_prefill_str(w->act)) any_fp8 = true;
             } else {
                 if (na8 < KTQI_AQ_MAX_PLANES) a8_ws[na8++] = w;
                 a8_planes += wp;

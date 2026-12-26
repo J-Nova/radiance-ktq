@@ -75,7 +75,8 @@ Radiance `v2.13.0` (Plugin ABI 53) supports per-model plugin options in YAML (`p
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `KTQ_FUSE_MULTI_GEMM` | `1` | `0`, `1` | Tuning | Enable fused multi-GEMM horizontal projection dispatch (`ktq_fuse.h`, `rad_block_dflash2_ktq.h`). |
-| `RADIANCE_KTQ_FP8_PREFILL` | unset | `fp8t`, `fp8g128`, `fp8g256`, `fp8g512`, `fp8g1024`, `off` | Supported | Upgrade `f16`-tagged non-head KTQ body weights (`mad` and `cub`) to RDNA 4 two-pass FP8 E4M3 prefill at `M >= 129` without repacking (`M <= 128` stays exact `f16`, `ktq_dense_op.h`). |
+| `RADIANCE_KTQ_PREFILL` | unset | `i8t`, `i8g128`, `i8g256`, `i8g512`, `i8g1024`, `fp8t`, `fp8g128`, `fp8g256`, `fp8g512`, `fp8g1024`, `off` | Supported | Upgrade `f16`-tagged non-head KTQ body weights (`mad` and `cub`) to RDNA 4 two-pass signed INT8 (`iu8`) or FP8 (`E4M3`) WMMA prefill at `M >= 129` without repacking (`M <= 128` stays exact `f16`, `ktq_dense_op.h`). |
+| `RADIANCE_KTQ_FP8_PREFILL` | unset | `fp8t`, `fp8g128`, `fp8g256`, `fp8g512`, `fp8g1024`, `i8t`, `i8g128`, `off` | Supported | Compatibility alias for `RADIANCE_KTQ_PREFILL` when `RADIANCE_KTQ_PREFILL` is unset (`ktq_dense_op.h`). |
 | `KTQ_FUSE_NT_PREP`, `KTQ_FUSE_NT_PREP_MIN_T` | `1`, `1` | `0`/`1`, int | Tuning | Enable chained single-read multi-`suh` `ktqi_nt_prep` attention input preparation and minimum token threshold (`ktq_fuse.h`). |
 | `KTQ_DFLASH_SHARD_FC_I8` | `1` | `0`, `1` | Tuning | Row-shard int8 (`IQ8R`) `dflash.fc.weight` across TP ranks (`rad_block_dflash2_ktq.h`). |
 | `KTQ_FUSE_DFLASH_CONV` | `1` | `0`, `1` | Tuning | Enable fused DFlash2 depthwise conv plus quant/norm kernels (`rad_block_dflash2_ktq.h`). |

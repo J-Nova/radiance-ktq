@@ -207,6 +207,7 @@ static KTQI_MOE_HD inline unsigned* ktqi_moe_ssuh_flag(const KtqiMoe* a) {
  * direct LDS run resolution; prefill runs units + prep + GEMM. RAD_OK or a negative RAD_E_*; never allocates or
  * synchronises. */
 int ktqi_launch_moe_mad(const KtqiMoe* a, void* stream);
+int ktqi_launch_moe_cub(const KtqiMoe* a, void* stream);
 int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* stream);
 void ktqi_moe_ssuh_freed(const void* base, int64_t bytes);
 

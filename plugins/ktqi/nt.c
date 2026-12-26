@@ -51,6 +51,14 @@ static int act_is_fp8(int kind) {
     return kind == KTQ_ACT_FP8T || kind == KTQ_ACT_FP8G;
 }
 
+static int act_is_i8p(int kind) {
+    return kind == KTQ_ACT_I8T || kind == KTQ_ACT_I8G;
+}
+
+static int act_is_twopass(int kind) {
+    return act_is_fp8(kind) || act_is_i8p(kind);
+}
+
 /* The geometry and the operands: the checks (K, N in 128s, N in 256s with suh.1, f16 / bf16 a, bf16 / f16 / f32
  * y, the alignments) plus the rate, the codebook and the act mode: f16; an A8 or FP8 mode on mad whose group divides K. */
 static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTensor** y, const RadTensor** tr,
@@ -68,12 +76,12 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
     int64_t row0, rec;
     if (ktqi_span_parse(a->p, a->n_p, g->N, &row0, &rec) != RAD_OK) return RAD_E_SHAPE;
     if (g->act.kind != KTQ_ACT_F16) {
-        if (act_is_fp8(g->act.kind)) {
+        if (act_is_twopass(g->act.kind)) {
             if (g->cb != KTQI_CB_MAD && g->cb != KTQI_CB_CUB) return RAD_E_UNSUPPORTED;
         } else {
             if (g->cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
         }
-        const int64_t grp = act_is_fp8(g->act.kind)
+        const int64_t grp = act_is_twopass(g->act.kind)
                                 ? ktqi_fp8_group(g->act.kind, g->act.group, g->K)
                                 : ktqi_a8_group(g->act.kind, g->act.group, g->K);
         if (!grp) return RAD_E_SHAPE;
@@ -756,6 +764,7 @@ static int fp8_launch(const RadArgs* a, RadStream s) {
     q.x_bf16 = x->dtype == RAD_BF16;
     q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
     q.cb = g.cb;
+    q.i8 = act_is_i8p(g.act.kind);
     ktqi_wcache_clobber(a->scratch, 0, pl.fp8_bytes);
     rc = ktqi_fp8_actq(&q, s);
     for (int64_t c0 = 0; rc == RAD_OK && c0 < g.N; c0 += pl.chunk) {
@@ -853,8 +862,8 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
                          q.g.T >= KTQI_AQ_I8V_MIN_ROWS && q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
     const int aq_f16 = aq_on && aq->dtype == RAD_F16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
                        (kind == KTQ_ACT_F16 ||
-                        (act_is_fp8(kind) && q.g.T < fp8_min_rows()) ||
-                        (!act_is_fp8(kind) && q.g.T < a8_min_rows() && !i8v_band));
+                        (act_is_twopass(kind) && q.g.T < fp8_min_rows()) ||
+                        (!act_is_twopass(kind) && q.g.T < a8_min_rows() && !i8v_band));
     /* version 4: a mad a8g128 launch of 1 .. KTQI_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && !aq_f16 && cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
     /* INT8 VERIFY: from KTQI_AQ_I8V_MIN_ROWS rows below the A8 threshold aq is the int8 form, read by nt_pass_i8 */
@@ -915,7 +924,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         return ktqi_launch_mad_gemv(&q, KTQI_MAD_NPW, s);
     }
     if (kind != KTQ_ACT_F16) {
-        if (act_is_fp8(kind)) {
+        if (act_is_twopass(kind)) {
             if (q.g.T >= fp8_min_rows() && !q.r16 && !q.cnt) return fp8_launch(a, s);
         } else {
             if (q.g.T >= a8_min_rows() && !q.r16 && !q.cnt) return a8_launch(a, s);
@@ -990,7 +999,7 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
         /* the hook sees no operands (rad_builder.cpp: a scratch hook depends only on geometry), so whether suh.1 is
          * there is unknown: a shape that could be stacked (N % 256) is sized for both halves' activation planes */
         const int stacked = g.N % 256 == 0;
-        if (act_is_fp8(g.act.kind)) {
+        if (act_is_twopass(g.act.kind)) {
             if (g.cb != KTQI_CB_MAD && g.cb != KTQI_CB_CUB) return -1;
             KtqiFp8Plan pl;
             if (ktqi_fp8_plan(g.M, g.N, g.K, stacked, ktqi_fp8_group(g.act.kind, g.act.group, g.K),

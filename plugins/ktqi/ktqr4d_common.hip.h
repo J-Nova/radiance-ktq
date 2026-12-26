@@ -251,7 +251,10 @@ struct Plan {
 #pragma unroll
       for (int x = 0; x < NW; x++) {
         /* Wrap in VGPR math without an SGPR select, avoiding VALU-to-SALU wait hazards. */
-        const int d = de - (NW - 1) + x;
+        int d = de - (NW - 1) + x;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(KTQI_MOE_CUB_TU)
+        asm("" : "+v"(d));
+#endif
         woff[r][x] = d + ((d >> 31) & WORDS);
       }
     }

@@ -123,28 +123,32 @@ void check_probe_and_declare(void* h) {
     check(probe_fn(&text_meta.m, &p_text) == RAD_OK && p_text.enc_merge == 0 &&
           p_text.draft_depth == 0 && p_text.draft_depth_fixed == 0 &&
           p_text.shape_probe_ok == 1 && p_text.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_text.ar_slots_bounded == 1 && p_text.kv_fp8_ok == 1 &&
           p_text.kv_stream_ok == 1 && p_text.control_vector_ok == 1,
-          "rad_arch_probe text-only fields (enc_merge=0, draft_depth=0, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
+          "rad_arch_probe text-only fields (enc_merge=0, draft_depth=0, shape_probe_ok=1, chain_pays, ar_slots_bounded=1, kv_fp8_ok=1, kv_stream_ok=1, control_vector_ok=1)");
     RadArchProbe p_vis{};
     check(probe_fn(&vis_meta.m, &p_vis) == RAD_OK && p_vis.enc_merge == 4 &&
           p_vis.draft_depth == 0 && p_vis.draft_depth_fixed == 0 &&
           p_vis.shape_probe_ok == 1 && p_vis.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_vis.ar_slots_bounded == 1 && p_vis.kv_fp8_ok == 1 &&
           p_vis.kv_stream_ok == 1 && p_vis.control_vector_ok == 1,
-          "rad_arch_probe vision-only fields (enc_merge=4, draft_depth=0, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
+          "rad_arch_probe vision-only fields (enc_merge=4, draft_depth=0, shape_probe_ok=1, chain_pays, ar_slots_bounded=1, kv_fp8_ok=1, kv_stream_ok=1, control_vector_ok=1)");
     RadArchProbe p_dfly{};
     check(probe_fn(&dfly_meta.m, &p_dfly) == RAD_OK && p_dfly.enc_merge == 4 &&
           p_dfly.draft_depth == 5 && p_dfly.draft_depth_fixed == 1 &&
           p_dfly.shape_probe_ok == 1 && p_dfly.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_dfly.ar_slots_bounded == 1 && p_dfly.kv_fp8_ok == 1 &&
           p_dfly.kv_stream_ok == 1 && p_dfly.control_vector_ok == 1,
-          "rad_arch_probe dfly2+vision fields (enc_merge=4, draft_depth=5, draft_depth_fixed=1, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
+          "rad_arch_probe dfly2+vision fields (enc_merge=4, draft_depth=5, draft_depth_fixed=1, shape_probe_ok=1, chain_pays, ar_slots_bounded=1, kv_fp8_ok=1, kv_stream_ok=1, control_vector_ok=1)");
     RadArchProbe p_dfly21{};
     check(probe_fn(&dfly21_meta.m, &p_dfly21) == RAD_OK && p_dfly21.enc_merge == 4 &&
           p_dfly21.draft_depth == 7 && p_dfly21.draft_depth_fixed == 1 &&
           p_dfly21.shape_probe_ok == 1 && p_dfly21.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_dfly21.ar_slots_bounded == 1 && p_dfly21.kv_fp8_ok == 1 &&
           p_dfly21.kv_stream_ok == 1 && p_dfly21.control_vector_ok == 1,
-          "rad_arch_probe dfly2.1+vision fields (enc_merge=4, draft_depth=7, draft_depth_fixed=1, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
+          "rad_arch_probe dfly2.1+vision fields (enc_merge=4, draft_depth=7, draft_depth_fixed=1, shape_probe_ok=1, chain_pays, ar_slots_bounded=1, kv_fp8_ok=1, kv_stream_ok=1, control_vector_ok=1)");
 
-    /* X-07 i8 latent KV: declare() accepts RAD_BF16 and RAD_I8, refuses unsupported fp8. */
+    /* Latent KV dtypes: declare() accepts RAD_BF16, RAD_I8, and RAD_F8E4M3, and refuses RAD_I4R. */
     RadBuildCtx ctx{};
     ctx.rank = 0;
     ctx.world_size = 1;
@@ -154,9 +158,15 @@ void check_probe_and_declare(void* h) {
 
     ctx.kv_dtype = RAD_F8E4M3;
     RadBuilder* b_fp8 = oot_claim_builder_new();
-    check(declare_fn(b_fp8, &text_meta.m, &ctx) == RAD_E_UNSUPPORTED,
-          "rad_arch_declare refuses RAD_F8E4M3 with RAD_E_UNSUPPORTED");
+    check(declare_fn(b_fp8, &text_meta.m, &ctx) == RAD_OK,
+          "rad_arch_declare accepts RAD_F8E4M3");
     oot_claim_builder_free(b_fp8);
+
+    ctx.kv_dtype = RAD_I4R;
+    RadBuilder* b_i4r = oot_claim_builder_new();
+    check(declare_fn(b_i4r, &text_meta.m, &ctx) == RAD_E_UNSUPPORTED,
+          "rad_arch_declare refuses RAD_I4R with RAD_E_UNSUPPORTED");
+    oot_claim_builder_free(b_i4r);
 
     ctx.kv_dtype = RAD_I8;
     RadBuilder* b_i8 = oot_claim_builder_new();

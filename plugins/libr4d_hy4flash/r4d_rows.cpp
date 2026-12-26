@@ -546,6 +546,10 @@ extern "C" int rad_kernel_chain(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k || !k->name) return 0;
     static const char* const kChained[] = {
+        "dsa_score_fp8_h16",
+        "dsa_score_i8",
+        "dsa_score_i8_h16",
+        "dsa_query_i8",
         "hy4_kv_store_i8",
         "hy4_kv_store_streamed_i8",
         "hy4_qsa_select_bf16",
