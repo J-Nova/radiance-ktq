@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_plugin.h -- internal host/device entrypoints for libr4d_museglimmer (ABI 52). */
+/* r4d_plugin.h -- internal host/device entrypoints for libr4d_museglimmer (ABI 53). */
 #ifndef R4D_MUSEGLIMMER_PLUGIN_H
 #define R4D_MUSEGLIMMER_PLUGIN_H
 
@@ -15,7 +15,7 @@ extern "C" {
 #define R4D_PRIO_MUSEGLIMMER 600
 /* Priority just above stock libr4d R4D_PRIO_ATTN_DECODE (70) for chained stock-op overrides. */
 #define R4D_PRIO_MUSE_ATTN            75
-/* Full-context (window=0, causal=1) stock attn_paged gqa=16/gqa=8 priorities: below stock v2.12.0
+/* Full-context (window=0, causal=1) stock attn_paged gqa=16/gqa=8 priorities: below stock v2.13.0
  * chained R4D_PRIO_ATTN_DECODE (70). Because Radiance's kernel selector applies plugin_order before
  * priority (stopping at the first matching plugin), yielding q_len <= 16 (gqa=16) and q_len <= 8
  * (gqa=8) to stock libr4d under RADIANCE_HOME=/oot:/stock auto-load is enforced via explicit

@@ -13,7 +13,7 @@
  *      cache-line loads/stores, zero LDS and zero barriers for RMSNorm, NeoX RoPE (when cos_sin is
  *      supplied), and bf16/i8/f8e4m3 KV store.
  *      At T=16: 16 blocks / 128 waves (down from 544 blocks / 2,176 waves), keeping the launch
- *      inside R4D_CHAIN_TINY=16 (fast s_sleep(1) polling) and v2.11.0 chain_room().
+ *      inside R4D_CHAIN_TINY=16 (fast s_sleep(1) polling) and v2.13.0 chain_room().
  */
 #include <hip/hip_runtime.h>
 #include <cmath>

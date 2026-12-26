@@ -3,8 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
-/* hyv4flash_dfly.h -- DFly2 / DFly2.1, Hy4-flash and Hy4.1-flash block drafter
- * (kernels/dfly2.md; vLLM models/hy_v4/nvidia/dfly*.py and SGLang hunyuan_v4_dfly.py).
+/* hyv4flash_dfly.h -- DFly2 / DFly2.1, Hy4-flash and Hy4.1-flash block drafter.
  *
  * A block drafter with no cache of its own (RAD_DRAFT_BLOCK).
  * - DFly2 (Hy4-flash): block = depth + 1, slot_offset = 1 (anchor row 0 predicts nothing;
@@ -40,11 +39,11 @@
  * (`dfly.sel_snap.<l>`, `dfly.nsel_snap.<l>`, nsel 0 for a row that attended densely), taken right
  * after qsa_select and before a streamed group's kv_resolve rewrites it into ring slots.
  *
- * Rollback (kernels/dfly2.md sec. 6): the query pass writes latent rows a..a+depth of layers Lkv only,
+ * Rollback: the query pass writes latent rows a..a+depth of layers Lkv only,
  * every one before any row reads it, and nothing else of the trunk's state (no indexer key, tail,
  * Engram history); the next trunk step rewrites whatever positions it carries before reading them.
  *
- * Tensor parallelism (kernels/dfly2.md sec. 3.6): as the trunk's sparse layers, whole heads a rank
+ * Tensor parallelism: as the trunk's sparse layers, whole heads a rank
  * (q_b, kv_b, the gate and the sinks by rows, the output projection by columns) and the MLP's width
  * evenly (gate_up's rows of each half, down's columns), each followed by an exact all_reduce before
  * the norm or residual that reads it; q_a, kv_a, the norms, fusion, correction, the embedding and
@@ -53,10 +52,10 @@
  * row_topk_merge, so every rank proposes the same tokens (ties to the lower id in both stages).
  *
  * Served: 1, 2 or 4 ranks, draft linears bf16 or quantised as the trunk's Lin reads them (int8,
- * IQ8R, rotated forms; WP13.9, sliced at TP like the bf16 ones; kv_b and the embedding stay bf16),
+ * IQ8R, rotated forms, sliced at TP like the bf16 ones; kv_b and the embedding stay bf16),
  * depth 1..5, greedy
- * proposals (exact at every temperature under the engine's verify; vLLM's `probabilistic` draft
- * sampling is not modelled) or, under --draft-coupling on (WP13.8), coupled ones: each chain step
+ * proposals (exact at every temperature under the engine's verify; probabilistic draft
+ * sampling is not modelled) or, under --draft-coupling on, coupled ones: each chain step
  * samples x_k ~ Q_k = softmax of its merged top-8 logits with mtp_couple_propose (round k + 1) and
  * stores Q_k in `mtp_couple_state`, which the coupled / traversal verify and the adaptive prefix
  * read (a greedy request keeps the argmax); no local window (dfly_context_local_window > 0 is
@@ -171,13 +170,13 @@ struct Dfly {
     const char* variant_name() const { return enable_lc ? "DFly2.1" : "DFly2"; }
     /* RADIANCE_HY4_DFLY_QTEMP: the proposal law's temperature, Q = softmax(top-8 / q_temp). 1 (the
      * default) is the shortlist's own law. Exact for any value: the verify couples against the Q the
-     * state plane records; only the acceptance moves (WP13.8 open item, G-5a). */
+     * state plane records; only the acceptance moves. */
     double q_temp = 1.0;
-    /* --draft-coupling on (kernels/dfly2.md sec. 8.2): each chain step samples its proposal from the
+    /* --draft-coupling on: each chain step samples its proposal from the
      * law of its top-8 shortlist (mtp_couple_propose, round k + 1) and stores that law for the
      * coupled verify. */
     bool coupled = false;
-    /* RADIANCE_HY4_DFLY_TEST_BREAK (tests only, kernels/dfly2.md sec. 6.4): `store_late` stores the
+    /* RADIANCE_HY4_DFLY_TEST_BREAK (tests only): `store_late` stores the
      * draft rows after the attention, `nsel_keep` leaves the selection snapshot uncleared on a
      * step that does not select. Each must be caught by the parity check; neither changes text.
      * `chain_rows` (D-02) makes every chain round read round 0's rows of the hoisted gather and
@@ -194,7 +193,7 @@ struct Dfly {
     }
     std::map<std::string, rad_weight> w;   /* the manifest's single-plane handles, by name */
 
-    /* Reads the drafter's config (top level, kernels/dfly2.md sec. 1.1) and decides whether to serve.
+    /* Reads the drafter's config (top level) and decides whether to serve.
      * Never fails: a drafter that cannot be served is declared as the manifest and says why. */
     void configure(RadBuilder* b, const RadModelMeta* m, const Shape& s, const RadBuildCtx* ctx) {
         layers = s.dfly_layers;
@@ -1467,8 +1466,8 @@ struct Dfly {
         dd.proposal_pitch = depth;
         dd.mask_token = mask;
         /* No cache of its own, so no floor: 1 rather than 0, because the core reads a window of 0
-         * after a prefix hit as "the hole never closes" and would never draft (kernels/dfly2.md
-         * sec. 3.5). The refill this asks for ends a hit one token early, which costs one row. */
+         * after a prefix hit as "the hole never closes" and would never draft.
+         * The refill this asks for ends a hit one token early, which costs one row. */
         dd.window = 1;
         dd.block = block;
         RAD_ARCH_TRY(rad_declare_drafter(b, &dd));

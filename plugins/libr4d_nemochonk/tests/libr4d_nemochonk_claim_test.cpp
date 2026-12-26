@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_nemochonk_claim_test.cpp: Verify ABI 52 kernel plugin exports and KFD topology check. */
+/* libr4d_nemochonk_claim_test.cpp: Verify ABI 53 kernel plugin exports and KFD topology check. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -283,7 +283,7 @@ void test_claims(const std::string& so) {
         }
         check(ka_fn(-1) == nullptr && ka_fn(nk) == nullptr, "kernel out-of-range nullptr");
 
-        /* Explicit Wave N1/N2 claim assertions (selection, flags, and opd_shape). */
+        /* Explicit NemoChonk claim assertions (selection, flags, and opd_shape). */
         auto assert_claim = [&](const char* op, const std::vector<RadParam>& params, int p2p,
                                 const char* expect_name, int expect_coll, int expect_conc,
                                 int expect_chain) {
@@ -539,7 +539,7 @@ void test_claims(const std::string& so) {
             }
         }
 
-        /* 5. Wave 4 Flash n=5632 WHT6 N-rank small-M (M=7, 16) + TP8 wire=0 latent AR claims. */
+        /* 5. Flash-422B n=5632 WHT6 N-rank small-M (M=7, 16) + TP8 wire=0 latent AR claims. */
         for (int p2p : {1, 0}) {
             const std::string sfx = p2p ? "" : "_host";
             for (int ws : {4, 8}) {
@@ -587,7 +587,7 @@ void test_claims(const std::string& so) {
         assert_claim("nemo_mqa_attn_sparse", mqa32_p, 1,
                      "nemo_mqa_attn_sparse_h32_bq2_h256_fp8ds", 0, 1, 0);
 
-        /* 7. Round 2 PR-4A claims: sdsa_sparse_prep (Nano & Flash) + MXFP4 down K=1024/K=4096. */
+        /* 7. Additional parity claims: sdsa_sparse_prep (Nano & Flash) + MXFP4 down K=1024/K=4096. */
         for (int idx_k : {3072, 5632}) {
             const int heads = (idx_k == 5632) ? 8 : 4;
             const std::vector<RadParam> sp_p = {
@@ -653,7 +653,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (49 schemas, 286 kernels [193+93 host], 277 IQ8R=0, ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (49 schemas, 288 kernels [195+93 host], 279 IQ8R=0, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

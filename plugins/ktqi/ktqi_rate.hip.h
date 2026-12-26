@@ -24,7 +24,7 @@
 // from a table the compiler builds (ktqi_plan_tab.h, tests/ktqi_plan_tab_test.cpp): MODE 0 KA 1..4 (two words), 1 KA 0
 // (two words, the 0-bit steps' salt), 2 KA 5..7 (three). JOIN (MODE 0 at KA 1..3, the byte-sum GEMV's): the lane's two runs
 // read three words, not four (R::JOIN below).
-// Values: common/ktqi_decode.h's codebooks, bit for bit (tests/ktqi_gpu_test.hip).
+// Values: common/ktqimport/common/ktqi_decode.h's codebooks, bit for bit (tests/ktqi_gpu_test.hip).
 #pragma once
 #include "ktqr4d_common.hip.h"
 #include "ktqi_plan.h"
@@ -32,7 +32,7 @@
 #include "ktqi_a8.h"
 #include "ktqi_decode.h"   // KTQI_MAD_A / _B
 
-// mad, the one codebook (common/ktqi_decode.h).
+// mad, the one codebook (common/ktqimport/common/ktqi_decode.h).
 enum { KTQI_DEV_CB_MAD = 0 };
 
 // mad (ktqi_decode.h): one 16-bit state's masked hash, ((s A + B) mod 2^32) & 0x3F3F3F3F, A = 0xD0474B < 2^24. Plain C:
@@ -45,7 +45,7 @@ static __device__ __forceinline__ unsigned ktqi_mad_hash(unsigned s) {
 // RateFrac's lane plans, built by the compiler (ktqi_plan_tab.h; one copy a translation unit).
 static __constant__ ktqi_pt::Tab ktqi_plan_tab = ktqi_pt::build();
 
-// mad's grid step: its values are q 4 K_INV for the int8 index q (common/ktqi_decode.h).
+// mad's grid step: its values are q 4 K_INV for the int8 index q (common/ktqimport/common/ktqi_decode.h).
 #define KTQI_I8_STEP 0x26EEu   /* fp16 4 K_INV */
 
 // mad's fp16 pair from two hashes (h0 low): fp16(q 4 K_INV), q = S - 126 exact in fp16 (fp16(1024 + S) - 1150), one

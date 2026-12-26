@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_shapes.cpp -- pure host operand shape hooks for libr4d_museglimmer (ABI 52). */
+/* r4d_shapes.cpp -- pure host operand shape hooks for libr4d_museglimmer (ABI 53). */
 
 #include "r4d_args.h"
 #include "r4d_plugin.h"

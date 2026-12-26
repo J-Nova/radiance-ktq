@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* qwen35_ktq_claim_test.cpp -- verify ABI 52 multi-claim exports for qwen35_ktq.so via dlopen. */
+/* qwen35_ktq_claim_test.cpp -- verify ABI 53 multi-claim exports for qwen35_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>

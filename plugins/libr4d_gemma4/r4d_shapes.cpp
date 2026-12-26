@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_shapes.cpp -- pure host operand shape and i8 lm_head layout hooks for libr4d_gemma4 (ABI 52). */
+/* r4d_shapes.cpp -- pure host operand shape and i8 lm_head layout hooks for libr4d_gemma4 (ABI 53). */
 
 #include "r4d_args.h"
 #include "r4d_lm_row.h"
@@ -30,7 +30,7 @@ int set_1d(RadOpdDesc* out, uint32_t dt, int64_t n) {
     return RAD_OK;
 }
 
-/* Affine i8-per-row-128 encoding check matching stock v2.12.0 libr4d i8_codes(enc, ""). */
+/* Affine i8-per-row-128 encoding check matching stock v2.13.0 libr4d i8_codes(enc, ""). */
 bool g4_enc_i8_128(const RadEncoding* e) {
     if (!e || !rad_enc_is(e, "affine")) return false;
     if (std::strncmp(e->transform, "", RAD_ENC_STR) != 0) return false;

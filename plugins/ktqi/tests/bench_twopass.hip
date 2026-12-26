@@ -7,6 +7,7 @@
 //   bench_twopass KTQI.so [--rate 4] [--codebook mad] [--reps 20] [--shapes gate_up,down,...,head]
 //                          [--m 2048[,M2...] | --sweep] [--modes f16,a8,a8x,phases,a8q] [--csv FILE]
 //                          [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]
+//                          [--chunk-mb N] [--a8min N] [--t2-bm 64|128]
 //                          [--dims NAME:N:K[:s],...]   (another model's shapes instead of the trunk list; s: stacked)
 //                          [--soff B]   (the scratch B bytes into its allocation: placement sensitivity)
 // Modes (each a row of the output):
@@ -166,7 +167,7 @@ static Stat time_it(F&& f, int reps) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass KTQI.so [--rate 4] [--codebook mad] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep] [--modes f16,a8,a8x,a8q,phases]\n"
-                                   "       [--csv FILE] [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2] [--chunk-mb N] [--a8min N] [--t2-bm 64|128] [--dims NAME:N:K[:s],...]\n"); return 2; }
+                                   "       [--csv FILE] [--cold] [--burst N] [--soff B] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2] [--chunk-mb N] [--a8min N] [--t2-bm 64|128] [--dims NAME:N:K[:s],...]\n"); return 2; }
     std::string rate = "4", shapes = "", modes = "f16,a8,a8x,phases", csvp = "";
     int reps = 20, KSPLIT = 0, DECPREP = 0, FUSEOFF = 0, I8V = 0, CHUNK_MB = 0, A8MIN = 0, T2BM = 0;
     std::vector<int> Ms = { 2048 };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_deepseek41_claim_test.cpp -- verify ABI 52 kernel plugin exports, schemas, rows, and KFD gate. */
+/* libr4d_deepseek41_claim_test.cpp -- verify ABI 53 kernel plugin exports, schemas, rows, and KFD gate. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -86,7 +86,7 @@ void test_claims(const std::string& so) {
                 }
             }
         }
-        check(saw_moe_nzt, "moe_gemm_q schema includes ABI 52 no_zero_tail");
+        check(saw_moe_nzt, "moe_gemm_q schema includes ABI 53 no_zero_tail");
         check(sa_fn(-1) == nullptr && sa_fn(sc_fn()) == nullptr, "schema out-of-range nullptr");
     }
 
@@ -98,7 +98,7 @@ void test_claims(const std::string& so) {
             if (!k) continue;
             check(k->domain == RAD_DOMAIN_DEVICE, "domain == RAD_DOMAIN_DEVICE");
             check(k->priority >= 240, "priority >= 240");
-            /* Verify no C_IN constraint uses comma separators (ABI 52 requires space separators),
+            /* Verify no C_IN constraint uses comma separators (ABI 53 requires space separators),
              * and no row places RAD_C_DIV on dynamic ranged params (numel, M) that vary inside a
              * band. Collectives must declare device.p2p == 1 (P2P) or == 0 (host twin). */
             int p2p_seen = -1;
@@ -119,7 +119,7 @@ void test_claims(const std::string& so) {
             const bool is_coll = (i < 14);
             const bool is_prefill_only = (i >= 23);
             check(coll_fn(i) == (is_coll ? 2 : 0),
-                  "rad_kernel_collective contract matches (ABI 52 early link-gate release)");
+                  "rad_kernel_collective contract matches (ABI 53 early link-gate release)");
             check(conc_fn(i) == (is_coll ? 0 : 1), "rad_kernel_concurrent contract matches");
             check(chn_fn(i) == (is_prefill_only ? 0 : 2),
                   "rad_kernel_chain == 2 for decode/verify/collectives and 0 for prefill-only");

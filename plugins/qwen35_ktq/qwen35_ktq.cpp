@@ -3,9 +3,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/qwen35 (v2.9.0), modified for KTQ.
-/* qwen35_ktq.cpp -- Qwen 3.5 / 3.6 / 3.8 architecture plugin with KTQ weights (ABI 52).
+/* qwen35_ktq.cpp -- Qwen 3.5 / 3.6 / 3.8 architecture plugin with KTQ weights (ABI 53).
  *
- * Implements the out-of-tree architecture plugin for Plugin ABI 52.
+ * Implements the out-of-tree architecture plugin for Plugin ABI 53.
  * GDN, Attention, and MLP blocks derive from Radiance's BF16 blocks
  * (rad_block_gdn_ktq.h, rad_block_attn_gated_ktq.h, rad_block_mlp_ktq.h) and replace
  * dense projections with ktqi_dense (or per-tensor stock i8a8h gemm_nt_q).
@@ -191,7 +191,7 @@ struct Model {
      * a block whose norm is not served takes it as a plain add first, so `defer_add` needs only the switch */
     bool            defer_add = false;
     rad_op          op_final_add = 0, op_final_addnorm = 0, op_final_arn = 0;
-    /* Optional f32 affine residual relay (stock v2.11.0 parity, Matilda Quokka 1):
+    /* Optional f32 affine residual relay (stock v2.13.0 parity, Matilda Quokka 1):
      * x = bf16(bf16(W x) + b) after layer relay_layer (-1: none). Replicated on every rank. */
     int64_t         relay_layer = -1;
     rad_weight      w_relay = 0, w_relay_b = 0;
@@ -282,8 +282,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     Dflash2::Config dc{};
     dc.short_block = 1;   /* rad_drafter_short_block below */
-    /* the reads beside the query pass's collectives: not in the dense build (as its trunk's, below; at TP2, 2.00,
-     * DFlash2 b1 19.91 -> 19.79 ms a step without them, b4 even; w293) */
+    /* Skip weight prefetch beside query collectives in the dense build, matching the dense trunk. */
     dc.prefetch    = (QWEN35_KTQ_MOE && m.g.world > 1 && !ctx->weight_prefetch_off) ? kPrefetchBytes : 0;
     dc.n_taps   = m.n_taps;
     dc.block    = ctx->max_spec + 1;
@@ -1425,11 +1424,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.op_final_arn = decl_ar_rmsnorm(b, g, m.w_out_norm, m.b_h, m.b_x, m.b_h);
 #endif
 
-    /* The weight reads beside the decode collectives and the delta net's out projection. The dense trunk declares none:
-     * on R9700s (2.00 file, w293) every byte read there cost its GEMVs time and bought none back -- at TP2 12 MB beside
-     * each all-reduce +0.94 ms a batch-1 step (+1.4 ms with DFlash2), 4 MB +0.19, 1 MB +-0, the out projection's 8 MB
-     * +0.36; at TP1 the out projection's +0.43 ms. (The trunk's decode GEMVs read their weights nontemporally,
-     * KTQR4D_NT, which may be why a line read ahead does not help them.) */
+    /* Prefetch weights beside decode collectives and GDN out-projections on MoE builds only.
+     * The dense trunk skips prefetch because decode GEMVs read weights nontemporally (KTQR4D_NT),
+     * so cache-line preloads add bus traffic without speeding up dense steps on RDNA 4. */
     if (QWEN35_KTQ_MOE && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (int64_t l = 0; l < m.n_main; ++l) {
             Layer& lay = m.layers[(size_t)l];
@@ -1610,16 +1607,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* ---- the MTP drafter (rad_block_mtp_ktq.h), the stock qwen35 household: declared only when
-     * the container carries the head and the deployment speculates, never beside the DFlash2
-     * drafter (its one-forward-a-block beats one-a-token here, the stock's exclusivity at
-     * qwen35_fp8.cpp:1355), and after the trunk's tail ops -- a drafter before them shares a trunk
-     * buffer with one of the head's, correct output and zero acceptance -- plus the serial
-     * drafter row for the engine. The virtual layer's naming is the recipe's: everything with a
-     * trunk shape at the index n_main (the container rows blk.<n_main>.*),
-     * the head's own trees under mtp.*. Its feed-forward is the trunk's kind: in the routed build
-     * its experts use the trunk's moecfg split (width-sharded or expert-parallel), in the dense build an MlpKTQ at the
-     * trunk's width. */
+    /* ---- MTP drafter (rad_block_mtp_ktq.h): declared only when the container carries the head
+     * and speculation is enabled, never beside DFlash2 (matching stock qwen35_fp8.cpp). Declare it
+     * after trunk tail ops because an earlier drafter shares trunk buffers and breaks acceptance.
+     * Container weights use blk.<n_main>.* for trunk-shaped layers and mtp.* for head layers.
+     * Its feed-forward matches the trunk: MoeQKTQ (same moecfg split) or dense MlpKTQ. */
     {
         const int64_t nextn = meta_int2(meta, "qwen35.nextn_predict_layers",
                                         "mtp_num_hidden_layers", 0);
@@ -1677,9 +1669,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(mtp_ffn_width_ok(b, g, (int)m.n_main, ts.mlp));
 #endif
 
-            /* one more layer of the trunk's full-attention group, at the absolute index n_main:
-             * a draft round writes its K and V at the trunk token's slot, so a rejected draft is
-             * overwritten, not rolled back (the stock's bind, qwen35_fp8.cpp:1445) */
+            /* Bind layer n_main into the trunk's full-attention KV group. Draft rounds write K/V
+             * into the trunk token slot, so rejected drafts are overwritten (matching stock qwen35_fp8.cpp). */
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)m.n_main, m.kv_full));
             m.mtp.attn.kv_block = full_kv_block;
             RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)m.n_main, m.kv_full, m.n_rot, m.embed.w_tok,

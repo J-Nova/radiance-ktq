@@ -77,7 +77,7 @@ struct Shape {
     int64_t v_layers = 0, v_embd = 0, v_ff = 0, v_patch = 0, v_chan = 0, v_merge = 0, v_pos = 0;
     int64_t v_heads = 0, v_side = 0;   /* v_side: the position grid's side, max_image_size / patch */
     double v_eps = 1e-5;
-    /* M-RoPE (PLAN D6): the layer kinds' `mrope_section` ("12 10 10"), and whether this program
+    /* M-RoPE: the layer kinds' `mrope_section` ("12 10 10"), and whether this program
      * rotates at the three-component positions (`mrope`: set when the tower is served, so every
      * rope reads RadBatch::rope_pos; a text-only program keeps gptj, the same rotation at equal
      * components). */
@@ -88,7 +88,7 @@ struct Shape {
      * indexer, tail, and Engram groups stay bf16. */
     bool kv_i8 = false;
 
-    /* This rank's share (PLAN sec. 1.5, set by split_ranks; at one rank the whole). The attention's
+    /* This rank's share (set by split_ranks; at one rank the whole). The attention's
      * heads are whole and contiguous a rank (q_nope, q_rope, kv_b, attn_gate and the sinks by
      * rows, attn_output by columns); the dense MLP and the shared expert split their width evenly;
      * the routed experts are whole a rank (`experts_whole`: experts [expert_base,
@@ -156,7 +156,7 @@ inline rad_weight decl_f32(RadBuilder* b, const char* name, const char* src,
 /* The all-reduce of a rank's partial [rows, n] in place, before a norm that needs the full sum:
  * exact bf16 (summed in f32 in rank order, rounded once), whatever wire the deployment allows,
  * because the norm behind it reads the sum. 0 at one rank. At more ranks a
- * library that serves no exact reduction is a refusal (PLAN sec. 1.5), returned in `*rc`. */
+ * library that serves no exact reduction is a refusal, returned in `*rc`. */
 inline rad_op decl_all_reduce(RadBuilder* b, const Geom& g, int64_t n, rad_buf x, int* rc,
                               int overlap = 0) {
     *rc = RAD_OK;
@@ -224,14 +224,14 @@ inline rad_op decl_copy(RadBuilder* b, int64_t rows, int64_t n, uint32_t dt, rad
 }
 
 /* rope (interleaved pairs, `gptj`) over `heads` heads of `dim`, all of them rotated, in place.
- * The text trunk's M-RoPE with equal components is this rotation (plan D6). With `sections`
+ * The text trunk's M-RoPE with equal components is this rotation. With `sections`
  * (a program that serves pictures, Shape::mrope) it is `imrope_gptj`, the reference's interleaved
  * M-RoPE over the same pairs, issued with the step's [3, T] rotary positions (rope_pos_of).
  *
  * `op` names the op to declare: "rope", or "rope_rows", the same op under its row-form name.
  * The row form is one thread per (token, pair) looping the heads -- one `sincosf` a (token, pair)
- * instead of one a (token, head, pair) -- and the kernel's launch takes it at 64+ rows and 4+ heads
- * (r4d_model_bf16.hip:1530-1541), so the same declaration keeps the per-(head, pair) launch at
+ * instead of one a (token, head, pair) -- and the kernel's launch takes it at 64+ rows and 4+ heads,
+ * so the same declaration keeps the per-(head, pair) launch at
  * decode and for a narrow rope. Both names are byte-identical, and every kernel library carries
  * both rows, so the name is the opt-in: "rope_rows" goes on a rope that rotates the query heads of
  * a whole prefill chunk, which is where the `sincosf` count is `heads` times what it needs to be. */
@@ -328,7 +328,7 @@ inline Codes* codes_of(RadBuilder* b) {
     return nullptr;
 }
 
-/* Shared int8 inputs (the friend's q8_fed sharing): several int8 linears read one bf16 input,
+/* Shared int8 inputs (q8_fed sharing): several int8 linears read one bf16 input,
  * and the codes the first one's quantiser writes are the codes each of the others would write
  * itself (the same quantiser over the same bytes), so the others read them and declare no
  * quantiser. Byte-identical. A group shares only where the weights read the same codes: the same
@@ -365,7 +365,7 @@ inline bool gather_q8_on() {
     return !(e && *e && std::strcmp(e, "0") == 0);
 }
 
-/* The G-3 launch fusions (levers-general.md L3), each behind its own switch, on by default:
+/* The G-3 launch fusions, each behind its own switch, on by default:
  * RADIANCE_HY4_FUSE_SWIGLU (the routed arm's clamped SwiGLU with its rotated int8 quantiser),
  * RADIANCE_HY4_FUSE_EXPAND_QUANT (the expansion with the gate and the quantiser of attn_output's
  * input), RADIANCE_HY4_FUSE_JUNCTION_Q (the junction writes the codes its consumers read),
@@ -718,7 +718,7 @@ struct Trunk {
     rad_buf y = 0;        /* [T, n] the block's normed output */
 };
 
-/* ------------------------------------------------------------------ the iHC junction (WP16.2)
+/* ------------------------------------------------------------------ the iHC junction
  * Between two blocks the graph runs `[add] -> [all_reduce] -> rmsnorm(block's post norm) ->
  * ihc_post -> ihc_pre(next connection) -> rmsnorm(next block's input norm)`, five to seven short
  * dependent launches. rmsnorm_ihc_junction is the chain in one (byte-identical to it, radiance:docs/OPS.md),
@@ -734,7 +734,7 @@ inline bool junction_on() {
     return !(e && *e && std::strcmp(e, "0") == 0);
 }
 
-/* The latent cache row's front in one launch (mla_row_norm_rope_store, WP16.5): the row's norm, the
+/* The latent cache row's front in one launch (mla_row_norm_rope_store): the row's norm, the
  * rotary of its key part and the paged store, byte-identical to the three ops. RADIANCE_HY4_CACHE_ROW=0
  * keeps the three; so do the debug taps (they read between the ops) and a streamed sparse group
  * (its store is kv_store_streamed). */

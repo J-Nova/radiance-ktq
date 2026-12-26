@@ -5,7 +5,7 @@
  * Usage: libr4d_hy4flash_gpu_test /path/to/libr4d_hy4flash.so
  *
  * Covers libr4d_hy4flash OOT-only delta kernels, chained (chain=1) vs unchained (chain=0)
- * bit-exact parity, edge heights M = 1..128, zero stock v2.11.0 shadow checks, and refusals:
+ * bit-exact parity, edge heights M = 1..128, zero stock v2.13.0 shadow checks, and refusals:
  *   1. moe_gather_inv_i8g (decode 16-slot & prefill wide paths, bf16 & f32 weights,
  *      group=128 & 256, form=2 vs form=3 parity, CPU FWHT+i8g reference).
  *   2. mla_row_norm_rope_store_bf16 (bf16 + i8/wht128 KV, gptj + imrope_gptj, f32 + bf16 gain).
@@ -240,7 +240,7 @@ Hy4Kernels load_plugin(const char* path) {
     }
 
     check(ar_chained_found == 2, "both 2-rank ar_rmsnorm_ihc_junction rows (P2P + host twin) report chain == 2");
-    check(shadow_stock == 0, "zero stock v2.11.0 duplicate rows present");
+    check(shadow_stock == 0, "zero stock v2.13.0 duplicate rows present");
     check(k.dsa_score_fp8_h16 && k.dsa_score_i8 && k.dsa_score_i8_h16 && k.dsa_query_i8 &&
               k.hy4_kv_store_i8 && k.hy4_kv_store_streamed_i8 && k.hy4_qsa_select_bf16 &&
               k.mla_row_norm_rope_store && k.moe_gather_inv_i8g && k.cast_rowtopk_f32 &&

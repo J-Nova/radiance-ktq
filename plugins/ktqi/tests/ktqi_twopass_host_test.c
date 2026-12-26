@@ -437,7 +437,7 @@ static void test_plan(void) {
         ktqi_a8_plan(512, 5120, 40960, 0, 128, KTQI_A8_CHUNK_BYTES, KTQI_A8_MIN_ROWS, &p);
         bad += p.chunk != 5120;
     }
-    {   /* the f16 row's answer is the region + T2's configured chunk (32 MiB default) */
+    {   /* the f16 row's answer is the region + T2's configured chunk (192 MiB default) */
         RadArgs a;
         memset(&a, 0, sizeof a);
         a.p = params(2048, 5120, 17408, "4", "mad", "f16");
@@ -771,7 +771,7 @@ static void test_refusals(void) {
 
 /* ================================================================ L: AQ (ktqi_abi.h version 3) */
 /* The dense op given aq + aq_plane / aq_planes takes the A8 path without its own actq, the GEMM pointed at its planes in
- * the producer's packed rows; without aq_planes it is as before; below 512 rows or on another group with aq it refuses
+ * the producer's packed rows; without aq_planes it is as before; below 129 rows or on another group with aq it refuses
  * (`a` may be stale). ktqi_actq checks its operands, its pre stages' too, and hands the device its rows. */
 static void test_aq(void) {
     const RadKernelInfo* ra = row_named("ktqi_gemm_nt_a8");
@@ -1156,7 +1156,7 @@ static void test_mad(void) {
     printf("M mad: %d checks\n", CHECKS - n0);
 }
 
-/* rows.c's row flags (the registration table is compiled in, row_named reads it too): the dense rows and the three
+/* rows.c's row flags (the registration table is compiled in, row_named reads it too): the dense rows and the ten
  * device MoE rows are concurrent while the token-table gathers and every host reference row
  * stay ordered. The MoE kernels' audit: writes only to operand ranges and the op's scratch, no atomics, no
  * __device__ state, nothing kept between launches (rows.c's rad_kernel_concurrent comment). */
@@ -2226,7 +2226,7 @@ static void test_issue_257_opts_ksplit_validation(void) {
     extern const RadOptionSpec* rad_plugin_option_at(int i);
     const int n0 = CHECKS;
 
-    /* 1. ABI 52 plugin options exported and valid. */
+    /* 1. ABI 53 plugin options exported and valid. */
     check(rad_plugin_option_count() == 6, "T: rad_plugin_option_count == 6");
     check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(6) == NULL,
           "T: rad_plugin_option_at out-of-range returns NULL");
@@ -2939,7 +2939,7 @@ static void test_issue_306_audit_fixes(void) {
     check(ktqi_moe_max_units(16384, 256, 64) == 256 + (16384 - 256) / 64,
           "U: max_units(16384, 256, 64) == 508");
 
-    /* 2. ABI 52 plugin-options: explicit moe-i8-wide-mult=16 overrides KTQI_MOE_I8_WIDE=0,
+    /* 2. ABI 53 plugin-options: explicit moe-i8-wide-mult=16 overrides KTQI_MOE_I8_WIDE=0,
      * and explicit moe-mode=dot/f16 + moe-ksn=4 gracefully step down on AUTO-sized scratch. */
     {
         const RadKernelInfo* rgu = row_named("ktqi_moe_gate_up");
@@ -3617,8 +3617,8 @@ static void test_narrow_ks_and_nt_prep(void) {
     printf("V narrow ks & ktqi_nt_prep: %d checks\n", CHECKS - n0);
 }
 
-/* W: P0-1 prefill-only KTQI_MOE_H_A8=1 decoupling and W_moe <= 4096 zero-prep F16 decode down. */
-static void test_nano_p0_1_ha8_prefill_only_and_w4096(void) {
+/* W: Prefill-only KTQI_MOE_H_A8=1 decoupling and W_moe <= 4096 zero-prep F16 decode down. */
+static void test_nano_ha8_prefill_only_and_w4096(void) {
     const int n0 = CHECKS;
     const RadKernelInfo* rup = row_named("ktqi_moe_up");
     const RadKernelInfo* rdn = row_named("ktqi_moe_down");
@@ -3845,7 +3845,7 @@ static void test_nano_p0_1_ha8_prefill_only_and_w4096(void) {
     ktqi_moe_env_reload();
     free(dummy_x); free(dummy_y); free(dummy_s); free(dummy_o); free(dummy_ew);
     free(dummy_rec); free(dummy_suh); free(dummy_svh); free(dummy_dsuh); free(dummy_sc);
-    printf("W Nano P0-1 H_A8 prefill-only & W<=4096: %d checks\n", CHECKS - n0);
+    printf("W Nano H_A8 prefill-only & W<=4096: %d checks\n", CHECKS - n0);
 }
 
 /* X: Graph-replay argument stability across unrelated model unloads (rad_plugin_freed / ssuh_gen byte 504). */
@@ -4504,9 +4504,9 @@ static void test_replay_stability_across_model_unload(void) {
     printf("X replay stability across model unload: %d checks\n", CHECKS - n0);
 }
 
-/* Y: PR-3 host dispatch checks: EP K-split at M=4, compact ragged decode scratch, BM128 mult=40,
+/* Y: Ragged, SSUH, and WS4 host dispatch checks: EP K-split at M=4, compact ragged decode scratch, BM128 mult=64,
  * WS4 E=512 up rw=96 auto-select window [65, 105], and 1-WG decode unit scratch. */
-static void test_pr3_ragged_ssuh_ws4_dispatch(void) {
+static void test_ragged_ssuh_ws4_dispatch(void) {
     extern int ktqi_moe_ks_slices_dn_ep_world_for_test(int64_t ncb, int64_t max_units, int64_t K,
                                                        int is_dn_narrow, int ep_world);
     extern void ktqi_moe_env_reload(void);
@@ -4783,7 +4783,7 @@ static void test_pr3_ragged_ssuh_ws4_dispatch(void) {
         free(d_x); free(d_y); free(d_s); free(d_o); free(d_r); free(d_su); free(d_sv); free(d_dsu); free(d_sc);
     }
 
-    printf("Y PR-3 ragged/SSUH/WS4 dispatch: %d checks\n", CHECKS - n0);
+    printf("Y ragged/SSUH/WS4 dispatch: %d checks\n", CHECKS - n0);
 }
 
 int main(void) {
@@ -4806,9 +4806,9 @@ int main(void) {
     test_issue_257_opts_ksplit_validation();
     test_issue_306_audit_fixes();
     test_narrow_ks_and_nt_prep();
-    test_nano_p0_1_ha8_prefill_only_and_w4096();
+    test_nano_ha8_prefill_only_and_w4096();
     test_replay_stability_across_model_unload();
-    test_pr3_ragged_ssuh_ws4_dispatch();
+    test_ragged_ssuh_ws4_dispatch();
     if (CHECKS == 0) { printf("KTQI TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("KTQI TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

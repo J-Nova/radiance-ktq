@@ -80,9 +80,8 @@ template <int HD> struct Geo;
 /* R query rows per workgroup (R / 8 per wave), BK keys per tile. BK * 2 * HD bf16 = 32 KiB of LDS
  * (four paged blocks at head_dim 128). */
 template <> struct Geo<128> { static constexpr int R = 32, BK = 32; };
-/* The rows a workgroup takes at a GQA: Geo's when it splits over the heads, else the largest whole
- * number of (waves x heads) below it -- 24 at h128 for gqa 3 (Inkling 2's DSpark drafter, 24 query
- * heads over 8). */
+/* Query rows per workgroup: Geo's when divisible by GQA, else largest multiple of (kWaves * GQA)
+ * below it (specialized to 40 for HD=128, GQA=10). */
 template <int HD, int GQA> struct RowsG {
     static constexpr int R = Geo<HD>::R % GQA == 0 ? Geo<HD>::R
                                                    : (Geo<HD>::R / (GQA * kWaves)) * GQA * kWaves;
@@ -482,10 +481,9 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
  * L ^ 16 (softmax statistics are one shuffle), and those values as f16 are the B operand of
  * O^T = V^T * P^T. O^T's lane L also holds only row L % 16, so the rescale is a per-lane scalar.
  *
- * Head split: O^T for 16 rows of a 512-dim head is 256 f32 per lane, the whole register file, so a
- * wave owns 16 rows by a 128-dim slice (kDQ): Q^T in 32 VGPRs, O^T in 64. Slices compute partial
- * S^T over their own dims; partials meet in LDS and every slice sums them in the same order, so all
- * see bit-identical scores. 16 waves: h512 is 4 row groups x 4 slices (64 rows), h256 8 x 2 (128).
+ * Head split: a wave owns 16 rows by a 128-dim slice (kDQ): Q^T in 32 VGPRs, O^T in 64. Slices
+ * compute partial S^T over their own dims; partials meet in LDS and every slice sums them in the
+ * same order. For HD=128, GQA=10, 10 waves (320 threads) cover 10 row groups (160 rows, NS=1).
  *
  * Tile = one paged block, 16 keys. K goes to LDS as [key][dim] bf16 with a 16-byte row pad so
  * A-fragment reads hit 32 banks. V goes transposed ([dim][key], 48-byte rows) because P.V reduces
@@ -1140,9 +1138,8 @@ static int launch_attn(const RadArgs* a, RadStream stream) {
 
     /* WMMA path for prefill-shaped steps: longest query >= kWmmaMinQ rows and mean >= half that.
      * Decode and verify batches keep the scalar kernel and its split-KV. Needs 16-byte aligned
-     * query and output rows. Both kernels agree with libref within 0.02 (Gemma 4 26B-A4B operands)
-     * and differ from each other only in summation order. A GQA the WMMA rows do not split over
-     * (gqa 3) keeps the scalar kernel. */
+     * query and output rows. Both kernels agree with libref within 0.02 and differ from each other
+     * only in summation order. A GQA that WMMA rows do not divide keeps the scalar kernel. */
     if constexpr (WGeo<HD, GQA>::R % GQA == 0) {
         int64_t qmax_w = qlen_u;
         if (cu) {

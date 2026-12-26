@@ -3,11 +3,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_muse_ar_sandwich.hip -- chained TP2 and TP4 collective all-reduce + Gemma-2 sandwich-norm
  * fusions for Muse Glimmer 1.0 / 1.5 (gfx1201):
- *   - muse_ar_post_norm_add:  branch = AR(branch);
- *                             x = bf16(x + bf16(rmsnorm(branch, w_post, wadd, post_eps)))
- *   - muse_ar_sandwich_norm:  branch = AR(branch);
- *                             x = bf16(x + bf16(rmsnorm(branch, w_post, wadd, post_eps)));
- *                             h_out = bf16(rmsnorm(x, w_pre, wadd, pre_eps))
+ *   - muse_ar_post_norm_add:     branch = AR(branch);
+ *                                x = bf16(x + bf16(rmsnorm(branch, w_post, wadd, post_eps)))
+ *   - muse_ar_sandwich_norm:     branch = AR(branch);
+ *                                x = bf16(x + bf16(rmsnorm(branch, w_post, wadd, post_eps)));
+ *                                h_out = bf16(rmsnorm(x, w_pre, wadd, pre_eps))
+ *   - muse_ar_sandwich_norm_rot: muse_ar_sandwich_norm + multi-plane suh FWHT128 -> aq_f16 (and optional h_out)
  *
  * Eliminates all 104 unchained TP2/TP4 all-reduce chain breaks per decode/verify step (M <= 128):
  *   - TP2 (world_size=2): exact BF16 wire (WIRE=0) or rotated 6-bit WHT6 wire (WIRE=6),
@@ -50,7 +51,7 @@
 namespace {
 
 constexpr int      kArMaxM             = 128;
-constexpr int      kArMaxBlocks2Rank   = 48;   /* 48 * 8 = 384 waves <= v2.12.0 chain_room() */
+constexpr int      kArMaxBlocks2Rank   = 48;   /* 48 * 8 = 384 waves <= v2.13.0 chain_room() */
 constexpr int      kArMaxBlocks4Rank   = 32;   /* 32 * 8 = 256 waves (keeps 2-GPU 4-rank loopback <= 64 WGs) */
 constexpr int      kArMaxBlocksUnbound = 128;  /* 128 * 8 = 1024 waves (= kArMaxM, 1 block/row) */
 constexpr int      kMaxArPeers     = 3;

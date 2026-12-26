@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_g4_logits_i8.hip -- chained RDNA 4 int8 lm_head logits_gemm (r4d.i8lm.r128) for Gemma 4:
- *   - M = 1..2: chained scalar matvec (g4_lm_mvm_kernel / r4dchain_g4_lm_mvm)
- *   - M = 3..64: chained BF16 WMMA tile with 16-byte XOR-swizzled LDS (r4dchain_g4_lm_wmma)
+ *   - M = 1..2: chained scalar matvec (g4_lm_mvm_kernel with r4dchain)
+ *   - M = 3..64: chained BF16 WMMA tile with 16-byte XOR-swizzled LDS (g4_lm_wmma_kernel with r4dchain)
  *   - M > 64: unchained MH=2 WMMA passes of up to 128 rows
  *
  * Fixes two stock libr4d gaps on Gemma 4 large vocabularies (V=262144, 131072, 65536):

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/museglimmer (v2.10.1), modified for KTQ.
-/* museglimmer_ktq.cpp -- Meta Muse Glimmer 1.0 and 1.5 30B dense KTQ architecture plugin (ABI 52).
+/* museglimmer_ktq.cpp -- Meta Muse Glimmer 1.0 and 1.5 30B dense KTQ architecture plugin (ABI 53).
  *
  * Serves the Meta Muse Glimmer dense family (52 layers, hidden 6656, ffn 19968, vocab 202048,
  * 32 Q heads / 2 KV heads x 128, repeating [sliding(2048, RoPE 500k), sliding, sliding, full(NoPE)],
@@ -43,7 +43,7 @@
 #include <string>
 #include <vector>
 
-/* Older ABI-52 hosts lack this optional query. Keep the private head there. */
+/* Hosts without this optional query fall back to keeping the private head. */
 #pragma weak rad_same_bf16_matrix
 
 namespace museglimmer_ktq {

@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance tests/arch_fakes.h, extended for KTQ OOT tests.
 /* arch_fakes.h -- the recording builder, the run-phase fakes, the step lint and the fixtures the
- * architecture tests share (arch_test.cpp, glm5next_test.cpp).
+ * architecture tests share (ktq_arch_m1_test.cpp).
  *
  * No GPU, no model file, no core. With two-phase construction (spec sec. 3) the whole model is known
  * between declare and plan, so a unit test can check what a plugin declares. The fake builder
@@ -14,7 +14,7 @@
  * and a plugin that only works against one builder has an undeclared dependency.
  *
  * It defines the declare- and run-phase C ABI, so exactly one translation unit of a test binary
- * includes it, and that binary does not link rad_core (tests/CMakeLists.txt, RAD_TESTS_NO_CORE). */
+ * includes it, and that binary does not link rad_core (CMakeLists.txt, ktq_test_headers). */
 #ifndef RAD_ARCH_FAKES_H
 #define RAD_ARCH_FAKES_H
 
@@ -473,7 +473,7 @@ extern "C" int rad_buf_concurrent(RadBuilder* b, rad_buf buf) {
     b->concurrent.push_back(buf);
     return RAD_OK;
 }
-/* Recorded: the second lane's window (qwen35_fp8, gemma3), applied by liveness() as the real builder
+/* Recorded: the second lane's window (qwen35_ktq), applied by liveness() as the real builder
  * applies it. Ops are handed out from 1 in declaration order, so the next op's index is size + 1. */
 extern "C" int rad_lane1_window_begin(RadBuilder* b) {
     if (!b || b->lane1_w0 >= 0) return RAD_E_STATE;
@@ -753,7 +753,7 @@ static rad_buf fake_buf_of(const void* p, size_t n_bufs) {
     const uintptr_t h = (u & (kFakeBufTag - 1)) >> kFakePtrShift;
     return h >= 1 && h <= n_bufs ? (rad_buf)h : 0;
 }
-/* Pinned host memory a plugin fills itself (qwen4exp_fp8's piece bounds, the calibration tap's
+/* Pinned host memory a plugin fills itself (qwen4_ktq's piece bounds, the calibration tap's
  * staging), as host memory; nothing else is handed out. */
 extern "C" void* rad_dev_alloc(int64_t bytes, int kind) {
     return kind == RAD_MEM_HOST_PINNED && bytes > 0 ? std::calloc(1, (size_t)bytes) : nullptr;

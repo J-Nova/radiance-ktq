@@ -1,5 +1,5 @@
-# ling-30-flash-sante-ktq.recipe -- Ling-3.0-flash-Sante (bailinghybrid) over an exllamav3
-# KTQ output level <level>.
+# ling-30-flash-sante-ktq.recipe -- Ling-3.0-flash-Sante (bailinghybrid) over a KTQ output
+# level <level>.
 #
 #   tools/ktq_level_stamp.py <level>        # once, before converting
 #   tools/ktq_recipe_check.py \

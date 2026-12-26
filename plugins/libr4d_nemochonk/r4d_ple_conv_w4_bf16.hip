@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_ple_conv_w4_bf16.hip: Chained vectorized RDNA 4 depthwise causal conv1d and SiLU
- * (width=4, dilation=1, BF16) for NemoChonk GDP mixers (64-WG persistent at n = 8448 on 64 CUs).
+ * (width=4, dilation=1, BF16) for NemoChonk GDP mixers (e.g., 64-WG persistent at n = 8448 on 64 CUs).
  * Uses 1 wave32 x 4 contiguous channels/thread (128 channels/WG), uint2 coalesced loads and
  * stores, a 3-tap register shift window, fast exp2f+rcpf SiLU, and fused conv-state write-back.
  */
