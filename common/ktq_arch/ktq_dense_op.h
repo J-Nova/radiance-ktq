@@ -178,7 +178,8 @@ inline int ktq_act_of(const char* name, char* out) {
     if (fp8_env && fp8_env[0] != '\0' && std::strcmp(fp8_env, "0") != 0 &&
         std::strcmp(fp8_env, "off") != 0 && std::strcmp(fp8_env, "f16") != 0) {
         KtqAct a_env{};
-        if (ktq_act_parse(fp8_env, &a_env) != 0 || a_env.kind != KTQ_ACT_FP8) {
+        if (ktq_act_parse(fp8_env, &a_env) != 0 ||
+            (a_env.kind != KTQ_ACT_FP8T && a_env.kind != KTQ_ACT_FP8G)) {
             std::fprintf(stderr,
                          "radiance: %s: RADIANCE_KTQ_FP8_PREFILL='%s': expected fp8t or fp8g<N> (or off)\n",
                          ktq_log_tag(), fp8_env);
