@@ -3015,13 +3015,27 @@ void test_qkv_norm_rope_kv_store_fallback() {
 
     /* 4. Pure cub trunk (attn_output.weight = cub) enables muse_attn_paged_gate_rot and tree_rot. */
     {
-        fill_ktq_trunk(88);
-        for (auto& w : g_weights) w.cb = KTQI_CB_CUB;
-        add_dflash2_i8_weights(2);
+        g_weights.clear();
+        for (int l = 0; l < kLayers; ++l) {
+            char buf[64];
+            auto add = [&](const char* fmt, int64_t r, int64_t c, int stk) {
+                std::snprintf(buf, sizeof buf, fmt, l);
+                g_weights.push_back({ buf, 88, KTQI_CB_CUB, stk, r, c, 0, 0 });
+            };
+            add("blk.%d.attn_q.weight",      32 * kHd, kEmbd, 0);
+            add("blk.%d.attn_gate.weight",   32 * kHd, kEmbd, 0);
+            add("blk.%d.attn_k.weight",      kKvAll * kHd, kEmbd, 0);
+            add("blk.%d.attn_v.weight",      kKvAll * kHd, kEmbd, 0);
+            add("blk.%d.attn_output.weight", kEmbd, 32 * kHd, 0);
+            add("blk.%d.ffn_gate_up.weight", 2 * kFf, kEmbd, 1);
+            add("blk.%d.ffn_down.weight",    kEmbd, kFf, 0);
+        }
+        add_dflash2_i8_weights();
         MetaKV mk = with_dflash2(muse_meta());
+        mk.m.n_head = 32;  /* gqa=16 on TP2 */
         RadBuilder b;
         RadBuildCtx ctx = build_ctx(0, 2);
-        ctx.max_spec = 15;
+        ctx.max_spec = 16;
         ctx.draft_tree = 1;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         for (const auto& lay : museglimmer_ktq::g_model[0].layers) {
