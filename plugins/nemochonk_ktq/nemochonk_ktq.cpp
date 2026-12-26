@@ -1510,7 +1510,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.calib_out_dir = cdir;
     m.calib_tokens = ctx->calib_tokens > 0 ? ctx->calib_tokens : 0;
     m.calib_layer_lo = ctx->calib_layer_hi > 0 ? ctx->calib_layer_lo : 0;
-    m.calib_layer_hi = ctx->calib_layer_hi > 0 ? ctx->calib_layer_hi : s.n_sub;
+    m.calib_layer_hi = ctx->calib_layer_hi > 0 ? ctx->calib_layer_hi
+                                               : (s.n_sub + (s.n_mtp > 0 ? 1 : 0));
     const bool want_mtp_calib = cdir && ctx->max_spec == 0 && ctx->calib_tokens > 0 &&
                                 s.n_mtp > 0 && s.n_sub >= m.calib_layer_lo &&
                                 s.n_sub < m.calib_layer_hi;
