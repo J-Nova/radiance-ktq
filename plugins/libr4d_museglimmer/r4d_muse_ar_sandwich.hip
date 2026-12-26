@@ -43,7 +43,7 @@
 
 #include "r4d_ar_seq.h"
 #include "r4d_args.h"
-#include "r4d_chain.h"
+#include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -454,14 +454,6 @@ __device__ __forceinline__ uint4 muse_ar4_fold_u4(uint4 self_v, const int4* my_s
                       bf16x2_rne_nan(acc[2], acc[3]),
                       bf16x2_rne_nan(acc[4], acc[5]),
                       bf16x2_rne_nan(acc[6], acc[7]));
-}
-
-__device__ __forceinline__ void muse_ar4_link_wake(const MuseArPeers4& peers, unsigned int nbw) {
-    if (threadIdx.x != 0u) return;
-#pragma unroll
-    for (int p = 0; p < 3; ++p)
-        __hip_atomic_store(&peers.flags[p][4u * nbw], blockIdx.x, __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 template <typename PRE, typename PEERS>

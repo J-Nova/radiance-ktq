@@ -31,7 +31,6 @@ constexpr uint32_t  kScatterCh    = 256;   /* M <= 8, top_k <= 32 -> 7.1 KiB LDS
 constexpr uint32_t  kScatterTiny  = 160;   /* M <= 5, top_k <= 32 -> 2.6 KiB LDS */
 constexpr long long kRgMaxM       = 64;
 constexpr int       kRgKU         = 8;
-constexpr int       kFlatTileTarget = 128;
 
 #define NEMO_ROUTER_CHK() do {                                                      \
     hipError_t e_ = hipGetLastError();                                              \
@@ -761,17 +760,6 @@ void router_sigmoid_topk_scatter_kernel(
     lds_barrier();
     sigm_scatter_small_place(sorted, off, cnt, M * top_k, n_local, sl, inv);
     if constexpr (CH::on) r4d_chain_done();
-}
-
-inline int pick_sk_flat(long long n_tiles, long long K) {
-    static const int ladder[] = { 1, 2, 4, 5, 8, 10, 16, 20 };
-    int best = 1;
-    for (int s : ladder) {
-        if ((K % ((long long)s * 16LL)) != 0) continue;
-        best = s;
-        if (n_tiles > 0 && n_tiles * s >= (long long)kFlatTileTarget) return s;
-    }
-    return best;
 }
 
 constexpr uint32_t kSrgCtrStride = 16;
