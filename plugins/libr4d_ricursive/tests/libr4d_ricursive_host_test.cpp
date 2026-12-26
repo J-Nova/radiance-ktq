@@ -143,7 +143,7 @@ TEST(schemas_match_ricursive_ops) {
     const RadOpSchema* dffp = find_schema("dflash_conv_quant_fp8");
     REQUIRE(ap != nullptr && aq != nullptr && vl != nullptr && sc != nullptr &&
             dffp != nullptr);
-    /* Retired ops now served natively by stock Radiance v2.11.0 libr4d.so / libgeneric.so. */
+    /* Retired ops now served natively by stock Radiance v2.13.0 libr4d.so / libgeneric.so. */
     CHECK(find_schema("dflash_conv") == nullptr);
     CHECK(find_schema("dflash_conv_had_quant_i8g") == nullptr);
     CHECK(find_schema("dflash_conv_add_rmsnorm") == nullptr);
