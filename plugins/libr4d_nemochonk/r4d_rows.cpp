@@ -561,13 +561,6 @@ static const RadParamSpec pMtpArNormHq[] = {
     P_F64("eps"),
     P_STR("dtype"),
 };
-static const RadOperandSpec oMtpArX0Hq[] = {
-    { "x0", RAD_OPD_INOUT,  0 },
-    { "an", RAD_OPD_WEIGHT, 0 },
-    { "q8", RAD_OPD_OUT,    0 },
-    { "s8", RAD_OPD_OUT,    0 },
-    { "xo", RAD_OPD_OUT,    1 },
-};
 static const RadParamSpec pMtpArHeadI8[] = {
     P_INT("world_size"),
     P_INT("M"),
@@ -829,8 +822,6 @@ static const RadOpSchema kSchemas[] = {
            "Fused MTP optional gather + r1=x0+br + dual RMSNorm/FWHT128/i8g (ffn + route)"),
     SCHEMA("mtp_ar_enorm_hnorm_had_quant_i8g", pMtpArEhHq, oMtpEhHq,
            "TP2 P2P AR(emb)+RMSNorm(en) || RMSNorm(hid; hn) + concat + FWHT128 + i8g"),
-    SCHEMA("mtp_ar_x0_rmsnorm_had_quant_i8g", pMtpArNormHq, oMtpArX0Hq,
-           "TP2 P2P AR(x0) in-place + RMSNorm(an) + FWHT128 + symmetric int8 quant"),
     SCHEMA("mtp_ar_join_dual_norm_had_quant_i8g", pMtpArNormHq, oMtpJoinHq,
            "TP2 P2P AR(br[src]) + optional gather + r1=x0+br + dual RMSNorm/FWHT128/i8g"),
     SCHEMA("mtp_ar_add2_rmsnorm_quant_i8", pMtpArHeadI8, oMtpArHeadI8,
@@ -2241,26 +2232,6 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
       r4d_rad_nemo_ar_wres_write_readout_rmsnorm, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_readout_rmsnorm, nullptr, nullptr, 0 },
-    /* 41 */
-    { "nemo_mtp_ar_x0_rmsnorm_i8g256", "mtp_ar_x0_rmsnorm_had_quant_i8g", "comm",
-      "Chained TP2 P2P AR(x0) in-place + RMSNorm(an) + FWHT128/i8 g=256",
-      "world_size=2, M 1..64, n=3072, group=256, bf16",
-      "Fuses col-sharded mtp.eh_proj all_reduce into MTP attention norm+quant",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cMtpArNormHq256), NOTUNE,
-      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
-      r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
-    /* 42 */
-    { "nemo_mtp_ar_x0_rmsnorm_i8g128", "mtp_ar_x0_rmsnorm_had_quant_i8g", "comm",
-      "Chained TP2 P2P AR(x0) in-place + RMSNorm(an) + FWHT128/i8 g=128",
-      "world_size=2, M 1..64, n=3072, group=128, bf16",
-      "Fuses col-sharded mtp.eh_proj all_reduce into MTP attention norm+quant",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cMtpArNormHq128), NOTUNE,
-      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
-      r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
     /* 43 */
     { "nemo_verify_had_quant_i8g128", "had_quant_act_i8g", "quant",
       "Wave-local zero-LDS Hadamard-128 INT8 quant for verify/decode (PR #1455)",
