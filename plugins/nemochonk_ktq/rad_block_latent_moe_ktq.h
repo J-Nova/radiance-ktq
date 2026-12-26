@@ -20,6 +20,7 @@
 #ifndef RAD_BLOCK_NEMOCHONK_LATENT_MOE_KTQ_H
 #define RAD_BLOCK_NEMOCHONK_LATENT_MOE_KTQ_H
 
+#define RAD_ML5_RELU2_ROUND 1
 #include <arch/rad_linear.h>
 #include <rad_expert_split.h>
 #include "rad_nemo_trellis.h"
