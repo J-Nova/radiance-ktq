@@ -1669,7 +1669,7 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
     assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kHeadDim, kEmbd, &cub_kv) == RAD_OK);
     assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kHeads * kHeadDim, kQLora, &cub_qb) == RAD_OK);
     assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kHeads * kHeadDim, kQLora, &mad_qb) == RAD_OK);
-    assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kEmbd, kORank, &cub_o) == RAD_OK);
+    assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kEmbd, kOGroups * kORank, &cub_o) == RAD_OK);
     assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 3 * kEmbd, 2 * 128, &mad_ekv) == RAD_OK);
     assert(ktqi_encoding_make_r16(80, KTQI_CB_CUB, 0, kVocab, kEmbd, &cub_head) == RAD_OK);
     assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kVocab, kEmbd, &cub_head_nat) == RAD_OK);
@@ -2141,22 +2141,20 @@ static void test_query_norm_pairs_and_reuse_dedup() {
     fb.encs = {
         { "attn_q_a.weight",         i8a8h },
         { "attn_q_b.weight",         i8a8h },
-        { "attn_kv_g.weight",        i8a8h },
-        { "attn_dspark_kv.weight",   i8a8h },
+        { "attn_kv.weight",          i8a8h },
         { "blk.0.ffn_gate_up_exps.", ktq_gu }, { "blk.0.ffn_down_exps.", ktq_dn },
         { "blk.1.ffn_gate_up_exps.", ktq_gu }, { "blk.1.ffn_down_exps.", ktq_dn },
         { "blk.2.ffn_gate_up_exps.", mxfp4 },  { "blk.2.ffn_down_exps.", mxfp4 },
     };
     fb.shapes["blk.0.attn_q_a.weight"] = { kQLora, kEmbd };
     fb.shapes["blk.0.attn_q_b.weight"] = { kHeads * kHeadDim, kQLora };
-    fb.shapes["blk.0.attn_kv_g.weight"] = { kHeadDim + kRope, kEmbd };
+    fb.shapes["blk.0.attn_kv.weight"]  = { kHeadDim, kEmbd };
     fb.shapes["blk.1.attn_q_a.weight"] = { kQLora, kEmbd };
     fb.shapes["blk.1.attn_q_b.weight"] = { kHeads * kHeadDim, kQLora };
-    fb.shapes["blk.1.attn_kv_g.weight"] = { kHeadDim + kRope, kEmbd };
+    fb.shapes["blk.1.attn_kv.weight"]  = { kHeadDim, kEmbd };
     fb.shapes["blk.2.attn_q_a.weight"] = { kQLora, kEmbd };
     fb.shapes["blk.2.attn_q_b.weight"] = { kHeads * kHeadDim, kQLora };
-    fb.shapes["blk.2.attn_kv_g.weight"] = { kHeadDim + kRope, kEmbd };
-    fb.shapes["blk.2.attn_dspark_kv.weight"] = { kHeadDim, kEmbd };
+    fb.shapes["blk.2.attn_kv.weight"]  = { kHeadDim, kEmbd };
 
     RadBuildCtx bctx{};
     bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 1;
