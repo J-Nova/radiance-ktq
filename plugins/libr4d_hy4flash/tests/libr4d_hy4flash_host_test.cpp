@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_hy4flash_host_test.cpp -- host unit tests for libr4d_hy4flash delta schemas,
- * kernel rows, zero stock v2.11.0 overlap, chaining/collective/concurrency flags,
+ * kernel rows, zero stock v2.13.0 overlap, chaining/collective/concurrency flags,
  * KFD topology parsing, and tuned config helpers (builds without ROCm). */
 #include "r4d_plugin.h"
 #include "rad_abi_layout.h"
