@@ -2076,6 +2076,18 @@ class KtqRecipeCheckTest(unittest.TestCase):
                 res_b = _run_cli("--validate-only", str(bad))
                 self.assertNotEqual(res_b.returncode, 0, f"expected refusal for: {opt}")
 
+    def test_heph_recipe_validation_and_refusals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "heph_good.recipe"
+            good.write_text("blk.*.ffn_*_exps.*.weight heph src=/tmp/encode\n", encoding="utf-8")
+            res = _run_cli("--validate-only", "--json", str(good))
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            for idx, opt in enumerate(("", "src=", "src=/tmp/encode rate=3")):
+                bad = Path(tmp) / f"heph_bad_{idx}.recipe"
+                bad.write_text(f"blk.*.ffn_*_exps.*.weight heph {opt}\n", encoding="utf-8")
+                res_b = _run_cli("--validate-only", str(bad))
+                self.assertNotEqual(res_b.returncode, 0, f"expected refusal for: {opt}")
+
     def test_museglimmer_base_and_selective_a8_recipes_and_act_overrides(self):
         base_recipe = RECIPES_DIR / "muse-glimmer-1.5-30b-ktq.recipe"
         s1_recipe = RECIPES_DIR / "muse-glimmer-1.5-30b-ktq-selective-a8-s1.recipe"

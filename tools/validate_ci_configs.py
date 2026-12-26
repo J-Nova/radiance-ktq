@@ -258,7 +258,7 @@ ALLOWED_MODEL_KEYS = {
     "weight-sidecar", "weights-disk-tier", "xtc-probability", "xtc-threshold",
 }
 
-KNOWN_QUANTIZERS = {"ktqi", "exl3i", "ktq_hpack", "ktq_eblock", "rtn", "cast", "gptq", "awq", "copy"}
+KNOWN_QUANTIZERS = {"ktqi", "exl3i", "ktq_hpack", "ktq_eblock", "heph", "rtn", "cast", "gptq", "awq", "copy"}
 KNOWN_DELTA_KERNELS = frozenset({
     "libr4d_bailing", "libr4d_deepseek41", "libr4d_gemma4", "libr4d_hy4flash", "libr4d_museglimmer",
     "libr4d_nemochonk", "libr4d_qwen4_prefill", "libr4d_qwen4moe", "libr4d_ricursive",
@@ -458,6 +458,9 @@ def validate_recipe_file(path: Path) -> list[str]:
                 errors.append(
                     f"{path}:{no}: invalid ktq_eblock exc={opts['exc']!r} (expected a fraction in [0, 1])"
                 )
+        elif quant == "heph":
+            if set(opts) != {"src"} or not opts["src"]:
+                errors.append(f"{path}:{no}: a heph rule takes src=DIR and nothing else")
         elif quant == "ktq_hpack":
             unknown = sorted(set(opts) - VALID_KTQ_HPACK_OPTS)
             if unknown:
