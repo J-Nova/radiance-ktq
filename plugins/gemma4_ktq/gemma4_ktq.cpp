@@ -5321,11 +5321,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         const int64_t ktq_pf_cap = ktq_pf_kb << 10;
         const char* pde = std::getenv("KTQI_PLAIN_DEC");
-        const int pmode = (pde && *pde) ? std::atoi(pde) : 1;
+        const int pmode = (pde && *pde) ? std::atoi(pde) : 0;
+        const char* pfc = std::getenv("RADIANCE_KTQ_PREFETCH_CUB");
+        const char* pfk = std::getenv("RADIANCE_KTQ_PREFETCH_KTQ");
         const char* pfm = std::getenv("RADIANCE_KTQ_PREFETCH_MAD");
-        const bool plain_cub = ktq_pf_cap > 0 && pmode > 0;
+        const bool force_ktq = pfk && (std::strcmp(pfk, "1") == 0 || std::strcmp(pfk, "on") == 0);
+        const bool plain_cub = ktq_pf_cap > 0 &&
+                               (pmode > 0 || force_ktq ||
+                                (pfc && (std::strcmp(pfc, "1") == 0 || std::strcmp(pfc, "on") == 0)));
         const bool plain_mad = ktq_pf_cap > 0 &&
-                               (pmode >= 2 || (pfm && (std::strcmp(pfm, "1") == 0 || std::strcmp(pfm, "on") == 0)));
+                               (pmode >= 2 || force_ktq ||
+                                (pfm && (std::strcmp(pfm, "1") == 0 || std::strcmp(pfm, "on") == 0)));
         for (int64_t l = 0; l < m.n_main; ++l) {
             Layer& lay = m.layers[(size_t)l];
             const G4Linear& gu = m.moe ? lay.moe.ln_gu : lay.mlp.ln_gu;

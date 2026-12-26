@@ -1512,11 +1512,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         const int64_t pf_cap = pf_kb << 10;
         const char* pde = std::getenv("KTQI_PLAIN_DEC");
-        const int pmode = (pde && *pde) ? std::atoi(pde) : 1;
+        const int pmode = (pde && *pde) ? std::atoi(pde) : 0;
+        const char* pfc = std::getenv("RADIANCE_KTQ_PREFETCH_CUB");
+        const char* pfk = std::getenv("RADIANCE_KTQ_PREFETCH_KTQ");
         const char* pfm = std::getenv("RADIANCE_KTQ_PREFETCH_MAD");
-        const bool plain_cub = pf_cap > 0 && pmode > 0;
+        const bool force_ktq = pfk && (std::strcmp(pfk, "1") == 0 || std::strcmp(pfk, "on") == 0);
+        const bool plain_cub = pf_cap > 0 &&
+                               (pmode > 0 || force_ktq ||
+                                (pfc && (std::strcmp(pfc, "1") == 0 || std::strcmp(pfc, "on") == 0)));
         const bool plain_mad = pf_cap > 0 &&
-                               (pmode >= 2 || (pfm && (std::strcmp(pfm, "1") == 0 || std::strcmp(pfm, "on") == 0)));
+                               (pmode >= 2 || force_ktq ||
+                                (pfm && (std::strcmp(pfm, "1") == 0 || std::strcmp(pfm, "on") == 0)));
         auto ktq_pf_w = [plain_cub, plain_mad](const KtqDenseWeight& w) -> rad_weight {
             if (w.is_ktqi)
                 return (w.codebook == KTQI_CB_CUB ? plain_cub : plain_mad) ? w.w_codes : (rad_weight)0;

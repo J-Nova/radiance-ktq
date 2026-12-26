@@ -170,7 +170,7 @@ static int g_t2_bm = 0;
 static int g_f16_bm128 = 1;
 static int g_alds_min_rows = KTQI_ALDS_DEFAULT_MIN_ROWS;
 static int g_wcache = 1;
-static int g_plain_dec = 1;
+static int g_plain_dec = 0;
 
 static int ks_parse_t2_bm(void) {
     const char* s = getenv("KTQI_T2_BM");
@@ -238,7 +238,7 @@ static void ks_env_load(void) {
                      ks_parse_env_int("KTQI_WCACHE", 0, 1, 1),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_plain_dec,
-                     ks_parse_env_int("KTQI_PLAIN_DEC", 0, 2, 1),
+                     ks_parse_env_int("KTQI_PLAIN_DEC", 0, 2, 0),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_env_ready, 1, __ATOMIC_RELEASE);
 }
@@ -517,22 +517,21 @@ static int ks_slices(int64_t T, int64_t N, int64_t K, int m, int cb_kind) {
         min_blocks = KTQI_KS_MT_BLOCKS;
     } else if (cb >= KTQI_KS_DEC_WIDE) {
         min_blocks = __atomic_load_n(&g_ks_dec_min_blocks, __ATOMIC_RELAXED);
-        /* Relax the wide-decode 6-block floor down to 3 blocks on 1..2-row GEMV launches (< 128 WGs),
-         * and across the full T <= 16 decode/verify band on high-rate / cub weights (<= 128 WGs, where
-         * ~2x tile bytes and cubic polynomial eval amortize partial-sum reductions on e.g. Muse TP2
-         * q/gate/o_proj at T=16 and Gemma 4 SWA k/v and Assistant at T=1..7). */
+        /* Relax the wide-decode 6-block floor down to 3 blocks on 1..2-row GEMV launches (< 128 WGs, or
+         * <= 128 WGs on high-rate / cub weights such as Gemma 4 TP2 SWA k/v 2048x5376 at T=1..2), while
+         * keeping 6 blocks on T >= 3 speculative verify and concurrency batches so atomic partial-sum
+         * reductions are not over-split across 3..16 rows. */
         if (!__atomic_load_n(&g_ks_dec_min_explicit, __ATOMIC_RELAXED) &&
-            min_blocks > KTQI_KS_DEC_UNDERFILL_BLOCKS) {
-            if (hi_rate) {
-                if (cbs * (nkb / min_blocks) <= KTQI_KS_DEC_UNDERFILL_WGS)
-                    min_blocks = KTQI_KS_DEC_UNDERFILL_BLOCKS;
-            } else if (T <= 2 && cbs * (nkb / min_blocks) < KTQI_KS_DEC_UNDERFILL_WGS) {
+            min_blocks > KTQI_KS_DEC_UNDERFILL_BLOCKS && T <= 2) {
+            const int64_t wg_at_min = cbs * (nkb / min_blocks);
+            if (hi_rate ? (wg_at_min <= KTQI_KS_DEC_UNDERFILL_WGS)
+                        : (wg_at_min < KTQI_KS_DEC_UNDERFILL_WGS)) {
                 min_blocks = KTQI_KS_DEC_UNDERFILL_BLOCKS;
             }
         }
     } else {
         min_blocks = 4;
-        if (hi_rate && !__atomic_load_n(&g_ks_dec_min_explicit, __ATOMIC_RELAXED) &&
+        if (hi_rate && T <= 8 && !__atomic_load_n(&g_ks_dec_min_explicit, __ATOMIC_RELAXED) &&
             cbs * (nkb / min_blocks) < KTQI_KS_DEC_UNDERFILL_WGS) {
             min_blocks = 2;
         }
