@@ -2410,7 +2410,8 @@ void test_tail_layout_prefill_compaction() {
         auto v = rad_fake::run_passes(b, hyv4flash::step, { mix.get() }, 0, 1);
         CHECK_PASSES(b, v);
         const auto attn_ns = collect_n(*v[0], "mla_attn_sel_sink");
-        assert(attn_ns.size() == 2 && attn_ns[0] == 18 && attn_ns[1] == 18);
+        assert(attn_ns.size() == 4 && attn_ns[0] == 2 && attn_ns[1] == 16 &&
+               attn_ns[2] == 2 && attn_ns[3] == 16);
     }
 
     /* 2c. Zero kept query rows (meta[0] == 0, n_out == 0) skips final-layer core cleanly. */
