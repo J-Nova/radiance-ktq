@@ -845,9 +845,11 @@ struct KtqAq {
                 if (!aq_xb) return RAD_E_INVAL;
             }
         }
-        /* form="f16": fused pre + rotation to [planes][K] f16 below min_rows (from M=2 behind xb on mad a8g128,
-         * or from M=1 on i8g128 / non-xb sites), when ab->name_f16 is configured. */
-        const int64_t f16_lo = (op_xb != 0 || (reserve_xb && all_mad)) ? (int64_t)(KTQI_AQ_XB_ISSUE_ROWS + 1) : 1;
+        /* form="f16": fused pre + rotation to [planes][K] f16 below min_rows (from M=2 on mad a8g128 and
+         * single-plane pre="none" sites, or from M=1 on i8g128 fused/multi-plane sites), when ab->name_f16 is set. */
+        const bool trivial_m1 = (std::strcmp(pre, "none") == 0 && n == 1);
+        const int64_t f16_lo = (all_mad || op_xb != 0 || trivial_m1)
+                                   ? (int64_t)(KTQI_AQ_XB_ISSUE_ROWS + 1) : 1;
         if ((all_mad || all_i8g128) && ktq_aq_f16_enabled() && ab->name_f16 && min_rows > f16_lo) {
             const int64_t lo = f16_lo;
             const int64_t hi = std::min<int64_t>(std::min<int64_t>(max_tok, min_rows - 1), ab->rows_f16);
