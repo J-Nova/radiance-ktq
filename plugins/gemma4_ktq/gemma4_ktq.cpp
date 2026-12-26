@@ -5245,18 +5245,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* ---- the prefill overlap (trunk_overlap). With ktqi decoded-plane bump-ring caching
-     * (wcache=1), Slice B hits the decoded weight plane in scratch without re-running wdec8/wdec,
-     * so lane-1 overlap is enabled by default on both exact and lossy (wht6 / ti8) wires unless
-     * RADIANCE_G4_WHT6_OVERLAP=0/off/false explicitly disables it. */
+    /* ---- the prefill overlap (trunk_overlap). On exact wire, PCIe DMA all-reduce runs with low
+     * CU usage and overlaps compute cleanly. On lossy (wht6 / ti8) wire, 8-CU FWHT + 6-bit
+     * quantization stretches each 2048-row AR to ~562 us (vs 94 us on 64 CUs) and doubles GEMM /
+     * attention launches per 4096-token chunk, so lossy wire defaults to overlap=0 unless
+     * RADIANCE_G4_WHT6_OVERLAP=1/on/true opts in. */
     /* Not with per-layer embeddings or routed experts: the slices close each
      * layer through j_ma alone and drive mlp.arm() / mlp.tail(), and slicing 128-expert routed MoE
      * batches in half streams routed expert weights twice per chunk. */
     auto g4_wht6_overlap_on = []() {
         const char* env = std::getenv("RADIANCE_G4_WHT6_OVERLAP");
-        if (!env || !*env) return true;
-        return std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0 &&
-               std::strcmp(env, "false") != 0;
+        if (!env || !*env) return false;
+        return std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 ||
+               std::strcmp(env, "true") == 0;
     };
     const bool wht6_ov_allow = g.wire_exact || g4_wht6_overlap_on();
     m.overlap = g.world > 1 && wht6_ov_allow && m.fuse && !m.moe &&
@@ -5576,7 +5577,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (long long)(2 * kOverlapRows), g.wire_exact ? "exact" : "lossy");
         else
             rad_note(b, "prefill overlap: off (%s)",
-                     !wht6_ov_allow         ? "disabled via RADIANCE_G4_WHT6_OVERLAP=0"
+                     !wht6_ov_allow         ? "lossy wire; set RADIANCE_G4_WHT6_OVERLAP=1 to enable"
                      : !lane_ar_ok          ? "overlap lane all_reduce unavailable"
                      : !m.fuse              ? "the residual junctions are not fused"
                      : m.n_ple > 0          ? "the per-layer branch is not split into slices"
