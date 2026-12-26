@@ -298,8 +298,6 @@ static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4/2, "wrong mxfp4 
 /* ================================================================== ggml-common.h's tables */
 
 constexpr int   NGRID_IQ1S = 2048;
-constexpr float IQ1S_DELTA = 0.125f;
-constexpr float IQ1M_DELTA = 0.125f;
 
 extern const uint8_t  kmask_iq2xs[8];
 extern const uint8_t  ksigns_iq2xs[128];
@@ -311,77 +309,5 @@ extern const uint32_t iq3s_grid[512];
 extern const int8_t   kvalues_iq4nl[16];
 extern const int8_t   kvalues_mxfp4[16];   /* ggml-common.h's kvalues_fp4: e2m1 doubled */
 extern const uint64_t iq1s_grid[NGRID_IQ1S];
-
-/* ================================================================== the quantisers */
-
-/* Build the search tables an I type needs (the lattice, its index map and each off-grid point's
- * nearest neighbours) once per process, on whichever thread asks first; a no-op for other types.
- * Every quantize_<t> below requires it to have run for its type. */
-void ggml_quantize_init(enum ggml_type type);
-
-/* ggml_quantize_requires_imatrix: the types whose search has no path without `quant_weights`. */
-bool ggml_quantize_requires_imatrix(enum ggml_type type);
-
-/* The search tables an I type needs (the lattice, its index map and each off-grid point's
- * neighbours), after ggml_quantize_init. `grid_size`, `map_size` and `neighbours_size` are the
- * number of elements, not bytes. Only IQ2_XXS and IQ3_XXS have an entry; the other I types keep
- * their tables host-side. */
-struct SearchTables {
-    const void * grid;
-    const int  * map;
-    const uint16_t * neighbours;
-    int64_t grid_size;
-    int64_t map_size;
-    int64_t neighbours_size;
-};
-bool ggml_search_tables(enum ggml_type type, SearchTables * out);
-
-/* Bytes of one row of `ne` values; `ne` a multiple of the type's block. */
-size_t ggml_row_size(enum ggml_type type, int64_t ne);
-
-/* llama.cpp's quantize_<t>: `nrow` rows of `n_per_row` values from `src` into `dst`, returning
- * the bytes written. Rows are independent. */
-size_t quantize_q4_0(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                     const float * quant_weights);
-size_t quantize_q4_1(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                     const float * quant_weights);
-size_t quantize_q5_0(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                     const float * quant_weights);
-size_t quantize_q5_1(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                     const float * quant_weights);
-size_t quantize_q8_0(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                     const float * quant_weights);
-size_t quantize_q2_K(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                     const float * quant_weights);
-size_t quantize_q3_K(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                     const float * quant_weights);
-size_t quantize_q4_K(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                     const float * quant_weights);
-size_t quantize_q5_K(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                     const float * quant_weights);
-size_t quantize_q6_K(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                     const float * quant_weights);
-size_t quantize_iq2_xxs(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                        const float * quant_weights);
-size_t quantize_iq2_xs(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                       const float * quant_weights);
-size_t quantize_iq2_s(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                      const float * quant_weights);
-size_t quantize_iq3_xxs(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                        const float * quant_weights);
-size_t quantize_iq3_s(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                      const float * quant_weights);
-size_t quantize_iq1_s(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                      const float * quant_weights);
-size_t quantize_iq1_m(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                      const float * quant_weights);
-size_t quantize_iq4_nl(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                       const float * quant_weights);
-size_t quantize_iq4_xs(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                       const float * quant_weights);
-/* quant_weights is ignored, as upstream: MXFP4 has one round-to-nearest path. */
-size_t quantize_mxfp4(const float * src, void * dst, int64_t nrow, int64_t n_per_row,
-                      const float * quant_weights);
-
 
 }  /* namespace lq::ggml */

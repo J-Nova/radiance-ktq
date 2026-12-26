@@ -122,9 +122,7 @@ typedef struct KtqiMoeBase {
     unsigned*  kctr;     /* K-split arrival counters (aliased as acc_i32 for down_gather) */
 } KtqiMoeBase;
 
-#define KTQI_MOE_ACC_SCALE 32768.0f
 #define KTQI_MOE_ACC_INV_SCALE (1.0f / 32768.0f)
-#define KTQI_MOE_ACC_LIMIT 8192.0f
 #define KTQI_MOE_OVF_MAX 65536u
 #define KTQI_MOE_OVF_HDR_BYTES 256u
 

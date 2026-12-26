@@ -15,6 +15,7 @@
 #define RAD_BLOCK_DFLASH1_KTQ_H
 
 #include <arch/rad_arch.h>
+#include <arch/rad_block_dflash_common.h>
 #include <arch/rad_linear.h>
 #include "ktq_dense_op.h"
 #include "rad_block_attn_gated_ktq.h"
@@ -29,22 +30,6 @@ namespace qwen35_ktq {
 using namespace rad::arch;
 using namespace rad::ktq;
 
-/* Block fp8: fp8_e4m3 codes with a bf16 scale per 128x128 block and no transform. */
-inline bool df1_block_fp8_128(const RadEncoding& e) {
-    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
-    return rad_enc_is(&e, "affine") && e.n_planes == 2 && !e.transform[0] &&
-           e.plane[0].dtype == RAD_F8E4M3 && sc && sc->dtype == RAD_BF16 &&
-           sc->block[0] == RAD_SCALE_GROUP && sc->block[1] == RAD_SCALE_GROUP;
-}
-
-/* Symmetric int8 w8a8: i8 codes with an f16 scale per [1 x 128] and no transform. */
-inline bool df1_linear_w8a8(const RadEncoding& e) {
-    if (!rad_enc_is(&e, "affine") || e.n_planes != 2 || e.transform[0]) return false;
-    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
-    return e.plane[0].dtype == RAD_I8 && e.plane[0].block[1] == 1 && sc && sc->dtype == RAD_F16 &&
-           sc->block[0] == 1 && sc->block[1] == RAD_SCALE_GROUP;
-}
-
 /* 2-bit draft head: u2 codes with an f16 scale and u8 zero per group of 128. */
 inline bool df1_head_u2(const RadEncoding& e) {
     RadEncoding expected = rad_enc_affine(RAD_U2, RAD_F16, 1, RAD_SCALE_GROUP);
@@ -52,7 +37,8 @@ inline bool df1_head_u2(const RadEncoding& e) {
     return rad_enc_equal(&e, &expected);
 }
 
-/* dflash_kind() and dflash_block() come from <arch/rad_block_dflash_common.h>. */
+/* block_fp8_128(), linear_w8a8(), dflash_kind(), and dflash_block() come from
+ * <arch/rad_block_dflash_common.h>. */
 
 struct Dflash1KTQ {
     enum { MAX_LAYERS = 8, MAX_TAPS = 8 };
@@ -266,7 +252,7 @@ inline int Dflash1KTQ::Lin::declare(RadBuilder* b, Names& nm, const char* base, 
     const char* wn = nm.f("%s.weight", base);
     RAD_ARCH_TRY(map_linear(b, wn, src));
     RadEncoding enc{};
-    i8 = weight_enc(b, wn, &enc) && df1_linear_w8a8(enc);
+    i8 = weight_enc(b, wn, &enc) && linear_w8a8(enc);
     if (!i8) {
         RAD_ARCH_TRY(f.declare(b, nm, base, N, K, access, shard, grp, src, row_parts, true));
         if (span_hi > 0) RAD_ARCH_TRY(f.span(b, span_lo, span_hi));
@@ -747,8 +733,8 @@ inline int Dflash1KTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const
     RAD_ARCH_TRY(map_copy_alt(b, dhn, t.tok_src, t.tok_src_alt ? t.tok_src_alt : t.tok_src));
     RadEncoding he{};
     const bool known = weight_enc(b, dhn, &he);
-    const bool head_fp8  = known && df1_block_fp8_128(he);
-    const bool head_i8   = known && df1_linear_w8a8(he);
+    const bool head_fp8  = known && block_fp8_128(he);
+    const bool head_i8   = known && linear_w8a8(he);
     const bool head_u2_e = known && df1_head_u2(he);
     const bool head_bf16 = known && rad_enc_is(&he, "plain") && he.n_planes == 1 &&
                            he.plane[0].dtype == RAD_BF16;

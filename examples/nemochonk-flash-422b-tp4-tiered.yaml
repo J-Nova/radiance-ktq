@@ -8,7 +8,7 @@
 # Notes:
 #   - `server.kernels:` is omitted so Radiance auto-loads `libr4d_nemochonk` and `ktqi` ahead of
 #     stock `libr4d` under `RADIANCE_HOME`.
-#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.8+.
+#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.9+.
 #   - `placement: expert_tiered` with `expert-split: experts` pins hot routed experts in VRAM and
 #     streams cold experts from pinned host RAM (`host-pool-mib`). Tune `host-pool-mib` to your host RAM.
 #   - In Docker, pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` for pinned host RAM and io_uring.
