@@ -1660,6 +1660,7 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
     unsetenv("RADIANCE_DS41_DEDUP_Q");
 
     MetaPack mp = make_meta(true);
+    mp.kv("deepseek41.attention.output_group_count", "2");
     const RadModelMeta* meta = mp.build();
 
     RadEncoding ktq_gu{}, ktq_dn{}, cub_qa{}, cub_kv{}, cub_qb{}, mad_qb{}, cub_o{}, mad_ekv{}, cub_head{}, cub_head_nat{}, mad_dhead{};
@@ -1669,7 +1670,7 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
     assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kHeadDim, kEmbd, &cub_kv) == RAD_OK);
     assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kHeads * kHeadDim, kQLora, &cub_qb) == RAD_OK);
     assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kHeads * kHeadDim, kQLora, &mad_qb) == RAD_OK);
-    assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kEmbd, kOGroups * kORank, &cub_o) == RAD_OK);
+    assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kEmbd, 2 * kORank, &cub_o) == RAD_OK);
     assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 3 * kEmbd, 2 * 128, &mad_ekv) == RAD_OK);
     assert(ktqi_encoding_make_r16(80, KTQI_CB_CUB, 0, kVocab, kEmbd, &cub_head) == RAD_OK);
     assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kVocab, kEmbd, &cub_head_nat) == RAD_OK);
@@ -1748,6 +1749,8 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
 
     /* 2. TP8: head_padded=true (32 rows/rank -> 128-row span) and unaligned ktqi e_kv_rows fallback. */
     {
+        MetaPack mp8 = make_meta(true);
+        const RadModelMeta* meta8 = mp8.build();
         RadBuilder fb{};
         fb.encs = {
             { "output.weight",             cub_head_nat },
@@ -1762,7 +1765,7 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
         bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 5;
-        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        assert(deepseek41::declare(&fb, meta8, &bctx) == RAD_OK);
         const deepseek41::Model* m = deepseek41::models[0].get();
         assert(m != nullptr && m->head_padded && m->head_rows == 128 && m->head_st.pad_buf != 0);
         assert(m->layers[1].e_kv_rows == 0);
@@ -1878,6 +1881,7 @@ static void test_glp_control_vector_and_dspark_coupling() {
     /* 2. DSpark draft_coupling: dflash_couple_propose, DSPARK_CAND/COUPLE_QTEMP, guards, and lint_step. */
     {
         MetaPack mp = make_meta(true);
+        mp.kv("deepseek41.attention.output_group_count", "2");
         const RadModelMeta* meta = mp.build();
         RadBuilder fb{};
         fb.encs = {
