@@ -1098,6 +1098,76 @@ void test_router_fused(const RadKernelInfo* ki) {
     }
 }
 
+/* 5b. The fused router's experts, their order and their weights against nemo_router_sigmoid_topk_f32 on the logits it
+ *     wrote, bit for bit, at every number of rows: plain logits, saturated ones (the sigmoid of many is 1 and the bias
+ *     decides), and ones with exact and near ties. `sorted` / `off` / `cnt` against a stable sort by expert. */
+void test_router_fused_order(const RadKernelInfo* ki, const RadKernelInfo* k_topk) {
+    const int K = 3072, E = 512, top_k = 10;
+    const float route_scale = 2.0f;
+    long rows = 0, off_ids = 0, off_ew = 0, off_table = 0;
+    for (int kind = 0; kind < 3; ++kind) {
+        std::vector<uint16_t> hw((size_t)E * K);
+        std::vector<float> hbias(E);
+        const float amp = kind == 1 ? 1.5f : 0.1f;
+        for (auto& v : hw) v = f2bf(rndf(-amp, amp));
+        for (int e = 0; e < E; ++e) hbias[e] = kind == 1 ? rndf(-1e-6f, 1e-6f) : kind == 2 ? 0.0f : rndf(-0.2f, 0.2f);
+        if (kind == 2)   /* groups of four experts: two alike, two a last place of one value apart */
+            for (int e = 0; e < E; ++e)
+                for (int k = 0; k < K; ++k) {
+                    uint16_t v = hw[(size_t)(e & ~3) * K + k];
+                    if ((e & 3) > 1 && k == (e & 3)) v ^= 1;
+                    hw[(size_t)e * K + k] = v;
+                }
+        DevBuf<uint16_t> dw(hw);
+        DevBuf<float> dbias(hbias);
+        for (int M = 1; M <= 64; ++M) {
+            std::vector<uint16_t> hx((size_t)M * K);
+            for (auto& v : hx) v = f2bf(rndf(-1.0f, 1.0f));
+            DevBuf<uint16_t> dx(hx);
+            DevBuf<float> dlg((size_t)M * E), dew((size_t)M * top_k), rew((size_t)M * top_k);
+            DevBuf<int32_t> did((size_t)M * top_k), rid((size_t)M * top_k), dsort((size_t)M * top_k), doff(E + 1), dcnt(E);
+            RadParam ps[] = { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("n_expert", E), RAD_INT("n_local", E),
+                              RAD_INT("top_k", top_k), RAD_INT("norm", 1), RAD_INT("expert_base", 0),
+                              RAD_F64("route_scale", route_scale), RAD_STR("dtype", "bf16"), RAD_INT("chain", 0) };
+            void* ws = nullptr;
+            if (ki->init) check(ki->init(ps, 9, 0, 1, &ws) == RAD_OK, "router init");
+            RadTensor ts[] = { mk_t(dx.ptr, RAD_BF16, {M, K}), mk_t(dw.ptr, RAD_BF16, {E, K}), mk_t(dbias.ptr, RAD_F32, {E}),
+                               mk_t(dlg.ptr, RAD_F32, {M, E}), mk_t(did.ptr, RAD_I32, {M, top_k}), mk_t(dew.ptr, RAD_F32, {M, top_k}),
+                               mk_t(dsort.ptr, RAD_I32, {M * top_k}), mk_t(doff.ptr, RAD_I32, {E + 1}), mk_t(dcnt.ptr, RAD_I32, {E}) };
+            RadArgs a{};
+            a.t = ts; a.n_t = 9; a.p = ps; a.n_p = 10; a.instance = ws;
+            check(ki->launch(&a, nullptr) == RAD_OK, "router launch");
+            RadTensor tr[] = { mk_t(dlg.ptr, RAD_F32, {M, E}), mk_t(dbias.ptr, RAD_F32, {E}),
+                               mk_t(rid.ptr, RAD_I32, {M, top_k}), mk_t(rew.ptr, RAD_F32, {M, top_k}) };
+            RadParam pr[] = { RAD_INT("M", M), RAD_INT("n_expert", E), RAD_INT("top_k", top_k), RAD_INT("norm", 1),
+                              RAD_INT("bias_logit", 0), RAD_F64("route_scale", route_scale), RAD_STR("dtype", "f32"), RAD_INT("chain", 0) };
+            RadArgs ar{ tr, 4, pr, 8, nullptr, 0 };
+            check(k_topk->launch(&ar, nullptr) == RAD_OK, "router_topk launch");
+            HIPCHECK(hipDeviceSynchronize());
+            if (ki->fini && ws) ki->fini(ws);
+            const auto gi = did.to_host(), ri = rid.to_host(), so = dsort.to_host(), of = doff.to_host(), cn = dcnt.to_host();
+            const auto gw = dew.to_host(), rw = rew.to_host();
+            for (int m = 0; m < M; ++m) {
+                ++rows;
+                off_ids += std::memcmp(&gi[(size_t)m * top_k], &ri[(size_t)m * top_k], top_k * 4) != 0;
+                off_ew += std::memcmp(&gw[(size_t)m * top_k], &rw[(size_t)m * top_k], top_k * 4) != 0;
+            }
+            std::vector<int32_t> want(M * top_k);
+            for (int i = 0; i < M * top_k; ++i) want[i] = i;
+            std::stable_sort(want.begin(), want.end(), [&](int l, int r) { return ri[l] < ri[r]; });
+            std::vector<int32_t> n(E, 0);
+            for (int32_t e : ri) ++n[e];
+            int32_t at = 0;
+            bool fine = so == want && cn == n;
+            for (int e = 0; e < E; ++e) { fine = fine && of[e] == at; at += n[e]; }
+            off_table += !(fine && of[E] == at);
+        }
+    }
+    std::printf("  %s router_sigmoid order: %ld rows, other experts or order %ld, other weights %ld, wrong tables %ld\n",
+                off_ids || off_ew || off_table ? "FAIL" : "ok", rows, off_ids, off_ew, off_table);
+    check(!off_ids && !off_ew && !off_table, "fused router against router_topk_f32");
+}
+
 /* 6. gdp_update row-split (M=3, heads=4, head_k=128, head_v=64, householder=3, chain=0/1) */
 void test_gdp_update_rsplit(const RadKernelInfo* ki) {
     const int M = 3, H = 4, K = 128, V = 64, N = 3;
@@ -11929,6 +11999,8 @@ int main(int argc, char** argv) {
             if (auto* kwro = find_kernel(n, ka, "nemo_wres_write_readout_rmsnorm"))
                 test_wres_write_read_local(kw1, kw2, kwro);
     if (auto* k = find_kernel(n, ka, "nemo_router_sigmoid_gemm_topk_scatter_f32")) test_router_fused(k);
+    if (auto* k = find_kernel(n, ka, "nemo_router_sigmoid_gemm_topk_scatter_f32"))
+        if (auto* t = find_kernel(n, ka, "nemo_router_sigmoid_topk_f32")) test_router_fused_order(k, t);
     if (auto* k = find_kernel(n, ka, "nemo_gdp_update_rsplit_k128")) test_gdp_update_rsplit(k);
     if (auto* k = find_kernel(n, ka, "nemo_layernorm_bf16")) test_layernorm_bf16(k);
     if (auto* k = find_kernel(n, ka, "nemo_draft_ids_remap_i32")) test_draft_ids_remap(k);
