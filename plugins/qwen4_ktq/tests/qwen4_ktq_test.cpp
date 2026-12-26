@@ -5978,6 +5978,7 @@ TEST(qwen4_ktq_v2130_parity_and_cub_prefetch) {
 
         /* Default: cub weights skip L2 prefetch; a8g128 dense layers declare aq_f16 and
          * issue aq_gu.issue_rows inside MlpHcKTQ::pass() during step_pipelined(). */
+        setenv("RADIANCE_Q4_PREFILL_PIPE", "1", 1);
         {
             RadBuilder fb;
             RadBuildCtx ctx = make_ctx(0, 2, 0);
@@ -5985,6 +5986,7 @@ TEST(qwen4_ktq_v2130_parity_and_cub_prefetch) {
             ctx.max_mixed_tok = 2048;
             REQUIRE_EQ(qwen4_ktq::declare(&fb, &dmeta, &ctx), RAD_OK);
             const auto& m = qwen4_ktq::g_model[0];
+            CHECK(m.pipe_on);
             CHECK_EQ(m.layers[0].gdn.op_pf_out, (rad_op)0);
             CHECK_EQ(m.layers[3].attn.op_pf_o, (rad_op)0);
             CHECK_EQ(m.layers[3].op_pf_gu, (rad_op)0);
@@ -6084,6 +6086,7 @@ TEST(qwen4_ktq_v2130_parity_and_cub_prefetch) {
                 CHECK_EQ(n_aq_gu, 2);
             }
         }
+        unsetenv("RADIANCE_Q4_PREFILL_PIPE");
 
         /* With RADIANCE_KTQ_PREFETCH_CUB=1, cub weights (gdn.wt_out, attn.wt_o, mlp.wt_gate_up)
          * enable bounded prefetch while mad weights (layer 1/2 gdn.wt_out) remain skipped. */
