@@ -2434,7 +2434,9 @@ void test_tail_layout_prefill_compaction() {
 void test_tp4_junction_rows_128() {
     std::printf("[TEST] TP4 kjRows4 == 128 ar_rmsnorm_ihc_junction up to M=128 and fallback at M=129...\n");
     Hy4Meta hm;
-    RadModelMeta* meta = hm.build(false, false, false);
+    hm.build(false, false, false);
+    hm.m.n_expert = 8;
+    RadModelMeta* meta = hm.refresh();
     RadBuilder b{};
     b.kv_block = 4;
     add_bf16_experts(b);
@@ -2470,6 +2472,7 @@ void test_tp4_dsa_row_shard() {
     auto check_case = [](bool use_ktq, bool with_mrope) {
         Hy4Meta hm;
         hm.build(false, false, false);
+        hm.m.n_expert = 8;
         if (with_mrope) {
             hm.set("vision_config.num_hidden_layers", "1");
             hm.set("vision_config.hidden_size", "128");
@@ -2555,7 +2558,9 @@ void test_tp4_dsa_row_shard() {
     {
         ScopedEnv off("RADIANCE_DSA_ROW_SHARD", "0");
         Hy4Meta hm;
-        RadModelMeta* meta = hm.build(false, false, false);
+        hm.build(false, false, false);
+        hm.m.n_expert = 8;
+        RadModelMeta* meta = hm.refresh();
         RadBuilder b{};
         b.kv_block = 4;
         add_bf16_experts(b);
