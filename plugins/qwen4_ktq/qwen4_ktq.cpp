@@ -3808,9 +3808,18 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     if (dflash2_named(meta)) {
+        const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
+        if (!bs_val) bs_val = meta_val(meta, "draft.block_size");
+        const long long bs = dflash_block(meta);
         char why[320];
-        if (!dflash2_meta_problem(meta, why, sizeof why)) {
-            const long long bs = dflash_block(meta);
+        bool problem = false;
+        if (meta->n_layers > 0) {
+            problem = dflash2_meta_problem(meta, why, sizeof why);
+        } else if (bs_val && *bs_val && bs < 2) {
+            std::snprintf(why, sizeof why, "block_size is %s (must be >= 2)", bs_val);
+            problem = true;
+        }
+        if (!problem) {
             out->draft_depth       = bs > 1 ? (int)(bs - 1) : 7;
             out->draft_depth_fixed = 1;
         } else {

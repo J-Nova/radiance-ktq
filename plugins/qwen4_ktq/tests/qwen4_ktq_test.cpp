@@ -5893,7 +5893,7 @@ TEST(qwen4_ktq_v2130_parity_and_cub_prefetch) {
         TEST_N_FF_SHEXP = 768;
         TEST_Q_DIM      = 6144;
         TEST_KV_DIM     = 1536;
-        TEST_GDN_CONV_DIM = 10752;
+        TEST_GDN_CONV_DIM = 7680;
         TEST_GDN_V_DIM  = 4608;
         TEST_GDN_NV     = 36;
         MetaVec mv;
@@ -5902,7 +5902,7 @@ TEST(qwen4_ktq_v2130_parity_and_cub_prefetch) {
         mv.add("partial_rotary_factor", "0.25");
         mv.add("layer_types",
                "linear_attention linear_attention linear_attention full_attention");
-        mv.add("linear_num_key_heads", "24");
+        mv.add("linear_num_key_heads", "12");
         mv.add("linear_num_value_heads", "36");
         mv.add("linear_key_head_dim", "128");
         mv.add("linear_value_head_dim", "128");
