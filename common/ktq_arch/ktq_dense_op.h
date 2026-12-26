@@ -614,6 +614,10 @@ inline KtqTestPins& ktq_test_pins() {
     return p;
 }
 
+#ifndef KTQI_FP8_MIN_ROWS
+#define KTQI_FP8_MIN_ROWS 129
+#endif
+
 inline bool ktq_aq_weight(const KtqDenseWeight& w) {
     /* R16 weights (lm_head) do not accept aq past T > 8 (nt.c); never attach KtqAq to them. */
     return w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook) && std::strcmp(w.act, "a8g128") == 0;
