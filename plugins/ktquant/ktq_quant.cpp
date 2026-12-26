@@ -105,7 +105,7 @@ const DenseRule kDense[] = {
     { "attn_q_rope", { "self_attn.q_rope_proj", nullptr }, false,
       { "attention.q_rope_proj", nullptr, nullptr, nullptr, nullptr }, 0 },
     { "attn_kv_a", { "self_attn.kv_a_proj_with_mqa", nullptr }, false,
-      { "attention.kv_a_proj_with_mqa", nullptr, nullptr, nullptr, nullptr }, 0 },                        /* hy4 / dfly mla */
+      { nullptr }, 0 },                                                                                   /* hy4 / dfly mla */
     { "attn_forget", { "attention.f_proj", nullptr }, false, { nullptr }, 0 },                            /* ling kda */
     { "attn_gate", { "self_attn.g_proj", nullptr }, false,
       { "self_attn.gate_proj", "self_attn.linear_gate", "attention.g_proj", "g_proj", nullptr }, 0 },     /* ricursive, museglimmer, hy4, ling */
@@ -541,6 +541,10 @@ int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_
             }
             if (err) return err;
         }
+    }
+    if (nm->kind == Name::kDense && nm->part[0] &&
+        std::strcmp(nm->part[0], "self_attn.kv_a_proj_with_mqa") == 0) {
+        return RAD_E_UNSUPPORTED;
     }
     std::snprintf(prefix, n, "%s", p0);
     return RAD_OK;
