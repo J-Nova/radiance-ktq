@@ -4416,11 +4416,7 @@ int main() {
                 RadBuilder b;
                 for (int l = 0; l < 12; ++l) {
                     const std::string p = "blk." + std::to_string(l) + ".";
-                    b.encs.push_back({ p + "attn_q.weight", w4 });
-                    b.encs.push_back({ p + "attn_k.weight", w4 });
                     b.encs.push_back({ p + "attn_o.weight", w4 });
-                    if (!rad::arch::is_full_attention(l, 6))
-                        b.encs.push_back({ p + "attn_v.weight", w4 });
                 }
                 RadBuildCtx ctx = build_ctx(0, world);
                 ctx.max_tok = 4096;
