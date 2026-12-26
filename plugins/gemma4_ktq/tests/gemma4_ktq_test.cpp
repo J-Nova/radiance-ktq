@@ -3167,8 +3167,8 @@ void test_issue_202_draft_head_off_zero_tok_and_head_junctions() {
             };
             add_h("attn_q", 0, qd, 1024);
             add_h("attn_o", 0, 1024, qd);
-            add_h("ffn_gate_up", 1, 2 * 16384, 1024);
-            add_h("ffn_down", 0, 1024, 16384);
+            add_h("ffn_gate_up", 1, 2 * 4096, 1024);
+            add_h("ffn_down", 0, 1024, 4096);
         }
         g_v3.push_back({ "mtp.pre_proj.weight", 96, KTQI_CB_MAD, 0, 1024, 2 * 5376 });
         g_v3.push_back({ "mtp.post_proj.weight", 96, KTQI_CB_MAD, 0, 5376, 1024 });
