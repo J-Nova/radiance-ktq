@@ -345,44 +345,44 @@ static const RadConstraint cAttnH256Gqa8WinI8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
-/* h512 WMMA split-KV decode/verify + MT_Q=2 R=128 FlashAttention prefill (gqa=2/4/8/16, bf16 & i8 KV). */
+/* h512 WMMA split-KV decode/verify (gqa=2/4/8/16, bf16 & i8 KV; q_len > 64 prefill stays on stock). */
 static const RadConstraint cAttnH512Gqa16Bf16[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa16I8[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnH512Gqa8Bf16[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa8I8[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnH512Gqa4Bf16[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa4I8[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnH512Gqa2Bf16[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 2),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 2),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa2I8[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 2),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 2),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };

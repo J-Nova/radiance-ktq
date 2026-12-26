@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
             assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
         }
 
-        /* h512 decode + prefill rows sit at priority 65 (above WINDOW=50 and PREFILL=60) with uncapped q_len >= 1. */
+        /* h512 decode/verify rows sit at priority 65 with q_len 1..64 so stock serves q_len > 64 prefill. */
         for (const char* nm : { "g4_attn_qrow_h512_gqa16_i8", "g4_attn_qrow_h512_gqa8_bf16",
                                 "g4_attn_qrow_h512_gqa8_i8", "g4_attn_qrow_h512_gqa4_bf16",
                                 "g4_attn_qrow_h512_gqa4_i8", "g4_attn_qrow_h512_gqa2_bf16",
@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
             int n_qlen_c = 0;
             for (int ci = 0; ci < k->n_constraints; ++ci)
                 if (std::strcmp(k->constraints[ci].key, "q_len") == 0) ++n_qlen_c;
-            assert(n_qlen_c == 1);
+            assert(n_qlen_c == 2);
         }
         const RadKernelInfo* h512 = by_name["g4_attn_qrow_h512_gqa16_i8"];
         RadParam pa[] = {
