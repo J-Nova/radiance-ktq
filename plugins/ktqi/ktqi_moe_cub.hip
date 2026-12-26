@@ -7,6 +7,7 @@
  *
  * Instantiates only the FP16 WMMA register-trellis forms (`moe_fn<R>`), sharing the
  * codebook-independent unit-table and F16 rotation prep kernels from ktqi_moe_mad_int.hip. */
+#define KTQI_MOE_CUB_TU 1
 #include "ktqi_moe.hip.h"
 
 namespace {

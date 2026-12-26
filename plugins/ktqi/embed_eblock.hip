@@ -156,14 +156,24 @@ int parse_device_args(const RadArgs* a, EmbedEblockCall* c) {
     return RAD_OK;
 }
 
+/* Read a single byte from global memory via an aligned 32-bit load so LLVM never emits
+ * sub-dword global_load_d16_u8 partial-VGPR writes that can alias with ds_load_*_d16_hi. */
+__device__ __forceinline__ uint32_t load_u8_global(const uint8_t* p) {
+    const uintptr_t addr = (uintptr_t)p;
+    const uint32_t w = *(const uint32_t*)(addr & ~uintptr_t(3));
+    return (w >> ((addr & 3u) * 8u)) & 0xffu;
+}
+
 __device__ __forceinline__ uint32_t load32_ua(const uint8_t* p) {
-    if (((uintptr_t)p & 3u) == 0u) return *(const uint32_t*)p;
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
+    const uintptr_t addr = (uintptr_t)p;
+    if ((addr & 3u) == 0u) return *(const uint32_t*)addr;
+    const uint32_t* w = (const uint32_t*)(addr & ~uintptr_t(3));
+    const uint32_t sh = (uint32_t)(addr & 3u) * 8u;
+    return (w[0] >> sh) | (w[1] << (32u - sh));
 }
 
 __device__ __forceinline__ uint32_t digit_at_dev(const uint8_t* pool, int64_t k) {
-    return (pool[k >> 2] >> ((k & 3) * 2)) & 3u;
+    return (load_u8_global(pool + (k >> 2)) >> ((k & 3) * 2)) & 3u;
 }
 
 __device__ __forceinline__ void write_zero_row(const EmbedEblockCall& c, int64_t m, uint32_t lane) {
@@ -186,9 +196,11 @@ __device__ __forceinline__ void store_bf16_elem(const EmbedEblockCall& c, int64_
     }
 }
 
+/* 32-bit LDS slots (32 KiB per 4-wave workgroup; 4 WGs/WGP = 128 WGs > 96 chain limit on gfx12)
+ * eliminate all sub-dword ds_load_u8/u16_d16_hi partial-VGPR writes. */
 struct EblockLds {
-    uint8_t  ex[4][KTQ_EBLOCK_MAX_WIDTH];
-    uint16_t pos[4][KTQ_EBLOCK_MAX_WIDTH];
+    uint32_t ex[4][KTQ_EBLOCK_MAX_WIDTH];
+    uint32_t pos[4][KTQ_EBLOCK_MAX_WIDTH];
 };
 
 __device__ __forceinline__ void embed_eblock_work(const EmbedEblockCall& c, EblockLds& L) {
@@ -219,7 +231,7 @@ __device__ __forceinline__ void embed_eblock_work(const EmbedEblockCall& c, Eblo
     const uint8_t* blk = c.codes + k * ((uint64_t)KTQ_EBLOCK_ROWS * (uint64_t)c.row_bytes);
     const uint8_t* rec = blk + (uint64_t)slot * rec_bytes;
     const uint8_t* digits = rec + W;
-    const uint8_t d = blk[dir_off + slot];
+    const uint32_t d = load_u8_global(blk + dir_off + slot);
     const uint32_t w0 = load32_ua(digits);
 
     if (d == 0u) {
@@ -234,9 +246,10 @@ __device__ __forceinline__ void embed_eblock_work(const EmbedEblockCall& c, Eblo
         }
         const uint8_t* e = c.exc + idx * ((uint64_t)W + 4ull);
         for (uint32_t j = lane; j < W; j += 32u) {
-            const uint8_t rj = rec[j];
+            const uint32_t rj = load_u8_global(rec + j);
+            const uint32_t ej = load_u8_global(e + j);
             const uint16_t bf =
-                (uint16_t)(((rj & 128u) << 8) | (rj & 127u) | ((uint32_t)e[j] << 7));
+                (uint16_t)(((rj & 128u) << 8) | (rj & 127u) | (ej << 7));
             store_bf16_elem(c, m, j, bf);
         }
         return;
@@ -254,22 +267,28 @@ __device__ __forceinline__ void embed_eblock_work(const EmbedEblockCall& c, Eblo
     const int64_t rem = (int64_t)pool_digits - at;
     const int lim = (int)(rem < (int64_t)max_extra ? rem : (int64_t)max_extra);
     const uint8_t* pool = blk + pool_off;
-    uint8_t* ex = L.ex[wave];
-    uint16_t* pos = L.pos[wave];
+    uint32_t* ex = L.ex[wave];
+    uint32_t* pos = L.pos[wave];
     const uint32_t lane_mask = (1u << lane) - 1u;
+    const uint32_t tab_w0 =
+        (uint32_t)c.tab[0] | ((uint32_t)c.tab[1] << 8) | ((uint32_t)c.tab[2] << 16);
+    const uint32_t tab_w1 =
+        (uint32_t)c.tab[3] | ((uint32_t)c.tab[4] << 8) | ((uint32_t)c.tab[5] << 16);
+    const uint32_t tab_w2 =
+        (uint32_t)c.tab[6] | ((uint32_t)c.tab[7] << 8) | ((uint32_t)c.tab[8] << 16);
 
     int n = 0;
     for (uint32_t base = 0u; base < W; base += 32u) {
         const uint32_t j = base + lane;
         uint32_t c0 = 0u;
         if (j < W) {
-            c0 = (digits[j >> 2] >> ((j & 3u) * 2u)) & 3u;
-            ex[j] = c.tab[c0];
+            c0 = (load_u8_global(digits + (j >> 2)) >> ((j & 3u) * 2u)) & 3u;
+            ex[j] = (tab_w0 >> (c0 * 8u)) & 0xffu;
         }
         const bool esc = (j < W) && (c0 == 3u);
         const uint32_t mask = (uint32_t)__builtin_amdgcn_ballot_w32(esc);
         const int prefix = __popc(mask & lane_mask);
-        if (esc) pos[n + prefix] = (uint16_t)j;
+        if (esc) pos[n + prefix] = j;
         n += __popc(mask);
     }
     __builtin_amdgcn_wave_barrier();
@@ -280,16 +299,17 @@ __device__ __forceinline__ void embed_eblock_work(const EmbedEblockCall& c, Eblo
             write_zero_row(c, m, lane);
             return;
         }
+        const uint32_t tab_ws = (s == 1) ? tab_w1 : tab_w2;
         int next = 0;
         for (int base = 0; base < n; base += 32) {
             const int idx = base + lane;
             const bool valid = idx < n;
-            const uint16_t pj = valid ? pos[idx] : 0u;
+            const uint32_t pj = valid ? pos[idx] : 0u;
             __builtin_amdgcn_wave_barrier();
             uint32_t cs = 0u;
             if (valid) {
                 cs = digit_at_dev(pool, at + cur + idx);
-                ex[pj] = c.tab[3 * s + (cs & 3u)];
+                ex[pj] = (tab_ws >> ((cs & 3u) * 8u)) & 0xffu;
             }
             const bool esc = valid && (cs == 3u);
             const uint32_t mask = (uint32_t)__builtin_amdgcn_ballot_w32(esc);
@@ -307,19 +327,19 @@ __device__ __forceinline__ void embed_eblock_work(const EmbedEblockCall& c, Eblo
         return;
     }
     for (int idx = (int)lane; idx < n; idx += 32) {
-        const uint16_t pj = pos[idx];
+        const uint32_t pj = pos[idx];
         const int64_t k0 = at + cur + 4 * (int64_t)idx;
         uint32_t v = 0u;
 #pragma unroll
         for (int b = 0; b < 4; ++b) v |= digit_at_dev(pool, k0 + b) << (2 * b);
-        ex[pj] = (uint8_t)v;
+        ex[pj] = v & 0xffu;
     }
     __builtin_amdgcn_wave_barrier();
 
     for (uint32_t j = lane; j < W; j += 32u) {
-        const uint8_t rj = rec[j];
+        const uint32_t rj = load_u8_global(rec + j);
         const uint16_t bf =
-            (uint16_t)(((rj & 128u) << 8) | (rj & 127u) | ((uint32_t)ex[j] << 7));
+            (uint16_t)(((rj & 128u) << 8) | (rj & 127u) | ((ex[j] & 0xffu) << 7));
         store_bf16_elem(c, m, j, bf);
     }
 }
