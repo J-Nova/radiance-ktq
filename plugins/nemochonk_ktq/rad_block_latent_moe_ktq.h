@@ -1239,7 +1239,7 @@ struct NemoChonkMoe {
                 op_ln_arn6_nrank != 0 || op_ln_arn6_nrank_ov != 0);
     }
 
-    /* Whether step_route() may issue this step's routing ahead of step_pre_ar(): a prefill of one
+    /* Whether step_route() may issue this step's routing ahead of step_pre_ar(): a step of one
      * MoE pass, nothing tapping it. */
     bool can_route_ahead(int64_t T) const {
         return T <= moe.c.rows && !moe.c.calib && !(lat_tap_on && !lat_tap_done);
@@ -1248,8 +1248,13 @@ struct NemoChonkMoe {
      * only the shortcut input, so it can run beside the mixer. step_pre_ar(c, batch, true) then
      * starts at the experts. */
     void step_route(RadCtx* c, const RadBatch* batch) const {
-        step_fc1(c, batch, batch->n_tok);
-        moe.route(c, 0, batch->n_tok, batch->vl_mask);
+        step_route_part(c, batch, 0);
+        step_route_part(c, batch, 1);
+    }
+    /* step_route() in its two parts: 0 fc1, 1 the rest. */
+    void step_route_part(RadCtx* c, const RadBatch* batch, int part) const {
+        if (part == 0) step_fc1(c, batch, batch->n_tok);
+        else           moe.route(c, 0, batch->n_tok, batch->vl_mask);
     }
 
     void step_pre_ar(RadCtx* c, const RadBatch* batch, bool routed = false) const {
