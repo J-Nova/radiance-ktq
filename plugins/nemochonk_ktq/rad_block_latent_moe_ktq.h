@@ -26,6 +26,7 @@
 #include "rad_nemo_trellis.h"
 #include "rad_block_moe_q_ktq.h"
 #include "rad_block_wide_resid.h"
+#include "rad_weight_ahead.h"
 
 #include <cmath>
 #include <cstdint>
@@ -429,6 +430,7 @@ struct NemoChonkMoe {
     MoeQKTQ           moe{};
     rad_op            op_fc1_qfp8 = 0;
     int64_t           fc1_qfp8_rows = 0;
+    WeightAhead       fc2_ahead{};     /* beside the latent all-reduce (the MTP layer only) */
     rad_op            op_lat_ar = 0, op_lat_ar_ov = 0, op_ln_arn6_ov = 0,
                       op_ln_arn4 = 0, op_ln_arn4_ov = 0, op_ln_arn6_nrank = 0,
                       op_ln_arn6_nrank_ov = 0, op_lat_gather_ar = 0, op_pack_ar3840 = 0,
@@ -1513,6 +1515,7 @@ private:
                 RAD_ISSUE_N(c, op_lat_ar, T * s.latent, brows(w.lat.x, T), RAD_NONE);
             step_ln_nq(c, T);
         }
+        fc2_ahead.step(c, T);
         fc2.step(c, w.ln, w.out, T);
         if (op_fc2_ar) RAD_ISSUE_N(c, op_fc2_ar, T * s.embd, brows(w.out, T), RAD_NONE);
         if (use_side) sd.flush();

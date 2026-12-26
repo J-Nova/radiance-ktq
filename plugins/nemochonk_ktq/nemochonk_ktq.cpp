@@ -416,6 +416,7 @@ struct Layer {
     MoeQKTQ::Src      moe_probed{};
     bool              moe_is_probed = false;
     int64_t           local_eff_w = 0;
+    WeightAhead       next_ahead{};   /* the next block's first GEMM, beside this block's last all-reduce */
 };
 
 struct Model {
@@ -1199,6 +1200,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     w.act = m.act;
     w.route = m.mtp_shortcut_moe ? m.route : m.act;
     w.nt_prep = &m.nt_prep_buf;
+    m.mtp.ahead_off = ctx->weight_prefetch_off;
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
     /* A cache group holds one row format: when the MTP head keeps BF16 beside an FP8 trunk,
      * give it its own core group while sharing the FP8 indexer cache group. */
@@ -1240,6 +1242,8 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.mtp_moe_shape, mc, m.mtp_moe_wire,
                                    Ml5Mtp::kPre,
                                    m.mtp_moe_is_probed ? &m.mtp_moe_probed : nullptr));
+    m.mtp.join_ahead.declare(b, g, m.mtp_moe.fc1, m.mtp.ahead_off);
+    m.mtp_moe.fc2_ahead.declare(b, g, m.mtp_moe.fc2, m.mtp.ahead_off);
     const bool can_fuse_head_ar = (g.world > 1) && m.mtp_moe.shared.sharded;
     RAD_ARCH_TRY(m.mtp.declare_head(b, m.mtp_moe.fc2_sharded, can_fuse_head_ar));
     if (m.mtp.op_head_ar_fused) {
@@ -1871,6 +1875,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     if (lane1_win && !tbo_want) RAD_ARCH_TRY(rad_lane1_window_end(b));
+    for (size_t k = 0; k + 1 < m.layers.size(); ++k) {
+        const Layer& nx = m.layers[k + 1];
+        m.layers[k].next_ahead.declare(b, g, nx.bl.mixer == 'M' ? nx.gdp.in : nx.sdsa.qkv,
+                                       ctx->weight_prefetch_off);
+    }
     m.tbo_enabled = tbo_want && m.dual_lane && m.tbo_cu != 0;
     if (m.tbo_enabled) {
         for (size_t k = 0; k < m.layers.size(); ++k) {
@@ -2446,13 +2455,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
             }
             l.moe.step_post_ar(c, batch);
+            l.next_ahead.step(c, T);
             l.ffn_write.step(c, T);
             continue;
         }
+        if (!l.bl.ffn) l.next_ahead.step(c, T);
         l.mix_write.step(c, T);
         if (!l.bl.ffn) continue;
         if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
         l.dense.step(c, batch);
+        l.next_ahead.step(c, T);
         l.ffn_write.step(c, T);
     }
     if (T > m.readout_fused_rows) m.readout.step(c, T);
