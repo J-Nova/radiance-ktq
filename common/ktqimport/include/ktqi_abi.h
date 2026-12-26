@@ -147,6 +147,7 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
         { "int8_verify", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 8: absent = 0 */
         { "row0",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 9: a row span (ktqi_span_parse) */
         { "rec_rows", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "wcache",   RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* 1: immutable model weight eligible for scratch plane cache */
     };
     static const RadOperandSpec nt_opd[KTQI_N_OPD] = {
         { "a",      RAD_OPD_IN,     0 },

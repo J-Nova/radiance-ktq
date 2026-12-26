@@ -69,6 +69,9 @@ static const RadPluginInfo* INFO = nullptr;
 static void (*PIN)(int, int64_t) = nullptr;   // the plugin's ktqi_test_pin (ktqi_pin.h)
 static void (*FREED)(const void*, int64_t) = nullptr;   // rad_plugin_freed: recycles per-output KS/A8 counter slots
 static void (*ENV_RELOAD)(void) = nullptr;              // ktqi_ks_env_reload_for_test: reloads cached env knobs
+static uint64_t (*WCACHE_HITS)(void) = nullptr;
+static uint64_t (*WCACHE_MISSES)(void) = nullptr;
+static void (*WCACHE_RESET)(void) = nullptr;
 static int64_t PINS[KTQI_PIN_N] = {};        // what this test pinned, for the arena it expects
 static void test_pin(int k, int64_t v) { PINS[k] = v; PIN(k, v); }
 
@@ -90,6 +93,9 @@ static void open_plugin(const char* path) {
     if (!PIN) { std::fprintf(stderr, "%s: no ktqi_test_pin\n", path); std::exit(2); }
     FREED = (void (*)(const void*, int64_t))dlsym(PH, "rad_plugin_freed");
     ENV_RELOAD = (void (*)(void))dlsym(PH, "ktqi_ks_env_reload_for_test");
+    WCACHE_HITS = (uint64_t (*)(void))dlsym(PH, "ktqi_wcache_hits_for_test");
+    WCACHE_MISSES = (uint64_t (*)(void))dlsym(PH, "ktqi_wcache_misses_for_test");
+    WCACHE_RESET = (void (*)(void))dlsym(PH, "ktqi_wcache_reset_for_test");
 }
 
 // ============================================================================= a weight, stored through the hooks
@@ -954,6 +960,87 @@ static void test_mad() {
                                "M4 K" + rate_s(m) + " T " + std::to_string(T) + (gemv ? ": the GEMV" : ": the f16 path"));
             }
         std::printf("M4 mad dispatch by rows: %d wrong\n", bad);
+    }
+    if (WCACHE_HITS && WCACHE_MISSES && WCACHE_RESET && FREED) {
+        // M5: top-of-scratch decoded plane cache across 2-slice interleaved gate_up + down (A8 and T2)
+        int bad = 0;
+        for (int mode = 0; mode < 2; ++mode) {
+            const RadKernelInfo* row = mode == 0 ? RA : RF;
+            const char* ac = mode == 0 ? "a8g128" : "f16";
+            const int M = 512, N_gu = 1024, K_gu = 512, N_dn = 512, K_dn = 512;
+            Weight w_gu = make_weight(58, KTQI_CB_MAD, N_gu, K_gu, true);
+            Weight w_dn = make_weight(64, KTQI_CB_MAD, N_dn, K_dn, false);
+            Params p_gu_ref(1024, N_gu, K_gu, rate_s(58).c_str(), "mad", ac);
+            Params p_dn_ref(1024, N_dn, K_dn, rate_s(64).c_str(), "mad", ac);
+            Params p_gu_wc = p_gu_ref, p_dn_wc = p_dn_ref;
+            p_gu_wc.p.push_back(RAD_INT("wcache", 1));
+            p_dn_wc.p.push_back(RAD_INT("wcache", 1));
+            Dev d_gu, d_dn;
+            if (!expect(store_weight(row, w_gu, p_gu_ref, &d_gu) == RAD_OK &&
+                        store_weight(row, w_dn, p_dn_ref, &d_dn) == RAD_OK, "M5 store_weight")) continue;
+            const Run run{M, RAD_BF16, RAD_BF16, 0, false};
+            Xin xa_gu, xb_gu, xa_dn, xb_dn;
+            make_x(run, K_gu, &xa_gu); make_x(run, K_gu, &xb_gu);
+            make_x(run, K_dn, &xa_dn); make_x(run, K_dn, &xb_dn);
+            Out ref_a_gu = launch(row, p_gu_ref, w_gu, d_gu, run, xa_gu, false);
+            Out ref_b_gu = launch(row, p_gu_ref, w_gu, d_gu, run, xb_gu, false);
+            Out ref_a_dn = launch(row, p_dn_ref, w_dn, d_dn, run, xa_dn, false);
+            Out ref_b_dn = launch(row, p_dn_ref, w_dn, d_dn, run, xb_dn, false);
+
+            RadArgs sa_gu{}, sa_dn{};
+            sa_gu.p = p_gu_wc.p.data(); sa_gu.n_p = (int)p_gu_wc.p.size();
+            sa_dn.p = p_dn_wc.p.data(); sa_dn.n_p = (int)p_dn_wc.p.size();
+            const int64_t sb = std::max(row->scratch(&sa_gu), row->scratch(&sa_dn));
+            void* sc = nullptr;
+            HIPCHECK(hipMalloc(&sc, (size_t)sb));
+            WCACHE_RESET();
+
+            auto run_shared = [&](const Params& pa, const Weight& w, const Dev& d, const Xin& x) -> std::vector<char> {
+                RadTensor t[6]{};
+                t[0] = tensor(x.dev, RAD_BF16, M, w.K, x.pitch);
+                t[1] = tensor(d.rec, KTQI_DT_TILES, w.N / 16, ktqi_row_words(w.K, w.m));
+                t[2] = tensor(d.suh, RAD_F16, 1, w.K);
+                t[3] = tensor(d.svh, RAD_F16, w.N, 1);
+                t[4] = tensor(w.stacked ? d.suh1 : nullptr, RAD_F16, 1, w.K);
+                const size_t yb = (size_t)M * w.N * 2;
+                void* dy = nullptr;
+                HIPCHECK(hipMalloc(&dy, yb));
+                t[5] = tensor(dy, RAD_BF16, M, w.N);
+                RadArgs a{};
+                a.t = t; a.n_t = 6; a.p = pa.p.data(); a.n_p = (int)pa.p.size(); a.world_size = 1;
+                a.scratch = sc; a.scratch_bytes = sb;
+                const int rc = row->launch(&a, nullptr);
+                HIPCHECK(hipDeviceSynchronize());
+                std::vector<char> out(yb);
+                if (rc == RAD_OK) HIPCHECK(hipMemcpy(out.data(), dy, yb, hipMemcpyDeviceToHost));
+                else out.clear();
+                FREED(dy, (int64_t)yb);
+                dfree(dy);
+                return out;
+            };
+
+            const auto wc_a_gu = run_shared(p_gu_wc, w_gu, d_gu, xa_gu);
+            const auto wc_a_dn = run_shared(p_dn_wc, w_dn, d_dn, xa_dn);
+            const uint64_t m_after_a = WCACHE_MISSES(), h_after_a = WCACHE_HITS();
+            const auto wc_b_gu = run_shared(p_gu_wc, w_gu, d_gu, xb_gu);
+            const auto wc_b_dn = run_shared(p_dn_wc, w_dn, d_dn, xb_dn);
+            const uint64_t m_after_b = WCACHE_MISSES(), h_after_b = WCACHE_HITS();
+            FREED(d_gu.rec, (int64_t)(N_gu / 16) * ktqi_row_words(K_gu, 58) * 4);
+            const auto wc_c_gu = run_shared(p_gu_wc, w_gu, d_gu, xa_gu);
+            const uint64_t m_after_c = WCACHE_MISSES();
+
+            const bool ok = expect(m_after_a == 2 && h_after_a == 0 && m_after_b == 2 && h_after_b == 2 && m_after_c == 3 &&
+                                   wc_a_gu == ref_a_gu.y && wc_b_gu == ref_b_gu.y &&
+                                   wc_a_dn == ref_a_dn.y && wc_b_dn == ref_b_dn.y && wc_c_gu == ref_a_gu.y,
+                                   std::string("M5 wcache ") + ac + ": interleaved miss/hit/freed byte-exact");
+            bad += !ok;
+            FREED(sc, sb);
+            dfree(sc);
+            dfree(xa_gu.dev); dfree(xb_gu.dev); dfree(xa_dn.dev); dfree(xb_dn.dev);
+            dfree(d_gu.rec); dfree(d_gu.suh); dfree(d_gu.suh1); dfree(d_gu.svh);
+            dfree(d_dn.rec); dfree(d_dn.suh); dfree(d_dn.suh1); dfree(d_dn.svh);
+        }
+        std::printf("M5 wcache interleaved A8 + T2: %d failed\n", bad);
     }
 }
 

@@ -1650,7 +1650,8 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
       p.top_k = ncols;
       const size_t tiles = (size_t)(ncols / 16) * (K / 16);
       const unsigned wnb = ktqi_cliff_rows((unsigned)((tiles + 7) / 8), 1u, 8u);
-      if (hipLaunchKernel(df, dim3(wnb), dim3(256), qargs, 0, (hipStream_t)stream) != hipSuccess)
+      if ((!qa->raw_hit || c0 != 0) &&
+          hipLaunchKernel(df, dim3(wnb), dim3(256), qargs, 0, (hipStream_t)stream) != hipSuccess)
         return RAD_E_DEVICE;
       const unsigned nnb = (unsigned)(ncols / T2_BN);
       const unsigned grid = ktqi_cliff_rows(nmb * nnb, 1u, 8u);

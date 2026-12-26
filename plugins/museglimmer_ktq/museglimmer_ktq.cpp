@@ -292,12 +292,18 @@ struct Layer {
     rad_op op_kv = 0, op_qkrk = 0, op_attn = 0, op_attn_gate = 0, op_attn_gate_rot = 0;
     rad_op op_attn_tree = 0, op_attn_gate_tree = 0, op_attn_gate_tree_rot = 0;
     rad_op op_sig = 0, op_mul = 0, op_sigmul = 0, op_act_mul = 0;
-    rad_op op_o = 0, op_ar = 0;
+    rad_op op_o = 0, op_ar = 0, op_ar_ov = 0;
     rad_op op_post = 0, op_add = 0, op_post_add = 0, op_sw_attn_ffn = 0, op_sw_attn_ffn_rot = 0;
     rad_op op_ar_post = 0, op_ar_sw_attn_ffn = 0, op_ar_sw_attn_ffn_rot = 0;
-    rad_op op_fnorm = 0, op_gu = 0, op_act = 0, op_down = 0, op_far = 0;
+    rad_op op_fnorm = 0, op_gu = 0, op_act = 0, op_down = 0, op_far = 0, op_far_ov = 0;
     rad_op op_fpost = 0, op_fadd = 0, op_fpost_add = 0, op_sw_ffn_next = 0, op_sw_ffn_next_rot = 0;
     rad_op op_ar_fpost = 0, op_ar_sw_ffn_next = 0, op_ar_sw_ffn_next_rot = 0;
+};
+
+struct SliceTrim {
+    rad_kvgroup kv = 0;
+    rad_op      op = 0;
+    rad_buf     used = 0;
 };
 
 struct Model {
@@ -330,10 +336,13 @@ struct Model {
     rad_op  op_fv_gg = 0, op_fv_cg = 0;
     rad_op  op_fv_ch = 0;
 
-    /* 2-lane TP prefill AR/GEMM overlap and DFlash-2 tree verify */
-    bool    overlap = false;
-    bool    tree    = false;
-    int64_t tree_hi = 0;
+    /* 2-lane TP prefill AR/GEMM overlap, per-slice attention trim, and DFlash-2 tree verify */
+    bool      overlap    = false;
+    bool      slice_attn = false;
+    SliceTrim trim[2]{};
+    int       n_trim     = 0;
+    bool      tree       = false;
+    int64_t   tree_hi    = 0;
 
     /* Vocabulary edges */
     MuseEmbed      embed{};
@@ -1449,10 +1458,64 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.fv_on = true;
     }
 
-    /* 2-lane TP2/TP4 prefill overlap (default ON on exact wire; RADIANCE_MUSE_PREFILL_PIPE=0 disables). */
-    m.overlap = muse_env_on("RADIANCE_MUSE_PREFILL_PIPE", true) && g.world > 1 && g.wire_exact &&
+    /* 2-lane TP2/TP4 prefill overlap (default ON across exact and lossy wht6/ti8 wires;
+     * RADIANCE_MUSE_PREFILL_PIPE=0 disables). Lane-1 reductions declare overlap=1 so they launch
+     * the narrow 8x256 kernel without stealing CUs from concurrent Lane-0 ktqi GEMMs. */
+    m.overlap = muse_env_on("RADIANCE_MUSE_PREFILL_PIPE", true) && g.world > 1 &&
                 g.max_tok >= 2 * kMusePipeMinSlice;
+    for (const Layer& lay : m.layers)
+        m.overlap = m.overlap && lay.op_ar && lay.op_far;
+    if (m.overlap) {
+        auto lane_ar = [&]() -> rad_op {
+            const RadParam lp[] = {
+                RAD_INT("world_size", g.world),
+                RAD_RANGE("numel", kMusePipeMinSlice * g.n_embd, g.max_tok * g.n_embd),
+                RAD_STR("dtype", g.dtype),
+                RAD_INT("exact", g.wire_exact),
+                RAD_INT("min_bytes", g.wire_min_bytes),
+                RAD_INT("overlap", 1),
+            };
+            const rad_op o = g.wire_exact
+                ? rad_decl_op(b, "all_reduce", lp, (int)(sizeof lp / sizeof lp[0]), nullptr, 0)
+                : rad_decl_op_optional(b, "all_reduce", lp, (int)(sizeof lp / sizeof lp[0]),
+                                       nullptr, 0);
+            if (!o || !rad_op_resolved(b, o)) return 0;
+            return rw(b, o, {m.b_h}, {m.b_h});
+        };
+        bool lane_ok = true;
+        for (Layer& lay : m.layers) {
+            lay.op_ar_ov  = lane_ar();
+            lay.op_far_ov = lane_ar();
+            if (!lay.op_ar_ov || !lay.op_far_ov) lane_ok = false;
+        }
+        if (!lane_ok) {
+            for (Layer& lay : m.layers) lay.op_ar_ov = lay.op_far_ov = 0;
+            m.overlap = false;
+        }
+    }
     if (m.overlap) RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_h));
+    /* Per-slice attention via kv_len_trim on 1-sequence steps so each Lane-1 all_reduce overlaps
+     * an entire Attention or MLP block instead of only Slice B's o_proj / QKV. */
+    if (m.overlap && muse_env_on("RADIANCE_MUSE_SLICE_ATTN", true)) {
+        bool ok = !g.rope_mc && rad_op_declared(b, "kv_len_trim");
+        for (const Layer& lay : m.layers) ok = ok && lay.op_qkrk != 0 && lay.op_attn != 0;
+        const rad_kvgroup kvs[2] = { m.kv_win, m.kv_full };
+        for (int k = 0; k < 2 && ok; ++k) {
+            SliceTrim& t = m.trim[m.n_trim];
+            t.kv = kvs[k];
+            t.used = decl_b(b, nm.f("slice_used_%d", m.n_trim), RAD_I32, {g.max_seqs});
+            ok = t.used && rad_buf_concurrent(b, t.used) == RAD_OK;
+            t.op = ok ? rw(b, RAD_OP(b, "kv_len_trim",
+                                     RAD_PARAMS(RAD_RANGE("trim", 1, g.max_tok),
+                                                RAD_INT("max_seqs", g.max_seqs)),
+                                     RAD_NOWEIGHTS),
+                           {}, {t.used})
+                      : 0;
+            ok = ok && t.op;
+            if (ok) ++m.n_trim;
+        }
+        m.slice_attn = ok && m.n_trim == 2;
+    }
 
     /* Gather logit rows first, then run final plain RMSNorm carrying output_multiplier in-place
      * on b_hout (cuts final-norm work by up to max_tok / n_out on prefill while preserving the
@@ -1796,6 +1859,29 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                     brows(m.b_attn, T));
     };
 
+    auto run_attend_rows = [&](size_t li, int64_t r0, int64_t n, RadOperand used_op) {
+        const Layer& l = m.layers[li];
+        const rad_kvgroup kg = l.full ? m.kv_full : m.kv_win;
+        const RadKVGroupBatch* kvb = kv_batch(batch, kg);
+        const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
+        const int32_t* table = kvb ? kvb->block_table  : nullptr;
+        RAD_ISSUE_N(c, l.op_qkrk, n,
+                    brow_slice(m.b_q, r0, n, q_dim),
+                    brow_slice(m.b_k, r0, n, kv_dim),
+                    brow_slice(m.b_v, r0, n, kv_dim),
+                    l.rope ? praw(batch->positions ? batch->positions + r0 : nullptr, RAD_I32, n)
+                           : RAD_NONE,
+                    praw(slot ? slot + r0 : nullptr, RAD_I32, n),
+                    kv_cache(kg, (int)li),
+                    (l.rope && m.op_rope_cs) ? brow_slice(m.b_rope_cs, r0, n, m.g.head_dim)
+                                             : RAD_NONE);
+        RAD_ISSUE_N(c, l.op_attn, n,
+                    brow_slice(m.b_q, r0, n, q_dim), kv_cache(kg, (int)li),
+                    praw2(table, RAD_I32, 1, kvb ? kvb->block_table_pitch : 0),
+                    used_op, RAD_NONE, RAD_NONE, RAD_NONE,
+                    brow_slice(m.b_attn, r0, n, q_dim));
+    };
+
     auto run_o_slice = [&](size_t li, int64_t r0, int64_t n) {
         const Layer& l = m.layers[li];
         const KtqAq* aqo = l.aq_o.issue_rows(c, r0, n);
@@ -1925,8 +2011,60 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
         return aq_next;
     };
 
+    if (m.slice_attn && batch->n_seq == 1) {
+        auto used_of = [&](rad_kvgroup kg, bool slice_a) -> RadOperand {
+            if (slice_a) {
+                for (int i = 0; i < m.n_trim; ++i)
+                    if (m.trim[i].kv == kg) return brows(m.trim[i].used, 1);
+            }
+            const RadKVGroupBatch* kvb = kv_batch(batch, kg);
+            return praw(kvb ? kvb->seqused : nullptr, RAD_I32, 1);
+        };
+        for (int i = 0; i < m.n_trim; ++i) {
+            const RadKVGroupBatch* kvb = kv_batch(batch, m.trim[i].kv);
+            RAD_ISSUE_N(c, m.trim[i].op, bn,
+                        praw(kvb ? kvb->seqused : nullptr, RAD_I32, 1),
+                        praw(batch->positions ? batch->positions + b0 : nullptr, RAD_I32, bn),
+                        brows(m.trim[i].used, 1));
+        }
+        for (size_t li = 0; li < L; ++li) {
+            const Layer& l = m.layers[li];
+            const rad_kvgroup kg = l.full ? m.kv_full : m.kv_win;
+            const rad_op ar_att = l.op_ar_ov ? l.op_ar_ov : l.op_ar;
+            const rad_op ar_ff  = l.op_far_ov ? l.op_far_ov : l.op_far;
+            bool hr_a = false, hr_b = false;
+            const KtqAq* aq_a = li > 0 ? join_ff(li - 1, a0, an, true, hr_a) : nullptr;
+            run_attn_in(li, a0, an, aq_a, hr_a);
+            run_attend_rows(li, a0, an, used_of(kg, true));
+            run_o_slice(li, a0, an);
+            if (li > 0) join_back();               /* previous layer FFN AR, slice B */
+            reduce(ar_att, a0, an);
+            const KtqAq* aq_b = li > 0 ? join_ff(li - 1, b0, bn, true, hr_b) : nullptr;
+            run_attn_in(li, b0, bn, aq_b, hr_b);
+            run_attend_rows(li, b0, bn, used_of(kg, false));
+            run_o_slice(li, b0, bn);
+            join_back();                           /* attention AR, slice A */
+            reduce(ar_att, b0, bn);
+            run_mlp_slice(li, a0, an);
+            join_back();                           /* attention AR, slice B */
+            reduce(ar_ff, a0, an);
+            run_mlp_slice(li, b0, bn);
+            join_back();                           /* FFN AR, slice A */
+            reduce(ar_ff, b0, bn);
+        }
+        bool dummy_hr = false;
+        join_ff(L - 1, a0, an, false, dummy_hr);
+        join_back();                               /* last layer FFN AR, slice B */
+        join_ff(L - 1, b0, bn, false, dummy_hr);
+        if (!lanes_ok)
+            rad_step_fail(c, "museglimmer_ktq: prefill overlap failed to synchronize second lane");
+        return;
+    }
+
     for (size_t li = 0; li < L; ++li) {
         const Layer& l = m.layers[li];
+        const rad_op ar_att = l.op_ar_ov ? l.op_ar_ov : l.op_ar;
+        const rad_op ar_ff  = l.op_far_ov ? l.op_far_ov : l.op_far;
         if (li == 0) {
             run_attn_in(0, a0, an, nullptr, false);
             run_attn_in(0, b0, bn, nullptr, false);
@@ -1940,16 +2078,16 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
         }
         run_attend_whole(li);
         run_o_slice(li, a0, an);
-        reduce(l.op_ar, a0, an);
+        reduce(ar_att, a0, an);
         run_o_slice(li, b0, bn);
         join_back();                           /* attention AR, slice A */
-        reduce(l.op_ar, b0, bn);
+        reduce(ar_att, b0, bn);
         run_mlp_slice(li, a0, an);
         join_back();                           /* attention AR, slice B */
-        reduce(l.op_far, a0, an);
+        reduce(ar_ff, a0, an);
         run_mlp_slice(li, b0, bn);
         join_back();                           /* FFN AR, slice A */
-        reduce(l.op_far, b0, bn);
+        reduce(ar_ff, b0, bn);
     }
 
     bool dummy_hr = false;

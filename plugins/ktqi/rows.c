@@ -714,6 +714,7 @@ void rad_plugin_freed(const void* base, int64_t bytes) {
     ktqi_nt_freed(base, bytes);
     ktqi_a8_freed(base, bytes);
     ktqi_moe_ssuh_freed(base, bytes);
+    ktqi_wcache_freed(base, bytes);
 }
 
 /* Concurrent (the engine may overlap launches with disjoint operands and scratch): the dense rows,

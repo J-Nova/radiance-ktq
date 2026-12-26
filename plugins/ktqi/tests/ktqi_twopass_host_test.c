@@ -3112,8 +3112,12 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(1, 1024, 5120) == 10, "V: Qwen3.8 attn_k (1024x5120, cb=8) unchanged ks=10");
         check(ktqi_ks_slices_for_test(1, 5120, 6144) == 8, "V: Qwen3.8 attn_o (5120x6144, cb=40) unchanged ks=8");
         check(ktqi_ks_slices_for_test(1, 34816, 5120) == 2, "V: Qwen3.8 gate_up unchanged ks=2");
-        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 2, "V: Muse TP2 o_proj (6656x2048) default ks=2");
-        check(ktqi_ks_slices_for_test(1, 6656, 1024) == 1, "V: Muse TP4 o_proj (6656x1024) default ks=1");
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 5, "V: Muse TP2 o_proj (6656x2048) relaxes under-filled min_blocks=3 -> ks=5 (260 WGs)");
+        check(ktqi_ks_slices_for_test(1, 6656, 1024) == 2, "V: Muse TP4 o_proj (6656x1024) relaxes under-filled min_blocks=3 -> ks=2 (104 WGs)");
+        check(ktqi_ks_slices_for_test(7, 2048, 5376) == 14, "V: Gemma4-31B TP2 SWA k/v (2048x5376) relaxes under-filled min_blocks=3 -> ks=14 (224 WGs)");
+        check(ktqi_ks_slices_for_test(7, 4096, 5376) == 14, "V: Gemma4-31B TP2 SWA q (4096x5376) relaxes under-filled min_blocks=3 -> ks=14 (448 WGs)");
+        check(ktqi_ks_slices_for_test(7, 5376, 4096) == 10, "V: Gemma4-31B TP2 SWA o (5376x4096) relaxes under-filled min_blocks=3 -> ks=10 (420 WGs)");
+        check(ktqi_ks_slices_for_test(7, 2048, 6656) == 17, "V: Muse TP2 q/gate (2048x6656) relaxes under-filled min_blocks=3 -> ks=17 (272 WGs)");
         check(ktqi_ks_slices_for_test(1, 128, 128) == 1, "V: tiny K=128 (nkb=1) -> ks=1");
         /* Cliff-safe ks_slices: Gemma 4 12B down_proj (cbs=30, K=15360): s=17 -> 2040 waves (cliff), steps to s=16 (1920 waves). */
         check(ktqi_ks_slices_for_test(1, 3840, 15360) == 16, "V: Gemma4-12B down_proj (3840x15360) escapes 2040-wave cliff -> ks=16");
@@ -3144,7 +3148,7 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(1, 2048, 4096) == 2, "V: KTQI_DEC_MIN_BLOCKS=32 clamps to 16 (nkb=32 -> ks=2)");
         setenv("KTQI_DEC_MIN_BLOCKS", "bad", 1);
         ktqi_ks_env_reload_for_test();
-        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 2, "V: KTQI_DEC_MIN_BLOCKS=bad falls back to default 6");
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 5, "V: KTQI_DEC_MIN_BLOCKS=bad falls back to auto under-fill ks=5");
         check(ktqi_ks_slices_for_test(1, 5120, 6144) == 8, "V: KTQI_DEC_MIN_BLOCKS=bad keeps default 6 for nkb=48");
         unsetenv("KTQI_DEC_MIN_BLOCKS");
 
@@ -3186,8 +3190,8 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_t2_group_for(32, 6656, 64) == 8, "V: auto T2_GROUP bm=64 nmb=32 K=6656 -> 8");
         check(ktqi_t2_group_for(64, 6656, 64) == 8, "V: auto T2_GROUP bm=64 nmb=64 K=6656 -> 8");
         check(ktqi_t2_group_for(4, 6656, 64) == 4, "V: auto T2_GROUP bm=64 nmb=4 -> 4 (clamped to nmb)");
-        check(ktqi_t2_group_for(32, 6656, 128) == 4, "V: auto T2_GROUP bm=128 nmb=32 K=6656 -> 4");
-        check(ktqi_t2_group_for(32, 18432, 128) == 4, "V: auto T2_GROUP bm=128 nmb=32 K=18432 -> 4");
+        check(ktqi_t2_group_for(32, 6656, 128) == 8, "V: auto T2_GROUP bm=128 nmb=32 K=6656 -> 8 (1024-row L3 group)");
+        check(ktqi_t2_group_for(32, 18432, 128) == 5, "V: auto T2_GROUP bm=128 nmb=32 K=18432 -> 5 (24 MiB cap)");
         check(ktqi_t2_group_for(32, 36864, 128) == 2, "V: auto T2_GROUP bm=128 nmb=32 K=36864 -> 2 (24 MiB cap)");
         check(ktqi_t2_group_for(2, 6656, 128) == 2, "V: auto T2_GROUP bm=128 nmb=2 -> 2 (clamped to nmb)");
         setenv("KTQI_T2_GROUP", "16", 1);
@@ -3200,7 +3204,7 @@ static void test_narrow_ks_and_nt_prep(void) {
         setenv("KTQI_T2_GROUP", "bad", 1);
         ktqi_ks_env_reload_for_test();
         check(ktqi_t2_group_for(32, 6656, 64) == 8, "V: KTQI_T2_GROUP=bad falls back to auto 8 (bm=64)");
-        check(ktqi_t2_group_for(32, 6656, 128) == 4, "V: KTQI_T2_GROUP=bad falls back to auto 4 (bm=128)");
+        check(ktqi_t2_group_for(32, 6656, 128) == 8, "V: KTQI_T2_GROUP=bad falls back to auto 8 (bm=128)");
         unsetenv("KTQI_T2_GROUP");
 
         /* KTQI_T2_BM (64|128|auto) and KTQI_PIN_T2_BM dispatch selection. */
@@ -3263,6 +3267,37 @@ static void test_narrow_ks_and_nt_prep(void) {
         ktqi_ks_env_reload_for_test();
         check(ktqi_alds_min_rows() == 9, "V: KTQI_ALDS_MIN_ROWS out-of-range falls back to 9");
         unsetenv("KTQI_ALDS_MIN_ROWS");
+
+        /* KTQI_WCACHE toggle (0..1, default 1) and stacked gate_up+down pair scratch sizing. */
+        unsetenv("KTQI_WCACHE");
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_wcache_on() == 1, "V: KTQI_WCACHE default enabled (1)");
+        {
+            RadParam pw[7] = {
+                { "M", RAD_P_INT, 4096, 0.0, NULL, 0, 0 },
+                { "N", RAD_P_INT, 21504, 0.0, NULL, 0, 0 },
+                { "K", RAD_P_INT, 5376, 0.0, NULL, 0, 0 },
+                { "rate", RAD_P_STR, 0, 0.0, "4", 0, 0 },
+                { "codebook", RAD_P_STR, 0, 0.0, "mad", 0, 0 },
+                { "act", RAD_P_STR, 0, 0.0, "a8g128", 0, 0 },
+                { "wcache", RAD_P_INT, 1, 0.0, NULL, 0, 0 },
+            };
+            RadArgs aw;
+            memset(&aw, 0, sizeof aw);
+            aw.p = pw;
+            aw.n_p = 6;
+            const int64_t sb_plain = ktqi_nt_scratch(&aw);
+            aw.n_p = 7;
+            const int64_t sb_pair = ktqi_nt_scratch(&aw);
+            check(sb_pair > sb_plain && sb_pair <= KTQI_A8_CHUNK_BYTES,
+                  "V: ktqi_nt_scratch reserves gate_up+down pair cache when wcache=1");
+            setenv("KTQI_WCACHE", "0", 1);
+            ktqi_ks_env_reload_for_test();
+            check(ktqi_wcache_on() == 0 && ktqi_nt_scratch(&aw) == sb_plain,
+                  "V: KTQI_WCACHE=0 disables pair scratch reservation");
+        }
+        unsetenv("KTQI_WCACHE");
+        ktqi_ks_env_reload_for_test();
 
         setenv("KTQI_KS_OVERRIDE", "4", 1);
         ktqi_ks_env_reload_for_test();

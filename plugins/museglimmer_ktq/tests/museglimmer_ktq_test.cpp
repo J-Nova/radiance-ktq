@@ -1104,6 +1104,26 @@ void test_optimize_to_death_paths() {
         assert(p_mid.size() == 1 && p_mid[0]->step_fail.empty());
         assert(report_lint(lint_step(b, view(p_mid))) == 0);
         assert(count_issued(b, *p_mid[0], "ktqi_nt_prep") == 0);  /* A8 prefill uses ktqi_actq */
+        assert(count_issued(b, *p_mid[0], "kv_len_trim") == 2);   /* 1-seq slice_attn trims win + full */
+        int n_ov_ar = 0;
+        for (const auto& is : p_mid[0]->issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (o && o->op == "all_reduce" && param_i(*o, "overlap", 0) == 1) ++n_ov_ar;
+        }
+        assert(n_ov_ar == 4 * (kLayers - 1));
+
+        /* Lossy wire (tp_wire_lossy = 1, wht6) also enables 2-lane overlap=1 prefill by default. */
+        {
+            RadBuildCtx ctx_w = ctx;
+            ctx_w.tp_wire_lossy = 1;
+            RadBuilder bw;
+            assert(museglimmer_ktq::declare(&bw, mk.meta(), &ctx_w) == RAD_OK);
+            assert(!bw.concurrent.empty());
+            auto pk_w = kit(bw, {}, { 1024 });
+            auto p_w = run_passes(bw, museglimmer_ktq::step, { pk_w.get() }, 0, 2);
+            assert(p_w.size() == 1 && p_w[0]->step_fail.empty());
+            assert(report_lint(lint_step(bw, view(p_w))) == 0);
+        }
         unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
     }
 
