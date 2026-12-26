@@ -1,5 +1,5 @@
-# ling-31-air-vl-ktq.recipe -- LingSante-3.1-air-VL (text-only serving) over an exllamav3
-# KTQ output level <level>.
+# ling-31-air-vl-ktq.recipe -- LingSante-3.1-air-VL (text-only serving) over a KTQ output
+# level <level>.
 #
 #   tools/ktq_level_stamp.py <level>        # once, before converting
 #   tools/ktq_recipe_check.py \

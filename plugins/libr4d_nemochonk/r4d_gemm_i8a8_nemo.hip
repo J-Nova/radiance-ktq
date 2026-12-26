@@ -15,7 +15,7 @@
  *     32-col/blk KW=4 for N <= 2048, 64-col/blk KW=6 for N in {2816, 3072, 4096},
  *     and 128-col/blk KW=6 zero-scratch (out_g=128) / 2-block/group (out_g=256) for N >= 5632.
  *
- * Weight layout tags ("r4d.i8h.w.frag64", "r4d.i8.s.t16", "r4d.iq8r.s.t16") match stock v2.11.0
+ * Weight layout tags ("r4d.i8h.w.frag64", "r4d.i8.s.t16", "r4d.iq8r.s.t16") match stock
  * libr4d byte-for-byte so decode and prefill share one weight allocation.
  */
 

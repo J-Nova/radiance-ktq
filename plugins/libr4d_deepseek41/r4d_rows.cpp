@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_deepseek41.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 53 exports for libr4d_deepseek41.
  *
  * Pure host C++ (no <hip/hip_runtime.h>). Every overridden stock op reproduces the exact stock
- * ABI 52 schema from abi/rad_op_schemas.h (0 rad-schemas disagreements). */
+ * ABI 53 schema from abi/rad_op_schemas.h (0 rad-schemas disagreements). */
 
 #include "r4d_plugin.h"
 #include "rad_abi_layout.h"
@@ -35,7 +35,7 @@
 
 /* ============================================================================ op schemas */
 
-/* 9 stock ABI 52 schemas (exact match to abi/rad_op_schemas.h). */
+/* 9 stock ABI 53 schemas (exact match to abi/rad_op_schemas.h). */
 static const RadParamSpec pAllReduce[] = {
     P_INT("world_size"), P_INT("numel"), P_STR("dtype"), P_INT("exact"),
     P_INTO("min_bytes"), P_INTO("hops"), P_INTO("overlap"),
@@ -230,7 +230,7 @@ static const RadOpSchema kSchemas[] = {
 };
 
 /* ============================================================================ constraints
- * Note: RAD_C_IN value lists are space-separated in ABI 52. Never place RAD_C_DIV or a >1 lower
+ * Note: RAD_C_IN value lists are space-separated in ABI 53. Never place RAD_C_DIV or a >1 lower
  * bound on dynamic ranged parameters (such as `numel`) so band selection at the upper bound never
  * rejects smaller or odd runtime issue sizes. */
 
@@ -478,7 +478,7 @@ static const RadKernelInfo kRows[] = {
       nullptr, nullptr, r4d_rad_ds41_rmsnorm_rope_rt_kv_store,
       nullptr, nullptr, nullptr, r4d_shape_ds41_rmsnorm_rope_rt_kv_store, nullptr, nullptr, 0 },
 
-    /* 17: Chained streamed 8-key FP8 index_score. */
+    /* 18: Chained streamed 8-key FP8 index_score. */
     { "ds41_index_score_fp8_fast", "index_score", "attn",
       "chained streamed 8-key FP8 index_score (H=32, D=128, M<=48)",
       "M<=48, heads=32, dim=128, ratio=1..2, key_format=e4m3_ue8m0_32", "bit-exact with stock scalar kernel",
@@ -486,7 +486,7 @@ static const RadKernelInfo kRows[] = {
       nullptr, nullptr, r4d_rad_ds41_index_score_fp8,
       nullptr, nullptr, nullptr, r4d_shape_ds41_index_score, nullptr, nullptr, 0 },
 
-    /* 18: Chained register-held top-512 index_topk. */
+    /* 19: Chained register-held top-512 index_topk. */
     { "ds41_index_topk_512_fast", "index_topk", "select",
       "chained register-held top-512 radix select with clean C<=2048 and C>131072 paths",
       "M<=48, topk=512, ratio=1..2", "bit-exact stable top-512",
@@ -494,7 +494,7 @@ static const RadKernelInfo kRows[] = {
       nullptr, nullptr, r4d_rad_ds41_index_topk_512,
       r4d_rad_ds41_index_topk_scratch, nullptr, nullptr, r4d_shape_ds41_index_topk, nullptr, nullptr, 0 },
 
-    /* 19: Chained DSpark full-vocabulary Markov walk step. */
+    /* 20: Chained DSpark full-vocabulary Markov walk step. */
     { "ds41_dspark_walk_step_chained", "dspark_walk_step", "dflash",
       "chained DSpark full-vocabulary Markov walk step (form 0 and LDS form 1)",
       "rank in [32,512] div 32, f32 logits, bf16 pred/succ", "bit-exact with stock dspark_walk_step",
@@ -502,7 +502,7 @@ static const RadKernelInfo kRows[] = {
       nullptr, nullptr, r4d_rad_ds41_dspark_walk_step,
       nullptr, nullptr, nullptr, r4d_shape_ds41_dspark_walk_step, nullptr, nullptr, 0 },
 
-    /* 20: Chained persistent direct-dot MXFP4 MoE decode. */
+    /* 21: Chained persistent direct-dot MXFP4 MoE decode. */
     { "ds41_moe_mxfp4_decode", "moe_gemm_q", "moe",
       "chained persistent ballot-compacted direct-dot MXFP4 MoE decode",
       "M<=48, mxfp4a8, group=128, a_group=128|32, parts=1|2, n_expert<=512", "exact E2M1xE4M3 fdot2 + E8M0",
@@ -510,7 +510,7 @@ static const RadKernelInfo kRows[] = {
       nullptr, nullptr, r4d_rad_ds41_moe_mxfp4_decode,
       nullptr, r4d_ds41_layout_moe_mxfp4, nullptr, r4d_shape_ds41_moe_gemm_q, nullptr, nullptr, 0 },
 
-    /* 21: Chained clamped SwiGLU + FP8 quant. */
+    /* 22: Chained clamped SwiGLU + FP8 quant. */
     { "ds41_swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8", "moe",
       "chained clamped SwiGLU + per-128 FP8 quantizer",
       "group=128, n%4==0, bf16", "bit-exact with libgeneric swiglu_clamped_quant_fp8",
@@ -577,7 +577,7 @@ extern "C" int r4d_ds41_check_kfd_topology(const char* root) {
     return RAD_OK;
 }
 
-/* ============================================================================ ABI 52 exports */
+/* ============================================================================ ABI 53 exports */
 
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
@@ -628,7 +628,7 @@ extern "C" int rad_kernel_chain(int i) {
 }
 
 extern "C" int rad_kernel_collective(int i) {
-    /* All 14 collective rows implement ABI 52 early link-gate release over P2P (RAD_LINK_ENDED)
+    /* All 14 collective rows implement ABI 53 early link-gate release over P2P (RAD_LINK_ENDED)
      * and fall back to RAD_OK through the host mailbox so the engine holds the gate. */
     return (i >= 0 && i < kNumCollectiveRows) ? 2 : 0;
 }

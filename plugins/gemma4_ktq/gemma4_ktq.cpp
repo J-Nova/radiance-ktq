@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/gemma4_bf16 (v2.9.0), modified for KTQ.
-/* gemma4_ktq.cpp -- Gemma 4 and MedGemma 2 dense and MoE KTQ architecture plugin (Plugin ABI 52).
+/* gemma4_ktq.cpp -- Gemma 4 and MedGemma 2 dense and MoE KTQ architecture plugin (Plugin ABI 53).
  *
  * Extends stock arch/gemma4_bf16/gemma4_bf16.cpp with KTQ trellis trunk linears (G4Linear),
  * per-tensor rotated int8 (i8a8h), quantized and host token tables (G4TokTable), sandwich AQ,
@@ -2390,12 +2390,14 @@ struct G4Junction {
 };
 
 /* ---- a vocabulary table: the token table (token_embd, n_embd wide) or the per-layer table of the
- * E-series (ple_token_embd, n_layer x n_ple wide), in one of the three forms qwen35_ktq serves:
- *   bf16   the checkpoint's, gathered by embed_lookup from this rank's vocabulary slice
- *   tq     codebook-quantised under fwht128, gathered by embed_tq. Recipe: `<stem>.weight rtn
- *          table=w4nl group=128 scale=bf16 transform=fwht128 rule=search` (any 2^B values, B <= 8)
- *   ktqi  a trellis, gathered by embed_ktqi. Recipe: `<stem>.weight ktqi src=<level>
- *          codebook=mad [rows=r16]`
+ * E-series (ple_token_embd, n_layer x n_ple wide), in one of the five forms gemma4_ktq serves:
+ *   bf16       the checkpoint's, gathered by embed_lookup from this rank's vocabulary slice
+ *   tq         codebook-quantised under fwht128, gathered by embed_tq. Recipe: `<stem>.weight rtn
+ *              table=w4nl group=128 scale=bf16 transform=fwht128 rule=search` (any 2^B values, B <= 8)
+ *   ktqi       a trellis, gathered by embed_ktqi. Recipe: `<stem>.weight ktqi src=<level>
+ *              codebook=mad [rows=r16]`
+ *   planes     affine per-row/group host table, gathered by embed_lookup_planes
+ *   ktq_hpack  Huffman-packed host table, gathered by embed_lookup_packed
  * Both quantised gathers read the whole vocabulary, so their tables are declared at n_vocab_all and
  * not sharded: every rank holds all of it. The placement pins in host memory a table that a token
  * gather alone reads (is_embedding_table, which counts embed_tq and embed_ktqi as token gathers),

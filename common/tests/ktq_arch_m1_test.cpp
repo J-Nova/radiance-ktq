@@ -2,12 +2,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 Nunze
-/* ktq_arch_m1_test.cpp -- host unit tests for common/ktq_arch contracts:
- *   1. decl_ktq_weight_span with RAD_SHARD_COL (TP4 uneven spans, stacked suh.1, and 128-col alignment refusals).
- *   2. MoeQKTQ with ungated && expert_ktqi (probe, declare with src.norm == nullptr, moe_ktq_up + moe_ktq_down,
- *      step issues, and stacked up refusal).
- *   3. MoeQKTQ SideOps shared_side overlap across TP1/TP2/TP4, BF16 and KTQ shared experts, and multi-pass
- *      step_rows. */
+/* ktq_arch_m1_test.cpp -- host unit tests for common/ktq_arch, common/ktqimport, and plugin contracts:
+ *   1. ktq_kernel_opts.h scope and automatic int8_verify rules.
+ *   2. decl_ktq_weight_span with RAD_SHARD_COL and row_parts (TP4 uneven spans, stacked suh.1, refusals).
+ *   3. MoeQKTQ with ungated && expert_ktqi, width-sharded TP2/EP, moe_gather_inv_i8g, and protected BF16.
+ *   4. MoeQKTQ SideOps and hyv4flash shared_side overlap across TP1/TP2/TP4, BF16/KTQ shared experts, and multi-pass.
+ *   5. M1 hardening contracts (KtqAq, ktq_fuse.h, MlpKTQ, KtqiMoeBank, MoeQKTQ) and dual-read compatibility
+ *      (ktqi + legacy exl3i, ktq.act.* + exl3.act.*, C99 decoder oracle).
+ *   6. Round-2 audit contracts (span overflow, rerank_row, hpack, and r4d_rows_pitch_ge). */
 
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG
@@ -1971,7 +1973,7 @@ static void test_ktq_dual_read_compat() {
         assert(rad_fake::count_op(b, KTQI_OP_NT) == 2);
     }
 
-    /* 5. C99 decoder oracle (ktq_decode.c + ktqi_decode.c) basic invariants */
+    /* 4. C99 decoder oracle (ktq_decode.c + ktqi_decode.c) basic invariants */
     {
         assert(ktq_half_to_float(ktq_half_from_double(1.5)) == 1.5f);
         assert(ktq_half_to_float(ktq_half_from_double(-0.25)) == -0.25f);

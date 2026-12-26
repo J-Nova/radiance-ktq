@@ -2,18 +2,19 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for KTQ and libr4d_nemochonk.
-/* rad_block_sdsa.h: NemoChonk-Nano sparse attention mixer (the `*` sublayers).
- * Runs a NoPE DSA Lightning Indexer (4 heads x 128, top-2048 per query row) and multi-query
- * attention (16 query heads, 1 replicated K/V head of dim 256, scale 1/16).
+/* rad_block_sdsa.h: NemoChonk sparse attention mixer (the `*` sublayers).
+ * Runs a NoPE DSA Lightning Indexer (4 heads x 128 on Nano-95B, 8 heads x 128 on Flash-422B;
+ * top-2048 per query row) and multi-query attention (16 query heads on Nano-95B, 32 on Flash-422B;
+ * 1 replicated K/V head of dim 256, scale 1/16).
  *
  * Pipeline:
- *   in -> q|k|v LinearQ [16 x 256 | 256 | 256] -> kv_store or kv_store_fp8ds (core cache)
- *      -> layernorm (q_input_norm, eps 1e-6) -> wq_b [4 x 128] -> dsa_quant (indexer query)
- *      -> [wk; weights_proj] [128 | 4] -> layernorm (k_norm) -> dsa_quant -> dsa_index_store
+ *   in -> q|k|v LinearQ [H x 256 | 256 | 256] -> kv_store or kv_store_fp8ds (core cache)
+ *      -> layernorm (q_input_norm, eps 1e-6) -> wq_b [idx_heads x 128] -> dsa_quant (indexer query)
+ *      -> [wk; weights_proj] [128 | idx_heads] -> layernorm (k_norm) -> dsa_quant -> dsa_index_store
  *      -> dsa_token_score -> dsa_token_select (top 2048, or dense bypass when live_cols <= 2048)
  *      -> mqa_attn_sparse -> wo LinearQ -> optional all_reduce
  *
- * Tensor parallelism splits the 16 query heads across ranks and replicates the single K/V head
+ * Tensor parallelism splits the query heads across ranks and replicates the single K/V head
  * and the indexer caches on every rank. Core KV supports BF16 (1 KiB/token) or FP8 (528 B/token). */
 #ifndef RAD_BLOCK_NEMOCHONK_SDSA_H
 #define RAD_BLOCK_NEMOCHONK_SDSA_H
@@ -38,9 +39,9 @@ struct Sdsa {
      * so the page only sizes the block tables (ERNIE pages its latent at 1 for KV streaming, which
      * this block does not do). */
     static constexpr int64_t kKvBlock  = 16;
-    static constexpr int64_t kIdxBytes = kIdxDim + 4;      /* 128 E4M3 + one f32 scale (sec.5.2) */
-    static constexpr int64_t kFp8Row   = 2 * kHeadDim + 4 * (2 * kHeadDim / 128); /* 528 (sec.5.1) */
-    static constexpr double  kScale    = 0.0625;           /* head_dim ** -0.5 (sec.3) */
+    static constexpr int64_t kIdxBytes = kIdxDim + 4;      /* 128 E4M3 + one f32 scale */
+    static constexpr int64_t kFp8Row   = 2 * kHeadDim + 4 * (2 * kHeadDim / 128); /* 528 */
+    static constexpr double  kScale    = 0.0625;           /* head_dim ** -0.5 */
     static constexpr double  kIdxEps   = 1e-6;             /* indexer_norm_eps, both LayerNorms */
     /* The score plane's budget: rows of max_ctx f32 scores, the step scored in slices of that many
      * rows when it is taller (ERNIE's rule). */
@@ -51,7 +52,7 @@ struct Sdsa {
     static constexpr int64_t kScoreMedCols    = 65536;
 
     struct Config {
-        /* The 528-byte FP8 core row (sec.5.1) instead of bf16 [K | V]. */
+        /* The 528-byte FP8 core row instead of bf16 [K | V]. */
         bool fp8_kv = false;
         /* Issue the all-reduce of wo's output here (world > 1). Off when the caller folds the
          * reduction into its residual update. */
@@ -516,7 +517,7 @@ struct Sdsa {
         if (!op_iqq) return RAD_E_INVAL;
 
         /* 4. Indexer key and head weights: one bf16 GEMM of x by [wk; weights_proj] (no qscale
-         * in the checkpoint; sec.2), k_norm, FP8 per token, into the index cache. */
+         * in the checkpoint), k_norm, FP8 per token, into the index cache. */
         Geom bg = g;
         bg.w_bf16 = true;
         RAD_ARCH_TRY(idx_wkw.declare(b, nm, bg, wkw_stem, idx_kw, E,
@@ -692,7 +693,7 @@ struct Sdsa {
             }
         }
 
-        /* 5. Score and select (sec.4.3-4.4): per-layer disjoint score planes (short <= 16K,
+        /* 5. Score and select: per-layer disjoint score planes (short <= 16K,
          * med <= 64K, long <= max_ctx) share one 256 MiB arena region with zero extra VRAM while
          * avoiding 40+ tiny row slices during <= 64K prefill. */
         auto decl_score_tier = [&](const char* tag, int64_t cols, int64_t buf_rows,
@@ -802,7 +803,7 @@ struct Sdsa {
             }
         }
 
-        /* 6. The attention over the selected slots (sec.3), then wo. Map wo early (without
+        /* 6. Attention over the selected slots, then wo. Map wo early (without
          * mutating wo.reads_x) to inspect its encoding for mixed-BF16 / trellis compatibility. */
         if (!wo.mapped) {
             RAD_ARCH_TRY(map_linear(b, nm.f("%s.weight", wo_stem),
@@ -837,7 +838,7 @@ struct Sdsa {
                      { w.qkv, w.slots, w.length }, { w.attn.x });
         if (!op_attn) return RAD_E_INVAL;
         if (prune) RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(q_pruned)));
-        /* Optional stock v2.11.0 fused o_q/o_scale epilogue for decode (M <= 64, default ON when
+        /* Optional stock fused o_q/o_scale epilogue for decode (M <= 64, default ON when
          * resolved and wo consumes rotated int8; disable with RADIANCE_NEMO_SDSA_FUSED_OQ=0). */
         op_attn_oq = 0;
         op_attn_pf = 0;

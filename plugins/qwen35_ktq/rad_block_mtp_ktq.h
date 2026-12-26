@@ -8,8 +8,8 @@
  * records on mad, the same declares a trunk full-attention layer runs), fc an ktqi linear
  * (mtp.fc.weight; decl_ktq_proj's plain-gemm fallback serves a bf16 container), and the draft
  * logits the same head lanes the trunk serves (decl_ktq_proj over the trunk's whole-vocab head
- * handle, the buffer shared). The 2-bit draft head is a later cut; a round proposes through the
- * ordinary sampler chain.
+ * handle, the buffer shared, or logits_gemm when unquantized). A round proposes through the
+ * ordinary sampler chain or coupled shortlist sampling.
  *
  * The head's feed-forward is the trunk's own kind, so there are two heads, one a build:
  * MtpBlockKTQ (qwen35moe_ktq) runs the routed leg -- the per-layer norm + MoeQKTQ (the block's

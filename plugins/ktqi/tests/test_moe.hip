@@ -4,14 +4,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 rkcth
 // test_moe.hip -- Device verification and microbenchmark for routed-expert ops
-// (moe_ktq_gate_up, moe_ktq_down, moe_ktq_up) against moe_ref.c through the plugin ABI.
+// (moe_ktq_gate_up, moe_ktq_down, moe_ktq_up, moe_ktq_up_mod4, moe_ktq_down_gather,
+//  moe_ktq_up_ragged, moe_ktq_down_ragged, moe_ktq_down_ragged_gather) against moe_ref.c through the plugin ABI.
 //
 // Usage:
 //   test_moe KTQI.so [--mode <f16|auto|dot|i8>]
-//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]] [--rate K] [--cold N]
+//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]] [--rate K] [--cold N] [--shared-suh]
 //     (--shapes: only the bench shapes whose name contains one of the substrings; --tokens: those pass lengths;
 //      --rate: both projections of every bench shape at rate K instead of the shape's own;
-//      --cold N: consecutive launches cycle through N routings, so short passes read experts the cache does not hold)
+//      --cold N: consecutive launches cycle through N routings, so short passes read experts the cache does not hold;
+//      --shared-suh: share suh (and suh1) across all experts in bench shapes)
 //
 // Modes:
 //   When KTQI_MOE_MODE is unset and --mode is omitted (ctest default), test_moe runs:
@@ -3484,7 +3486,7 @@ static void test_flash422b_suite() {
     //    - widely varying W_e (128, 1664, 3712, 7168) across sparse EP4 (eoff=T/4), dense worst-case
     //      (eoff=T), single-expert-all-rows, empty rank (eoff=0), and small-prefill r4dchain
     //    - bit-exact parity across default UP_RW=64 (CBG=2 worklist), UP_RW=96, and explicit UP_RW=128
-    long n_rk_wl = 0, n_ha8_w3 = 0, n_rk_ks = 0;
+    long n_rk_wl = 0, n_ha8_pair = 0, n_rk_ks = 0;
     {
         const std::vector<int32_t> w_wide = {
             128, 1664, 3712, 7168, 256, 5120, 1664, 7168,
@@ -3614,7 +3616,7 @@ static void test_flash422b_suite() {
             rc |= run_cfg("96",    nullptr, &y_rw96);
             rc |= run_cfg("128",   nullptr, &y_rw128);
             if (test_ha8_pair) {
-                ++n_ha8_w3;
+                ++n_ha8_pair;
                 rc |= run_cfg(nullptr, "0", &y_ha8_off);
             }
             set_env_opt("KTQI_MOE_H_A8", nullptr);
@@ -3649,9 +3651,9 @@ static void test_flash422b_suite() {
         };
 
         // 8a) Sparse EP4 (eoff[ne] ~= T/4), M=128 (T=1280 -> default UP_RW=64 CBG=2 + BM=128 + h_a8=1).
-        check_wl_routing("W3 wl sparse EP4 M128", 128, make_ep_routing(128, k, ne, 4, 0, 2), max_W, true);
+        check_wl_routing("compact wl sparse EP4 M128", 128, make_ep_routing(128, k, ne, 4, 0, 2), max_W, true);
         // 8b) Dense worst-case (eoff[ne] == T), M=64 (T=640), pitched h_pitch = max_W + 128.
-        check_wl_routing("W3 wl dense T M64 pitched", 64, make_ep_routing(64, k, ne, 1, 0, 2), max_W + 128, true);
+        check_wl_routing("compact wl dense T M64 pitched", 64, make_ep_routing(64, k, ne, 1, 0, 2), max_W + 128, true);
         // 8c) Single-expert-all-rows: 400 rows routed to expert 1 (W_1=1664, multi-unit single expert).
         {
             const int64_t Ms = 40, Ts = Ms * k;
@@ -3661,7 +3663,7 @@ static void test_flash422b_suite() {
             for (int64_t e = 2; e <= ne; ++e) r_one.off[(size_t)e] = (int32_t)Ts;
             r_one.sorted.resize((size_t)Ts);
             for (int64_t r = 0; r < Ts; ++r) r_one.sorted[(size_t)r] = (r % 29 == 0) ? -1 : (int32_t)r;
-            check_wl_routing("W3 wl single-expert-all-rows", Ms, r_one, max_W, true);
+            check_wl_routing("compact wl single-expert-all-rows", Ms, r_one, max_W, true);
         }
         // 8d) Empty EP rank (eoff = 0, total_units = 0, n_tiles = 0).
         {
@@ -3669,17 +3671,17 @@ static void test_flash422b_suite() {
             Routing r_empty{Me, k, ne, Te, {}, {}};
             r_empty.off.assign((size_t)(ne + 1), 0);
             r_empty.sorted.assign((size_t)Te, -1);
-            check_wl_routing("W3 wl empty rank", Me, r_empty, max_W, false);
+            check_wl_routing("compact wl empty rank", Me, r_empty, max_W, false);
         }
         // 8e) Small prefill r4dchain + compact worklist (max_tiles = 36 <= 96, chain=0 == chain=1 bit-exact).
-        check_ragged("W3 wl small prefill chain", 32, 32, 256, rk_w_small, 4, 4, 32, 1, "i8");
+        check_ragged("compact wl small prefill chain", 32, 32, 256, rk_w_small, 4, 4, 32, 1, "i8");
     }
 
-    // 9) PR-W3-2 h_a8 default-on (unset vs KTQI_MOE_H_A8=0) bit-exact pair parity on Ragged down_ragged_gather
+    // 9) Fused h_a8 default-on (unset vs KTQI_MOE_H_A8=0) bit-exact pair parity on Ragged down_ragged_gather
     //    (with pitched h) AND WS (up relu2 explicit UP_RW=128 vs default 64, gate_up silu, gate_up gelu_tanh).
     {
         // 9a) Ragged up_ragged -> down_ragged_gather (h_pitch = max_W + 128, hc_n=4 + sout + sgate): H_A8=1 vs 0 bit-exact.
-        ++n_ha8_w3;
+        ++n_ha8_pair;
         const std::vector<int32_t> wp = { 128, 1664, 3712, 7168, 256, 5120, 1664, 7168 };
         const int64_t ne = 8, ce = 4, nc = 2, D = 1536, k = 10, M = 64, max_W = 7168, h_pitch = max_W + 128;
         RNG = 0xFA800001ull;
@@ -3775,11 +3777,11 @@ static void test_flash422b_suite() {
         set_env_opt("KTQI_MOE_H_A8", nullptr);
         set_env_opt("KTQI_MOE_MODE", nullptr);
         if (rc_g != RAD_OK || y_on != y_off || hc_on != hc_off)
-            fail("W3 h_a8 ragged down_ragged_gather: default H_A8=1 != H_A8=0");
+            fail("h_a8 ragged down_ragged_gather: default H_A8=1 != H_A8=0");
 
         // 9b) WS default H_A8=1 vs H_A8=0 bit-exact parity (relu2 ungated + explicit UP_RW=128 vs default 64, silu gated, gelu_tanh gated).
         auto check_ws_ha8_uprw = [&](const char* tag, Case c, bool check_uprw) {
-            ++n_ha8_w3;
+            ++n_ha8_pair;
             c.h_rot = 1;
             set_env_opt("KTQI_MOE_MODE", "i8");
             set_env_opt("KTQI_MOE_FORM", "prefill");
@@ -3807,15 +3809,15 @@ static void test_flash422b_suite() {
         RNG = 0xFA800002ull;
         Case c_ws_up = make_case(48, 1792, 1536, 16, 4, 128, 1, 1, 2, 16, 2, true, true);
         c_ws_up.has_limit = 1; c_ws_up.limit = 16.0;
-        check_ws_ha8_uprw("W3 WS up relu2 H_A8 + UP_RW=128", c_ws_up, true);
+        check_ws_ha8_uprw("WS up relu2 H_A8 + UP_RW=128", c_ws_up, true);
         Case c_ws_silu = make_case(64, 512, 1024, 16, 4, 64, 1, 1, 2, 16, 2, true, false);
-        check_ws_ha8_uprw("W3 WS gate_up silu H_A8", c_ws_silu, false);
+        check_ws_ha8_uprw("WS gate_up silu H_A8", c_ws_silu, false);
         Case c_ws_gelu = make_case(48, 512, 1024, 16, 4, 64, 1, 1, 2, 16, 2, true, false);
         c_ws_gelu.glu = "gelu_tanh"; c_ws_gelu.has_limit = 1; c_ws_gelu.limit = 2.0;
-        check_ws_ha8_uprw("W3 WS gate_up gelu_tanh H_A8", c_ws_gelu, false);
+        check_ws_ha8_uprw("WS gate_up gelu_tanh H_A8", c_ws_gelu, false);
     }
 
-    // 10) PR-W3-2 is_rk decode K-split (ksn=2, plus ksn=4 stress) with W_e=128 (empty K-slice kps==0),
+    // 10) Ragged decode K-split (ksn=2, plus ksn=4 stress) with W_e=128 (empty K-slice kps==0),
     //     W_e=1664, 3712, 7168 across M=1 and M=4, chained and unchained, AUTO / DOT / F16.
     {
         const std::vector<int32_t> w_ks = { 128, 1664, 3712, 7168, 128, 256, 5120, 7168 };
@@ -3960,20 +3962,20 @@ static void test_flash422b_suite() {
             set_env_opt("KTQI_MOE_KSN", nullptr);
             set_env_opt("KTQI_MOE_MODE", nullptr);
         };
-        check_rk_ks("W3 rk KS D512 k4 M1 chain",  512,  4, 1);
-        check_rk_ks("W3 rk KS D512 k4 M4",        512,  4, 4);
-        check_rk_ks("W3 rk KS D1536 k10 M1",     1536, 10, 1);
-        check_rk_ks("W3 rk KS D1536 k10 M4",     1536, 10, 4);
+        check_rk_ks("rk KS D512 k4 M1 chain",  512,  4, 1);
+        check_rk_ks("rk KS D512 k4 M4",        512,  4, 4);
+        check_rk_ks("rk KS D1536 k10 M1",     1536, 10, 1);
+        check_rk_ks("rk KS D1536 k10 M4",     1536, 10, 4);
     }
 
-    // 11) PR-3 GPU parity checks:
+    // 11) Persistent ragged prefill, EP4 ragged K-split, WS4 MT=6, and E=512 decode GPU parity checks:
     //     11a) Persistent work-stealing ragged prefill (n_tiles > 192) + warm single-launch SSUH (reps=3)
     //          + down_ragged BM=128 at T=40*E.
     //     11b) Compact ragged decode (up_ragged + down_ragged) with EP4 world_size=4 M=4 K-split (ksn=2)
     //          and per-expert skip across W_e < 2560 vs W_e >= 2560.
     //     11c) WS4 up CBG=2 MT=6 (rw=96) + fractional RELU2 T_OUTER (m=36, 40, 48) + warm SSUH.
     //     11d) WS4 E=512 1-WG decode unit table (exact nrows=16 and 17=16+1 boundary, chain=0 == chain=1).
-    long n_pr3 = 0;
+    long n_rk_ws4 = 0;
     {
         auto launch_ws = [&](const RadKernelInfo* row, const DevOp& d, int world_size) -> int {
             RadArgs a{};
@@ -3999,7 +4001,7 @@ static void test_flash422b_suite() {
 
         // 11a) Persistent work-stealing ragged prefill (n_tiles > 192) + warm single-launch SSUH (reps=3).
         {
-            ++n_pr3;
+            ++n_rk_ws4;
             const int64_t ne = 32, ce = 16, nc = 2, D = 1536, k = 10, M = 128, max_W = 3840;
             std::vector<int32_t> wp((size_t)ne);
             const int32_t w_pat[8] = { 128, 1664, 2432, 2560, 3712, 3840, 1792, 3840 };
@@ -4138,19 +4140,19 @@ static void test_flash422b_suite() {
             set_env_opt("KTQI_MOE_UP_RW", nullptr);
             set_env_opt("KTQI_MOE_H_A8", nullptr);
             set_env_opt("KTQI_MOE_MODE", nullptr);
-            if (rc_ws != RAD_OK) fail("PR3 11a persistent ragged prefill: launch failed");
-            if (cmp_owned_h(h64_no, h96_no) != 0) fail("PR3 11a persistent ragged: rw=64 != rw=96");
-            if (cmp_owned_h(h64_no, h128_no) != 0) fail("PR3 11a persistent ragged: rw=64 != rw=128");
-            if (cmp_owned_h(h64_no, h64_s) != 0) fail("PR3 11a warm SSUH rw=64 != non-SSUH");
-            if (cmp_owned_h(h96_no, h96_s) != 0) fail("PR3 11a warm SSUH rw=96 (CBG=2 MT=6) != non-SSUH");
-            if (cmp_owned_h(h128_no, h128_s) != 0) fail("PR3 11a warm SSUH rw=128 != non-SSUH");
-            if (cmp_owned_h(hm_no, hm_s) != 0) fail("PR3 11a warm non-SSUH fallback (verdict=1) failed");
-            if (y_bm128 != y_bm64) fail("PR3 11a down_ragged persistent BM=128 (T=40*E) != BM=64");
+            if (rc_ws != RAD_OK) fail("11a persistent ragged prefill: launch failed");
+            if (cmp_owned_h(h64_no, h96_no) != 0) fail("11a persistent ragged: rw=64 != rw=96");
+            if (cmp_owned_h(h64_no, h128_no) != 0) fail("11a persistent ragged: rw=64 != rw=128");
+            if (cmp_owned_h(h64_no, h64_s) != 0) fail("11a warm SSUH rw=64 != non-SSUH");
+            if (cmp_owned_h(h96_no, h96_s) != 0) fail("11a warm SSUH rw=96 (CBG=2 MT=6) != non-SSUH");
+            if (cmp_owned_h(h128_no, h128_s) != 0) fail("11a warm SSUH rw=128 != non-SSUH");
+            if (cmp_owned_h(hm_no, hm_s) != 0) fail("11a warm non-SSUH fallback (verdict=1) failed");
+            if (y_bm128 != y_bm64) fail("11a down_ragged persistent BM=128 (T=40*E) != BM=64");
         }
 
         // 11b) Compact ragged decode + EP4 world_size=4 M=4 K-split with per-expert W_e<2560 skip.
         {
-            ++n_pr3;
+            ++n_rk_ws4;
             const std::vector<int32_t> w_ep = {
                 128, 1664, 2432, 2560, 3712, 5120, 7168, 256,
                 128, 2432, 2560, 7168, 1664, 3712, 5120, 7168
@@ -4199,7 +4201,7 @@ static void test_flash422b_suite() {
                 }
                 ou[KTQI_UPRK_H] = mat_t(h_ref.data(), RAD_F16, T, max_W);
                 RadArgs au{}; au.p = pu.data(); au.n_p = (int)pu.size(); au.t = ou; au.n_t = KTQI_UPRK_N_OPD;
-                if (ktqi_moe_ref_up_rk(&au, nullptr) != RAD_OK) fail("PR3 11b: ref up failed");
+                if (ktqi_moe_ref_up_rk(&au, nullptr) != RAD_OK) fail("11b: ref up failed");
                 RadTensor od[KTQI_DNRK_N_OPD] = {};
                 od[KTQI_DNRK_H] = mat_t(h_ref.data(), RAD_F16, T, max_W);
                 od[KTQI_DNRK_SORTED] = vec_t((void*)rt.sorted.data(), RAD_I32, T);
@@ -4208,7 +4210,7 @@ static void test_flash422b_suite() {
                     od[KTQI_DNRK_DN0 + ci] = mk_rk_t(dn_h[(size_t)ci].ptr, &dn_sh[(size_t)(ci * 3)]);
                 od[KTQI_DNRK_Y] = mat_t(y_ref.data(), RAD_BF16, T, D);
                 RadArgs ad{}; ad.p = pd.data(); ad.n_p = (int)pd.size(); ad.t = od; ad.n_t = KTQI_DNRK_N_OPD;
-                if (ktqi_moe_ref_dn_rk(&ad, nullptr) != RAD_OK) fail("PR3 11b: ref dn failed");
+                if (ktqi_moe_ref_dn_rk(&ad, nullptr) != RAD_OK) fail("11b: ref dn failed");
             }
             Arena ar;
             void* d_a = ar.up(a.data(), a.size() * 2);
@@ -4270,14 +4272,14 @@ static void test_flash422b_suite() {
                          run_ep_pair(true,  nullptr, &y1) |
                          run_ep_pair(true,  nullptr, &y2) |
                          run_ep_pair(true,  "1",     &y_k1);
-                if (rc != RAD_OK) { fail(std::string("PR3 11b EP4 M4 ") + (ms ? ms : "auto") + ": rc"); continue; }
-                if (y0 != y1) fail(std::string("PR3 11b EP4 M4 ") + (ms ? ms : "auto") + ": chain=0 != chain=1");
-                if (y1 != y2) fail(std::string("PR3 11b EP4 M4 ") + (ms ? ms : "auto") + ": non-deterministic");
+                if (rc != RAD_OK) { fail(std::string("11b EP4 M4 ") + (ms ? ms : "auto") + ": rc"); continue; }
+                if (y0 != y1) fail(std::string("11b EP4 M4 ") + (ms ? ms : "auto") + ": chain=0 != chain=1");
+                if (y1 != y2) fail(std::string("11b EP4 M4 ") + (ms ? ms : "auto") + ": non-deterministic");
                 const double r_k1 = y_rms(y1, y_k1);
                 const double r_ref = y_rms(y1, y_ref);
                 if (r_k1 >= 4.0e-3 || r_ref >= 3.5e-2) {
                     char s[200];
-                    std::snprintf(s, sizeof s, "PR3 11b EP4 M4 %s: vs ksn=1 %.3g, vs ref %.3g",
+                    std::snprintf(s, sizeof s, "11b EP4 M4 %s: vs ksn=1 %.3g, vs ref %.3g",
                                   ms ? ms : "auto", r_k1, r_ref);
                     fail(s);
                 }
@@ -4288,7 +4290,7 @@ static void test_flash422b_suite() {
 
         // 11c) WS4 up CBG=2 MT=6 (rw=96) + fractional RELU2 T_OUTER (m=36, 40, 48) + warm SSUH (M=80 > 64).
         for (int m_r : {36, 40, 48}) {
-            ++n_pr3;
+            ++n_rk_ws4;
             RNG = 0xCB620000ull ^ (uint64_t)(m_r * 131);
             Case c = make_case(m_r, 1792, 1536, 16, 4, 80, 1, 1, 0, 0, 0, true, true);
             c.has_limit = 1;
@@ -4296,7 +4298,7 @@ static void test_flash422b_suite() {
             for (size_t e = 1; e < c.gu.size(); ++e) c.gu[e].suh = c.gu[0].suh;
             std::vector<uint16_t> h_ref, y_ref;
             if (ref_pair(c, true, true, &h_ref, &y_ref) != RAD_OK) {
-                fail("PR3 11c: ref_pair failed");
+                fail("11c: ref_pair failed");
                 continue;
             }
             set_env_opt("KTQI_MOE_MODE", "i8");
@@ -4316,17 +4318,17 @@ static void test_flash422b_suite() {
             set_env_opt("KTQI_MOE_FORM", nullptr);
             set_env_opt("KTQI_MOE_MODE", nullptr);
             if (r64.rc != RAD_OK || r96.rc != RAD_OK || r128.rc != RAD_OK || r96_no.rc != RAD_OK) {
-                fail("PR3 11c WS4 up CBG=2 MT=6 / T_OUTER: launch failed");
+                fail("11c WS4 up CBG=2 MT=6 / T_OUTER: launch failed");
             } else {
                 if (r64.y != r96.y || r64.y != r128.y || r96.y != r96_no.y) {
                     char s[160];
-                    std::snprintf(s, sizeof s, "PR3 11c m=%d: rw=64/96/128 or warm SSUH mismatch", m_r);
+                    std::snprintf(s, sizeof s, "11c m=%d: rw=64/96/128 or warm SSUH mismatch", m_r);
                     fail(s);
                 }
                 const Err ey = cmp(r96.y, y_ref, c, c.D, true);
                 if (ey.zbad || ey.nbad || ey.rel_rms() >= 3.5e-2) {
                     char s[160];
-                    std::snprintf(s, sizeof s, "PR3 11c m=%d: rel_rms %.3g zbad %ld nbad %ld",
+                    std::snprintf(s, sizeof s, "11c m=%d: rel_rms %.3g zbad %ld nbad %ld",
                                   m_r, ey.rel_rms(), ey.zbad, ey.nbad);
                     fail(s);
                 }
@@ -4335,7 +4337,7 @@ static void test_flash422b_suite() {
 
         // 11d) WS4 E=512 1-WG decode unit table (exact nrows=16 and 17=16+1 boundary, chain=0 == chain=1).
         {
-            ++n_pr3;
+            ++n_rk_ws4;
             RNG = 0x512DEC00ull;
             std::vector<int> lens(512, 0);
             lens[0] = 1; lens[1] = 2; lens[63] = 1; lens[64] = 3;
@@ -4344,7 +4346,7 @@ static void test_flash422b_suite() {
             Case c512 = make_custom_case(40, 256, 256, lens, 2, 3, {255, 511}, 1, true, true, 16.0, nullptr);
             std::vector<uint16_t> h_ref, y_ref;
             if (ref_pair(c512, false, false, &h_ref, &y_ref) != RAD_OK) {
-                fail("PR3 11d E=512 decode unit table: ref_pair failed");
+                fail("11d E=512 decode unit table: ref_pair failed");
             } else {
                 const char* dec_modes[] = { nullptr, "f16", "dot", "i8" };
                 for (const char* ms : dec_modes) {
@@ -4353,13 +4355,13 @@ static void test_flash422b_suite() {
                     const DevRun d0 = run_dev(c512, false, false, nullptr, false);
                     const DevRun d1 = run_dev(c512, false, false, nullptr, true);
                     if (d0.rc != RAD_OK || d1.rc != RAD_OK) {
-                        fail(std::string("PR3 11d E=512 ") + (ms ? ms : "auto") + ": launch failed");
+                        fail(std::string("11d E=512 ") + (ms ? ms : "auto") + ": launch failed");
                     } else {
-                        if (d0.y != d1.y) fail(std::string("PR3 11d E=512 ") + (ms ? ms : "auto") + ": chain=0 != chain=1");
+                        if (d0.y != d1.y) fail(std::string("11d E=512 ") + (ms ? ms : "auto") + ": chain=0 != chain=1");
                         const Err ey = cmp(d1.y, y_ref, c512, c512.D, true);
                         if (ey.zbad || ey.nbad || ey.rel_rms() >= 3.5e-2) {
                             char s[160];
-                            std::snprintf(s, sizeof s, "PR3 11d E=512 %s: rel_rms %.3g zbad %ld nbad %ld",
+                            std::snprintf(s, sizeof s, "11d E=512 %s: rel_rms %.3g zbad %ld nbad %ld",
                                           ms ? ms : "auto", ey.rel_rms(), ey.zbad, ey.nbad);
                             fail(s);
                         }
@@ -4374,9 +4376,9 @@ static void test_flash422b_suite() {
     std::printf("F Flash-422B suite: %ld WS chain checks, %ld BM=128 K=896 check, %ld up_mod4 checks, "
                 "%ld ragged GPU checks, %ld EP4 ragged decode checks, %ld ragged prefill checks, "
                 "%ld down_ragged_gather checks, %ld compact worklist checks, %ld h_a8 pair checks, "
-                "%ld ragged KS checks, %ld PR-3 checks; worst rel_rms h %.3g y %.3g\n",
-                n_chain, n_bm128, n_up4, n_rk, n_rk_ep, n_rk_pre, n_dn_rkg, n_rk_wl, n_ha8_w3, n_rk_ks,
-                n_pr3, worst_h_rms, worst_y_rms);
+                "%ld ragged KS checks, %ld ragged/WS4 parity checks; worst rel_rms h %.3g y %.3g\n",
+                n_chain, n_bm128, n_up4, n_rk, n_rk_ep, n_rk_pre, n_dn_rkg, n_rk_wl, n_ha8_pair, n_rk_ks,
+                n_rk_ws4, worst_h_rms, worst_y_rms);
 }
 
 static void bench_shape(const BenchShape& sh) {
@@ -4847,7 +4849,7 @@ static void run_bench() {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..] [--rate K] [--cold N]] [--mode <f16|auto|dot|i8>]\n");
+        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..] [--rate K] [--cold N] [--shared-suh]] [--mode <f16|auto|dot|i8>]\n");
         return 2;
     }
     bool bench_mode = false;

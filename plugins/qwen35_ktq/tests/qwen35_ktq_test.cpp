@@ -3409,7 +3409,7 @@ void test_parity_state_cvec_tree_prefetch() {
         return n;
     };
 
-    /* 1. AUD-13 state_f16_ok + RAD_F16 kv_gdn_state for both dense and MoE. */
+    /* 1. state_f16_ok + RAD_F16 kv_gdn_state for both dense and MoE. */
     {
         RadModelMeta md = make_qwen35_meta(4);
         RadModelMeta mm = make_qwen35moe_meta();
@@ -3441,7 +3441,7 @@ void test_parity_state_cvec_tree_prefetch() {
         assert(f16_state_m);
     }
 
-    /* 2. AUD-13 control_vector_ok + HcProject (including layer 0 non-zero scale no-desync) for dense and MoE. */
+    /* 2. control_vector_ok + HcProject (including layer 0 non-zero scale no-desync) for dense and MoE. */
     for (int is_moe : { 0, 1 }) {
         RadModelMeta m = is_moe ? make_qwen35moe_meta() : make_qwen35_meta(4);
         m.n_layers = 4;
@@ -3491,7 +3491,7 @@ void test_parity_state_cvec_tree_prefetch() {
         assert(count_issued_op(b, *v_pf[0], "hc_project") == 4); /* 2-bit mask (1 | 2) -> 2 issues per steered layer */
     }
 
-    /* 3. AUD-13 dense DFlash2 tree_pays = 1 (and MoE tree_pays = 0). */
+    /* 3. Dense DFlash2 tree_pays = 1 (and MoE tree_pays = 0). */
     {
         RadModelMeta base = make_qwen35_meta(8);
         MetaKV mk(base);
@@ -4406,8 +4406,8 @@ void test_m6_hardening_and_perf() {
         assert(qwen35_ktq::probe(&mp, &out) == RAD_OK && out.shape_probe_ok == 1);
     }
 
-    /* 8. Stage 3 Challenger regression (MTP coupled seq_ids/L guard, lrows bound on op_dsel/op_dback/op_lm,
-     * and L=1 < max_seqs all_gather numel slice). */
+    /* 8. Regression: MTP coupled seq_ids/L guard, lrows bound on op_dsel/op_dback/op_lm,
+     * and L=1 < max_seqs all_gather numel slice. */
     {
         auto param_range = [](const RecOp& op, const char* k, long long* lo, long long* hi) {
             for (const auto& rp : op.p) {
@@ -4495,7 +4495,7 @@ void test_m6_hardening_and_perf() {
         }
     }
 
-    /* 9. Stage 3 Challenger regression (DFlash2 selector_top_k=64 + rerank refusal & max_tok < block refusal). */
+    /* 9. Regression: DFlash2 selector_top_k=64 + rerank refusal and max_tok < block refusal. */
     {
         const RadEncoding i8r = rad_enc_affine(RAD_I8, RAD_F16, 1, 128);
         for (bool with_rerank : { false, true }) {
@@ -4526,7 +4526,7 @@ void test_m6_hardening_and_perf() {
         }
     }
 
-    /* 10. Stage 3 Challenger regression (TP2 DFlash1 S=1 < max_seqs all_gather numel range + slice). */
+    /* 10. Regression: TP2 DFlash1 S=1 < max_seqs all_gather numel range and slice. */
     {
         TEST_N_EMBD = 2048; TEST_N_HEAD_V = 32; TEST_N_FF_EXP = 512; TEST_N_FF_SHEXP = 512;
         RadModelMeta base = make_qwen35moe_meta();
@@ -4573,7 +4573,7 @@ void test_m6_hardening_and_perf() {
 
     printf("  -> OK (DFlash2 coupling/tree, max_out_rows, i8/i4r KV, TP2/TP4 MM quant embed, "
            "MTP store_kv/MM, enc/slot guards, HcProject pend, MoeQKTQ sh_down_first, meta_val, "
-           "Gate2 Challenger guards)\n");
+           "coupling/DFlash guards)\n");
 }
 
 /* FV-A3 (qwen35_ktq.cpp Model::fv_on): a step with fewer output rows than rows runs its last layer (full attention)
@@ -4711,10 +4711,10 @@ void test_fv() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
-/* Wave 2/3 mainline sync and P0/P1 regressions for qwen35_ktq and qwen35moe_ktq:
- * - P0.2: rad_ctx_draft_head(ctx) skips DFlash2 and native MTP when draft_head_off != 0.
- * - P0.3: MtpHeadKTQ decl_ktq_proj_span + all_gather on replicated rows=r16 output.weight at L <= 16.
- * - v2.9.0 Section 3.2: cvec_row_gates declaration + TP2 two-stream step_pipelined (T >= 1024). */
+/* Mainline sync and regression tests for qwen35_ktq and qwen35moe_ktq:
+ * - rad_ctx_draft_head(ctx) skips DFlash2 and native MTP when draft_head_off != 0.
+ * - MtpHeadKTQ decl_ktq_proj_span + all_gather on replicated rows=r16 output.weight at L <= 16.
+ * - cvec_row_gates declaration + TP2 two-stream step_pipelined (T >= 1024). */
 void test_mainline_sync_and_p0_fixes() {
     printf("[TEST] Checking mainline v2.9.0 sync (step_pipelined, cvec_row_gates), draft_head_off, and MTP r16 span...\n");
 
@@ -4727,7 +4727,7 @@ void test_mainline_sync_and_p0_fixes() {
         return n;
     };
 
-    /* 1. P0.2: draft_head_off = 1 skips DFlash2 and MTP drafter declarations while max_spec > 0. */
+    /* 1. draft_head_off = 1 skips DFlash2 and MTP drafter declarations while max_spec > 0. */
     {
         const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
         MetaKV mk_df(make_qwen35_meta(4));
@@ -4772,7 +4772,7 @@ void test_mainline_sync_and_p0_fixes() {
         assert(b_mtp_off.drafter_name.empty());
     }
 
-    /* 2. P0.3: TP2 MtpHeadKTQ with replicated r16 output.weight issues op_lm_span + all_gather at L <= 16. */
+    /* 2. TP2 MtpHeadKTQ with replicated r16 output.weight issues op_lm_span + all_gather at L <= 16. */
     {
         MetaKV mk(make_qwen35_meta(4));
         mk.set("mtp_num_hidden_layers", "1");
@@ -4929,7 +4929,7 @@ void test_host_tables_i8_per_row_and_hpack() {
     printf("  -> OK\n");
 }
 
-/* Per-tensor stock int8 records (ktq_dense_op.h KtqI8In; w375): a 4-layer trunk of ktqi a8g128 weights where layer 0's
+/* Per-tensor stock int8 records (ktq_dense_op.h KtqI8In): a 4-layer trunk of ktqi a8g128 weights where layer 0's
  * GDN input group (ssm_qkv / ssm_z), its ssm_out and ffn_gate_up, and layer 3's attention input group (qg / k / v), its
  * attn_output and ffn_down are radiance's rotated int8 (i8a8h). Declared: each int8 group's one had_quant_act_i8g over
  * the group's bf16 input (6 groups), one gemm_nt_q at i8a8h a weight (9) reading that pair, the codes and scale views at
@@ -5157,11 +5157,11 @@ void test_int8_records() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
-/* Stock v2.11.0 relay_after_layer parity: optional f32 affine residual relay (gemm_nt_f32 ->
+/* Stock v2.13.0 relay_after_layer parity: optional f32 affine residual relay (gemm_nt_f32 ->
  * cast f32..bf16 -> table_add) after layer relay_after_layer on dense and MoE builds, TP1/TP2,
  * last-layer FV-A3 disable, TP2 pipeline disable, and out-of-range refusals. */
 void test_relay_after_layer() {
-    printf("[TEST] Checking stock v2.11.0 relay_after_layer parity (dense + MoE, TP1/TP2, refusals)...\n");
+    printf("[TEST] Checking stock v2.13.0 relay_after_layer parity (dense + MoE, TP1/TP2, refusals)...\n");
     auto count_decl = [](const RadBuilder& b, const char* op) {
         int n = 0;
         for (const auto& o : b.ops) if (o.op == op) ++n;

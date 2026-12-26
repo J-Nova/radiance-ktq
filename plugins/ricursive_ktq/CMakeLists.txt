@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# plugins/ricursive_ktq/CMakeLists.txt -- Ricursive (Ripple-65B-Preview) KTQ architecture plugin (ABI 52).
+# plugins/ricursive_ktq/CMakeLists.txt -- Ricursive (Ripple-65B-Preview) KTQ architecture plugin (ABI 53).
 
 rad_add_plugin(ricursive_ktq architectures
   SOURCES ricursive_ktq.cpp

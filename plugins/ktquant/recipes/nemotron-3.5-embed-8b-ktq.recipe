@@ -7,7 +7,7 @@
 #       --max-ctx 32768 --max-spec 0 -o nemotron-3.5-embed-8b-ktq.rad
 #
 # Quantized as ktqi (codebook mad, from <level>):
-# - All 34 Ministral3 trunk projections (attn_q, attn_k, attn_v, attn_o, ffn_gate_up, ffn_down).
+# - All 34 Mistral3 trunk projections (attn_q, attn_k, attn_v, attn_o, ffn_gate_up, ffn_down).
 # Kept in BF16 from the checkpoint:
 # - token_embd.weight (supports embedding-placement: ram for 0 GiB VRAM), norms, score.weight
 #   (Rerank only), and the 24-layer Pixtral vision tower + Mistral3 multimodal projector (v.*).

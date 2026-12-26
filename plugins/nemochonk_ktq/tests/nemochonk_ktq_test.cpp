@@ -541,7 +541,7 @@ void test_moe_wire6_ln_ar_and_mx_slots() {
     unsetenv("RADIANCE_NEMO_MX_MAX_SLOTS");
     NemoChonkMoe moe{};
     assert(moe.declare(&b, nm, g, 4, s, cfg, w, pre) == RAD_OK);
-    /* Direct RAD_OP_OPT(wire=6) resolves for s.latent = 768 on stock v2.11.0 libr4d.so. */
+    /* Direct RAD_OP_OPT(wire=6) resolves for s.latent = 768 on stock libr4d.so. */
     assert(moe.ln_nq.op_arn != 0 && moe.ln_nq.op_arn6 != 0);
     assert(moe.ln_takes_ar(8) && moe.ln_takes_ar(4096));
     assert(moe.moe.mx_decode_max_rows == 32);
@@ -1452,7 +1452,7 @@ void test_flash422b_declare_tp4_tp8() {
         assert(m.s.idx_heads == 8 && m.s.moe.router_bias_logit);
         assert(m.s.gdp.decay_lower_bound == -20.0);
         assert(m.sff_g8 == 128 && m.have_mtp);
-        /* BUG-3: sequential MTP gates shortcut_moe / sn off. */
+        /* Sequential MTP gates shortcut_moe / sn off. */
         assert(!m.mtp_shortcut_moe && m.mtp.sn == 0);
         assert(m.mtp_moe_wire.shortcut.x == m.act.x);
         assert(find_weight(b, "mtp.blk.92.route_norm.weight") == nullptr);
@@ -1842,7 +1842,7 @@ void test_flash422b_sdsa_mtp_seq_and_l3_multi_seq() {
                 assert(report_lint(lint_step(b, { &c })) == 0);
             }
 
-            /* BUG-2 + BUG-3: kv_only, tail1, pruned with sequential MTP (!shortcut_moe). */
+            /* SDSA kv_only, tail1, and pruned with sequential MTP (!shortcut_moe). */
             {
                 RadBatch batch{};
                 batch.n_tok = 4096; batch.n_seq = 1; batch.draft_pass = -1; batch.n_draft_out = 0;
@@ -1888,7 +1888,7 @@ void test_flash422b_sdsa_mtp_seq_and_l3_multi_seq() {
             }
         }
     }
-    std::printf("  -> Flash-422B SDSA BUG-2 + sequential MTP BUG-3 + S=2 L3 slicing (TP4/TP8) OK\n");
+    std::printf("  -> Flash-422B SDSA kv_only/tail1/pruned + sequential MTP + S=2 L3 slicing (TP4/TP8) OK\n");
 }
 
 void test_flash422b_sdsa_tpn_row_shard() {
@@ -2077,7 +2077,7 @@ void test_flash422b_mxfp4_up_mod4_and_stock_fallbacks() {
         assert(saw_up4 && saw_dn4);
     }
 
-    /* 3) Stock v2.11.0 fallbacks: wres_read_had_quant_i8g, wres_read_had_quant_i8g_dual,
+    /* 3) Stock fallbacks: wres_read_had_quant_i8g, wres_read_had_quant_i8g_dual,
      * and gdp_gate_norm_had_quant_i8g when OOT ops are undeclared. */
     {
         RadBuilder b{};
@@ -2159,7 +2159,7 @@ void test_flash422b_mxfp4_up_mod4_and_stock_fallbacks() {
     }
     {
         /* Stock-only fallback (no libr4d_nemochonk ops): bounded decay passes lower_bound
-         * directly to stock v2.12.0 gdp_update and gdp_chunk (including fused22 at g=128);
+         * directly to stock gdp_update and gdp_chunk (including fused22 at g=128);
          * unbounded decay omits lower_bound. */
         RadBuilder b{};
         b.undeclared.insert("gdp_post_had_quant_i8g");
@@ -2859,7 +2859,7 @@ struct Flash422bMetaFixture {
     }
 };
 
-/* Finding A regression: exhaustive T-invariance sizing-declare sweep across TP={1,2,4,8},
+/* Exhaustive T-invariance sizing-declare sweep across TP={1,2,4,8},
  * tp_wire={exact,wht6}, MTP={off,on}, overlap={0,1}. Every op count and op name at every index
  * at T in {64,128,256,512,1024,2048} must match T=4096 verbatim, with zero inverted ranges. */
 void test_flash422b_t_invariance_sweep() {
@@ -2917,7 +2917,7 @@ void test_flash422b_t_invariance_sweep() {
     std::printf("  -> Flash-422B T-invariance sizing-declare sweep (32 configs x 7 T values) OK\n");
 }
 
-/* Finding B + MTP chronological liveness + shared.sharded guard regression test. */
+/* MTP sequential need_ffn_x + chronological liveness + shared.sharded guard regression test. */
 void test_finding_b_mtp_seq_ffn_x_and_liveness() {
     Flash422bMetaFixture fx;
     unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
@@ -3035,7 +3035,7 @@ void test_finding_b_mtp_seq_ffn_x_and_liveness() {
         assert(m.mtp_moe.op_add != 0);
     }
     unsetenv("RADIANCE_NEMO_SHARD_SHARED");
-    std::printf("  -> Finding B (MTP sequential need_ffn_x) + chronological liveness + shared guard OK\n");
+    std::printf("  -> MTP sequential need_ffn_x + chronological liveness + shared guard OK\n");
 }
 
 /* Router scatter M<=64 regression + TP4 prefill/IQ8R kernel wiring (wht6 overlap=1,
@@ -4946,7 +4946,7 @@ void test_sdsa_sharded_step5_and_env_guard() {
 }
 
 void test_wave4_v212_arch_features() {
-    /* 1. probe() GDP anchor tmax clamp (v2.12.0), draft_depth_fixed=0, kv_stream_ok=1. */
+    /* 1. probe() GDP anchor tmax clamp, draft_depth_fixed=0, kv_stream_ok=1. */
     {
         NanoMetaFixture fx(0);
         for (auto& kv : fx.kvs)
@@ -5074,7 +5074,7 @@ void test_wave4_v212_arch_features() {
             fx.meta.n_options = 0;
         }
     }
-    std::printf("  -> Wave 4 v2.12.0 arch features (tmax clamp, mtp_kv_bf16 + mtp-kv-fp8, KTQ VRAM/xp_next, #1589) OK\n");
+    std::printf("  -> Arch features (tmax clamp, mtp_kv_bf16 + mtp-kv-fp8, KTQ VRAM/xp_next, #1589) OK\n");
 }
 
 void test_v2130_parity() {
@@ -5864,7 +5864,7 @@ void test_pr1_v2130_parity_s8_head_trellis_vram_dflash2() {
         assert(bfh != nullptr && bfh->d.kind == RAD_BUF_TRANSIENT);
     }
 
-    std::printf("  -> PR-1 (v2.13.0 parity, S8-Step3/Decode/mixed-wo, ktqi head+rerank, Trellis, VRAM, DFlash2) OK\n");
+    std::printf("  -> Parity (v2.13.0 parity, S8-Step3/Decode/mixed-wo, ktqi head+rerank, Trellis, VRAM, DFlash2) OK\n");
 }
 
 void test_r2_sdsa_sparse_prep_and_tbo() {
@@ -6180,7 +6180,7 @@ void test_r2_sdsa_sparse_prep_and_tbo() {
     }
     unsetenv("RADIANCE_NEMO_TBO");
     unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
-    std::printf("  -> R2 (sdsa_sparse_prep + fallback, TBO=0 VRAM invariance, TBO=1 2x2048 lane-1 & GDP/MoE order + lint_step) OK\n");
+    std::printf("  -> SDSA sparse_prep + fallback, TBO=0 VRAM invariance, TBO=1 2x2048 lane-1 & GDP/MoE order + lint_step OK\n");
 }
 
 }  // namespace

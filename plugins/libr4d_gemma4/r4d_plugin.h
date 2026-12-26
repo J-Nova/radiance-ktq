@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_plugin.h -- internal host/device entrypoints for libr4d_gemma4 (ABI 52). */
+/* r4d_plugin.h -- internal host/device entrypoints for libr4d_gemma4 (ABI 53). */
 #ifndef R4D_GEMMA4_PLUGIN_H
 #define R4D_GEMMA4_PLUGIN_H
 

@@ -497,7 +497,7 @@ static inline const RadOpSchema* ktqi_moe_schema_at(int i) {
 }
 
 typedef struct KtqiMoeGeom {
-    int     op;                 /* KTQI_MOE_GATE_UP / _DOWN / _UP / _GATE_UP4 / _DOWN4 / _UP4 / _DOWN_GATHER */
+    int     op;                 /* KTQI_MOE_GATE_UP / _DOWN / _UP / _GATE_UP4 / _DOWN4 / _UP4 / _DOWN_GATHER / _UP_RK / _DN_RK */
     int64_t M, N, K;            /* max [rows, cols] across classes (gate_up: N = 2 * max_W) */
     int64_t N_q[4], K_q[4];     /* per-class [rows, cols] */
     int     n_class;            /* 2 (parity) or 4 (mod4) */

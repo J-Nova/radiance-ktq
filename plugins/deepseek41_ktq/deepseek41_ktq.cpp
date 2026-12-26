@@ -28,8 +28,8 @@
  *
  * The checkpoint's DSpark drafter (mtp.0 .. mtp.{n-1}, when the container carries its stages as
  * blk.{n_layer}.. with `nextn_predict_layers`) runs on the block-drafter protocol: see struct Dsp.
- * A weight stored in a retired format (block fp8, MXFP4) is refused by name, the drafter's
- * included; `num-speculative-tokens: 0` serves the model without the drafter. */
+ * Non-MoE linear weights stored in block fp8 or MXFP4 are refused by name (`lw()`), while MXFP4
+ * MoE experts (trunk and DSpark) are allowed via `mxfp4a8`. */
 #include "rad_block_moe_q_ktq.h"
 #include "rad_deepseek41_chat.h"
 #include <rad_expert_split.h>
@@ -463,7 +463,7 @@ struct Model {
     int etp_layers = 0;
     /* RADIANCE_DS41_E2 (e2_rows): this rank's rows [e2_lo, e2_hi) of every Engram layer's engram_kv, computed into
      * `ekvp` and gathered into `ekv`. When E2 is off on world > 1, 1-token steps still shard engram_kv across
-     * ranks via `e_cols`/`e_n` and `ekv_part` (stock v2.10.1 row-sharding). */
+     * ranks via `e_cols`/`e_n` and `ekv_part` (stock row-sharding). */
     bool e2 = false;
     int64_t e2_lo = 0, e2_hi = 0;
     int64_t e_cols = 0, e_n = 0;
@@ -1084,9 +1084,8 @@ static bool overlap_on(const Geom& g, int aw, bool zero) {
     return !e || e[0] != '0';
 }
 
-/* The worlds the fused all-reduce + post + collapse runs at: four always; three on the exact wire
- * (the three-rank row has no lossy form, and its fold is the three-rank all_reduce's; a test
- * clears ar_pcn3 for the separate all-reduce at three ranks); eight with RADIANCE_DS41_AR8=1. */
+/* Worlds where fused all-reduce + post + collapse runs: four always; three on the exact wire (tests
+ * clear `ar_pcn3` for separate all-reduce); eight by default (`RADIANCE_DS41_AR8`, set `=0` to disable). */
 static bool ar_pcn3 = true;
 static bool ar_pcn_world(const Model& m) {
     if (m.g.world == 4) return true;
@@ -1129,17 +1128,15 @@ static rad_op ar_post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows,
     std::vector<RadParam> ps = { RAD_RANGE("M", 1, ar_rows), RAD_INT("n", m.c.n_embd), RAD_INT("hc", m.c.hc),
                                  RAD_F64("eps", m.c.eps), RAD_INT("world_size", m.g.world),
                                  RAD_STR("dtype", "bf16"), RAD_INT("wire", wire) };
-    /* libr4d_ds41 reads RADIANCE_DS41_AR8_TAIL directly from env to keep the stock op schema untouched. */
+    /* libr4d_deepseek41 reads RADIANCE_DS41_AR8_TAIL directly from env to keep the stock op schema untouched. */
     return fused(b, "ar_mhc_post_collapse_rmsnorm", std::move(ps), { w }, { in, h, post, comb, pre },
                  { out, in, x, y });
 }
 
-/* RADIANCE_DS41_ATTN_PCN=1: at eight ranks the attention's all-reduce runs as the prologue of the ffn
- * connection's post + collapse + norm (pcn_f), as the MoE block's does for the next layer's (ar_pcn_a):
- * one launch fewer and the reduced rows read once. Same bytes: the eight-rank exact all-reduce folds
- * every word over the ranks in ascending order, as the fused kernel does. Declared beside the pair under
- * the MoE side's conditions (RADIANCE_DS41_AR8, --tp-wire exact, a decode or verify step); a switch,
- * default off. */
+/* RADIANCE_DS41_ATTN_PCN (default on): at eight ranks, the attention all-reduce runs as the prologue
+ * of the FFN post + collapse + norm (`pcn_f`), saving one launch and one read of reduced rows.
+ * Declared beside the pair under the MoE conditions (`RADIANCE_DS41_AR8`, `--tp-wire exact`, decode
+ * or verify step); set `=0` to disable. */
 static bool attn_pcn_asked() { return ds41_opt_on("RADIANCE_DS41_ATTN_PCN"); }
 
 /* RADIANCE_DS41_ARGATHER (default on): at eight ranks the MoE block's gather runs as the prologue of the
@@ -1421,15 +1418,12 @@ static void index_runs(Model& m, const Model* real = nullptr) {
     }
 }
 
-/* The MoE block's decode launches, each a switch, default off, the same bytes:
- *   RADIANCE_DS41_RTAB     the routing counts in the model's routing table (rad_route_table): each
- *                          routed layer's sort writes its own row, so its report copies nothing.
- *   RADIANCE_DS41_NOFILL   the ungated shared arm's ones plane filled once a step
- *                          (MoeQ::Config::shared_one_external) instead of once a layer; not at all on a
- *                          step whose selections write it (RADIANCE_DS41_ROUTER1).
- *   RADIANCE_DS41_ROUTER1  the sqrt(softplus) selection, the sort and the ones fill in one launch
- *                          (router_scored_topk_scatter) up to kRouter1Rows rows, a workgroup's wave a
- *                          row; the projection stays its own launch. */
+/* MoE decode launch toggles (same numerics):
+ *   RADIANCE_DS41_RTAB     (default off) writes routing counts directly to `rad_route_table` per layer.
+ *   RADIANCE_DS41_NOFILL   (default off) fills the shared arm's ones plane once per step instead of
+ *                          per layer (`MoeQ::Config::shared_one_external`); skipped when ROUTER1 fills it.
+ *   RADIANCE_DS41_ROUTER1  (default on, set `=0` to disable) fuses `sqrt(softplus)` selection, sort, and
+ *                          ones fill into `router_scored_topk_scatter` up to `kRouter1Rows` rows. */
 static bool ds41_switch(const char* name) {
     const char* e = std::getenv(name);
     return e && e[0] == '1';
@@ -2286,8 +2280,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
  * keys but no stages, and get no drafter. The official checkpoint's own stages (mtp.*, fp8 / MXFP4) reach a
  * GGUF trunk as one more split shard in these names, re-spelled value for value (BF16 linears, Q8_0
  * experts) by an external tool, so they arrive here as any GGUF weight does. Stages still stored as
- * MXFP4 or block fp8 are refused by name when the drafter is declared (lw(), MoeQ::probe), with
- * `num-speculative-tokens: 0` as the way to serve the model without them. */
+ * Stages with block fp8 or MXFP4 non-MoE linear weights are refused by name (`lw()`), while MXFP4
+ * MoE experts are allowed via `mxfp4a8`; `num-speculative-tokens: 0` serves without the drafter. */
 static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     auto& d = m.dsp;
     const auto& c = m.c;
@@ -3962,7 +3956,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 const int64_t kw = keep_words(live, c.cand_block);
                 const bool uses = c.cand >= 0 && c.cand < l;
                 /* Query-shard prefill scoring across ranks when each sub-run stays above the WMMA
-                 * row threshold (48, r4d_ds41_sparse.hip kWmRows), keeping every row's scores,
+                 * row threshold (48, r4d_ds41_sparse_fast.hip kWmRows), keeping every row's scores,
                  * candidate mask and top-k selection bit-identical to the unsharded run. */
                 if (L.i_sel_g && T >= g.world * 64) {
                     const int64_t per_rank = (T + g.world - 1) / g.world;

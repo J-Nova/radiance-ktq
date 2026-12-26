@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_museglimmer_gpu_test.hip -- RDNA 4 GPU parity tests for every kernel in
+/* libr4d_museglimmer_gpu_test.hip -- RDNA 4 GPU parity tests for all 55 kernels in
  * libr4d_museglimmer.so:
- *   1. muse_qk_norm_rope_kv: sliding RoPE (default + YaRN) and full NoPE, bf16 / i8 / f8e4m3 KV,
- *      negative slot skip, chain=0 vs chain=1 parity, bit-exact vs CPU reference.
- *   2. muse_sigmoid_mul: vec8 (n=4096) and scalar tail (n=130), in-place and out-of-place,
- *      chain=0 vs chain=1 parity, bit-exact vs CPU reference.
- *   3. muse_post_norm_add & muse_sandwich_norm: n=6656 (post_eps=1e-8, pre_eps=1e-5, wadd=1.0),
- *      f32 and bf16 gains, in-place h_out == branch aliasing, chain=0 vs chain=1, bit-exact.
- *   4. muse_ar_post_norm_add & muse_ar_sandwich_norm: 2-rank concurrent loopback on 1 GPU
- *      (p2p=1 and p2p=0 host mailbox, M=1 and M=16, n=6656), exact wire (0-ULP bit-exact across
- *      ranks, chain modes, and CPU ref) and WHT6 wire (0-ULP rank-0 == rank-1 determinism +
- *      bounded accuracy vs exact CPU ref).
+ *   1. muse_rope_table & muse_qk_norm_rope_kv: sliding RoPE (default + YaRN) and full NoPE,
+ *      bf16 / i8 / f8e4m3 KV, negative slot skip, chain=0 vs chain=1 parity, bit-exact vs CPU ref.
+ *   2. muse_sigmoid_mul, muse_post_norm_add, muse_sandwich_norm, muse_sandwich_norm_rot:
+ *      n=6656 and tail cases, f32/bf16 gains, suh FWHT128 -> aq_f16, chain=0 vs chain=1 parity.
+ *   3. muse_attn_paged_gate[_rot], muse_attn_paged_gate_tree[_rot], attn_paged_qrow_tree,
+ *      attn_paged (causal=1 and DFlash-2 causal=0 bidir): gqa=16/8/4, bf16/i8 KV, chain parity.
+ *   4. muse_ar_post_norm_add, muse_ar_sandwich_norm, muse_ar_sandwich_norm_rot:
+ *      2-rank and 4-rank concurrent loopback (P2P and _host mailbox), exact and WHT6 wire.
+ *   5. logit_softcap, muse_logits_gemm_softcap, logit_rerank: output tail parity vs CPU ref.
  */
 #undef NDEBUG
 
@@ -679,7 +678,7 @@ void test_ar_2rank_loopback(const RadKernelInfo* k_ar_post, const RadKernelInfo*
                 }
 
                 /* Test both muse_ar_post_norm_add and muse_ar_sandwich_norm, chain=0 & chain=1,
-                 * plus ABI 52 link_gate early release (RAD_LINK_ENDED over P2P, RAD_OK over _host). */
+                 * plus ABI 53 link_gate early release (RAD_LINK_ENDED over P2P, RAD_OK over _host). */
                 HIP_CHECK(hipSetDevice(0));
                 long long* h_gate = nullptr;
                 HIP_CHECK(hipHostMalloc(&h_gate, 2 * sizeof(long long),

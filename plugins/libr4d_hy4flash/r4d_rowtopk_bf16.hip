@@ -417,7 +417,7 @@ static int topk_params(const RadArgs* a,
     *idx = r4d_opt(a, T_IDX);
     *val = r4d_opt(a, T_VAL);
     /* The scratch sizer runs at declare, with no tensors, through this same function. `M` and `N`
-     * are declared parameters of this op for that reason (spec sec. 2.1) and serve as the fallback;
+     * are declared parameters of this op for that reason and serve as the fallback;
      * when the tensor is present it wins, since a band ceiling is only an upper bound. */
     if (*x) {
         if ((*x)->rank != 2 || !r4d_contig(*x)) return R4D_NO(RAD_E_STRIDE);

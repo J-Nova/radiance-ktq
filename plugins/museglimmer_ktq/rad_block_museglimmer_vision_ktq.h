@@ -12,7 +12,7 @@
  *   1. `vision_config.use_ij_pos_encoding=true` matches Radiance's `grid_embed_pad` kernel
  *      bit-for-bit (row over H, col over W, half-pixel centers, out-of-range taps weighted zero).
  *   2. `vision_config.video_compression_ratio=4` (2x2 spatial average pooling in f32 after ln_post
- *      and before pixel shuffle on RAD_MM_VIDEO passes) uses stock ABI 52 ops (`pixtral_merge` ->
+ *      and before pixel shuffle on RAD_MM_VIDEO passes) uses stock ABI 53 ops (`pixtral_merge` ->
  *      `pool_cols(k=4)` -> staged pooled coordinates `v.vcrd` -> `pixtral_merge`), requiring zero
  *      extra kernel ops.
  */
@@ -580,10 +580,8 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
 inline void MuseTowerKTQ::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t Pn = batch->enc_n_patch, S = batch->enc_n_seg;
     const int64_t mm = merge * merge;
-    /* Radiance v2.11.0 still sets encoder.modalities = RAD_MM_IMAGE | RAD_MM_VIDEO and passes
-     * that combined mask on image passes; upstream PR #1433 splits per-pass modalities in the next
-     * release. Keep compressed video pooling restricted to batch->enc == RAD_MM_VIDEO on v2.11.0
-     * so Muse 1.5 still images continue using the 2x2 merge path. */
+    /* Restrict compressed video pooling to RAD_MM_VIDEO passes so Muse Glimmer 1.5
+     * still images always use the 2x2 merge path even when an encoder passes a combined mask. */
     const bool vpool = video_pool > 1 && batch->enc == RAD_MM_VIDEO;
     const int64_t row_div = vpool ? (mm * video_compression_ratio) : mm;
     if (!on || Pn <= 0 || Pn > P || Pn % row_div || S <= 0 || !batch->enc_coord || !batch->enc_cu ||

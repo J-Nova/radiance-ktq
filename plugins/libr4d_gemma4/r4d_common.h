@@ -151,7 +151,7 @@ __device__ __forceinline__ float r4d_lanes_sumsq(const T* row, uint32_t n, F f) 
 }
 
 /* Step past the RDNA 4 (gfx1201, 64 CUs = 2048 wave slots) full-card cliff window
- * (waves mod 2048 == 0 or > 2016). Matches stock v2.12.0 libr4d/r4d_common.h verbatim. */
+ * (waves mod 2048 == 0 or > 2016). Matches stock v2.13.0 libr4d/r4d_common.h verbatim. */
 constexpr uint32_t kR4dCliffWaves  = 2048u;
 constexpr uint32_t kR4dCliffWindow = 32u;
 

@@ -1135,7 +1135,7 @@ __global__ void __launch_bounds__(256) ktqi_nt_prep_kernel(Ktqr4dDenseGemm p) {
 
 // Single-read multi-suh f16 input rotation (ktqi_nt_prep): reads x [M, K] once per (row, 128-K block)
 // and writes up to 6 rotated f16 planes [M, planes * K] with wave-ballot SSUH deduplication.
-// Uses a wave-strided grid loop so chained launches can cap blocks to fit v2.11 chain_room().
+// Uses a wave-strided grid loop so chained launches can cap blocks when RADIANCE_CHAIN_UNBOUNDED=0 or KTQI_PREP_CHAIN_BLOCKS is set.
 template <int PLANES>
 static __device__ __forceinline__ void ktqi_nt_prep_multi_body(const KtqiPrepArgs& a) {
   const int lane = (int)threadIdx.x % WAVE32;

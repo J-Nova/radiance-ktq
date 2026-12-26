@@ -1,12 +1,12 @@
 # nemotron35_embed_ktq
 
-Output plugin: `architectures/nemotron35_embed_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
+Output plugin: `architectures/nemotron35_embed_ktq.so` (Plugin ABI 53, stock Radiance `v2.13.0`).
 
-KTQ architecture plugin (`mad` codebook) for `Nemotron-3.5-Embed` (`Mistral3Model`, `/v1/embeddings`) and `Nemotron-3.5-Rerank` (`Mistral3ForSequenceClassification`, `/v1/rerank`) 1B and 8B models at `TP1` (Tier 4 WIP). Registers `("mistral3", "ktq")` and legacy `("mistral3", "exl3")`. Stock `nemotron35_embed.so` retains `("mistral3", "")` for unquantized BF16 checkpoints.
+KTQ architecture plugin (`mad` codebook) for `Nemotron-3.5-Embed` (`Mistral3Model`, `/v1/embeddings`) and `Nemotron-3.5-Rerank` (`Mistral3ForSequenceClassification`, `/v1/rerank`) 1B and 8B models at `TP1`. Registers `("mistral3", "ktq")` and legacy `("mistral3", "exl3")`. Stock `nemotron35_embed.so` retains `("mistral3", "")` for unquantized BF16 checkpoints.
 
 ## Architecture
 
-- Supports `ktqi` (`mad` codebook, optional `a8g128` `KtqAq` prefill with automatic `int8_verify` up to `5.10 bpw`) and per-tensor stock rotated INT8 (`i8a8h`) across all 6 Ministral3 text-trunk linear projections per layer (`attn_q`, `attn_k`, `attn_v`, `attn_o`, stacked `ffn_gate_up`, `ffn_down`).
+- Serves `ktqi` (`mad` codebook, optional `a8g128` `KtqAq` prefill with `int8_verify` up to `5.10 bpw`) and per-tensor rotated INT8 (`i8a8h`). Covers all 6 Ministral3 trunk projections per layer (`attn_q`, `attn_k`, `attn_v`, `attn_o`, `ffn_gate_up`, `ffn_down`).
 - Preserves exact Ministral3 BF16 RMSNorm rounding (`rmsnorm_p` + `mul_weight`), YaRN rotary scaling, and position-dependent query scaling (`position_scale`).
 - Keeps `token_embd.weight` (`RAD_ACCESS_VOCAB`, supports `embedding-placement: ram`), norms, the Rerank `score.weight` head, and the full 24-layer Pixtral vision tower (`pixtral.h`) in BF16.
 - Uses zero KV cache (whole-sequence bidirectional prefill, `max-model-len <= 32768`, `chain_pays = RAD_CHAIN_ALWAYS`).
@@ -18,11 +18,10 @@ KTQ architecture plugin (`mad` codebook) for `Nemotron-3.5-Embed` (`Mistral3Mode
 
 ## Build and Test
 
-```bash
-cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> -DKTQ_BUILD_HIP=OFF
-cmake --build build -j --target nemotron35_embed_ktq nemotron35_embed_ktq_test nemotron35_embed_ktq_claim_test
-ctest --test-dir build -R 'nemotron35_embed_ktq' --output-on-failure
-```
+See the [Build Guide](../../docs/BUILD.md) for SDK setup and CMake commands.
+
+- Targets: `nemotron35_embed_ktq`, `nemotron35_embed_ktq_test`, `nemotron35_embed_ktq_claim_test`
+- CTest filter: `-R 'nemotron35_embed_ktq'`
 
 ## See Also
 

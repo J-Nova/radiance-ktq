@@ -1,7 +1,7 @@
-# hy41-flash-ktq.recipe -- Tencent Hy4.1-flash (DFly2.1) KTQ routed experts over an
-# exllamav3 KTQ output level <level> and calibration Grams <grams>.
+# hy41-flash-ktq.recipe -- Tencent Hy4.1-flash (DFly2.1) KTQ routed experts over a
+# KTQ output level <level> and calibration Grams <grams>.
 #
-#   python3 -I tools/ktq_level_stamp.py <level>        # once, before converting
+#   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
 #   rad-convert <checkpoint> --recipe plugins/ktquant/recipes/hy41-flash-ktq.recipe \
 #       -o hy41-flash-ktq.rad
 #

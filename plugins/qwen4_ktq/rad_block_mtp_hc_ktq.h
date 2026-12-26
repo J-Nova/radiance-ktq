@@ -129,7 +129,7 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
     wt_lm = lm_head;
     rows = g.max_tok;
     depth = draft_depth;
-    /* Flat GemmaRMSNorm over the full [hc*n] wide row (matching vLLM/SGLang and stock v2.11.0). */
+    /* Flat GemmaRMSNorm over the full [hc*n] wide row (matching vLLM/SGLang and stock v2.13.0). */
     ngroup = 1;
     q2 = false;
     mtp_attn_i8 = false;
@@ -719,7 +719,7 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
     wt_lm = lm_head;
     rows = g.max_tok;
     depth = draft_depth;
-    /* Flat GemmaRMSNorm over the full [hc*n] wide row (matching vLLM/SGLang and stock v2.11.0). */
+    /* Flat GemmaRMSNorm over the full [hc*n] wide row (matching vLLM/SGLang and stock v2.13.0). */
     ngroup = 1;
     q2 = false;
     w_lm_rr = 0;

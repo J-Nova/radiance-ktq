@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_deepseek41_gpu_test.hip -- end-to-end RDNA4 GPU verification for all 14 ops (24 rows)
+/* libr4d_deepseek41_gpu_test.hip -- end-to-end RDNA4 GPU verification for all 13 ops (25 rows)
  * in libr4d_deepseek41.so, covering both plain (chain=0) and chained (chain=1) instantiations
  * plus an 8-rank multi-thread host-mailbox collective test across available GPUs. */
 
@@ -1288,7 +1288,7 @@ void test_mxfp4_and_swiglu(const Plugin& pl, hipStream_t stream) {
                             std::fprintf(stderr, "  moe_mxfp4 detail: max_e=%.6f\n", max_e);
                         check(max_e < 0.1f, "moe_mxfp4_decode matches CPU");
                     }
-                    /* Verify ABI 52 no_zero_tail=1 leaves tail rows untouched. */
+                    /* Verify ABI 53 no_zero_tail=1 leaves tail rows untouched. */
                     if (a_grp == 128 && parts == 1 && sorted == 0) {
                         std::vector<uint16_t> fill_y((size_t)T * N, 0x3f80u);
                         dy.upload(fill_y);

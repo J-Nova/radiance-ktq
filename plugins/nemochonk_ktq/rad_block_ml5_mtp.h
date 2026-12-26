@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for coupled 2-bit MTP.
-/* rad_block_ml5_mtp.h: NemoChonk-Nano MTP draft head (`mtp_*`, `mtp_layers.0.*`) as a serial
- * drafter (`RAD_DRAFT_SERIAL`) wrapping one SDSA and one shortcut-MoE layer at index n_sub (72).
+/* rad_block_ml5_mtp.h: NemoChonk MTP draft head (`mtp_*`, `mtp_layers.0.*`) as a serial
+ * drafter (`RAD_DRAFT_SERIAL`) wrapping one SDSA and one MoE layer at index n_sub (72/92).
  *
  * Pipeline:
  *   h   = gather(trunk final hidden) on history pass, or previous round's `y` on rounds 2..depth
@@ -974,7 +974,7 @@ struct Ml5Mtp {
         if (w.shortcut_moe) route_nq.step(c, L, sn, x0, w.route);
     }
     /* History-pass join when SDSA already pruned its output down to L rows in w.branch[0..L-1].
-     * Note: in R10, w.branch is pruned to L rows while x0 still has T rows, so op_sel_x + tmp
+     * Note: w.branch is pruned to L rows while x0 still has T rows, so op_sel_x + tmp
      * remain required for op_resid when L > 1 (or !tail1_slice); route_nq/sn stay gated on
      * w.shortcut_moe. */
     void step_join_pruned(RadCtx* c, const RadBatch* batch) const {

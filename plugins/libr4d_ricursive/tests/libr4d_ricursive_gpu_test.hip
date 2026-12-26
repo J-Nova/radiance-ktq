@@ -179,7 +179,7 @@ PluginKernels load_plugin(const char* path) {
         else if (std::strcmp(k->name, "valres_lerp_bf16") == 0) pk.valres_lerp = k;
         else if (std::strcmp(k->name, "swiglu_clamped_bf16") == 0) pk.swiglu_clamped = k;
     }
-    check(retired_found == 0, "dflash_conv_t4_g16_bf16 retired to stock v2.11.0 libgeneric.so");
+    check(retired_found == 0, "dflash_conv_t4_g16_bf16 retired to stock v2.13.0 libgeneric.so");
     check(pk.attn_bf16 && pk.attn_i8 && pk.attn_qrow_bf16 && pk.attn_qrow_i8 &&
               pk.dflash_conv_quant_fp8 && pk.valres_lerp && pk.swiglu_clamped,
           "all 7 kernel rows resolved");

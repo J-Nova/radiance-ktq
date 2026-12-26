@@ -57,7 +57,7 @@ constexpr int      kMxPersistent4  = 256;  /* 4 WGs/CU = 16 waves/CU (M <= 16, K
 constexpr int      kMxPersistent3  = 192;  /* 3 WGs/CU (M = 5..16, K <= 1024) */
 constexpr int      kMxPersistent2  = 128;  /* 2 WGs/CU (M = 17..32, K <= 768, 30 KiB packed E4M3 LDS) */
 constexpr int      kMxPersistent1  = 64;   /* 1 WG/CU (M = 17..32, K > 768, LDS-limited) */
-constexpr int      kMxPersistentCh = 64;   /* 1 WG/CU = 256 waves <= 384 stock v2.11.0 chain_room (M == 1) */
+constexpr int      kMxPersistentCh = 64;   /* 1 WG/CU = 256 waves <= 384 legacy chain_room (M == 1) */
 
 inline bool mx_chain_unbounded() {
     const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
@@ -80,7 +80,7 @@ inline int mx_pick_wgs(long M, bool ch, int max_wgs) {
         if (ch_wgs > 0) return std::min(ch_wgs, max_wgs);
         if (mx_chain_unbounded()) return max_wgs;
     }
-    /* On stock v2.11.0 (384-wave chain_room), keep M >= 2 at full max_wgs (unchained):
+    /* Under the 384-wave chain_room cap, keep M >= 2 at full max_wgs (unchained):
      * silicon A/B showed 96-WG chained throttles M=3..5 by +28..+36% (+22..31 us/layer). */
     if (M == 1) return std::min(kMxPersistentCh, max_wgs);
     return max_wgs;

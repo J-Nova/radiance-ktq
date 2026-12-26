@@ -4,7 +4,7 @@
 // Derived from StillDeadcode/radiance arch/nemotronh, modified for KTQ.
 /* nemotronh_ktq.cpp -- Nemotron-H (nemotron_h_omni / nemotron_h_puzzle) KTQ plugin.
  *
- * Implements Plugin ABI 52 for (nemotronh, ktq) with rad_arch_serves_imports() == 0:
+ * Implements Plugin ABI 53 for (nemotronh, ktq) with rad_arch_serves_imports() == 0:
  *   - Heterogeneous 88-layer Puzzle trunk (`layers_block_type`, per-layer `block_configs`):
  *       Mamba-2 (40 layers): KTQ `ssm_in_z` and `ssm_in_xbc` (row-mapped from `in_proj.weight`)
  *         sharing a 2-plane `KtqAq` (`h_buf = w.h` for BF16 `ssm_dt`), `ple_conv_bias`,
@@ -713,7 +713,7 @@ struct LatentMoeKTQ {
             moe.sh_down_first_hi = 32;
         }
         RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, /*fold=*/false, /*add_out=*/false));
-        /* Prefill fused down + int32 gather into latent (Depends on #258 for top_k=9 int32 safety). */
+        /* Prefill fused down + int32 gather into latent (requires int32 gather accumulation for top_k=9). */
         moe.declare_ktqi_down_gather(b);
 
         /* fc2 writes w.h after sh_up and moe have finished reading w.h. */

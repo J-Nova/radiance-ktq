@@ -4,8 +4,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 #pragma once
-// r4d_ar_arc2.h: the two-rank coded push's slot layout over r4d_ar_arc.h's chunk codec: the fused
-// writes' (r4d_ar_oneshot_2rank_exact.hip) and the fused all-reduce norm's (r4d_fused_quant_fp8.hip).
+// r4d_ar_arc2.h: the two-rank coded push's slot layout over r4d_ar_arc.h's chunk codec, used by
+// r4d_ar_ihc_junction.hip and stock libr4d.so's two-rank coded all-reduce kernels.
 #include <hip/hip_runtime.h>
 #include "r4d_ar_seq.h"   // the push check (r4d_archk_mix)
 #include "r4d_ar_arc.h"   // the chunk codec
