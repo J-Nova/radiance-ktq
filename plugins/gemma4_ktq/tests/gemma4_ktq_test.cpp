@@ -4316,7 +4316,7 @@ int main() {
             }
             assert(n_ov_ar == 4 * kMoeLayers && n_dng == 2 * kMoeLayers);
             assert(n_jf7 == 2 * (kMoeLayers - 1) && n_jf9 == 2 && n_fin == 0);
-            assert(n_aq == 6 * kMoeLayers);
+            assert(n_aq == 8 * kMoeLayers);
         }
 
         /* Without AQ/NtPrep (f16 mode + nt_prep_off): op_join_a + op_join_f9 drive norm_done=true
