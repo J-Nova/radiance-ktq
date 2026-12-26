@@ -166,9 +166,11 @@ struct MambaKTQ {
     rad_op op_out = 0, op_pf = 0, op_pf_out = 0, op_ar = 0, op_add = 0;
     int64_t pf_out_rows = 0, pf_out_seqs = 0;
 
-    bool arn_at(int64_t T) const { return op_arn && ar_wire_is_exact(g, T) && !aq_in.takes(T); }
+    bool arn_at(int64_t T) const {
+        return op_arn && ar_wire_is_exact(g, T) && !((aq_in.op || aq_in.op_xb) && aq_in.takes(T));
+    }
     bool arn_embed_at(int64_t T) const {
-        return op_arn_embed && ar_wire_is_exact(g, T) && !aq_in.takes(T);
+        return op_arn_embed && ar_wire_is_exact(g, T) && !((aq_in.op || aq_in.op_xb) && aq_in.takes(T));
     }
 
     int64_t pf_out_bytes() const {
@@ -450,9 +452,11 @@ struct AttnNoPeKTQ {
     rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_arn_embed = 0, op_q = 0, op_k = 0, op_v = 0;
     rad_op op_attn = 0, op_kv_store = 0, op_o = 0, op_pf = 0, op_ar = 0, op_add = 0;
 
-    bool arn_at(int64_t T) const { return op_arn && ar_wire_is_exact(g, T) && !aq_in.takes(T); }
+    bool arn_at(int64_t T) const {
+        return op_arn && ar_wire_is_exact(g, T) && !((aq_in.op || aq_in.op_xb) && aq_in.takes(T));
+    }
     bool arn_embed_at(int64_t T) const {
-        return op_arn_embed && ar_wire_is_exact(g, T) && !aq_in.takes(T);
+        return op_arn_embed && ar_wire_is_exact(g, T) && !((aq_in.op || aq_in.op_xb) && aq_in.takes(T));
     }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
@@ -653,9 +657,11 @@ struct LatentMoeKTQ {
     rad_op op_sh_up = 0, op_sh_act = 0, op_sh_dn = 0, op_join = 0, op_pf = 0, op_ar = 0,
            op_add = 0;
 
-    bool arn_at(int64_t T) const { return op_arn && ar_wire_is_exact(g, T) && !aq_in.takes(T); }
+    bool arn_at(int64_t T) const {
+        return op_arn && ar_wire_is_exact(g, T) && !((aq_in.op || aq_in.op_xb) && aq_in.takes(T));
+    }
     bool arn_embed_at(int64_t T) const {
-        return op_arn_embed && ar_wire_is_exact(g, T) && !aq_in.takes(T);
+        return op_arn_embed && ar_wire_is_exact(g, T) && !((aq_in.op || aq_in.op_xb) && aq_in.takes(T));
     }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& s, int l,
