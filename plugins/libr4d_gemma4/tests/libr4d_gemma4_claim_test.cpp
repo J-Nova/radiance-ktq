@@ -105,8 +105,8 @@ int main(int argc, char** argv) {
 
     const int ns = sc_count();
     const int nk = k_count();
-    assert(ns == 10);
-    assert(nk == 37);  /* 32 base + 5 _host twins */
+    assert(ns == 12);
+    assert(nk == 40);  /* 35 base + 5 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -232,6 +232,30 @@ int main(int argc, char** argv) {
         const RadKernelInfo* cs = by_name["g4_cast_bf16_bf16"];
         assert(cs && cs->priority > 100);
 
+        const RadKernelInfo* gm = by_name["g4_gemm_bf16_mvm"];
+        assert(gm && gm->priority == R4D_PRIO_G4 && gm->layout == nullptr);
+        RadParam pgm[] = {
+            RAD_INT("M", 8), RAD_INT("N", 1024), RAD_INT("K", 5376), RAD_STR("dtype", "bf16"),
+        };
+        RadOpdDesc dgm{};
+        assert(gm->opd_shape(pgm, 4, 0, &dgm) == RAD_OK && dgm.dtype == RAD_BF16 && dgm.shape[1] == 5376);
+        assert(gm->opd_shape(pgm, 4, 1, &dgm) == RAD_OK && dgm.dtype == RAD_BF16 && dgm.shape[0] == 1024);
+        assert(gm->opd_shape(pgm, 4, 2, &dgm) == RAD_OK && dgm.dtype == RAD_BF16 && dgm.shape[1] == 1024);
+
+        const RadKernelInfo* lgb = by_name["g4_logits_gemm_bf16"];
+        assert(lgb && lgb->priority == R4D_PRIO_G4_LOGITS && lgb->layout == nullptr);
+        RadParam plgb[] = {
+            RAD_INT("M", 3), RAD_INT("n_vocab", 131072), RAD_INT("n_embd", 1024), RAD_STR("dtype", "bf16"),
+        };
+        assert(lgb->opd_shape(plgb, 4, 1, &dgm) == RAD_OK && dgm.dtype == RAD_BF16);
+        assert(lgb->opd_shape(plgb, 4, 2, &dgm) == RAD_OK && dgm.dtype == RAD_F32);
+
+        const RadKernelInfo* gelu = by_name["g4_gelu_mul_bf16"];
+        assert(gelu && gelu->priority == R4D_PRIO_G4);
+        RadParam pgl[] = { RAD_INT("M", 4), RAD_INT("n", 8192), RAD_STR("dtype", "bf16") };
+        assert(gelu->opd_shape(pgl, 3, 0, &dgm) == RAD_OK && dgm.shape[1] == 16384);
+        assert(gelu->opd_shape(pgl, 3, 1, &dgm) == RAD_OK && dgm.shape[1] == 8192);
+
         const RadKernelInfo* ar4 = by_name["g4_ar_rmsnorm_quant_i8_4rank_bf16"];
         assert(ar4 && ar4->priority > 50);
         const RadConstraint* cm = find_constraint(ar4, "M");
@@ -297,6 +321,6 @@ int main(int argc, char** argv) {
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_gemma4_claim_test (10 schemas, 37 chained kernels [32+5 host], 10 collectives [abi=2])\n");
+    std::printf("PASS libr4d_gemma4_claim_test (12 schemas, 40 chained kernels [35+5 host], 10 collectives [abi=2])\n");
     return 0;
 }

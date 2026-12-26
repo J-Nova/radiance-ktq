@@ -200,6 +200,68 @@ __global__ __launch_bounds__((HD < 256u) ? HD : 256u) void g4_q_norm_rope_kernel
     if constexpr (CH::on) r4d_chain_done();
 }
 
+/* ================================================================== gelu_mul bf16 */
+
+struct G4GeluMulArgs {
+    const uint16_t* gu;
+    uint16_t*       y;
+    uint32_t        M;
+    uint32_t        n;
+    uint32_t        gu_ld;
+    uint32_t        y_ld;
+    uint32_t        tiles_per_row;
+    uint32_t        total_tiles;
+};
+static_assert(std::is_trivially_copyable_v<G4GeluMulArgs>, "G4GeluMulArgs must be POD");
+static_assert(sizeof(G4GeluMulArgs) <= RAD_CHAIN_KARG_OFF,
+              "G4GeluMulArgs exceeds chain kernarg budget");
+
+__device__ __forceinline__ float g4_gelu_tanh(float g) {
+    return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g)));
+}
+
+template <bool VEC2>
+__device__ __forceinline__ void g4_gelu_mul_body(G4GeluMulArgs A) {
+    const uint32_t tid = (uint32_t)threadIdx.x;
+    const uint32_t nb  = (uint32_t)gridDim.x;
+    for (uint32_t t = (uint32_t)blockIdx.x; t < A.total_tiles; t += nb) {
+        const uint32_t row  = t / A.tiles_per_row;
+        const uint32_t tile = t - row * A.tiles_per_row;
+        const uint16_t* __restrict__ gr = A.gu + (size_t)row * A.gu_ld;
+        const uint16_t* __restrict__ ur = gr + A.n;
+        uint16_t*       __restrict__ yr = A.y + (size_t)row * A.y_ld;
+        if constexpr (VEC2) {
+            const uint32_t idx2 = tile * kCastThr + tid;
+            const uint32_t n2   = A.n >> 1;
+            if (idx2 < n2) {
+                const uint32_t gw = reinterpret_cast<const uint32_t*>(gr)[idx2];
+                const uint32_t uw = reinterpret_cast<const uint32_t*>(ur)[idx2];
+                const float g0 = bf16_to_f32((uint16_t)(gw & 0xffffu));
+                const float g1 = bf16_to_f32((uint16_t)(gw >> 16));
+                const float u0 = bf16_to_f32((uint16_t)(uw & 0xffffu));
+                const float u1 = bf16_to_f32((uint16_t)(uw >> 16));
+                const uint32_t y0 = (uint32_t)f32_to_bf16(g4_gelu_tanh(g0) * u0);
+                const uint32_t y1 = (uint32_t)f32_to_bf16(g4_gelu_tanh(g1) * u1);
+                reinterpret_cast<uint32_t*>(yr)[idx2] = y0 | (y1 << 16);
+            }
+        } else {
+            const uint32_t idx = tile * kCastThr + tid;
+            if (idx < A.n) {
+                const float gv = bf16_to_f32(gr[idx]);
+                const float uv = bf16_to_f32(ur[idx]);
+                yr[idx] = f32_to_bf16(g4_gelu_tanh(gv) * uv);
+            }
+        }
+    }
+}
+
+template <bool VEC2, class CH>
+__global__ __launch_bounds__(kCastThr) void g4_gelu_mul_kernel(G4GeluMulArgs A) {
+    if constexpr (CH::on) r4d_chain_wait();
+    g4_gelu_mul_body<VEC2>(A);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
 }  /* namespace */
 
 extern "C" int r4d_rad_g4_cast_bf16(const RadArgs* a, RadStream stream) {
@@ -255,6 +317,57 @@ extern "C" int r4d_rad_g4_cast_bf16(const RadArgs* a, RadStream stream) {
                      : R4D_EMIT(stream, (g4_cast_bf16_kernel<4, R4dUnchained>), dim3(blocks), dim3(kCastThr), 0, ka);
     return chain ? R4D_EMIT(stream, (g4_cast_bf16_kernel<1, r4dchain>), dim3(blocks), dim3(kCastThr), 0, ka)
                  : R4D_EMIT(stream, (g4_cast_bf16_kernel<1, R4dUnchained>), dim3(blocks), dim3(kCastThr), 0, ka);
+}
+
+extern "C" int r4d_rad_g4_gelu_mul_bf16(const RadArgs* a, RadStream stream) {
+    if (!a) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* gu = r4d_opt(a, 0);
+    const RadTensor* y  = r4d_opt(a, 1);
+    if (!gu || !y || !gu->data || !y->data) return R4D_NO(RAD_E_INVAL);
+    if (gu->dtype != RAD_BF16 || y->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+
+    const long long n = r4d_geti_or(a, "n", r4d_dim(y, (int)y->rank - 1));
+    if (n <= 0 || n > 65536) return R4D_NO(RAD_E_SHAPE);
+
+    long long M = 0, Mgu = 0;
+    const long long y_ld  = r4d_rows_pitch(y, n, &M);
+    const long long gu_ld = r4d_rows_pitch(gu, 2 * n, &Mgu);
+    if (y_ld < 0 || gu_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || Mgu < M) return R4D_NO(RAD_E_SHAPE);
+
+    const bool vec2 = ((n & 1) == 0) && ((gu_ld & 1) == 0) && ((y_ld & 1) == 0) &&
+                      r4d_aligned(gu->data, 4) && r4d_aligned(y->data, 4);
+    const uint32_t elems_per_tile = vec2 ? (2u * kCastThr) : kCastThr;
+    const uint32_t tiles_per_row  = (uint32_t)((n + elems_per_tile - 1) / elems_per_tile);
+    const uint64_t total_tiles64  = (uint64_t)M * (uint64_t)tiles_per_row;
+    if (total_tiles64 > 0xffffffffull) return R4D_NO(RAD_E_SHAPE);
+    const uint32_t total_tiles = (uint32_t)total_tiles64;
+
+    const bool unbounded = r4d_chain_unbounded();
+    const bool chain     = (r4d_geti_or(a, "chain", 0) != 0) && (M <= 64);
+    const uint32_t cap   = (chain && !unbounded) ? 32u : 2048u;
+    uint32_t blocks      = (total_tiles < cap) ? total_tiles : cap;
+    if (!chain || unbounded) blocks = r4d_cliff_rows(blocks, 1u, kCastThr / kWave);
+
+    G4GeluMulArgs ka{};
+    ka.gu            = static_cast<const uint16_t*>(gu->data);
+    ka.y             = static_cast<uint16_t*>(y->data);
+    ka.M             = (uint32_t)M;
+    ka.n             = (uint32_t)n;
+    ka.gu_ld         = (uint32_t)gu_ld;
+    ka.y_ld          = (uint32_t)y_ld;
+    ka.tiles_per_row = tiles_per_row;
+    ka.total_tiles   = total_tiles;
+
+    if (vec2)
+        return chain ? R4D_EMIT(stream, (g4_gelu_mul_kernel<true, r4dchain>),
+                                dim3(blocks), dim3(kCastThr), 0, ka)
+                     : R4D_EMIT(stream, (g4_gelu_mul_kernel<true, R4dUnchained>),
+                                dim3(blocks), dim3(kCastThr), 0, ka);
+    return chain ? R4D_EMIT(stream, (g4_gelu_mul_kernel<false, r4dchain>),
+                            dim3(blocks), dim3(kCastThr), 0, ka)
+                 : R4D_EMIT(stream, (g4_gelu_mul_kernel<false, R4dUnchained>),
+                            dim3(blocks), dim3(kCastThr), 0, ka);
 }
 
 extern "C" int r4d_rad_g4_q_norm_rope(const RadArgs* a, RadStream stream) {

@@ -640,7 +640,179 @@ void test_attention(const std::map<std::string, const RadKernelInfo*>& by_name) 
     test_attn_case(by_name.at("g4_attn_paged_h512_gqa8_i8"),    512,  8, 1, 7, 384, 0, true,  false);
     test_attn_case(by_name.at("g4_attn_qrow_h512_gqa4_bf16"),   512,  4, 2, 7, 384, 0, false, true);
     test_attn_case(by_name.at("g4_attn_paged_h512_gqa4_bf16"),  512,  4, 2, 7, 384, 0, false, false);
-    std::printf("  [PASS] g4_attn (h256 & h512 WMMA gqa=4/8/16, paged & qrow, bf16/i8, chain=0==chain=1)\n");
+    /* 16-wave R=64 h512 WMMA prefill path (rows >= 64, unchained). */
+    {
+        const RadKernelInfo* k = by_name.at("g4_attn_qrow_h512_gqa8_bf16");
+        const int hd = 512, gqa = 8, kvh = 1, qh = 8, qlen = 96, ctx = 128, nblk = ctx / 16;
+        const int slote = 2 * hd, q_rs = qh * hd + 256;
+        std::vector<uint16_t> hq((size_t)qlen * (size_t)q_rs, 0);
+        for (int r = 0; r < qlen; ++r)
+            for (int c = 0; c < qh * hd; ++c)
+                hq[(size_t)r * (size_t)q_rs + (size_t)c] = h_f2bf(rndf(0.5f));
+        std::vector<uint16_t> hkv((size_t)nblk * (size_t)kvh * 16u * (size_t)slote, 0);
+        std::vector<float> k_ref((size_t)ctx * (size_t)hd), v_ref((size_t)ctx * (size_t)hd);
+        for (int t = 0; t < ctx; ++t) {
+            uint16_t* s16 = &hkv[((size_t)(t / 16) * 16u + (size_t)(t % 16)) * (size_t)slote];
+            for (int d = 0; d < hd; ++d) {
+                const uint16_t kb = h_f2bf(rndf(0.5f)), vb = h_f2bf(rndf(0.5f));
+                s16[d] = kb; s16[hd + d] = vb;
+                k_ref[(size_t)t * (size_t)hd + (size_t)d] = h_bf2f(kb);
+                v_ref[(size_t)t * (size_t)hd + (size_t)d] = h_bf2f(vb);
+            }
+        }
+        std::vector<int32_t> hbt((size_t)nblk);
+        for (int b = 0; b < nblk; ++b) hbt[(size_t)b] = b;
+        const int32_t hsu = ctx;
+        const double scale = 1.0 / std::sqrt((double)hd);
+        std::vector<float> ref_out((size_t)qlen * (size_t)qh * (size_t)hd, 0.0f);
+        for (int qi = 0; qi < qlen; ++qi) {
+            const int pos = ctx - qlen + qi;
+            for (int h = 0; h < qh; ++h) {
+                std::vector<double> sc((size_t)ctx, -1e300);
+                double mx = -1e300;
+                for (int t = 0; t <= pos; ++t) {
+                    double dot = 0.0;
+                    for (int d = 0; d < hd; ++d)
+                        dot += (double)h_bf2f(hq[(size_t)qi * (size_t)q_rs + (size_t)h * (size_t)hd + (size_t)d]) *
+                               (double)k_ref[(size_t)t * (size_t)hd + (size_t)d];
+                    sc[(size_t)t] = dot * scale;
+                    mx = std::max(mx, sc[(size_t)t]);
+                }
+                double den = 0.0;
+                for (int t = 0; t <= pos; ++t) den += std::exp(sc[(size_t)t] - mx);
+                for (int d = 0; d < hd; ++d) {
+                    double acc = 0.0;
+                    for (int t = 0; t <= pos; ++t)
+                        acc += (std::exp(sc[(size_t)t] - mx) / den) * (double)v_ref[(size_t)t * (size_t)hd + (size_t)d];
+                    ref_out[((size_t)qi * (size_t)qh + (size_t)h) * (size_t)hd + (size_t)d] = (float)acc;
+                }
+            }
+        }
+        DevBuf dq(hq.size() * 2), dkv(hkv.size() * 2), dbt(hbt.size() * 4), dsu(4);
+        DevBuf dout((size_t)qlen * (size_t)qh * (size_t)hd * 2);
+        dq.h2d(hq.data(), dq.n); dkv.h2d(hkv.data(), dkv.n); dbt.h2d(hbt.data(), dbt.n); dsu.h2d(&hsu, 4);
+        RadTensor tq = make_t2(dq.p, RAD_BF16, qlen, qh * hd, q_rs);
+        RadTensor tkv{}; tkv.data = dkv.p; tkv.dtype = RAD_BF16; tkv.rank = 4;
+        tkv.shape[0] = nblk; tkv.shape[1] = kvh; tkv.shape[2] = 16; tkv.shape[3] = slote;
+        tkv.stride[3] = 1; tkv.stride[2] = slote; tkv.stride[1] = 16 * slote; tkv.stride[0] = kvh * 16 * slote;
+        RadTensor tbt = make_t2(dbt.p, RAD_I32, 1, nblk), tsu = make_t1(dsu.p, RAD_I32, 1);
+        RadTensor to  = make_t2(dout.p, RAD_BF16, qlen, qh * hd);
+        RadTensor ins[8] = { tq, tkv, tbt, tsu, RadTensor{}, RadTensor{}, RadTensor{}, to };
+        RadParam ps[10] = {
+            RAD_INT("q_len", qlen), RAD_INT("head_dim", hd), RAD_INT("gqa", gqa),
+            RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 0),
+            RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "bf16"),
+            RAD_F64("scale", scale), RAD_INT("chain", 0),
+        };
+        RadArgs a{}; a.p = ps; a.n_p = 10; a.t = ins; a.n_t = 8;
+        assert(k->launch(&a, nullptr) == RAD_OK);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<uint16_t> gout((size_t)qlen * (size_t)qh * (size_t)hd);
+        dout.d2h(gout.data(), dout.n);
+        float max_err = 0.0f;
+        for (size_t i = 0; i < gout.size(); ++i)
+            max_err = std::max(max_err, std::fabs(h_bf2f(gout[i]) - ref_out[i]));
+        assert(max_err <= 2.5e-2f);
+    }
+    std::printf("  [PASS] g4_attn (h256 & h512 WMMA decode + 16-wave R=64 h512 prefill, chain=0==chain=1)\n");
+}
+
+/* ================================================================== 5b. BF16 skinny MVM & gelu_mul */
+
+void test_bf16_mvm_and_gelu(const std::map<std::string, const RadKernelInfo*>& by_name) {
+    const RadKernelInfo* k_gemm   = by_name.at("g4_gemm_bf16_mvm");
+    const RadKernelInfo* k_logits = by_name.at("g4_logits_gemm_bf16");
+    const RadKernelInfo* k_gelu   = by_name.at("g4_gelu_mul_bf16");
+
+    struct GemmCase { int M, N, K; bool out_f32; };
+    const GemmCase gcases[] = {
+        { 1,  1024, 5376, false },
+        { 3,  1024, 8192, false },
+        { 8,  2048, 1024, false },
+        { 2,  4096, 1024, false },
+        { 1,  4096, 1024, true  },
+        { 7,  2048, 1024, true  },
+    };
+    for (const auto& c : gcases) {
+        std::vector<uint16_t> ha((size_t)(c.M * c.K)), hb((size_t)(c.N * c.K));
+        for (auto& v : ha) v = h_f2bf(rndf(0.5f));
+        for (auto& v : hb) v = h_f2bf(rndf(0.5f));
+        std::vector<float> ref((size_t)(c.M * c.N), 0.0f);
+        for (int m = 0; m < c.M; ++m) {
+            for (int n = 0; n < c.N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < c.K; ++k)
+                    acc += (double)h_bf2f(ha[(size_t)m * (size_t)c.K + (size_t)k]) *
+                           (double)h_bf2f(hb[(size_t)n * (size_t)c.K + (size_t)k]);
+                ref[(size_t)m * (size_t)c.N + (size_t)n] = (float)acc;
+            }
+        }
+        DevBuf da(ha.size() * 2), db(hb.size() * 2), dy((size_t)(c.M * c.N) * (c.out_f32 ? 4u : 2u));
+        da.h2d(ha.data(), da.n);
+        db.h2d(hb.data(), db.n);
+        std::vector<uint8_t> raw0(dy.n), raw1(dy.n);
+        for (int ch : { 0, 1 }) {
+            HIP_CHECK(hipMemset(dy.p, 0, dy.n));
+            RadTensor ta = make_t2(da.p, RAD_BF16, c.M, c.K);
+            RadTensor tb = make_t2(db.p, RAD_BF16, c.N, c.K);
+            RadTensor ty = make_t2(dy.p, c.out_f32 ? RAD_F32 : RAD_BF16, c.M, c.N);
+            RadTensor ins[3] = { ta, tb, ty };
+            RadParam ps[5] = {
+                RAD_INT("M", c.M),
+                RAD_INT(c.out_f32 ? "n_vocab" : "N", c.N),
+                RAD_INT(c.out_f32 ? "n_embd" : "K", c.K),
+                RAD_STR("dtype", "bf16"),
+                RAD_INT("chain", ch),
+            };
+            RadArgs a{}; a.p = ps; a.n_p = 5; a.t = ins; a.n_t = 3;
+            assert((c.out_f32 ? k_logits : k_gemm)->launch(&a, nullptr) == RAD_OK);
+            HIP_CHECK(hipDeviceSynchronize());
+            dy.d2h((ch == 0 ? raw0 : raw1).data(), dy.n);
+        }
+        assert(raw0 == raw1);
+        for (int i = 0; i < c.M * c.N; ++i) {
+            const float gv = c.out_f32 ? reinterpret_cast<const float*>(raw0.data())[i]
+                                       : h_bf2f(reinterpret_cast<const uint16_t*>(raw0.data())[i]);
+            const float tol = c.out_f32 ? (5e-3f + 2e-3f * std::fabs(ref[(size_t)i]))
+                                        : (3e-2f + 1.2e-2f * std::fabs(ref[(size_t)i]));
+            assert(std::fabs(gv - ref[(size_t)i]) <= tol);
+        }
+    }
+
+    for (std::pair<int, int> gc : { std::make_pair(1, 8192), std::make_pair(8, 4096), std::make_pair(3, 1025) }) {
+        const int M = gc.first, n = gc.second;
+        std::vector<uint16_t> hgu((size_t)(M * 2 * n));
+        for (auto& v : hgu) v = h_f2bf(rndf(1.5f));
+        std::vector<uint16_t> ref((size_t)(M * n));
+        for (int m = 0; m < M; ++m) {
+            for (int i = 0; i < n; ++i) {
+                const float g = h_bf2f(hgu[(size_t)m * (size_t)(2 * n) + (size_t)i]);
+                const float u = h_bf2f(hgu[(size_t)m * (size_t)(2 * n) + (size_t)(n + i)]);
+                const float av = 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));
+                ref[(size_t)m * (size_t)n + (size_t)i] = h_f2bf(av * u);
+            }
+        }
+        DevBuf dgu(hgu.size() * 2), dy(ref.size() * 2);
+        dgu.h2d(hgu.data(), dgu.n);
+        std::vector<uint16_t> g0(ref.size()), g1(ref.size());
+        for (int ch : { 0, 1 }) {
+            HIP_CHECK(hipMemset(dy.p, 0, dy.n));
+            RadTensor tgu = make_t2(dgu.p, RAD_BF16, M, 2 * n);
+            RadTensor ty  = make_t2(dy.p, RAD_BF16, M, n);
+            RadTensor ins[2] = { tgu, ty };
+            RadParam ps[4] = {
+                RAD_INT("M", M), RAD_INT("n", n), RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
+            };
+            RadArgs a{}; a.p = ps; a.n_p = 4; a.t = ins; a.n_t = 2;
+            assert(k_gelu->launch(&a, nullptr) == RAD_OK);
+            HIP_CHECK(hipDeviceSynchronize());
+            dy.d2h((ch == 0 ? g0 : g1).data(), dy.n);
+        }
+        assert(g0 == g1);
+        for (size_t i = 0; i < ref.size(); ++i)
+            assert(std::fabs(h_bf2f(g0[i]) - h_bf2f(ref[i])) <= 2e-2f + 1e-2f * std::fabs(h_bf2f(ref[i])));
+    }
+    std::printf("  [PASS] g4_gemm_bf16_mvm, g4_logits_gemm_bf16 & g4_gelu_mul_bf16 (M=1..8, NR=1/2/4, chain=0==chain=1)\n");
 }
 
 /* ================================================================== 6. AR collectives */
@@ -1085,10 +1257,11 @@ int main(int argc, char** argv) {
     test_cast_bf16(by_name.at("g4_cast_bf16_bf16"));
     test_q_norm_rope(by_name);
     test_attention(by_name);
+    test_bf16_mvm_and_gelu(by_name);
     test_collectives(by_name);
     run_bench(by_name);
 
     dlclose(dl);
-    std::printf("PASS libr4d_gemma4_gpu_test (all 6 kernel families verified)\n");
+    std::printf("PASS libr4d_gemma4_gpu_test (all 8 kernel families verified)\n");
     return 0;
 }

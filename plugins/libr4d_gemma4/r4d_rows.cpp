@@ -173,6 +173,28 @@ static const RadOperandSpec oLogitsGemm[] = {
     { "logits",  RAD_OPD_OUT,    0 },
 };
 
+static const RadParamSpec pGemmNt[] = {
+    P_INT("M"),
+    P_INT("N"),
+    P_INT("K"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oGemmNt[] = {
+    { "a", RAD_OPD_IN,     0 },
+    { "b", RAD_OPD_WEIGHT, 0 },
+    { "y", RAD_OPD_OUT,    0 },
+};
+
+static const RadParamSpec pGeluMul[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oGeluMul[] = {
+    { "gate_up", RAD_OPD_IN,  0 },
+    { "y",       RAD_OPD_OUT, 0 },
+};
+
 /* kRadSp_25 + kRadSo_2 */
 static const RadParamSpec pCast[] = {
     P_INT("M"),
@@ -232,6 +254,10 @@ static const RadOpSchema kSchemas[] = {
            "Per-head Q RMSNorm and NeoX or proportional rotary embedding in place (bf16)."),
     SCHEMA("logits_gemm", pLogitsGemm, oLogitsGemm,
            "logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T into f32 logits."),
+    SCHEMA("gemm_nt", pGemmNt, oGemmNt,
+           "y[M, N] = a[M, K] @ b[N, K]^T in bf16."),
+    SCHEMA("gelu_mul", pGeluMul, oGeluMul,
+           "GeGLU tanh approximation y[M, n] = gelu_tanh(gate_up[:, :n]) * gate_up[:, n:] in bf16."),
     SCHEMA("cast", pCast, oCast,
            "Copy or convert y = x across row-pitched or inner-strided 2D tensors."),
     SCHEMA("attn_paged", pAttnPaged, oAttnPaged,
@@ -272,6 +298,17 @@ static const RadConstraint cRmsNormQuantI8[] = {
 static const RadConstraint cLogitsGemmI8[] = {
     C_GE("M", 1), C_DIV("n_embd", 128), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cLogitsGemmBf16[] = {
+    C_GE("M", 1), C_LE("M", 16), C_DIV("n_embd", 128), C_GE("n_embd", 128), C_LE("n_embd", 24576),
+    C_DIV("n_vocab", 8), C_GE("n_vocab", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGemmBf16Mvm[] = {
+    C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128), C_GE("K", 128), C_LE("K", 24576),
+    C_DIV("N", 8), C_GE("N", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGeluMulBf16[] = {
+    C_GE("M", 1), C_GE("n", 1), C_LE("n", 65536), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cCastBf16[] = {
     C_GE("M", 1), C_LE("M", 64), C_GE("n", 1), C_LE("n", 16384),
     C_IN("from", "bf16"), C_IN("to", "bf16"),
@@ -286,14 +323,14 @@ static const RadConstraint cQNormRopeH512[] = {
     C_GE("M", 1), C_EQ("head_dim", 512), C_GE("n_head", 1), C_IN("dtype", "bf16"),
 };
 
-/* h256 windowed WMMA split-KV (E4B gqa=4 W=512, E2B gqa=8 W=512; window=0 stays on stock). */
+/* h256 windowed WMMA split-KV decode/verify (E4B gqa=4 W=512, E2B gqa=8 W=512; prefill and window=0 stay on stock). */
 static const RadConstraint cAttnH256Gqa4WinBf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_LE("q_len", 8), C_EQ("head_dim", 256), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH256Gqa4WinI8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_LE("q_len", 8), C_EQ("head_dim", 256), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -308,7 +345,7 @@ static const RadConstraint cAttnH256Gqa8WinI8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
-/* h512 WMMA split-KV decode/verify (12B TP1 gqa=16 qrow/paged, 31B/E2B gqa=8, E4B gqa=4). */
+/* h512 WMMA split-KV decode/verify (12B TP1 gqa=16 qrow/paged, 31B/E2B gqa=8, E4B gqa=4; prefill stays on stock). */
 static const RadConstraint cAttnH512Gqa16Bf16[] = {
     C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
@@ -418,6 +455,30 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_g4_logits_gemm_i8, nullptr,
       r4d_rad_g4_layout_i8_logits, r4d_rad_g4_relayout_i8_logits,
       r4d_shape_g4_logits_gemm, r4d_rad_g4_unrelayout_i8_logits, nullptr, 0 },
+    { "g4_logits_gemm_bf16", "logits_gemm", "vocab",
+      "Chained Wave32 BF16 lm_head logits_gemm (M=1..16, adaptive NR=1/2/4, LDS-staged x)",
+      "M 1..16, n_embd % 128 == 0 (128..24576), n_vocab % 8 == 0, bf16 x & weight, f32 logits",
+      "Eliminates unchained logits_gemm_bf16 AQL chain drains on n_embd=1024 Assistant head",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_LOGITS,
+      ROW(cLogitsGemmBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_logits_gemm_bf16, nullptr, nullptr, nullptr,
+      r4d_shape_g4_logits_gemm_bf16, nullptr, nullptr, 0 },
+    { "g4_gemm_bf16_mvm", "gemm_nt", "gemm",
+      "Chained Wave32 BF16 skinny MVM (M=1..16, adaptive NR=1/2/4, LDS-staged A, v_dot2_f32_bf16)",
+      "M 1..16, K % 128 == 0 (128..24576), N % 8 == 0, bf16 -> bf16",
+      "Launches 1024 waves across all 64 CUs at N=1024 without 15/16 WMMA dummy-row waste",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cGemmBf16Mvm), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_gemm_bf16, nullptr, nullptr, nullptr,
+      r4d_shape_g4_gemm_bf16, nullptr, nullptr, 0 },
+    { "g4_gelu_mul_bf16", "gelu_mul", "elem",
+      "Chained vectorized bf16x2 GeGLU (tanh approximation) activation multiply",
+      "M >= 1 (chained M <= 64), n 1..65536, bf16 -> bf16",
+      "Eliminates unchained libgeneric gelu_mul AQL chain drains across Assistant head layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cGeluMulBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_gelu_mul_bf16, nullptr, nullptr, nullptr,
+      r4d_shape_g4_gelu_mul_bf16, nullptr, nullptr, 0 },
 
     /* 8: Chained vectorized bf16->bf16 copy (replaces SDMA blit for M <= 64) */
     { "g4_cast_bf16_bf16", "cast", "elem",
