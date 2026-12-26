@@ -2480,7 +2480,7 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
 
         int prep_attn_h = 0, prep_mlp_single = 0, prep_sig = 0, prep_clamp = 0;
         for (const auto& o : b.ops) {
-            if (o.op != kKtqiNtPrepOp || !o.resolved) continue;
+            if (o.op != rad::ktq::kKtqiNtPrepOp || !o.resolved) continue;
             const RecParam* pre = param_of(o, "pre");
             const RecParam* pls = param_of(o, "planes");
             const RecParam* res = param_of(o, "res");
@@ -2511,12 +2511,12 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
         CHECK_PASSES(b, v);
         for (int idx : { 0, 1, 2 }) {
             assert(count_issued_op(b, *v[idx], "ktqi_actq") == 20);
-            assert(count_issued_op(b, *v[idx], kKtqiNtPrepOp) == 0);
+            assert(count_issued_op(b, *v[idx], rad::ktq::kKtqiNtPrepOp) == 0);
             assert(count_issued_op(b, *v[idx], "swiglu_clamped") == 0);
             assert(count_issued_op(b, *v[idx], "valres_lerp") == 5);
         }
         assert(count_issued_op(b, *v[3], "ktqi_actq") == 0);
-        assert(count_issued_op(b, *v[3], kKtqiNtPrepOp) == 20);
+        assert(count_issued_op(b, *v[3], rad::ktq::kKtqiNtPrepOp) == 20);
         assert(count_issued_op(b, *v[3], "swiglu_clamped") == 0);
         assert(count_issued_op(b, *v[3], "act_mul") == 0);
         assert(count_issued_op(b, *v[3], "valres_lerp") == 5);
@@ -2562,10 +2562,10 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
         mb.refresh();
 
         RadBuilder bu{};
-        bu.undeclared.insert(kKtqiNtPrepOp);
+        bu.undeclared.insert(rad::ktq::kKtqiNtPrepOp);
         RadBuildCtx ctx = make_ctx(0, 1, 512);
         assert(ricursive_ktq::declare(&bu, mb.refresh(), &ctx) == RAD_OK);
-        assert(count_op(bu, kKtqiNtPrepOp) == 0);
+        assert(count_op(bu, rad::ktq::kKtqiNtPrepOp) == 0);
         const auto p256 = rad_fake::kit(bu, {}, { 256 });
         const auto vu = rad_fake::run_passes(bu, ricursive_ktq::step, { p256.get() });
         CHECK_PASSES(bu, vu);
