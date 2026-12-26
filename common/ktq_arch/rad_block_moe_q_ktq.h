@@ -382,6 +382,16 @@ struct MoeQKTQ {
          * It taps the quantiser's output, the operand the expert GEMM contracts; under
          * `expert_rot` that is rotated, the same basis the packer quantises in. */
         int     calib        = 0;
+        /* Where the tap writes and after how many tokens: RadBuildCtx::calib_dir and calib_tokens.
+         * Empty and 0 fall back to RADIANCE_CALIB_DIR and RADIANCE_CALIB_TOKENS. */
+        std::string calib_out;
+        long long   calib_rows_target = 0;
+        const char* calib_out_dir() const {
+            return calib_out.empty() ? calib_dir() : calib_out.c_str();
+        }
+        long long   calib_rows_goal() const {
+            return calib_rows_target > 0 ? calib_rows_target : calib_target();
+        }
         int64_t rows         = 0;   /* tokens per pass; 0 means the whole step */
         /* The caller routes (ERNIE-5.5's split-feature router, rad_block_ernie_moe.h): it writes
          * Wire::ids (i32) and Wire::ew (f32) for the whole step before step(), and this block
@@ -2515,9 +2525,9 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                             "every expert's width, and its Hessians would be of the slice\n");
             return RAD_E_INVAL;
         }
-        if (!calib_dir()) {
-            fprintf(stderr, "radiance: calibration is configured but RADIANCE_CALIB_DIR is not "
-                            "set; there is nowhere to write the Hessians\n");
+        if (!c.calib_out_dir()) {
+            fprintf(stderr, "radiance: calibration is configured but neither --calib-dir nor "
+                            "RADIANCE_CALIB_DIR is set; there is nowhere to write the Hessians\n");
             return RAD_E_INVAL;
         }
         /* Both K must be multiples of 128 (as `expert_rot` also requires). gram_accum needs only a
@@ -2780,10 +2790,20 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                                RAD_SHARD_COL, grp_layer(l), 0, nullptr, &wt_sh_dn,
                                                g.world, sh_lo, sh_hi, sh_tot));
             if (!c.situ && sh_limit <= 0 && w.aq) {
-                RAD_ARCH_TRY(aq_sh_dn.declare(b, c.rows, c.n_ff_shared, "silu_mul", 0.0, 0.0,
-                                              g.act_dtype, {&wt_sh_dn}, w.aq, w.sgu, 0, 0, 0));
+                if (ktq_act_is_twopass_prefill_str(wt_sh_dn.act)) {
+                    const bool prev_f16w = w.aq->allow_f16_weights;
+                    w.aq->allow_f16_weights = true;
+                    const int rc_shd = aq_sh_dn.declare(b, c.rows, c.n_ff_shared, "silu_mul", 0.0, 0.0,
+                                                        g.act_dtype, {&wt_sh_dn}, w.aq, w.sgu, 0, 0, 0);
+                    w.aq->allow_f16_weights = prev_f16w;
+                    RAD_ARCH_TRY(rc_shd);
+                } else {
+                    RAD_ARCH_TRY(aq_sh_dn.declare(b, c.rows, c.n_ff_shared, "silu_mul", 0.0, 0.0,
+                                                  g.act_dtype, {&wt_sh_dn}, w.aq, w.sgu, 0, 0, 0));
+                }
                 if (aq_sh_dn.aq) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq));
                 if (aq_sh_dn.aq_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq_xb));
+                if (aq_sh_dn.aq_f16) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq_f16));
             }
             RAD_ARCH_TRY(i8_sh_dn.declare(b, nm.f("blk.%d.ffn_down_shexp_in", l), g.max_tok,
                                           c.n_ff_shared, w.sff.x, { &wt_sh_dn }));
@@ -3951,14 +3971,15 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         }
         if (op_gram_dne && b_gram_dne) calib_experts_pass(c_, rows * k);
         calib_rows += rows;
-        if (calib_rows >= calib_target()) {
-            const bool a = calib_write(c_, b_gram_gu, g.n_embd, calib_rows, gram_gu_stem,
-                                       gram_domain);
-            const bool bb = calib_write(c_, b_gram_dn, c.n_ff_exp, calib_rows * k,
-                                        gram_dn_stem, gram_domain);
+        if (calib_rows >= c.calib_rows_goal()) {
+            const char* dir = c.calib_out_dir();
+            const bool a = calib_write_to(c_, b_gram_gu, g.n_embd, calib_rows, gram_gu_stem,
+                                          gram_domain, dir);
+            const bool bb = calib_write_to(c_, b_gram_dn, c.n_ff_exp, calib_rows * k,
+                                           gram_dn_stem, gram_domain, dir);
             const bool ce = !(op_gram_dne && b_gram_dne) ||
                             (!calib_dne_failed &&
-                             calib_dne.write(calib_dir(), gram_dn_stem, c.expert_base, gram_domain,
+                             calib_dne.write(dir, gram_dn_stem, c.expert_base, gram_domain,
                                              rad_rank(c_)));
             /* Written: the host sums are done with (a layer's can be gigabytes). */
             calib_dne.acc = {};
@@ -3966,7 +3987,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
             calib_done = true;
             if (layer == 0)
                 std::fprintf(stderr, "radiance: calibration wrote layer Hessians after %lld "
-                                     "tokens to %s%s\n", calib_rows, calib_dir(),
+                                     "tokens to %s%s\n", calib_rows, dir ? dir : "(null)",
                              (a && bb && ce) ? "" : ", with errors");
         }
     }
