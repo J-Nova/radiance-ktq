@@ -306,8 +306,12 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
                 const float as = as_kb[j * 16u];
 #pragma unroll
                 for (uint32_t t = 0; t < 4; ++t) {
-                    const float r0 = I8 ? (float)__builtin_bit_cast(int, raw[i][j][t]) : raw[i][j][t];
-                    const float r1 = I8 ? (float)__builtin_bit_cast(int, raw[i][j][4u + t]) : raw[i][j][4u + t];
+                    /* Copy each scalar out of ext_vector_type(8) before __builtin_bit_cast: ROCm clang 24.0
+                     * takes the vector base address when bit-casting an ext_vector subscript directly. */
+                    const float raw0 = raw[i][j][t];
+                    const float raw1 = raw[i][j][4u + t];
+                    const float r0 = I8 ? (float)__builtin_bit_cast(int, raw0) : raw0;
+                    const float r1 = I8 ? (float)__builtin_bit_cast(int, raw1) : raw1;
                     out[i][j][t] = __builtin_fmaf(r0, as * ws0[t], out[i][j][t]);
                     out[i][j][4u + t] = __builtin_fmaf(r1, as * ws1[t], out[i][j][4u + t]);
                 }

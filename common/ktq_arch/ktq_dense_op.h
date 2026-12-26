@@ -634,7 +634,7 @@ inline bool ktq_aq_weight(const KtqDenseWeight& w) {
     return w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook) && std::strcmp(w.act, "a8g128") == 0;
 }
 inline bool ktq_aq_f16_weight(const KtqDenseWeight& w) {
-    /* MAD and CUB weights on f16 (at all T >= 1) or i8*/fp8* (at T < KTQI_FP8_MIN_ROWS) accept form="f16" aq_f16. */
+    /* MAD and CUB weights on f16 (at all T >= 1) or i8g/fp8g (at T < KTQI_FP8_MIN_ROWS) accept form="f16" aq_f16. */
     return w.is_ktqi && !w.r16 && ktq_f16_or_fp8_cb(w.codebook) &&
            (std::strcmp(w.act, "f16") == 0 || ktq_act_is_twopass_prefill_str(w.act));
 }
