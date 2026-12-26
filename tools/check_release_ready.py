@@ -10,8 +10,8 @@ Verifies mandatory release gates before staging a Draft release or tagging:
   3. Repository hygiene and privacy lint (lint_repo.py --privacy)
   4. Artifact integrity (--tarball, --sha256, plugin-manifest.json, --gate-report)
   5. Risk guardrail (--risk-level low passes; medium/high require opt-in)
-  6. Codeberg main HEAD CI status == success (unless --offline)
-  7. Codeberg milestone zero-open-issues gate (when --milestone is set)
+  6. Forgejo main HEAD CI status == success (unless --offline)
+  7. Forgejo milestone zero-open-issues gate (when --milestone is set)
 
 Uses Python 3 standard library only.
 """
@@ -33,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
-CODEBERG_API = "https://git.radiance.stilldeadco.de/api/v1"
+FORGEJO_API = "https://git.radiance.stilldeadco.de/api/v1"
 
 import generate_plugin_manifest  # noqa: E402
 
@@ -211,7 +211,7 @@ def check_risk_gate(risk_level: str, *, allow_medium: bool, allow_high: bool) ->
 
 
 def check_remote_ci(repo_slug: str, commit_sha: str, token: str) -> tuple[bool, str]:
-    st, data = _http_json(f"{CODEBERG_API}/repos/{repo_slug}/commits/{commit_sha}/status", token=token)
+    st, data = _http_json(f"{FORGEJO_API}/repos/{repo_slug}/commits/{commit_sha}/status", token=token)
     if st != 200 or not isinstance(data, dict):
         return False, f"failed to query commit status for {commit_sha[:12]} (HTTP {st})"
     state = str(data.get("state", "unknown"))
@@ -225,13 +225,13 @@ def check_remote_ci(repo_slug: str, commit_sha: str, token: str) -> tuple[bool, 
     ]
     if state != "success" or non_ok or ok_cnt == 0:
         detail = ", ".join(non_ok[:6]) if non_ok else f"state={state}, success={ok_cnt}, skipped={skip_cnt}"
-        return False, f"Codeberg CI not green on {commit_sha[:12]}: {detail}"
+        return False, f"Forgejo CI not green on {commit_sha[:12]}: {detail}"
     skip_note = f", {skip_cnt} skipped" if skip_cnt else ""
-    return True, f"Codeberg CI green on {commit_sha[:12]} ({ok_cnt} success{skip_note})"
+    return True, f"Forgejo CI green on {commit_sha[:12]} ({ok_cnt} success{skip_note})"
 
 
 def check_remote_milestone(repo_slug: str, milestone_title: str, token: str) -> tuple[bool, str]:
-    st, data = _http_json(f"{CODEBERG_API}/repos/{repo_slug}/milestones?state=all&limit=50", token=token)
+    st, data = _http_json(f"{FORGEJO_API}/repos/{repo_slug}/milestones?state=all&limit=50", token=token)
     if st != 200 or not isinstance(data, list):
         return False, f"failed to query milestones (HTTP {st})"
     for ms in data:
@@ -290,13 +290,15 @@ def evaluate_release_readiness(args: argparse.Namespace) -> dict:
         )
         add("artifacts", ok, detail)
 
-    # 7 & 8. Remote Codeberg CI + Milestone checks
+    # 7 & 8. Remote Forgejo CI + Milestone checks
     if args.offline:
         add("main_ci", True, "skipped (--offline)")
         if args.milestone:
             add("milestone_gate", True, f"skipped (--offline, milestone={args.milestone})")
     else:
         token = os.environ.get(args.token_env, "").strip()
+        if not token and args.token_env == "CODEBERG_TOKEN":
+            token = os.environ.get("FORGEJO_TOKEN", "").strip()
         commit_sha = args.commit
         if not commit_sha:
             res = subprocess.run(
@@ -339,9 +341,9 @@ def render_markdown(result: dict) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Verify all pre-tag / pre-draft release gates.")
     ap.add_argument("--repo", default=str(REPO_ROOT))
-    ap.add_argument("--version", required=True, help="Release tag version (e.g. ktq-2.11.0-r0.7.0)")
-    ap.add_argument("--commit", default="", help="Commit SHA to verify Codeberg CI status (default: HEAD)")
-    ap.add_argument("--milestone", default="", help="Codeberg milestone title to enforce open_issues == 0")
+    ap.add_argument("--version", required=True, help="Release tag version (e.g. ktq-2.13.0-r0.7.8)")
+    ap.add_argument("--commit", default="", help="Commit SHA to verify Forgejo CI status (default: HEAD)")
+    ap.add_argument("--milestone", default="", help="Forgejo milestone title to enforce open_issues == 0")
     ap.add_argument("--tarball", default="", help="Path to packaged .tar.gz release archive")
     ap.add_argument("--sha256", default="", help="Optional path to .tar.gz.sha256 (default: <tarball>.sha256)")
     ap.add_argument("--manifest", default="", help="Optional path to plugin-manifest.json (auto-detected beside tarball)")
@@ -353,7 +355,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--allow-high-risk", action="store_true", help="Allow HIGH risk release after manual review")
     ap.add_argument("--target-repo", default="ktquant/radiance-ktq")
     ap.add_argument("--token-env", default="CODEBERG_TOKEN")
-    ap.add_argument("--offline", action="store_true", help="Skip remote Codeberg API calls")
+    ap.add_argument("--offline", action="store_true", help="Skip remote Forgejo API calls")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     ap.add_argument("--out", default="", help="Optional file path to write Markdown report")
     return ap

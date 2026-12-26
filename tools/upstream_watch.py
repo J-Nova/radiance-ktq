@@ -4,7 +4,7 @@
 """Detect new StillDeadcode/radiance releases and analyze OOT ABI and header impact.
 
 Optionally opens a deduplicated tracking issue and an automated Draft port PR
-on Codeberg. Uses Python 3 standard library only.
+on Forgejo. Uses Python 3 standard library only.
 
 Subcommands:
   check   Compare the latest upstream tag (and optional Docker Hub tag) to radiance-target.json.
@@ -34,7 +34,7 @@ if str(TOOLS_DIR) not in sys.path:
 import bump_radiance_version  # noqa: E402
 import validate_ci_configs  # noqa: E402
 
-CODEBERG_API = "https://git.radiance.stilldeadco.de/api/v1"
+FORGEJO_API = "https://git.radiance.stilldeadco.de/api/v1"
 DOCKER_HUB_TAG_API = "https://hub.docker.com/v2/repositories/{repo}/tags/{tag}"
 ABI_DEFINE_RE = re.compile(r"^\s*#\s*define\s+RAD_ABI_VERSION\s+(\d+)u?\b", re.MULTILINE)
 CONFIG_FLAG_RE = re.compile(r'^\+.*"(?:--)([a-z][a-z0-9-]{2,})"', re.MULTILINE)
@@ -87,8 +87,8 @@ def check_docker_tag(image_repo: str, tag: str) -> bool:
 
 
 def fetch_latest_upstream_release(upstream_repo: str, token: str = "") -> dict:
-    """Return latest stable SemVer tag metadata from Codeberg /tags (falling back to /releases)."""
-    status, data = _http_json(f"{CODEBERG_API}/repos/{upstream_repo}/tags?limit=25", token=token)
+    """Return latest stable SemVer tag metadata from Forgejo /tags (falling back to /releases)."""
+    status, data = _http_json(f"{FORGEJO_API}/repos/{upstream_repo}/tags?limit=25", token=token)
     if status == 200 and isinstance(data, list):
         candidates: list[tuple[tuple[int, int, int], dict]] = []
         for tag_obj in data:
@@ -109,7 +109,7 @@ def fetch_latest_upstream_release(upstream_repo: str, token: str = "") -> dict:
             candidates.sort(key=lambda pair: pair[0], reverse=True)
             return candidates[0][1]
 
-    status_r, data_r = _http_json(f"{CODEBERG_API}/repos/{upstream_repo}/releases?limit=10", token=token)
+    status_r, data_r = _http_json(f"{FORGEJO_API}/repos/{upstream_repo}/releases?limit=10", token=token)
     if status_r == 200 and isinstance(data_r, list):
         for rel in data_r:
             if rel.get("draft") or rel.get("prerelease"):
@@ -292,7 +292,7 @@ def render_impact_report(
     risk = classify_risk(analysis)
     risk_badge = risk["level"].upper()
     abi_line = (
-        f"ABI `{old_abi}` -> **`{new_abi}`** (ABI bump required across all 21 OOT plugins)"
+        f"ABI `{old_abi}` -> **`{new_abi}`** (ABI bump required across all 23 OOT plugins)"
         if analysis["abi_bumped"]
         else f"ABI `{new_abi}` (unchanged from `{old_abi}`)"
     )
@@ -375,7 +375,7 @@ def render_impact_report(
 
 def _find_open_issue_by_title(repo_slug: str, title: str, token: str) -> int | None:
     status, data = _http_json(
-        f"{CODEBERG_API}/repos/{repo_slug}/issues?state=open&type=issues&limit=50",
+        f"{FORGEJO_API}/repos/{repo_slug}/issues?state=open&type=issues&limit=50",
         token=token,
     )
     if status != 200 or not isinstance(data, list):
@@ -388,7 +388,7 @@ def _find_open_issue_by_title(repo_slug: str, title: str, token: str) -> int | N
 
 def _find_open_pr_by_head(repo_slug: str, head_branch: str, token: str) -> int | None:
     status, data = _http_json(
-        f"{CODEBERG_API}/repos/{repo_slug}/pulls?state=open&limit=50",
+        f"{FORGEJO_API}/repos/{repo_slug}/pulls?state=open&limit=50",
         token=token,
     )
     if status != 200 or not isinstance(data, list):
@@ -520,6 +520,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         return 0
 
     token = os.environ.get(args.token_env, "").strip()
+    if not token and args.token_env == "CODEBERG_TOKEN":
+        token = os.environ.get("FORGEJO_TOKEN", "").strip()
     if not token:
         print(f"ERROR: environment variable {args.token_env} is required for live sync", file=sys.stderr)
         return 2
@@ -528,7 +530,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     issue_num = _find_open_issue_by_title(repo_slug, issue_title, token)
     if issue_num is None:
         st, resp = _http_json(
-            f"{CODEBERG_API}/repos/{repo_slug}/issues",
+            f"{FORGEJO_API}/repos/{repo_slug}/issues",
             token=token,
             method="POST",
             payload={"title": issue_title, "body": report_md, "assignees": ["keptn42"]},
@@ -540,7 +542,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         print(f"Created tracking issue #{issue_num}: {issue_title}")
         time.sleep(2.0)
         _http_json(
-            f"{CODEBERG_API}/repos/{repo_slug}/issues/{issue_num}/labels",
+            f"{FORGEJO_API}/repos/{repo_slug}/issues/{issue_num}/labels",
             token=token,
             method="POST",
             payload={"labels": [LABEL_PACKAGING, LABEL_FEATURE]},
@@ -570,7 +572,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         )
         time.sleep(2.0)
         st, resp = _http_json(
-            f"{CODEBERG_API}/repos/{repo_slug}/pulls",
+            f"{FORGEJO_API}/repos/{repo_slug}/pulls",
             token=token,
             method="POST",
             payload={
@@ -588,7 +590,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         print(f"Opened Draft PR #{pr_num}: {pr_title}")
         time.sleep(2.0)
         _http_json(
-            f"{CODEBERG_API}/repos/{repo_slug}/issues/{pr_num}/labels",
+            f"{FORGEJO_API}/repos/{repo_slug}/issues/{pr_num}/labels",
             token=token,
             method="POST",
             payload={"labels": [LABEL_PACKAGING, LABEL_NEEDS_HW]},
@@ -621,7 +623,7 @@ def main(argv: list[str]) -> int:
     p_rep.add_argument("--github-output", default="")
     p_rep.set_defaults(func=cmd_report)
 
-    p_sync = sub.add_parser("sync", help="Create deduped tracking issue (and optional Draft PR) on Codeberg")
+    p_sync = sub.add_parser("sync", help="Create deduped tracking issue (and optional Draft PR) on Forgejo")
     p_sync.add_argument("--repo", default=str(REPO_ROOT))
     p_sync.add_argument("--upstream-dir", required=True)
     p_sync.add_argument("--target-version", required=True)

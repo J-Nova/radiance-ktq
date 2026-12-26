@@ -7,7 +7,7 @@
 # Usage:
 #   bash tools/package_release.sh <radiance-home-overlay> <version> <arch-tag> <out-dir> [--channel <stable|experimental>] [--requires-core <flavor>] [--core-image <oci-ref>]
 # Example:
-#   bash tools/package_release.sh /tmp/oot-home ktq-2.11.0-r0.7.0 linux-x86_64-gfx1201 /tmp/release
+#   bash tools/package_release.sh /tmp/oot-home ktq-2.13.0-r0.7.8 linux-x86_64-gfx1201 /tmp/release
 set -euo pipefail
 
 if [ "$#" -lt 4 ]; then

@@ -40,7 +40,7 @@ Extract the stock Radiance SDK from Docker and run the full OOT verification,
 packaging, parallel Docker smoke + optional radisa ISA audit pipeline without tagging.
 
 Options:
-  --version TAG         OOT release tag (e.g. ktq-${DEFAULT_VER}-r0.7.0) [required]
+  --version TAG         OOT release tag (e.g. ktq-${DEFAULT_VER}-r0.7.8) [required]
   --radiance-ver VER    Stock Radiance SemVer (default from radiance-target.json: ${DEFAULT_VER})
   --image IMAGE         Stock Radiance image (default: stilldeadcode/radiance:<radiance-ver>)
   --arch TAG            Archive arch tag (default: linux-x86_64-gfx1201)
@@ -82,7 +82,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$VERSION" ]; then
-  echo "ERROR: --version is required (e.g. ktq-${RADIANCE_VER}-r0.7.0)" >&2
+  echo "ERROR: --version is required (e.g. ktq-${RADIANCE_VER}-r0.7.8)" >&2
   exit 2
 fi
 

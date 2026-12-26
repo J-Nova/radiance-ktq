@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-"""Stage verified Draft-only Codeberg releases with strict safety checks.
+"""Stage verified Draft-only Forgejo releases with strict safety checks.
 
 Safety invariants:
   - Runs check_release_ready.py gates first and aborts on any failure.
-  - Creates or updates a Codeberg release with draft=true only. Never publishes
+  - Creates or updates a Forgejo release with draft=true only. Never publishes
     a live release and never pushes git tags.
   - Refuses to modify or overwrite an already-published non-draft release.
   - Validates pure-ASCII release notes and verifies uploaded asset byte sizes.
@@ -33,7 +33,7 @@ if str(TOOLS_DIR) not in sys.path:
 import bump_radiance_version  # noqa: E402
 import check_release_ready  # noqa: E402
 
-CODEBERG_API = "https://git.radiance.stilldeadco.de/api/v1"
+FORGEJO_API = "https://git.radiance.stilldeadco.de/api/v1"
 
 
 def _http_json(
@@ -112,7 +112,7 @@ def build_release_body(
 
 
 def _find_release_by_tag(repo_slug: str, tag: str, token: str) -> dict | None:
-    st, data = _http_json(f"{CODEBERG_API}/repos/{repo_slug}/releases?limit=50", token=token)
+    st, data = _http_json(f"{FORGEJO_API}/repos/{repo_slug}/releases?limit=50", token=token)
     if st != 200 or not isinstance(data, list):
         raise RuntimeError(f"Failed to list releases on {repo_slug}: HTTP {st}")
     for rel in data:
@@ -133,7 +133,7 @@ def _upload_asset_replacing(
         if att.get("name") == fname:
             time.sleep(2.0)
             st_del, _ = _http_json(
-                f"{CODEBERG_API}/repos/{repo_slug}/releases/{rel_id}/assets/{att['id']}",
+                f"{FORGEJO_API}/repos/{repo_slug}/releases/{rel_id}/assets/{att['id']}",
                 token=token,
                 method="DELETE",
             )
@@ -144,7 +144,7 @@ def _upload_asset_replacing(
     time.sleep(2.0)
     q = urllib.parse.urlencode({"name": fname})
     req = urllib.request.Request(
-        f"{CODEBERG_API}/repos/{repo_slug}/releases/{rel_id}/assets?{q}",
+        f"{FORGEJO_API}/repos/{repo_slug}/releases/{rel_id}/assets?{q}",
         data=raw,
         method="POST",
         headers={
@@ -162,10 +162,10 @@ def _upload_asset_replacing(
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
-        description="Stage a verified Draft-only release on Codeberg (never publishes live releases)."
+        description="Stage a verified Draft-only release on Forgejo (never publishes live releases)."
     )
     ap.add_argument("--repo", default=str(REPO_ROOT))
-    ap.add_argument("--version", required=True, help="Release tag (e.g. ktq-2.11.0-r0.7.0)")
+    ap.add_argument("--version", required=True, help="Release tag (e.g. ktq-2.13.0-r0.7.8)")
     ap.add_argument("--name", default="", help="Optional release title")
     ap.add_argument("--target-commitish", default="main", help="Target branch or commit for Draft release")
     ap.add_argument("--commit", default="", help="Commit SHA to check CI status against (default: HEAD)")
@@ -182,7 +182,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--allow-high-risk", action="store_true")
     ap.add_argument("--target-repo", default="ktquant/radiance-ktq")
     ap.add_argument("--token-env", default="CODEBERG_TOKEN")
-    ap.add_argument("--offline", action="store_true", help="Skip remote Codeberg checks (dry-run only)")
+    ap.add_argument("--offline", action="store_true", help="Skip remote Forgejo checks (dry-run only)")
     ap.add_argument("--dry-run", action="store_true", help="Validate everything and print Draft payload without API writes")
     args = ap.parse_args(argv[1:])
 
@@ -235,6 +235,8 @@ def main(argv: list[str]) -> int:
         return 0
 
     token = os.environ.get(args.token_env, "").strip()
+    if not token and args.token_env == "CODEBERG_TOKEN":
+        token = os.environ.get("FORGEJO_TOKEN", "").strip()
     if not token:
         print(f"ERROR: environment variable {args.token_env} is required", file=sys.stderr)
         return 2
@@ -250,7 +252,7 @@ def main(argv: list[str]) -> int:
         rel_id = int(existing["id"])
         time.sleep(2.0)
         st, rel = _http_json(
-            f"{CODEBERG_API}/repos/{args.target_repo}/releases/{rel_id}",
+            f"{FORGEJO_API}/repos/{args.target_repo}/releases/{rel_id}",
             token=token,
             method="PATCH",
             payload=payload,
@@ -262,7 +264,7 @@ def main(argv: list[str]) -> int:
     else:
         time.sleep(2.0)
         st, rel = _http_json(
-            f"{CODEBERG_API}/repos/{args.target_repo}/releases",
+            f"{FORGEJO_API}/repos/{args.target_repo}/releases",
             token=token,
             method="POST",
             payload=payload,

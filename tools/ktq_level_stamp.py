@@ -2,15 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Hero422
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-"""ktq_level_stamp.py -- write an exllamav3 level's stamp.json so ktqquant's codebook check bites.
+"""ktq_level_stamp.py - write stamp.json for an exllamav3 level directory.
 
-exllamav3's output level carries no stamp.json: the ktqi reader takes codebook=mad from the recipe and
-cannot tell a level of another codebook from noise (plugins/ktquant/ktq_quant.cpp, stamp_agrees
-returns true when the directory has no stamp). This writes the smallest stamp the reader accepts for
-ktqi's mad, the ourq form -- the last run's args must name codebook "mad" and the constants ktqi's
-(common/ktqimport/common/ktqi_decode.h: KTQI_MAD_A 0xD0474B, KTQI_MAD_B 0x2545F491) -- so a
-level stamped otherwise is refused with the stamp's own numbers instead of read. Standard library only,
-CPU only; run it with `python3 -I`.
+An exllamav3 output directory has no stamp.json. Without a stamp, ktqquant reads
+codebook=mad from the recipe and accepts any level (stamp_agrees in
+plugins/ktquant/ktq_quant.cpp returns true when no stamp exists).
+
+This script writes the minimal stamp that ktqi accepts for ktqi's computed mad form.
+The last run args must set codebook to "mad" and match ktqi's constants in
+common/ktqimport/common/ktqi_decode.h (KTQI_MAD_A 0xD0474B, KTQI_MAD_B 0x2545F491).
+The reader rejects levels with other stamps and prints their stamp numbers.
+
+Uses Python 3 standard library only, CPU only. Run with `python3 -I`.
 """
 import json
 import os

@@ -48,7 +48,7 @@ class TestCiChangeFilter(unittest.TestCase):
 
     def test_code_config_and_workflow_paths_require_cpp(self) -> None:
         for trigger in (
-            "plugins/ktqi/ktqi.cpp",
+            "plugins/ktqi/nt.c",
             "CMakeLists.txt",
             "radiance-target.json",
             ".forgejo/workflows/ci.yml",
@@ -151,7 +151,7 @@ class TestRiskAndDraftReleaseTools(unittest.TestCase):
     def test_check_release_ready_artifacts_and_risk_guardrail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
-            tb = td / "radiance-ktq-ktq-2.9.0-r0.6.6-linux-x86_64-gfx1201.tar.gz"
+            tb = td / "radiance-ktq-2.9.0-r0.6.6-linux-x86_64-gfx1201.tar.gz"
             tb.write_bytes(b"synthetic tarball payload")
             digest = hashlib.sha256(tb.read_bytes()).hexdigest()
             sha_file = td / f"{tb.name}.sha256"
@@ -305,7 +305,7 @@ class TestRiskAndDraftReleaseTools(unittest.TestCase):
             "ktq-2.9.0-r0.6.6",
             target_repo="ktquant/radiance-ktq",
             artifact_meta={
-                "tarball": "/tmp/radiance-ktq-ktq-2.9.0-r0.6.6-linux-x86_64-gfx1201.tar.gz",
+                "tarball": "/tmp/radiance-ktq-2.9.0-r0.6.6-linux-x86_64-gfx1201.tar.gz",
                 "size_bytes": 27935173,
                 "sha256": "a" * 64,
             },
