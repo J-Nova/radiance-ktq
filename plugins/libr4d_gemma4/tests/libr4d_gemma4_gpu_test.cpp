@@ -507,7 +507,7 @@ void test_q_norm_rope(const std::map<std::string, const RadKernelInfo*>& by_name
 /* ================================================================== 5. attn_paged / attn_qrow */
 
 void test_attn_case(const RadKernelInfo* k, int hd, int gqa, int kvh, int qlen, int ctx,
-                    int window, bool i8_kv, bool qrow_pitch) {
+                    int window, bool i8_kv, bool qrow_pitch, bool tree = false) {
     const int n_seq = 1;
     const int qh    = kvh * gqa;
     const int nblk  = (ctx + 15) / 16;
@@ -555,16 +555,49 @@ void test_attn_case(const RadKernelInfo* k, int hd, int gqa, int kvh, int qlen, 
     for (int b = 0; b < nblk; ++b) hbt[(size_t)b] = b;
     const int32_t hsu = ctx;
 
+    std::vector<int32_t> htpar;
+    std::vector<uint64_t> tmask;
+    std::vector<int>      twq;
+    const int tbase = ctx - qlen;
+    if (tree) {
+        htpar.assign((size_t)qlen, -1);
+        for (int qi = 1; qi < qlen; ++qi)
+            htpar[(size_t)qi] = (qi <= 2) ? 0 : ((qi - 1) / 2);
+        if (qlen > 3) htpar[(size_t)(qlen - 1)] = -2;
+        tmask.assign((size_t)qlen, 0ull);
+        twq.assign((size_t)qlen, 0);
+        for (int qi = 0; qi < qlen; ++qi) {
+            int pj = htpar[(size_t)qi];
+            if (pj == -2) {
+                twq[(size_t)qi] = tbase + qi;
+                continue;
+            }
+            uint64_t mk = 1ull << qi;
+            int dep = 0;
+            for (int at = qi; pj >= 0 && pj < at; ) {
+                mk |= 1ull << pj;
+                ++dep;
+                at = pj;
+                pj = htpar[(size_t)pj];
+            }
+            tmask[(size_t)qi] = mk;
+            twq[(size_t)qi] = tbase + dep;
+        }
+    }
+
     const double scale = 1.0 / std::sqrt((double)hd);
     std::vector<float> ref_out((size_t)qlen * (size_t)qh * (size_t)hd, 0.0f);
     for (int qi = 0; qi < qlen; ++qi) {
         const int pos = ctx - qlen + qi;
+        const int wpq = tree ? twq[(size_t)qi] : pos;
+        const bool is_tr = tree && htpar[(size_t)qi] != -2;
         for (int h = 0; h < qh; ++h) {
             const int kh = h / gqa;
             std::vector<double> sc((size_t)ctx, -1e300);
             double mx = -1e300;
             for (int t = 0; t <= pos; ++t) {
-                if (window > 0 && (pos - t) >= window) continue;
+                if (is_tr && t >= tbase && ((tmask[(size_t)qi] >> (t - tbase)) & 1ull) == 0) continue;
+                if (window > 0 && (wpq - t) >= window) continue;
                 double dot = 0.0;
                 for (int d = 0; d < hd; ++d) {
                     const float qv = h_bf2f(hq[(size_t)qi * (size_t)q_rs + (size_t)h * (size_t)hd + (size_t)d]);
@@ -589,11 +622,13 @@ void test_attn_case(const RadKernelInfo* k, int hd, int gqa, int kvh, int qlen, 
 
     const int64_t sc_bytes = k->scratch(nullptr);
     DevBuf dq(hq.size() * 2), dkv(hkv.size()), dbt(hbt.size() * 4), dsu(4);
+    DevBuf dtpar(tree ? htpar.size() * 4 : 0u);
     DevBuf dout((size_t)qlen * (size_t)qh * (size_t)hd * 2), dscr((size_t)sc_bytes);
     dq.h2d(hq.data(), dq.n);
     dkv.h2d(hkv.data(), dkv.n);
     dbt.h2d(hbt.data(), dbt.n);
     dsu.h2d(&hsu, 4);
+    if (tree) dtpar.h2d(htpar.data(), dtpar.n);
 
     std::vector<uint16_t> g0((size_t)qlen * (size_t)qh * (size_t)hd), g1(g0.size());
     for (int ch : { 0, 1 }) {
@@ -605,7 +640,8 @@ void test_attn_case(const RadKernelInfo* k, int hd, int gqa, int kvh, int qlen, 
         RadTensor tbt = make_t2(dbt.p, RAD_I32, n_seq, nblk);
         RadTensor tsu = make_t1(dsu.p, RAD_I32, n_seq);
         RadTensor to  = make_t2(dout.p, RAD_BF16, qlen, qh * hd);
-        RadTensor ins[8] = { tq, tkv, tbt, tsu, RadTensor{}, RadTensor{}, RadTensor{}, to };
+        RadTensor ttp = tree ? make_t1(dtpar.p, RAD_I32, qlen) : RadTensor{};
+        RadTensor ins[9] = { tq, tkv, tbt, tsu, RadTensor{}, RadTensor{}, RadTensor{}, to, ttp };
         RadParam ps[10] = {
             RAD_INT("q_len", qlen), RAD_INT("head_dim", hd), RAD_INT("gqa", gqa),
             RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", window),
@@ -613,7 +649,7 @@ void test_attn_case(const RadKernelInfo* k, int hd, int gqa, int kvh, int qlen, 
             RAD_F64("scale", scale), RAD_INT("chain", ch),
         };
         RadArgs a{};
-        a.p = ps; a.n_p = 10; a.t = ins; a.n_t = 8;
+        a.p = ps; a.n_p = 10; a.t = ins; a.n_t = tree ? 9 : 8;
         a.scratch = dscr.p; a.scratch_bytes = sc_bytes;
         assert(k->launch(&a, nullptr) == RAD_OK);
         HIP_CHECK(hipDeviceSynchronize());
@@ -648,6 +684,14 @@ void test_attention(const std::map<std::string, const RadKernelInfo*>& by_name) 
     test_attn_case(by_name.at("g4_attn_qrow_h512_gqa16_i8"),    512, 16, 1, 96,  192, 0, true,  true);
     test_attn_case(by_name.at("g4_attn_qrow_h512_gqa4_i8"),     512,  4, 1, 96,  192, 0, true,  true);
     test_attn_case(by_name.at("g4_attn_paged_h512_gqa2_bf16"),  512,  2, 1, 96,  192, 0, false, false);
+    /* Tree verify (attn_paged_qrow_tree, multi-tile q_len > BQ + window >= 1 and h512). */
+    test_attn_case(by_name.at("g4_attn_qrow_tree_h256_gqa4w_bf16"), 256,  4, 2, 24,  640, 512, false, true, true);
+    test_attn_case(by_name.at("g4_attn_qrow_tree_h256_gqa4w_i8"),   256,  4, 1, 12,  640, 512, true,  true, true);
+    test_attn_case(by_name.at("g4_attn_qrow_tree_h256_gqa8w_i8"),   256,  8, 1, 20,  600, 512, true,  true, true);
+    test_attn_case(by_name.at("g4_attn_qrow_tree_h512_gqa16_bf16"), 512, 16, 1, 12,  512, 0,   false, true, true);
+    test_attn_case(by_name.at("g4_attn_qrow_tree_h512_gqa8_i8"),    512,  8, 1, 16,  512, 0,   true,  true, true);
+    test_attn_case(by_name.at("g4_attn_qrow_tree_h512_gqa4_i8"),    512,  4, 1, 12,  384, 0,   true,  true, true);
+    test_attn_case(by_name.at("g4_attn_qrow_tree_h512_gqa2_bf16"),  512,  2, 1, 24,  384, 0,   false, true, true);
     /* 16-wave R=64 h512 WMMA prefill path (rows >= 64, unchained). */
     {
         const RadKernelInfo* k = by_name.at("g4_attn_qrow_h512_gqa8_bf16");
@@ -736,8 +780,8 @@ void test_bf16_mvm_and_gelu(const std::map<std::string, const RadKernelInfo*>& b
     const GemmCase gcases[] = {
         { 1,  1024, 5376, false },
         { 3,  1024, 8192, false },
-        { 8,  2048, 1024, false },
-        { 2,  4096, 1024, false },
+        { 8,   256, 1024, false },
+        { 2,   512, 1024, false },
         { 1,  4096, 1024, true  },
         { 7,  2048, 1024, true  },
     };
@@ -785,6 +829,18 @@ void test_bf16_mvm_and_gelu(const std::map<std::string, const RadKernelInfo*>& b
                                         : (3e-2f + 1.2e-2f * std::fabs(ref[(size_t)i]));
             assert(std::fabs(gv - ref[(size_t)i]) <= tol);
         }
+    }
+    /* Verify N > 1024 is rejected on gemm_nt so stock libr4d serves wide BF16 GEMMs via WMMA. */
+    {
+        DevBuf da(2u * 1024u * 2u), db(2048u * 1024u * 2u), dy(2u * 2048u * 2u);
+        RadTensor ins[3] = {
+            make_t2(da.p, RAD_BF16, 2, 1024),
+            make_t2(db.p, RAD_BF16, 2048, 1024),
+            make_t2(dy.p, RAD_BF16, 2, 2048),
+        };
+        RadParam ps[4] = { RAD_INT("M", 2), RAD_INT("N", 2048), RAD_INT("K", 1024), RAD_STR("dtype", "bf16") };
+        RadArgs a{}; a.p = ps; a.n_p = 4; a.t = ins; a.n_t = 3;
+        assert(k_gemm->launch(&a, nullptr) == RAD_E_SHAPE);
     }
 
     for (std::pair<int, int> gc : { std::make_pair(1, 8192), std::make_pair(8, 4096), std::make_pair(3, 1025) }) {

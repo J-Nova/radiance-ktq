@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_g4_attn.hip -- chained RDNA 4 (gfx1201) split-KV paged attention kernels for Gemma 4 Dense:
- *   1. g4_attn_h256_wmma (attn_paged & attn_paged_qrow, head_dim=256, gqa=4/8, window >= 1):
+ *   1. g4_attn_h256_wmma (attn_paged, attn_paged_qrow, attn_paged_qrow_tree, head_dim=256, gqa=4/8, window >= 1):
  *      0-spill NS=2 DQ=128 split-KV BF16/F16 WMMA decode/verify (256 threads = 8 waves,
  *      4 row groups x 2 head-dim slices = 64 query rows/WG, ~29 KiB LDS) + chained merge.
  *      Replaces unchained scalar attn_window on Gemma 4 E4B (gqa=4, W=512) & E2B (gqa=8, W=512).
- *   2. g4_attn_h512_wmma (attn_paged & attn_paged_qrow, head_dim=512, gqa=4/8/16):
+ *   2. g4_attn_h512_wmma (attn_paged, attn_paged_qrow, attn_paged_qrow_tree, head_dim=512, gqa=2/4/8/16):
  *      0-spill NS=4 DQ=128 split-KV BF16/F16 WMMA decode/verify (256 threads = 8 waves,
  *      2 row groups x 4 head-dim slices = 32 query rows/WG) + chained merge.
  *      Replaces unchained 2-WG scalar attn_window on Gemma 4 31B/12B and E4B/E2B global layers.
@@ -62,6 +62,7 @@ struct G4AttnArgs {
     long long            bt_rs;
     const int*           seqused;
     const int*           cu;
+    const int*           tpar;
     const float*         kdes;
     const float*         vdes;
     uint16_t*            out;
@@ -79,7 +80,6 @@ struct G4AttnArgs {
     int                  window;
     int                  n_split;
     int                  n_blocks;
-    int                  _pad1;
 };
 static_assert(std::is_trivially_copyable_v<G4AttnArgs>, "G4AttnArgs must be POD");
 static_assert(sizeof(G4AttnArgs) <= RAD_CHAIN_KARG_OFF, "G4AttnArgs exceeds chain kernarg budget");
@@ -156,10 +156,6 @@ __device__ __forceinline__ void i8x4(unsigned w, float (&f)[4]) {
     f[3] = (float)(signed char)(w >> 24);
 }
 
-__device__ __forceinline__ float f16_at(const unsigned char* p) {
-    return (float)__builtin_bit_cast(_Float16, *reinterpret_cast<const unsigned short*>(p));
-}
-
 __device__ __forceinline__ unsigned f16_bits(float f) {
     if (f == f) f = __builtin_fminf(__builtin_fmaxf(f, -65504.0f), 65504.0f);
     return (unsigned)__builtin_bit_cast(unsigned short, (_Float16)f);
@@ -191,12 +187,6 @@ __device__ __forceinline__ void i8x16_bf16(u32x4 w, unsigned (&h)[16]) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) h[q * 4 + e] = __float_as_uint(f[e]) >> 16;
     }
-}
-
-template <int KV8>
-__device__ __forceinline__ void lds4(const unsigned char* row, int e, float (&f)[4]) {
-    if constexpr (KV8 == 2) i8x4(*reinterpret_cast<const unsigned*>(row + e), f);
-    else                    bf16x4(*reinterpret_cast<const uint2*>(row + 2 * e), f);
 }
 
 template <int H, int N>
@@ -268,7 +258,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
 
 /* ================================================================== h256 & h512 WMMA split-KV + MT_Q=2 R=128 prefill */
 
-template <int HD, int GQA, int KV8, int NW = kWaves, int MT_Q = 1>
+template <int HD, int GQA, int KV8, int NW = kWaves, int MT_Q = 1, bool TREE = false>
 __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
     constexpr int NTHR = NW * 32;
     constexpr int DQ   = 128;
@@ -288,6 +278,7 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
     constexpr int VPT  = (NVI + NTHR - 1) / NTHR;
     static_assert((HD == 256 || HD == 512) && (NS == 2 || NS == 4), "WMMA head_dim must be 256 or 512");
     static_assert((MT_Q == 1 || MT_Q == 2) && RG >= 1 && (NW % NS) == 0 && R % GQA == 0, "WMMA geometry mismatch");
+    static_assert(!TREE || MT_Q == 1, "tree mask requires MT_Q == 1");
 
     /* Disjoint-lifetime LDS union cuts h512 decode & prefill LDS from 48.4-57.7 KiB -> 24.1 KiB
      * (2 WGs/CU), and h256 decode LDS from 28.6 KiB -> 12.1 KiB (4 WGs/CU). */
@@ -301,6 +292,7 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
     __shared__ unsigned    s_sc[KV8 == 2 ? 16 : 1];
     __shared__ int         s_scan[NW];
     __shared__ int         s_res[2];
+    __shared__ int         s_tpar[TREE ? 64 : 1];
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -337,12 +329,22 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
     }
     if (npos <= 0) return;
 
-    const int tok0  = tokb + pfirst;
-    const int qbase = ctx - qlen + pfirst;
-    const int plast = qbase + npos - 1;
+    if constexpr (TREE) {
+        if (A.tpar) {
+            const int nst = imin(qlen, 64);
+            for (int r = tid; r < nst; r += NTHR) s_tpar[r] = A.tpar[tokb + r];
+            lds_barrier();
+        }
+    }
+
+    const int tok0        = tokb + pfirst;
+    const int qbase       = ctx - qlen + pfirst;
+    const int plast       = qbase + npos - 1;
+    const int tbase       = ctx - qlen;
+    const int window_base = (TREE && A.tpar) ? tbase : qbase;
     int hi = A.causal ? plast + 1 : ctx;
     hi = imin(imin(hi, ctx), A.max_blocks * 16);
-    const int lo   = A.window > 0 ? imax(0, qbase - A.window + 1) : 0;
+    const int lo   = A.window > 0 ? imax(0, window_base - A.window + 1) : 0;
     const int lo_a = lo & ~15;
     const int nkt  = hi > lo_a ? (hi - lo_a + 15) / 16 : 0;
     int kt_lo = 0, kt_hi = nkt;
@@ -364,10 +366,13 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
     constexpr int Q0_NREG = DQ / 16;
     constexpr int Q1_NLDS = (MT_Q > 1) ? 6 : 0;
     constexpr int Q1_NREG = (MT_Q > 1) ? (Q0_NREG - Q1_NLDS) : 1;
-    v8s   qf0[Q0_NREG];
-    v8s   qf1[Q1_NREG];
-    v8f   oacc[MT_Q][DQ / 16];
-    float m[MT_Q], l[MT_Q];
+    v8s      qf0[Q0_NREG];
+    v8s      qf1[Q1_NREG];
+    v8f      oacc[MT_Q][DQ / 16];
+    float    m[MT_Q], l[MT_Q];
+    bool     tr0 = false;
+    uint64_t tm0 = 0;
+    int      wq0 = qbase;
 
 #pragma unroll
     for (int qt = 0; qt < MT_Q; ++qt) {
@@ -378,6 +383,28 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
         const bool rval  = pq < npos;
         m[qt] = -__builtin_inff();
         l[qt] = 0.0f;
+        if constexpr (TREE) {
+            if (qt == 0) {
+                const int rel = pfirst + pq;
+                wq0 = qbase + pq;
+                if (A.tpar && rval && rel < 64) {
+                    int pj = s_tpar[rel];
+                    if (pj != -2) {
+                        uint64_t mk = 1ull << rel;
+                        int dep = 0;
+                        for (int at = rel; pj >= 0 && pj < at; ) {
+                            mk |= 1ull << pj;
+                            ++dep;
+                            at = pj;
+                            pj = s_tpar[pj];
+                        }
+                        tr0 = true;
+                        tm0 = mk;
+                        wq0 = tbase + dep;
+                    }
+                }
+            }
+        }
 #pragma unroll
         for (int mc = 0; mc < DQ / 16; ++mc)
 #pragma unroll
@@ -542,9 +569,10 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
             const int  posq    = qbase + pq;
             const int  prg_lo  = (rg_abs * 16) / GQA;
             const int  prg_hi  = imin(npos - 1, (rg_abs * 16 + 15) / GQA);
+            const int  wq_lo   = (TREE && A.tpar) ? tbase : (qbase + prg_lo);
             const bool qt_vis  = (prg_lo < npos) &&
                                  (!A.causal || k0 <= qbase + prg_hi) &&
-                                 (A.window <= 0 || (qbase + prg_lo) - (k0 + 15) < A.window);
+                                 (A.window <= 0 || wq_lo - (k0 + 15) < A.window);
             qt_pv[qt] = false;
 
             v8f sacc;
@@ -615,9 +643,11 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
                 }
 
                 float mx = -__builtin_inff();
-                const bool interior = rval && tok && k0 >= lo && (k0 + 16) <= hi &&
+                const int  wpq      = (TREE && A.tpar) ? wq0 : posq;
+                const bool tree_ok  = !TREE || !tr0 || ((k0 + 15) < tbase);
+                const bool interior = rval && tok && k0 >= lo && (k0 + 16) <= hi && tree_ok &&
                                       (!A.causal || (k0 + 15) <= posq) &&
-                                      (A.window <= 0 || (posq - k0) < A.window);
+                                      (A.window <= 0 || (wpq - k0) < A.window);
                 if (interior) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
@@ -630,7 +660,9 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
                         const int kk = k0 + 8 * h + e;
                         bool vis = rval && tok && kk >= lo && kk < hi;
                         if (A.causal) vis = vis && (kk <= posq);
-                        if (A.window > 0) vis = vis && (posq - kk < A.window);
+                        if constexpr (TREE)
+                            if (tr0 && vis && kk >= tbase) vis = ((tm0 >> (kk - tbase)) & 1ull) != 0;
+                        if (A.window > 0) vis = vis && (wpq - kk < A.window);
                         sacc[e] = vis ? sacc[e] * sscale : -__builtin_inff();
                         mx = __builtin_fmaxf(mx, sacc[e]);
                     }
@@ -820,10 +852,10 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
     }
 }
 
-template <int HD, int GQA, int KV8, class CH>
+template <int HD, int GQA, int KV8, bool TREE, class CH>
 __global__ __launch_bounds__(kThreads) void g4_attn_wmma_kernel(G4AttnArgs A) {
     if constexpr (CH::on) r4d_chain_wait();
-    g4_attn_wmma_body<HD, GQA, KV8, kWaves, 1>(A);
+    g4_attn_wmma_body<HD, GQA, KV8, kWaves, 1, TREE>(A);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -1005,9 +1037,9 @@ int64_t scratch_need_for() {
     return part_bytes_for<HD>(cap) + (int64_t)kTinfoMax * 2 * (int64_t)sizeof(int);
 }
 
-template <int HD, int GQA, int KV8>
+template <int HD, int GQA, int KV8, bool TREE = false>
 int launch_g4_attn(const RadArgs* a, RadStream stream) {
-    if (!a) return R4D_NO(RAD_E_INVAL);
+    if (!a || (TREE && a->n_t < 9)) return R4D_NO(RAD_E_INVAL);
     const RadTensor* q  = r4d_opt(a, 0);
     const RadTensor* kv = r4d_opt(a, 1);
     const RadTensor* bt = r4d_opt(a, 2);
@@ -1016,7 +1048,9 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     const RadTensor* vd = r4d_opt(a, 5);
     const RadTensor* cu = r4d_opt(a, 6);
     const RadTensor* o  = r4d_opt(a, 7);
+    const RadTensor* tp = TREE ? r4d_opt(a, 8) : nullptr;
     if (!q || !kv || !bt || !su || !o) return R4D_NO(RAD_E_INVAL);
+    if (TREE && (!tp || !tp->data)) return R4D_NO(RAD_E_INVAL);
 
     if (r4d_geti_or(a, "head_dim", HD) != HD || r4d_geti_or(a, "gqa", GQA) != GQA ||
         r4d_geti_or(a, "block_size", 16) != 16)
@@ -1029,6 +1063,7 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     if (kv->dtype != (uint32_t)(KV8 == 2 ? RAD_I8 : RAD_BF16)) return R4D_NO(RAD_E_DTYPE);
     if (bt->dtype != RAD_I32 || su->dtype != RAD_I32 || (cu && cu->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
+    if (TREE && tp->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
     if ((kd && kd->dtype != RAD_F32) || (vd && vd->dtype != RAD_F32)) return R4D_NO(RAD_E_DTYPE);
 
     constexpr int ESZ    = (KV8 == 2) ? 1 : 2;
@@ -1043,6 +1078,7 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     if (!head_view(q, qh, HD, &rows, &q_rs, &q_hs) || !head_view(o, qh, HD, &orows, &o_rs, &o_hs))
         return R4D_NO(RAD_E_SHAPE);
     if (orows < rows) return R4D_NO(RAD_E_SHAPE);
+    if (TREE && r4d_numel(tp) < rows) return R4D_NO(RAD_E_SHAPE);
     if (rows == 0) return RAD_OK;
     const int64_t n_seq = r4d_numel(su);
     if (n_seq <= 0 || n_seq > (1 << 24)) return R4D_NO(RAD_E_SHAPE);
@@ -1070,7 +1106,8 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     const bool chain     = (r4d_geti_or(a, "chain", 0) != 0) && (rows <= (unbounded ? 128 : 64));
     int64_t qmax_est = cu ? r4d_geti_or(a, "q_len", rows) : (rows / n_seq);
     if (qmax_est <= 0 || qmax_est > rows) qmax_est = rows;
-    const bool pf_h512   = (HD == 512) && (qmax_est >= 64) && (rows >= n_seq * 32);
+    if (TREE && qmax_est > 64) return R4D_NO(RAD_E_SHAPE);
+    const bool pf_h512   = !TREE && (HD == 512) && (qmax_est >= 64) && (rows >= n_seq * 32);
 
     constexpr int R_DEC  = (HD == 256) ? kH256R : kH512R;
     constexpr int BQ_DEC = R_DEC / GQA;
@@ -1128,6 +1165,7 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     ka.bt_rs      = bt_rs;
     ka.seqused    = static_cast<const int*>(su->data);
     ka.cu         = cu ? static_cast<const int*>(cu->data) : nullptr;
+    ka.tpar       = TREE ? static_cast<const int*>(tp->data) : nullptr;
     ka.kdes       = kd ? static_cast<const float*>(kd->data) : nullptr;
     ka.vdes       = vd ? static_cast<const float*>(vd->data) : nullptr;
     ka.out        = static_cast<uint16_t*>(o->data);
@@ -1156,9 +1194,9 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
                                     grid, dim3(kH512PrefillNW * 32), 0, ka);
         }
     }
-    int rc = chain ? R4D_EMIT(stream, (g4_attn_wmma_kernel<HD, GQA, KV8, r4dchain>),
+    int rc = chain ? R4D_EMIT(stream, (g4_attn_wmma_kernel<HD, GQA, KV8, TREE, r4dchain>),
                               grid, dim3(kThreads), 0, ka)
-                   : R4D_EMIT(stream, (g4_attn_wmma_kernel<HD, GQA, KV8, R4dUnchained>),
+                   : R4D_EMIT(stream, (g4_attn_wmma_kernel<HD, GQA, KV8, TREE, R4dUnchained>),
                               grid, dim3(kThreads), 0, ka);
     if (rc != RAD_OK) return rc;
     if (ns > 1) {
@@ -1219,6 +1257,44 @@ int r4d_rad_g4_attn_h512_gqa16_bf16(const RadArgs* a, RadStream s) {
 }
 int r4d_rad_g4_attn_h512_gqa16_i8(const RadArgs* a, RadStream s) {
     return g4_attn::launch_g4_attn<512, 16, 2>(a, s);
+}
+
+int r4d_rad_g4_attn_tree_h256_gqa4_bf16(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<256, 4, 0, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h256_gqa4_i8(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<256, 4, 2, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h256_gqa8_bf16(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<256, 8, 0, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h256_gqa8_i8(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<256, 8, 2, true>(a, s);
+}
+
+int r4d_rad_g4_attn_tree_h512_gqa2_bf16(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<512, 2, 0, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h512_gqa2_i8(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<512, 2, 2, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h512_gqa4_bf16(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<512, 4, 0, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h512_gqa4_i8(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<512, 4, 2, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h512_gqa8_bf16(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<512, 8, 0, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h512_gqa8_i8(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<512, 8, 2, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h512_gqa16_bf16(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<512, 16, 0, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h512_gqa16_i8(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<512, 16, 2, true>(a, s);
 }
 
 }  /* extern "C" */

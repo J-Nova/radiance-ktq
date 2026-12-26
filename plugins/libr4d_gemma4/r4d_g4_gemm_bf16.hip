@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_g4_gemm_bf16.hip -- chained 0-spill RDNA 4 (gfx1201) Wave32 BF16 skinny MVM kernels:
- *   1. g4_gemm_bf16_mvm (op "gemm_nt", M = 1..16, K % 128 == 0, N % 8 == 0, bf16 -> bf16):
+ *   1. g4_gemm_bf16_mvm (op "gemm_nt", M = 1..16, K % 128 == 0, N % 8 == 0, N <= 1024, bf16 -> bf16):
  *      Coalesced 128-bit weight streaming + LDS-staged activations + v_dot2_f32_bf16 dual-accum,
  *      adapting NR in {1, 2, 4} output rows per wave so narrow N=1024 matrices (Gemma 4 Assistant
  *      pre_proj, attn_o, ffn_down) launch 1024 waves (128 WGs across all 64 CUs) without 15/16
@@ -226,7 +226,7 @@ int launch_bf16_mvm_common(const RadArgs* a, RadStream stream, const char* n_key
 
     const long long N = r4d_geti_or(a, n_key, 0);
     const long long K = r4d_geti_or(a, k_key, 0);
-    if (N <= 0 || K < 128 || (K % 128) != 0 || K > 24576 || (N % 8) != 0)
+    if (N <= 0 || (!OUT_F32 && N > 1024) || K < 128 || (K % 128) != 0 || K > 24576 || (N % 8) != 0)
         return R4D_NO(RAD_E_SHAPE);
 
     long long Ma = 0, Nb = 0, My = 0;
