@@ -2813,8 +2813,9 @@ void test_hy4_rework_ktq_features() {
         hm.build(false, false, false);
         hm.m.n_vocab = 256;
         RadModelMeta* meta = hm.refresh();
-        RadEncoding mad80{};
+        RadEncoding mad80{}, mad_gu0{};
         assert(ktqi_encoding_make(80, KTQI_CB_MAD, 0, 512, 512, &mad80) == RAD_OK);
+        assert(ktqi_encoding_make(80, KTQI_CB_MAD, 1, 1024, 512, &mad_gu0) == RAD_OK);
         RadEncoding mad_h{};
         assert(ktqi_encoding_make(80, KTQI_CB_MAD, 0, 256, 512, &mad_h) == RAD_OK);
 
@@ -2823,6 +2824,7 @@ void test_hy4_rework_ktq_features() {
             b.kv_block = 4;
             b.encs.push_back({ "attn_output.weight", make_bf16_enc() });
             b.encs.push_back({ "output.weight", mad_h });
+            b.encs.push_back({ "blk.0.ffn_gate_up.weight", mad_gu0 });
             b.encs.push_back({ ".ffn_latent_in.", mad80 });
             b.encs.push_back({ ".attn_q_a.", mad80 });
             b.encs.push_back({ ".", make_bf16_enc() });
