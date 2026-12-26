@@ -397,7 +397,8 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     for (int k = k0 + tid; k < k1; k += kThreads)
         a4[k] = arij_foldN<WS>((const int4*)a4, my_base, parity, slot_stride16, rank, (size_t)k);
     __syncthreads();
-    arij_rows<HC, POST, TAIL, true>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
+    arij_rows<HC, POST, TAIL, (HC > 4)>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp,
+                                        lds_rows);
     if (CH::on) r4d_chain_done();
 }
 
