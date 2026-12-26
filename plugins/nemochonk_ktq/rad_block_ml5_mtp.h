@@ -55,6 +55,7 @@ struct Ml5Mtp {
         /* External frequency shortlist (--draft-vocab): source head name and this rank's ids. */
         const char* head_src = nullptr;
         std::vector<int32_t> vocab;
+        rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
     };
     static bool n_ok(int64_t n) { return n == 3072 || n == 5632; }
     static bool world_ok(int world) { return world == 2 || world == 4 || world == 8; }
@@ -71,8 +72,8 @@ struct Ml5Mtp {
     bool    q2 = false;
     int64_t shortlist_rows = 0;        /* total shortlist rows across all ranks (0 = full vocab) */
     DraftHeadQ2 dhead{};
-    LinearQ eh_lin{};
-    ActQ    eh_act{};
+    NemoLinKTQ  eh_lin{};
+    ActQ        eh_act{};
     rad_buf hidden_prev = 0, hidden = 0, embedding = 0, concat = 0, eh_part = 0, x0 = 0, r1 = 0, tmp = 0;
     rad_buf dq = 0, ds = 0, dsum = 0, dlog = 0;
     rad_buf didx = 0, dval = 0, dpairs = 0, dgath = 0;
@@ -246,12 +247,13 @@ struct Ml5Mtp {
                          { w.final_hidden }, { concat });
         if (!op_prev || !op_embed || !op_en || !op_hn || !op_hn_prev || !op_hn_final) return RAD_E_INVAL;
 
-        /* mtp_linear (eh_proj.weight) supports plain bf16 (legacy containers) and rotated int8
-         * (iq8r / i8a8h) seamlessly via LinearQ. */
+        /* mtp_linear (eh_proj.weight) supports plain bf16, rotated int8 (iq8r / i8a8h), and
+         * ktqi (cub / mad) seamlessly via NemoLinKTQ. */
         eh_act = {};
         eh_act.x = concat;
         eh_lin = {};
         eh_lin.mapped = true;
+        eh_lin.nt_prep_buf = w.nt_prep;
         op_eh_q = 0;
         RadEncoding eh_enc{};
         if (weight_enc(b, nm.f("eh_proj.weight"), &eh_enc)) {
