@@ -69,9 +69,48 @@ MTP_MLP_PROJS = {
     "mtp.mlp_down.weight":    ["mtp.layers.0.mlp.down_proj"],
 }
 
-# hyv4flash quantizes routed experts (ffn_gate_up_exps / ffn_down_exps) via ktqi;
-# trunk dense projections stay on checkpoint quantizers (gptq / rtn / cast).
-KTQ_STEMS_HY4 = {}
+# hyv4flash serves ktqi (mad and cub 4.5..8) on routed experts, trunk dense linears,
+# and DFly2 / DFly2.1 draft linears.
+KTQ_STEMS_HY4 = {
+    "attn_q_a":          ["self_attn.q_a_proj"],
+    "attn_q_b":          ["self_attn.q_b_proj"],
+    "attn_q_nope":       ["self_attn.q_nope_proj"],
+    "attn_q_rope":       ["self_attn.q_rope_proj"],
+    "attn_kv_a":         ["self_attn.kv_a_proj_with_mqa"],
+    "attn_gate":         ["self_attn.linear_gate"],
+    "attn_output":       ["self_attn.o_proj"],
+    "index_key":         ["self_attn.compressed_indexer.token_key_projection"],
+    "ffn_gate_up":       ["mlp.gate_proj", "mlp.up_proj"],
+    "ffn_gate":          ["mlp.gate_proj"],
+    "ffn_up":            ["mlp.up_proj"],
+    "ffn_down":          ["mlp.down_proj"],
+    "ffn_gate_up_shexp": ["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj"],
+    "ffn_down_shexp":    ["mlp.shared_experts.down_proj"],
+    "ffn_latent_in":     ["mlp.routed_expert_down_proj"],
+    "ffn_latent_out":    ["mlp.routed_expert_up_proj"],
+}
+
+KTQ_HY4_DFLY = {
+    "dfly.token_embd.weight":   [HY4_DFLY_PRE + ".embed_tokens"],
+    "dfly.fusion.weight":       [HY4_DFLY_PRE + ".mtp_fusion.eh_proj"],
+    "dfly.correct_gate.weight": [HY4_DFLY_PRE + ".hidden_correction.gate_proj",
+                                 HY4_DFLY_PRE + ".logit_correction.gate_proj"],
+    "dfly.correct_up.weight":   [HY4_DFLY_PRE + ".hidden_correction.up_proj",
+                                 HY4_DFLY_PRE + ".logit_correction.up_proj"],
+    "dfly.correct_down.weight": [HY4_DFLY_PRE + ".hidden_correction.down_proj",
+                                 HY4_DFLY_PRE + ".logit_correction.down_proj"],
+    "dfly.correct_out.weight":  [HY4_DFLY_PRE + ".logit_correction.out_proj"],
+}
+
+KTQ_STEMS_HY4_DFLY_BLK = {
+    "attn_q_a":    ["self_attn.q_a_proj"],
+    "attn_q_b":    ["self_attn.q_b_proj"],
+    "attn_kv_a":   ["self_attn.kv_a_proj_with_mqa"],
+    "attn_gate":   ["self_attn.linear_gate"],
+    "attn_output": ["self_attn.o_proj"],
+    "ffn_gate_up": ["mlp.gate_proj", "mlp.up_proj"],
+    "ffn_down":    ["mlp.down_proj"],
+}
 
 CKPT_STEMS_HY4 = {
     "attn_q_a":          ["self_attn.q_a_proj"],
@@ -176,6 +215,25 @@ KTQ_STEMS_MINISTRAL3 = {
 KTQ_EXPERTS = {
     "ffn_gate_up_exps": ["mlp.experts.*.gate_proj", "mlp.experts.*.up_proj"],
     "ffn_down_exps":    ["mlp.experts.*.down_proj"],
+}
+
+NEMOCHONK_PRES = ("model.layers", "layers")
+KTQ_STEMS_NEMOCHONK = {
+    "gdp_in":         ["attention.in_proj", "gdp_in", "self_attn.in_proj"],
+    "gdp_out":        ["attention.wo", "gdp_out", "attention.out_proj"],
+    "attn_qkv":       ["attention.qkv_proj", "self_attn.qkv_proj", "attn_qkv"],
+    "attn_idx_wq_b":  ["attention.indexer.wq_b", "self_attn.indexer.wq_b", "indexer.wq_b"],
+    "attn_output":    ["attention.wo", "self_attn.o_proj", "attention.o_proj"],
+    "ffn_up":         ["mlp.up_proj", "ffn.ffn.w1"],
+    "ffn_down":       ["mlp.down_proj", "ffn.ffn.w2"],
+    "ffn_up_shexp":   ["shared_experts.up_proj", "mlp.shared_experts.up_proj", "shared_experts.w1"],
+    "ffn_down_shexp": ["shared_experts.down_proj", "mlp.shared_experts.down_proj", "shared_experts.w2"],
+    "ffn_latent_in":  ["routed_expert_down_proj", "mlp.routed_expert_down_proj", "fc1_latent_proj"],
+    "ffn_latent_out": ["routed_expert_up_proj", "mlp.routed_expert_up_proj", "fc2_latent_proj"],
+}
+KTQ_EXPERTS_NEMOCHONK = {
+    "ffn_up_exps":   ["mlp.experts.*.up_proj", "experts.*.w1"],
+    "ffn_down_exps": ["mlp.experts.*.down_proj", "experts.*.w2"],
 }
 
 KTQ_EXPERTS_GEMMA4 = {
@@ -825,9 +883,16 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
         layout = "qwen35"
     elif arch in ("mistral3", "ministral3"):
         layout = "ministral3"
+    elif arch in ("mistrallarge5", "nemochonk"):
+        layout = "nemochonk"
     elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "deepseek41"):
         layout = arch
     else:
+        has_nemochonk = any(
+            n.startswith(("layers.", "mtp_layers.", "wide_residual_readout."))
+            or n in ("mtp_linear.weight", "mtp_linear.trellis", "tok_embeddings.weight")
+            for n in all_names
+        )
         has_nh = any(
             n.startswith(p + ".") for n in all_names for p in NH_BASE_PRES
         ) or any(n.startswith("language_model.lm_head.") for n in all_names)
@@ -891,6 +956,8 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
         has_ling_attn = any(".attention." in n for n in all_names)
         if has_nh:
             layout = "nemotronh"
+        elif has_nemochonk:
+            layout = "nemochonk"
         elif has_ministral3:
             layout = "ministral3"
         elif has_museglimmer:
@@ -1011,6 +1078,8 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
 
     if layout == "nemotronh":
         experts_map = KTQ_EXPERTS_NEMOTRONH
+    elif layout == "nemochonk":
+        experts_map = KTQ_EXPERTS_NEMOCHONK
     elif layout == "gemma4":
         experts_map = KTQ_EXPERTS_GEMMA4
     else:
@@ -1018,6 +1087,9 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
     if layout == "nemotronh":
         pres = NH_PRES
         stems = KTQ_STEMS_NEMOTRONH
+    elif layout == "nemochonk":
+        pres = NEMOCHONK_PRES
+        stems = KTQ_STEMS_NEMOCHONK
     elif layout == "gemma4":
         pres = (PRE,)
         stems = KTQ_STEMS_GEMMA4
@@ -1043,6 +1115,20 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
         pres = (PRE,)
         stems = KTQ_STEMS
 
+    m_mtp_exp = re.fullmatch(r"mtp\.blk\.(\*|\d+)\.ffn_(gate_up|up|down)_exps\.\*\.weight", pattern)
+    if m_mtp_exp and ("ffn_%s_exps" % m_mtp_exp.group(2)) in experts_map:
+        sel, proj_kind = m_mtp_exp.group(1), m_mtp_exp.group(2)
+        projs = experts_map["ffn_%s_exps" % proj_kind]
+        mtp_pres = ("mtp.layers.0", "mtp_layers.0")
+        if sel == "*":
+            return [g for pr in mtp_pres for p in projs for g in roles(pr + "." + p)] + [
+                g for pr in ("draft.model.layers.*", "mtp.layers.*", "model.layers.*", "layers.*")
+                for p in projs for g in roles(pr + "." + p)
+            ]
+        return [g for pr in mtp_pres for p in projs for g in roles(pr + "." + p)] + [
+            g for pr in ("draft.model.layers", "mtp.layers", "model.layers", "layers")
+            for p in projs for g in roles("%s.%s.%s" % (pr, sel, p))
+        ]
     m = re.fullmatch(r"blk\.(\*|\d+)\.ffn_(gate_up|up|down)_exps\.\*\.weight", pattern)
     if m and layout == "deepseek41":
         sel, proj_kind = m.group(1), m.group(2)
@@ -1098,12 +1184,36 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
         return roles("mtp.fc")
     if pattern in MTP_MLP_PROJS and layout == "qwen35":
         return [g for p in MTP_MLP_PROJS[pattern] for g in roles(p)]
+    if pattern == "mtp.eh_proj.weight" and layout == "nemochonk":
+        return roles("mtp_linear") + roles("mtp.eh_proj")
+    if layout == "nemochonk":
+        m_nc = re.fullmatch(r"mtp\.blk\.(\*|\d+)\.([a-z_0-9]+)\.weight", pattern)
+        if m_nc and m_nc.group(2) in KTQ_STEMS_NEMOCHONK:
+            sel, stem = m_nc.group(1), m_nc.group(2)
+            mtp_pres = ("mtp_layers.0", "mtp.layers.0")
+            if sel == "*":
+                return [g for pr in mtp_pres for p in KTQ_STEMS_NEMOCHONK[stem] for g in roles(pr + "." + p)] + [
+                    g for pr in ("mtp_layers.*", "mtp.layers.*", "model.layers.*")
+                    for p in KTQ_STEMS_NEMOCHONK[stem] for g in roles(pr + "." + p)
+                ]
+            return [g for pr in mtp_pres for p in KTQ_STEMS_NEMOCHONK[stem] for g in roles(pr + "." + p)] + [
+                g for pr in ("mtp_layers", "mtp.layers", "model.layers")
+                for p in KTQ_STEMS_NEMOCHONK[stem] for g in roles("%s.%s.%s" % (pr, sel, p))
+            ]
     if pattern == "mtp.eh_proj.weight" and layout == "ling":
         return roles("%s.%d.eh_proj" % (LING_PRE, mtp_layer)) if mtp_layer is not None else []
     if pattern == "ple_token_embd.weight" and layout == "gemma4":
         return roles("model.language_model.embed_tokens_per_layer")
     if pattern == "ple_model_proj.weight" and layout == "gemma4":
         return roles("model.language_model.per_layer_model_projection")
+    if layout == "hy4":
+        if pattern in KTQ_HY4_DFLY:
+            return [g for p in KTQ_HY4_DFLY[pattern] for g in roles(p)]
+        m_df = re.fullmatch(r"dfly\.blk\.(\*|\d+)\.([a-z_0-9]+)\.weight", pattern)
+        if m_df and m_df.group(2) in KTQ_STEMS_HY4_DFLY_BLK:
+            sel, stem = m_df.group(1), m_df.group(2)
+            pre_df = (HY4_DFLY_PRE + ".*") if sel == "*" else ("%s.%s" % (HY4_DFLY_PRE, sel))
+            return [g for p in KTQ_STEMS_HY4_DFLY_BLK[stem] for g in roles(pre_df + "." + p)]
     if layout == "gemma4":
         if pattern == "mtp.output.weight":
             return (roles("draft.lm_head") + roles("lm_head") +
@@ -1132,6 +1242,8 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
     if pattern == "output.weight":
         if layout in ("nemotronh", "ministral3"):
             return [g for h in NH_HEADS for g in roles(h)]
+        if layout == "nemochonk":
+            return roles("output") + roles("lm_head")
         if layout in ("gemma4", "museglimmer"):
             return roles("lm_head") + roles("model.language_model.embed_tokens")
         if layout == "deepseek41":
@@ -1404,7 +1516,7 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     sys.exit("the pattern %r is not one the mapping knows (rtn / cast read the checkpoint)" % pattern)
 
 
-VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "mistral3", "ministral3", "deepseek41", "qwen4", "qwen4moe", "qwen4exp")
+VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "nemochonk", "mistrallarge5", "ricursive", "gemma4", "hy4", "museglimmer", "mistral3", "ministral3", "deepseek41", "qwen4", "qwen4moe", "qwen4exp")
 KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
 KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "ktq_eblock", "rtn", "cast", "gptq", "awq", "copy")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
@@ -1425,6 +1537,7 @@ LAYOUT_KTQ_STEMS = {
     "ministral3":  KTQ_STEMS_MINISTRAL3,
     "ling":        KTQ_STEMS_LING,
     "nemotronh":   KTQ_STEMS_NEMOTRONH,
+    "nemochonk":   KTQ_STEMS_NEMOCHONK,
     "ricursive":   KTQ_STEMS_RICURSIVE,
     "hy4":         KTQ_STEMS_HY4,
     "deepseek41":  KTQ_STEMS_DEEPSEEK41,
@@ -1484,6 +1597,7 @@ def validate_act_overrides(act_sets, layout="auto", level_names=None):
     eff_layout = (
         "qwen35" if layout in ("qwen4", "qwen4moe", "qwen4exp")
         else "ministral3" if layout == "mistral3"
+        else "nemochonk" if layout == "mistrallarge5"
         else layout
     )
     act_map = {}
@@ -1515,6 +1629,13 @@ def validate_act_overrides(act_sets, layout="auto", level_names=None):
                 "invalid activation mode %r for %r (expected f16, a8t, a8g<N>, fp8t, fp8g<N>, i8t, or i8g<N> with N multiple of 128)"
                 % (val, key)
             )
+        m_df = re.fullmatch(r"dfly\.blk\.(\d+)\.([a-z_0-9]+)\.weight", target)
+        if m_df and eff_layout == "hy4":
+            if m_df.group(2) not in KTQ_STEMS_HY4_DFLY_BLK:
+                sys.exit(
+                    "invalid --act-set key %r: unknown hy4 dfly KTQ stem %r"
+                    % (key, m_df.group(2))
+                )
         m = re.fullmatch(r"(?:mtp\.)?blk\.(\d+)\.([a-z_0-9]+)\.weight", target)
         if m:
             if not target.startswith("mtp."):
