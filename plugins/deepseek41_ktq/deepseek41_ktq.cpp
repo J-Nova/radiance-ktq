@@ -729,7 +729,7 @@ static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64
                                  : 0;
         const int sp_shard = sp_world > 1 ? shard : RAD_SHARD_NONE;
         KtqDenseWeight kw{};
-        if (decl_ktq_weight_span(b, name, n, k, sp_shard, grp, 0, nullptr, &kw,
+        if (decl_ktq_weight_span(b, name, n, k, sp_shard, grp, 0, src, &kw,
                                  sp_world, lo, hi, stot) != RAD_OK)
             return 0;
         m.wktq[kw.w_codes] = kw;
