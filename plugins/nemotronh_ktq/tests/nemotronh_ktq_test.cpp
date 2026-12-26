@@ -364,9 +364,12 @@ void test_probe_and_puzzle_88_tp() {
             RadBuilder b{};
             RadBuildCtx ctx = make_ctx(rank, world, 512, 0, 0);
             assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
-            assert(nemotronh_ktq::g_models[0]->classes.size() == 12);
+            const auto& mod = *nemotronh_ktq::g_models[ctx.slot_base + ctx.rank];
+            /* At TP4, F=2304 mod4 (widest=640) shares its 640-wide workspace with F=2560/4=640
+             * across E in {368, 432, 496} (12 - 3 = 9 classes). */
+            assert(mod.classes.size() == (size_t)(world == 4 ? 9 : 12));
 
-            for (const auto& kv : nemotronh_ktq::g_models[0]->classes) {
+            for (const auto& kv : mod.classes) {
                 const rad_buf ecnt = kv.second.ecnt;
                 assert(ecnt > 0);
                 assert(b.bufs[ecnt - 1].d.kind == RAD_BUF_PERSIST);
