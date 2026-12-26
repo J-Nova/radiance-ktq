@@ -338,6 +338,7 @@ void test_ktq_v3_aq_and_fuse() {
     assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
 
     int aq_rmsnorm = 0, aq_rmsnorm_res = 0, aq_sigmul = 0, aq_clamp = 0, aq_silumul = 0;
+    int aq_f16_rmsnorm = 0, aq_f16_rmsnorm_res = 0, aq_f16_sigmul = 0, aq_f16_clamp = 0;
     int dense_total = 0, dense_i8v = 0;
     for (const auto& o : b.ops) {
         if (o.op == "ktqi_dense" && o.resolved) {
@@ -353,10 +354,16 @@ void test_ktq_v3_aq_and_fuse() {
         const RecParam* res = param_of(o, "res");
         if (frm && frm->sval == "xb") continue;
         assert(pre && pls);
+        const bool is_f16 = (frm && frm->sval == "f16");
         if (pre->sval == "rmsnorm") {
             const bool is_res = (res && res->ival == 1);
-            if (is_res) ++aq_rmsnorm_res;
-            else ++aq_rmsnorm;
+            if (is_f16) {
+                if (is_res) ++aq_f16_rmsnorm_res;
+                else ++aq_f16_rmsnorm;
+            } else {
+                if (is_res) ++aq_rmsnorm_res;
+                else ++aq_rmsnorm;
+            }
             if (pls->ival == 3) {
                 /* 3-plane attn aq_in must also write normed (b_h) for valres_lerp. */
                 assert(o.writes.size() == (is_res ? 3u : 2u));
@@ -367,10 +374,12 @@ void test_ktq_v3_aq_and_fuse() {
                 assert(o.writes.size() == (is_res ? 2u : 1u));
             }
         } else if (pre->sval == "sigmoid_mul") {
-            ++aq_sigmul;
+            if (is_f16) ++aq_f16_sigmul;
+            else ++aq_sigmul;
             assert(pls->ival == 1);
         } else if (pre->sval == "swiglu_clamped") {
-            ++aq_clamp;
+            if (is_f16) ++aq_f16_clamp;
+            else ++aq_clamp;
             assert(pls->ival == 1);
             const RecParam* lim = param_of(o, "limit");
             assert(lim && std::fabs(lim->dval - 20.0) < 1e-9);
@@ -381,6 +390,8 @@ void test_ktq_v3_aq_and_fuse() {
     assert(dense_total > 0 && dense_i8v == dense_total);
     assert(aq_rmsnorm == 10 && aq_rmsnorm_res == 10 && aq_sigmul == 5 &&
            aq_clamp == 5 && aq_silumul == 0);
+    assert(aq_f16_rmsnorm == 10 && aq_f16_rmsnorm_res == 10 && aq_f16_sigmul == 5 &&
+           aq_f16_clamp == 5);
 
     /* Ensure wt_v does NOT take an AQ operand (reads valres_in). */
     int v_with_valres = 0;
@@ -404,7 +415,7 @@ void test_ktq_v3_aq_and_fuse() {
         assert(issued_aq == want_aq && issued_clamp == want_clamp);
     };
 
-    /* T=1 (xb decode), T=8 (f16 band, no AQ), T=32/64/128 (int8_verify AQ), T=512 (prefill AQ). */
+    /* T=1 (xb decode), T=8 (form="f16" AQ), T=32/64/128 (int8_verify AQ), T=512 (prefill AQ). */
     const auto dec1 = rad_fake::kit(b, { 1 }, {});
     const auto v8   = rad_fake::kit(b, {}, { 8 });
     const auto p32  = rad_fake::kit(b, {}, { 32 });
@@ -415,13 +426,13 @@ void test_ktq_v3_aq_and_fuse() {
                                         { dec1.get(), v8.get(), p32.get(), p64.get(), p128.get(), p512.get() });
     CHECK_PASSES(b, v);
     check_counts(b, *v[0], 20, 0); /* T=1 xb */
-    check_counts(b, *v[1],  0, 5); /* T=8 f16 fallback */
+    check_counts(b, *v[1], 20, 0); /* T=8 form="f16" */
     check_counts(b, *v[2], 20, 0); /* T=32 int8_verify */
     check_counts(b, *v[3], 20, 0); /* T=64 int8_verify */
     check_counts(b, *v[4], 20, 0); /* T=128 int8_verify */
     check_counts(b, *v[5], 20, 0); /* T=512 prefill */
 
-    /* High-rate (> 5.1 bpw, m=96 = 6.0 bpw): int8_verify stays off at T=32/64/128, AQ on at T=512. */
+    /* High-rate (> 5.1 bpw, m=96 = 6.0 bpw): int8_verify off; T=32/128 use form="f16", T=512 uses int8 AQ. */
     {
         for (auto& kv : V3_MAP) kv.second.m = 96;
         RadBuilder bhi{};
@@ -438,8 +449,8 @@ void test_ktq_v3_aq_and_fuse() {
         const auto vh = rad_fake::run_passes(bhi, ricursive_ktq::step,
                                              { h32.get(), h128.get(), h512.get() });
         CHECK_PASSES(bhi, vh);
-        check_counts(bhi, *vh[0],  0, 5);
-        check_counts(bhi, *vh[1],  0, 5);
+        check_counts(bhi, *vh[0], 20, 0);
+        check_counts(bhi, *vh[1], 20, 0);
         check_counts(bhi, *vh[2], 20, 0);
         for (auto& kv : V3_MAP) kv.second.m = 64;
     }
@@ -1063,7 +1074,7 @@ void test_refusals_and_variants() {
             if (o.op == "embed_lookup") assert(param_of(o, "mult") == nullptr);
             if (o.op == "ktqi_actq" && o.resolved) {
                 const RecParam* frm = param_of(o, "form");
-                if (frm && frm->sval == "xb") continue;
+                if (frm && (frm->sval == "xb" || frm->sval == "f16")) continue;
                 const RecParam* res = param_of(o, "res");
                 const RecParam* pre = param_of(o, "pre");
                 const RecParam* pls = param_of(o, "planes");
@@ -1671,7 +1682,7 @@ void test_m8_hardening_and_edge_cases() {
             const RecParam* frm = param_of(o, "form");
             const RecParam* pre = param_of(o, "pre");
             const RecParam* pls = param_of(o, "planes");
-            if (frm && frm->sval == "xb") continue;
+            if (frm && (frm->sval == "xb" || frm->sval == "f16")) continue;
             if (pre && pre->sval == "sigmoid_mul") ++aq_sigmul;
             if (pre && pre->sval == "rmsnorm" && pls && pls->ival == 2 && o.writes.size() >= 2 &&
                 b.bufs[o.writes[1] - 1].name == "normed")
@@ -2414,6 +2425,219 @@ void test_int8_records() {
     V3_MAP.clear();
 }
 
+void test_aq_f16_nt_prep_and_df2_repl_opt() {
+    std::printf("[TEST] aq_f16, KtqNtPrep (cub f16 + mixed + valres h_buf + prep_down/o), and df2-repl option...\n");
+    FORCE_TOK_KTQI = 0;
+
+    auto count_issued_op = [](const RadBuilder& b, const RadCtx& c, const char* name) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const auto* o = b.op_of(is.op);
+            if (o && o->op == name) ++n;
+        }
+        return n;
+    };
+
+    const int64_t n_layers = 5, E = 256, n_head = 20, n_kv = 2, ff = 512, vocab = 512;
+    auto reg_cub_trunk = [&](int64_t qd, int64_t kvd) {
+        V3_MAP.clear();
+        auto add = [&](const char* pat, int l, int64_t r, int64_t c, int stk) {
+            char buf[96];
+            std::snprintf(buf, sizeof buf, pat, l);
+            V3_MAP[buf] = V3Spec{ 96, KTQI_CB_CUB, stk, 0, r, c };
+        };
+        for (int l = 0; l < (int)n_layers; ++l) {
+            add("blk.%d.attn_q.weight", l, qd, E, 0);
+            add("blk.%d.attn_k.weight", l, kvd, E, 0);
+            add("blk.%d.attn_v.weight", l, kvd, E, 0);
+            add("blk.%d.attn_gate.weight", l, qd, E, 0);
+            add("blk.%d.attn_output.weight", l, E, qd, 0);
+            add("blk.%d.ffn_gate_up.weight", l, 2 * ff, E, 1);
+            add("blk.%d.ffn_down.weight", l, E, ff, 0);
+        }
+        V3_MAP["output.weight"] = V3Spec{ 96, KTQI_CB_CUB, 0, 0, vocab, E };
+    };
+
+    /* 1. Pure cub (act="f16") trunk with use_valres=1 and clamped SwiGLU:
+     *    - M=1..128 uses KtqAq form="f16" (aq_in, aq_o, aq_down; 20 ktqi_actq, 0 ktqi_nt_prep).
+     *    - M=129..512 uses KtqNtPrep (prep_in keeping h_buf=w.h for valres_lerp, prep_o sigmoid_mul,
+     *      mlp.prep_in allow_single=true, prep_down swiglu_clamped; 20 ktqi_nt_prep, 0 standalone clamp/act_mul). */
+    {
+        MetaBuild mb;
+        mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+        reg_cub_trunk(n_head * 128, n_kv * 128);
+        mb.refresh();
+
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 512);
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        const RecBuf* b_aqf16 = rad_fake::find_b(b, "aq_f16");
+        const RecBuf* b_prep  = rad_fake::find_b(b, "nt_prep");
+        assert(b_aqf16 != nullptr && b_aqf16->d.dtype == RAD_F16 &&
+               b_aqf16->d.shape[0] == KTQI_AQ_MIN_ROWS - 1);
+        assert(b_prep != nullptr && b_prep->d.dtype == RAD_F16 && b_prep->d.shape[0] == 512);
+
+        int prep_attn_h = 0, prep_mlp_single = 0, prep_sig = 0, prep_clamp = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != kKtqiNtPrepOp || !o.resolved) continue;
+            const RecParam* pre = param_of(o, "pre");
+            const RecParam* pls = param_of(o, "planes");
+            const RecParam* res = param_of(o, "res");
+            const RecParam* pm  = param_of(o, "M");
+            assert(pre && pls && pm && pm->ival == KTQI_AQ_MIN_ROWS && pm->ihi == 512);
+            const bool is_res = (res && res->ival == 1);
+            if (pre->sval == "rmsnorm" && pls->ival == 3) {
+                if (!is_res) {
+                    assert(o.writes.size() == 2 && b.bufs[o.writes[1] - 1].name == "normed");
+                    ++prep_attn_h;
+                }
+            } else if (pre->sval == "rmsnorm" && pls->ival == 2) {
+                if (!is_res) ++prep_mlp_single;
+            } else if (pre->sval == "sigmoid_mul" && pls->ival == 1) {
+                ++prep_sig;
+            } else if (pre->sval == "swiglu_clamped" && pls->ival == 1) {
+                ++prep_clamp;
+            }
+        }
+        assert(prep_attn_h == 5 && prep_mlp_single == 5 && prep_sig == 5 && prep_clamp == 5);
+
+        const auto p1   = rad_fake::kit(b, { 1 }, {});
+        const auto p16  = rad_fake::kit(b, {}, { 16 });
+        const auto p128 = rad_fake::kit(b, {}, { 128 });
+        const auto p256 = rad_fake::kit(b, {}, { 256 });
+        const auto v = rad_fake::run_passes(b, ricursive_ktq::step,
+                                            { p1.get(), p16.get(), p128.get(), p256.get() });
+        CHECK_PASSES(b, v);
+        for (int idx : { 0, 1, 2 }) {
+            assert(count_issued_op(b, *v[idx], "ktqi_actq") == 20);
+            assert(count_issued_op(b, *v[idx], kKtqiNtPrepOp) == 0);
+            assert(count_issued_op(b, *v[idx], "swiglu_clamped") == 0);
+            assert(count_issued_op(b, *v[idx], "valres_lerp") == 5);
+        }
+        assert(count_issued_op(b, *v[3], "ktqi_actq") == 0);
+        assert(count_issued_op(b, *v[3], kKtqiNtPrepOp) == 20);
+        assert(count_issued_op(b, *v[3], "swiglu_clamped") == 0);
+        assert(count_issued_op(b, *v[3], "act_mul") == 0);
+        assert(count_issued_op(b, *v[3], "valres_lerp") == 5);
+    }
+
+    /* 2. use_valres=0, ffn_clamp_threshold=0 (silu_mul), plus mixed cub/f16 + mad/a8g128 attn group:
+     *    prep_in serves the f16 siblings and writes normed (w.h) for the a8g128 sibling. */
+    {
+        MetaBuild mb;
+        mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+        mb.set("use_valres", "0").set("ffn_clamp_threshold", "0");
+        reg_cub_trunk(n_head * 128, n_kv * 128);
+        V3_MAP["blk.0.attn_k.weight"] = V3Spec{ 64, KTQI_CB_MAD, 0, 0, n_kv * 128, E };
+        mb.set("ktq.act.blk.0.attn_k.weight", "a8g128");
+        mb.refresh();
+
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 512);
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+        assert(ricursive_ktq::g_models[0]->layers[0].attn.aq_in.any() == false);
+        assert(ricursive_ktq::g_models[0]->layers[0].attn.prep_in.op != 0);
+        assert(ricursive_ktq::g_models[0]->layers[0].attn.prep_in.has_non_prep);
+        assert(ricursive_ktq::g_models[0]->layers[0].attn.prep_in.h ==
+               ricursive_ktq::g_models[0]->b_h);
+        assert(ricursive_ktq::g_models[0]->layers[0].attn.prep_in.planes == 3);
+        assert(!ricursive_ktq::g_models[0]->layers[0].attn.prep_in.serves(
+            &ricursive_ktq::g_models[0]->layers[0].attn.wt_k));
+        assert(ricursive_ktq::g_models[0]->layers[1].attn.prep_in.h == 0);
+        assert(ricursive_ktq::g_models[0]->layers[1].mlp.prep_down.pre_kind == KTQI_AQ_PRE_SILU_MUL);
+
+        const auto p16  = rad_fake::kit(b, {}, { 16 });
+        const auto p256 = rad_fake::kit(b, {}, { 256 });
+        const auto v = rad_fake::run_passes(b, ricursive_ktq::step, { p16.get(), p256.get() });
+        CHECK_PASSES(b, v);
+        assert(count_issued_op(b, *v[1], "silu_mul") == 0);
+    }
+
+    /* 3. Graceful fallback when ktqi_nt_prep is undeclared or KTQ_FUSE_NT_PREP=0. */
+    {
+        MetaBuild mb;
+        mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+        reg_cub_trunk(n_head * 128, n_kv * 128);
+        mb.refresh();
+
+        RadBuilder bu{};
+        bu.undeclared.insert(kKtqiNtPrepOp);
+        RadBuildCtx ctx = make_ctx(0, 1, 512);
+        assert(ricursive_ktq::declare(&bu, mb.refresh(), &ctx) == RAD_OK);
+        assert(count_op(bu, kKtqiNtPrepOp) == 0);
+        const auto p256 = rad_fake::kit(bu, {}, { 256 });
+        const auto vu = rad_fake::run_passes(bu, ricursive_ktq::step, { p256.get() });
+        CHECK_PASSES(bu, vu);
+        assert(count_issued_op(bu, *vu[0], "swiglu_clamped") == 5);
+    }
+
+    /* 4. ABI 53 plugin-option df2-repl (on, off, auto fallback to RADIANCE_DF2_REPL, invalid). */
+    {
+        const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+        MetaBuild mb;
+        mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+        add_dflash2_meta(mb, vocab, "1 3");
+        reg_ktq_trunk(mb, n_layers, E, n_head * 128, n_kv * 128, ff, vocab);
+        RadModelMeta* m = mb.refresh();
+
+        /* df2-repl=on overrides unset RADIANCE_DF2_REPL on TP2. */
+        unsetenv("RADIANCE_DF2_REPL");
+        RadParam opt_on = RAD_STR("df2-repl", "on");
+        m->options = &opt_on;
+        m->n_options = 1;
+        {
+            RadBuilder b{};
+            b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx ctx = make_ctx(0, 2, 256, 15, RAD_I8);
+            assert(ricursive_ktq::declare(&b, m, &ctx) == RAD_OK);
+            assert(ricursive_ktq::g_models[0]->df.cfg.repl_layers);
+            assert(ricursive_ktq::g_models[0]->df.op_ar == 0);
+        }
+
+        /* df2-repl=off overrides RADIANCE_DF2_REPL=1. */
+        setenv("RADIANCE_DF2_REPL", "1", 1);
+        RadParam opt_off = RAD_STR("df2-repl", "off");
+        m->options = &opt_off;
+        m->n_options = 1;
+        {
+            RadBuilder b{};
+            b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx ctx = make_ctx(0, 2, 256, 15, RAD_I8);
+            assert(ricursive_ktq::declare(&b, m, &ctx) == RAD_OK);
+            assert(!ricursive_ktq::g_models[0]->df.cfg.repl_layers);
+            assert(ricursive_ktq::g_models[0]->df.op_ar != 0);
+        }
+
+        /* df2-repl=auto follows RADIANCE_DF2_REPL=1. */
+        RadParam opt_auto = RAD_STR("df2-repl", "auto");
+        m->options = &opt_auto;
+        m->n_options = 1;
+        {
+            RadBuilder b{};
+            b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx ctx = make_ctx(0, 2, 256, 15, RAD_I8);
+            assert(ricursive_ktq::declare(&b, m, &ctx) == RAD_OK);
+            assert(ricursive_ktq::g_models[0]->df.cfg.repl_layers);
+        }
+        unsetenv("RADIANCE_DF2_REPL");
+
+        /* Invalid df2-repl value is refused with RAD_E_INVAL. */
+        RadParam opt_bad = RAD_STR("df2-repl", "bogus");
+        m->options = &opt_bad;
+        m->n_options = 1;
+        {
+            RadBuilder b{};
+            RadBuildCtx ctx = make_ctx(0, 2, 256, 15, RAD_I8);
+            assert(ricursive_ktq::declare(&b, m, &ctx) == RAD_E_INVAL);
+        }
+        m->options = nullptr;
+        m->n_options = 0;
+    }
+
+    V3_MAP.clear();
+}
+
 }  /* namespace */
 
 int main() {
@@ -2433,6 +2657,7 @@ int main() {
     test_r063_dflash2_consolidation_and_fusions();
     test_r16_head_proj_span();
     test_int8_records();
+    test_aq_f16_nt_prep_and_df2_repl_opt();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_ktq_test: all checks passed\n");
     return 0;
