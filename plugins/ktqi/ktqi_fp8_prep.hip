@@ -297,10 +297,14 @@ extern "C" int ktqi_fp8_wdec(const KtqiFp8Args* a, void* stream) {
 // ============================================================================= fused FP8 / INT8 GEMM (gemmd)
 template <class R, uint32_t PWA, bool I8 = false>
 static __device__ __forceinline__ void ktqi_fp8_gemmd_body(ktqi_fp8_tile::Tile p, KtqiFp8Args a, unsigned* ctl) {
-  if (blockIdx.y >= p.gn) return;
+  uint32_t bx = blockIdx.x, by = blockIdx.y;
+#ifdef __HIP_DEVICE_COMPILE__
+  asm volatile("" : "+s"(bx), "+s"(by));
+#endif
+  if (by >= p.gn) return;
   constexpr int kWaves = (int)(PWA * ktqi_fp8_tile::kPWW);
   uint32_t bm, bn;
-  ktqi_fp8_tile::raster(bm, bn, p.gn);
+  ktqi_fp8_tile::raster(bx, by, bm, bn, p.gn);
   unsigned* const c = ctl + 3u * bn;
   __shared__ unsigned s_v;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;

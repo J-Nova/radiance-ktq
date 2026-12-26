@@ -196,12 +196,12 @@ __device__ __forceinline__ void ktq_store_sv(const Tile& p, uint32_t m, uint32_t
     }
 }
 
-__device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn, uint32_t gn) {
-    bm = blockIdx.x;
-    bn = blockIdx.y;
+__device__ __forceinline__ void raster(uint32_t bx, uint32_t by, uint32_t& bm, uint32_t& bn, uint32_t gn) {
+    bm = bx;
+    bn = by;
     if (gridDim.x > kGroupM) {
         const uint32_t per = kGroupM * gn;
-        const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+        const uint32_t lin = by * gridDim.x + bx;
         const uint32_t first = (lin / per) * kGroupM, r = lin % per;
         const uint32_t gm = min(gridDim.x - first, kGroupM);
         bm = first + r % gm;
@@ -234,8 +234,11 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
     const float* const Sa = p.Sa + (size_t)mat * p.sa_ms;
 
     const uint32_t sr = tid / 2u, sc = (tid % 2u) * 32u;
-    const uint8_t* const asrc = A + (size_t)min(m0 + sr, M - 1u) * p.a_ld + sc;
-    const float* const ssrc = Sa + (size_t)min(m0 + (tid < kPBM_ ? tid : 0u), M - 1u) * p.sa_ld;
+    const uint32_t a_ld32 = (uint32_t)p.a_ld, sa_ld32 = (uint32_t)p.sa_ld;
+    const uint8_t* const a_blk = A + (size_t)m0 * p.a_ld;
+    const uint8_t* const asrc = a_blk + (min(m0 + sr, M - 1u) - m0) * a_ld32 + sc;
+    const float* const s_blk = Sa + (size_t)m0 * p.sa_ld;
+    const float* const ssrc = s_blk + (min(m0 + (tid < kPBM_ ? tid : 0u), M - 1u) - m0) * sa_ld32;
     const float* const wssrc = p.Ws + n0 + (tid < kPBN ? tid : 0u);
     const uint32_t wt0 = n0 / 16u + ww * kPTW;
     const uint8_t* const wsrc = p.W + (size_t)wt0 * ksuper * kTileBytes + lane * kLaneBytes;
@@ -396,9 +399,13 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
 
 template <uint32_t PWA = kPWA, bool I8 = false>
 __device__ __forceinline__ void ktq_fp8_body(const Tile& p) {
-    if (blockIdx.y >= p.gn) return;
+    uint32_t bx = blockIdx.x, by = blockIdx.y;
+#ifdef __HIP_DEVICE_COMPILE__
+    asm volatile("" : "+s"(bx), "+s"(by));
+#endif
+    if (by >= p.gn) return;
     uint32_t bm, bn;
-    raster(bm, bn, p.gn);
+    raster(bx, by, bm, bn, p.gn);
     ktq_fp8_body_at<PWA, I8>(p, bm, bn);
 }
 
