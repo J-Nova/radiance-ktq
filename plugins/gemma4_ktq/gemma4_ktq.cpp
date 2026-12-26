@@ -2754,7 +2754,7 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
     mtp_aq.rows_xb           = std::min<int64_t>(rows, KTQI_AQ_XB_MAX_ROWS);
     mtp_aq.width_xb          = rad::ktq::ktq_aq_xb_row_width({ {n, 2}, {hs.q_dim(), 1}, {hgc.q_dim(), 1}, {n_ff, 1} });
     mtp_aq.name_f16          = nm.f("mtp_ktq_aq_f16");
-    mtp_aq.rows_f16          = std::min<int64_t>(rows, KTQI_AQ_F16_MAX_ROWS);
+    mtp_aq.rows_f16          = std::min<int64_t>(rows, rad::ktq::ktq_aq_f16_max_rows());
     mtp_aq.width_f16         = rad::ktq::ktq_aq_f16_row_width({ {n, 2}, {hs.q_dim(), 1}, {hgc.q_dim(), 1}, {n_ff, 1} });
     mtp_aq.allow_f16_weights = true;
     mtp_prep.name            = nm.f("mtp_ktq_nt_prep");
