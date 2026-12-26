@@ -702,6 +702,145 @@ static rad_weight wts(RadBuilder* b, const Geom& g, const char* name, uint32_t d
  * read by gemm_nt_ggml, else bf16. A block's values run along k, so k and a column span must cut
  * whole blocks. With `shard` and a world above one, this rank holds [lo, hi) of the split
  * dimension. */
+static int decl_ktq_weight_view_span(RadBuilder* b, const char* name, const char* src,
+                                     const RadEncoding& enc, int64_t rows, int64_t cols,
+                                     int shard, RadWeightGroup grp, KtqDenseWeight* out,
+                                     int world, int64_t span_lo, int64_t span_hi,
+                                     int64_t span_total) {
+    if (!b || !name || !src || !out || rows <= 0 || cols <= 0 || world < 1 || span_total < 0)
+        return RAD_E_INVAL;
+    const bool spanned = span_total > 0;
+    if (spanned) {
+        if (world == 1) return RAD_E_INVAL;
+        if (shard != RAD_SHARD_ROW && shard != RAD_SHARD_COL) return RAD_E_INVAL;
+        if (span_lo < 0 || span_lo >= span_hi || span_hi > span_total) return RAD_E_INVAL;
+        if ((span_hi - span_lo) != (shard == RAD_SHARD_ROW ? rows : cols)) return RAD_E_INVAL;
+    }
+    *out = KtqDenseWeight{};
+    int m_rate = 0, cb = 0, stacked = 0, r16 = 0;
+    int64_t er = 0, ec = 0;
+    if (ktqi_encoding_read_r16(&enc, &m_rate, &cb, &stacked, &er, &ec, &r16) != RAD_OK)
+        return RAD_E_FORMAT;
+    if (r16 && spanned) return RAD_E_UNSUPPORTED;
+    const int64_t erw = (spanned && shard == RAD_SHARD_ROW)
+                            ? span_total
+                            : ((shard == RAD_SHARD_ROW) ? rows * world : rows);
+    const int64_t ecw = (spanned && shard == RAD_SHARD_COL)
+                            ? span_total
+                            : ((shard == RAD_SHARD_COL) ? cols * world : cols);
+    if (er != erw || ec != ecw) return RAD_E_SHAPE;
+    if (r16 && world > 1) {
+        rows = er;
+        cols = ec;
+        shard = RAD_SHARD_NONE;
+        out->replicated = true;
+    }
+    if ((rows % 128 != 0) || (cols % 128 != 0)) return RAD_E_SHAPE;
+    if (spanned && shard == RAD_SHARD_ROW &&
+        ((span_lo % 128 != 0) || (span_hi % 128 != 0) || (span_total % 128 != 0)))
+        return RAD_E_SHAPE;
+    if (spanned && shard == RAD_SHARD_COL &&
+        ((span_lo % 128 != 0) || ((span_hi - span_lo) % 128 != 0)))
+        return RAD_E_SHAPE;
+
+    out->is_ktq = true;
+    out->is_ktqi = true;
+    out->r16 = r16;
+    out->rows = rows;
+    out->span_lo = (spanned && shard == RAD_SHARD_ROW) ? span_lo : 0;
+    ktqi_rate_str(m_rate, out->rate);
+    out->bits = m_rate;
+    out->codebook = cb;
+    out->cb_name = ktqi_codebook_name(cb);
+    if (rad::ktq::ktq_act_of(src, out->act) != RAD_OK) return RAD_E_FORMAT;
+    if (!rad::ktq::ktq_grid_cb(cb) && (r16 || !rad::ktq::ktq_act_is_twopass_prefill_str(out->act)))
+        std::snprintf(out->act, sizeof out->act, "f16");
+    out->name = rad::ktq::ktq_name(name);
+
+    auto fmt_plane = [&](char* dst, size_t cap, const char* suf) -> bool {
+        const int len = std::snprintf(dst, cap, "%s.%s", name, suf);
+        return len > 0 && (size_t)len < cap;
+    };
+    char wname[256];
+
+    RadWeightDecl dc{};
+    dc.source = src;
+    dc.planes = "record";
+    dc.dtype = RAD_U32;
+    dc.rank = 2;
+    dc.shape[0] = rows / 16;
+    dc.shape[1] = ktqi_row_words(cols, m_rate);
+    dc.access = RAD_ACCESS_PER_TOKEN;
+    dc.shard = shard;
+    dc.group = grp;
+    if (!fmt_plane(wname, sizeof wname, "record")) return RAD_E_INVAL;
+    out->w_codes = rad_decl_weight(b, wname, &dc);
+    out->codes_bytes = (rows / 16) * ktqi_row_words(cols, m_rate) * 4;
+
+    RadWeightDecl dsuh{};
+    dsuh.source = src;
+    dsuh.planes = "suh";
+    dsuh.dtype = RAD_F16;
+    dsuh.rank = 2;
+    dsuh.shape[0] = 1;
+    dsuh.shape[1] = cols;
+    dsuh.access = RAD_ACCESS_PER_TOKEN;
+    dsuh.shard = shard == RAD_SHARD_COL ? RAD_SHARD_COL : RAD_SHARD_NONE;
+    dsuh.group = grp;
+    if (!fmt_plane(wname, sizeof wname, "suh")) return RAD_E_INVAL;
+    out->w_suh = rad_decl_weight(b, wname, &dsuh);
+
+    RadWeightDecl dsvh{};
+    dsvh.source = src;
+    dsvh.planes = "svh";
+    dsvh.dtype = RAD_F16;
+    dsvh.rank = 2;
+    dsvh.shape[0] = rows;
+    dsvh.shape[1] = 1;
+    dsvh.access = RAD_ACCESS_PER_TOKEN;
+    dsvh.shard = shard == RAD_SHARD_ROW ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+    dsvh.group = grp;
+    if (!fmt_plane(wname, sizeof wname, "svh")) return RAD_E_INVAL;
+    out->w_svh = rad_decl_weight(b, wname, &dsvh);
+
+    if (stacked) {
+        RadWeightDecl dsuh1{};
+        dsuh1.source = src;
+        dsuh1.planes = "suh.1";
+        dsuh1.dtype = RAD_F16;
+        dsuh1.rank = 2;
+        dsuh1.shape[0] = 1;
+        dsuh1.shape[1] = cols;
+        dsuh1.access = RAD_ACCESS_PER_TOKEN;
+        dsuh1.shard = shard == RAD_SHARD_COL ? RAD_SHARD_COL : RAD_SHARD_NONE;
+        dsuh1.group = grp;
+        if (!fmt_plane(wname, sizeof wname, "suh1")) return RAD_E_INVAL;
+        out->w_suh1 = rad_decl_weight(b, wname, &dsuh1);
+    }
+
+    if (!out->w_codes || !out->w_suh || !out->w_svh || (stacked && !out->w_suh1))
+        return RAD_E_INVAL;
+
+    if (spanned && world > 1) {
+        if (shard == RAD_SHARD_ROW) {
+            if (rad_weight_shard_span(b, out->w_codes, span_lo / 16, span_hi / 16) != RAD_OK)
+                return RAD_E_SHAPE;
+            if (rad_weight_shard_span(b, out->w_svh, span_lo, span_hi) != RAD_OK)
+                return RAD_E_SHAPE;
+        } else {
+            if (rad_weight_shard_span(b, out->w_codes, ktqi_row_words(span_lo, m_rate),
+                                      ktqi_row_words(span_hi, m_rate)) != RAD_OK)
+                return RAD_E_SHAPE;
+            if (rad_weight_shard_span(b, out->w_suh, span_lo, span_hi) != RAD_OK)
+                return RAD_E_SHAPE;
+            if (out->w_suh1 &&
+                rad_weight_shard_span(b, out->w_suh1, span_lo, span_hi) != RAD_OK)
+                return RAD_E_SHAPE;
+        }
+    }
+    return RAD_OK;
+}
+
 static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64_t k,
                      RadWeightGroup grp, int shard = RAD_SHARD_NONE, int64_t lo = 0, int64_t hi = 0,
                      bool mapped = false, int access = RAD_ACCESS_PER_TOKEN,
@@ -729,9 +868,11 @@ static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64
                                  : 0;
         const int sp_shard = sp_world > 1 ? shard : RAD_SHARD_NONE;
         KtqDenseWeight kw{};
-        if (decl_ktq_weight_span(b, name, n, k, sp_shard, grp, 0, src, &kw,
-                                 sp_world, lo, hi, stot) != RAD_OK)
-            return 0;
+        const int rc = src ? decl_ktq_weight_view_span(b, name, src, e, n, k, sp_shard, grp, &kw,
+                                                       sp_world, lo, hi, stot)
+                           : decl_ktq_weight_span(b, name, n, k, sp_shard, grp, 0, nullptr, &kw,
+                                                  sp_world, lo, hi, stot);
+        if (rc != RAD_OK) return 0;
         m.wktq[kw.w_codes] = kw;
         return kw.w_codes;
     }
