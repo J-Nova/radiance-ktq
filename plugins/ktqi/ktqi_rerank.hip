@@ -11,7 +11,7 @@
 //      repeating the K-wide Hadamard rotation R times per row across every candidate workgroup.
 //   2. rr_build_cones_kern + rr_score_cone (when c.cone_work scratch is provided, M*R <= 16384, N/128 <= 4096):
 //      groups all valid (mi, r) candidates across the entire batch by their 128-row Hadamard cone b = s >> 7 into
-//      up to Q = 8 queries per task, then scores tasks on a chain-room-compliant persistent grid (<= 128 WGs) with:
+//      up to Q = 8 queries per task, then scores tasks with 1 WG per task (cliff-padded) using:
 //        - 2-stage register VMEM prefetch (step+1 and step+2 raw_buffer_load_b32 in flight across wave_lds_fence),
 //        - wave-distributed [8][16] FP16 activation loads (2 VGPRs/lane via compile-time v_readlane_b32),
 //        - 1x weight fetch and 1x MAD trellis decode amortized across up to 8 candidate queries.
