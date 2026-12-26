@@ -192,7 +192,7 @@ inline void issue_all_reduce(RadCtx* c, rad_op op, rad_buf x, int64_t rows, int6
     if (op && rows > 0) RAD_ISSUE_N(c, op, rows * n, brows(x, rows), RAD_NONE);
 }
 
-constexpr int64_t kPrefetchBytes    = (int64_t)12 << 20;
+constexpr int64_t kPrefetchBytes    = (int64_t)8 << 20;
 constexpr int64_t kPrefetchStepRows = 32;
 
 inline int64_t prefetch_height(const RadBatch* batch) {
@@ -851,17 +851,9 @@ inline bool cache_row_on() {
     return !(e && *e && std::strcmp(e, "0") == 0);
 }
 
-/* The four-rank twin (ar_rmsnorm_ihc_junction _4rank) fuses the reduction into the norm's own
- * kernel, so it holds the CUs while it waits on the link: that pays only where the step is
- * launch-bound. Measured on 4x R9700 behind Gen4 switches at 210 W (Hy4-flash, DFly2 at depth 5,
- * greedy): a six-row verify, one sequence, decodes 132.8 tok/s fused against 131.0 chained, +1.4%;
- * twelve rows (two sequences) 213.1 against 221.6, -3.8%; twenty-four rows -6.2%; forty-eight -9%.
- * kjRows4 is the height up to which it pays: 8 keeps a depth-5 verify fused and stops below two
- * sequences'. World 2 fuses at every height (its twin was tested there).
- * RADIANCE_HY4_JUNCTION_TP4 overrides the four-rank rule: 1 fuses every verify height (the whole
- * ar_wide_write_rows band), 0 never fuses at four ranks, and the chain (add, standalone exact
- * all_reduce, plain junction) carries every height above the band either way. */
-enum { kjRows4 = 8 };
+/* Four-rank ar_rmsnorm_ihc_junction fuses reduction and IHC junction up to kjRows4 = 128 rows.
+ * RADIANCE_HY4_JUNCTION_TP4=1 extends to ar_wide_write_rows; 0 disables at world == 4. */
+enum { kjRows4 = 128 };
 inline int64_t junction_rows(const Geom& g) {
     if (g.world == 2) return g.max_tok;      /* tested, and two ranks is one link */
     const char* e = std::getenv("RADIANCE_HY4_JUNCTION_TP4");

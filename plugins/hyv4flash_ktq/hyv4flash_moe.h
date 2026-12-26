@@ -390,7 +390,7 @@ struct Ffn {
     GatedMlp mlp{};
     rad_buf mo = 0;
     /* MoE */
-    rad::ktq::KtqAq aq_ffn{};
+    rad::ktq::KtqAq aq_ffn{}, aq_lat_out{};
     rad::ktq::KtqNtPrep prep_ffn{};
     MoeWire w{};
     Lin lat_in{}, lat_out{};
@@ -555,12 +555,13 @@ struct Ffn {
                     kw[nkw++] = &shared.gate_up.ktq;
                     npl += shared.gate_up.ktq.w_suh1 ? 2 : 1;
                 }
-                if (nkw > 0 && npl >= 2) {
+                if (nkw >= 1) {
                     auto decl_group = [&](std::initializer_list<const rad::ktq::KtqDenseWeight*> ws) -> int {
                         RAD_ARCH_TRY(aq_ffn.declare(b, g.max_tok, s.n_embd, "none", 0.0, 0.0,
                                                     RAD_BF16, ws, &cs->ktq_aq, xf, 0, 0, 0));
-                        RAD_ARCH_TRY(prep_ffn.declare(b, g.max_tok, s.n_embd, RAD_BF16, ws,
-                                                      &cs->ktq_prep, xf, &aq_ffn));
+                        if (npl >= 2)
+                            RAD_ARCH_TRY(prep_ffn.declare(b, g.max_tok, s.n_embd, RAD_BF16, ws,
+                                                          &cs->ktq_prep, xf, &aq_ffn));
                         const rad::ktq::KtqAq* aqp = aq_ffn.any() ? &aq_ffn : nullptr;
                         const rad::ktq::KtqNtPrep* prepp = prep_ffn.op ? &prep_ffn : nullptr;
                         if (lat_in.is_ktq()) {
@@ -623,7 +624,22 @@ struct Ffn {
             /* bf16 and ktqi experts read the bf16 plane. */
             ge.w_bf16 = true;
             RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, *src, false, false));
+            /* Fuse routed MoE down + deterministic int32 gather on prefill (step_rows >= 65)
+             * when moe_gather_inv_i8g is not active. */
+            if (!moe.gather_q8) moe.declare_ktqi_down_gather(b);
             lat_out.fed_codes = moe.gather_q8 ? &w.sum : nullptr;
+            RAD_ARCH_TRY(lat_out.declare_weight(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), s.n_embd,
+                                                s.latent, RAD_SHARD_NONE, grp,
+                                                { nm.ckpt("%s.routed_expert_up_proj.weight", mp) }));
+            if (lat_out.is_ktq()) {
+                if (Codes* cs = codes_of(b)) {
+                    RAD_ARCH_TRY(aq_lat_out.declare(b, g.max_tok, s.latent, "none", 0.0, 0.0,
+                                                    RAD_BF16, { &lat_out.ktq }, &cs->ktq_aq, w.lat.x,
+                                                    0, 0, 0));
+                    lat_out.ktq_aq = aq_lat_out.any() ? &aq_lat_out : nullptr;
+                    lat_out.ktq_aq_plane = 0;
+                }
+            }
             RAD_ARCH_TRY(lat_out.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), s.n_embd,
                                          s.latent, RAD_SHARD_NONE, grp,
                                          { nm.ckpt("%s.routed_expert_up_proj.weight", mp) }, w.lat,
@@ -706,8 +722,13 @@ struct Ffn {
         if (lat_in.is_ktq()) lat_in.step_ktq(c, xf, w.lat.x, T, r0, n, -1, aqf, prepf);
         else                 lat_in.step(c, act(xf), w.lat.x, T, r0, n);
         moe.pass(c, T, r0, n, false);
-        lat_out.step(c, w.lat, w.routed, T, r0, n);
         shared.step_rows_ex(c, xf, w.sout, T, r0, n, aqf, prepf);
+        if (lat_out.is_ktq()) {
+            const rad::ktq::KtqAq* aql = aq_lat_out.issue_rows(c, r0, n);
+            lat_out.step_ktq(c, w.lat.x, w.routed, T, r0, n, -1, aql, nullptr);
+        } else {
+            lat_out.step(c, w.lat, w.routed, T, r0, n);
+        }
     }
     /* The step's routing histogram for the heat engine, once after the last piece: `step` ends its
      * passes with it, and without it the expert tiers have nothing to promote on (measured: 12% of
@@ -752,7 +773,12 @@ struct Ffn {
             t_ids.step(c, brows(w.moe.ids, T), T);
             t_w.step(c, brows(w.moe.ew, T), T);
             t_experts_out.step(c, brows(w.lat.x, T), T);
-            lat_out.step(c, w.lat, w.routed, T);
+            if (lat_out.is_ktq()) {
+                const rad::ktq::KtqAq* aql = aq_lat_out.issue(c, T);
+                lat_out.step_ktq(c, w.lat.x, w.routed, T, 0, T, -1, aql, nullptr);
+            } else {
+                lat_out.step(c, w.lat, w.routed, T);
+            }
             t_routed_out.step(c, brows(w.routed, T), T);
             if (!shared_side) shared.step_ex(c, xf, w.sout, T, aqf, prepf);
             t_shared.step(c, brows(w.sout, T), T);

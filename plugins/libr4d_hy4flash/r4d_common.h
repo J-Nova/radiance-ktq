@@ -8,6 +8,16 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
+typedef short v8s __attribute__((ext_vector_type(8)));
+typedef float v8f __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ float r4d_pick(bool c, float x, float y) { return c ? x : y; }
+
+__device__ __forceinline__ v8s load_tr_b128(const void* p) {
+    return __builtin_amdgcn_global_load_tr_b128_v8i16(
+        (__attribute__((address_space(1))) v8s*)const_cast<void*>(p));
+}
+
 // f32 -> bf16, round-to-nearest-even, in software: gfx1201 has no v_cvt_pk_bf16_f32.
 __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
     uint32_t u = __builtin_bit_cast(uint32_t, f);

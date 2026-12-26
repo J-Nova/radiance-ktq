@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Code000
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Pearcenator and the RadianceTP4-Lab contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
-/* 2-rank all-reduce shims and IPC buffer init/fini for Hy4-flash iHC junctions
- * (ar_rmsnorm_ihc_junction at world_size == 2; 4-rank is served natively by stock libr4d.so).
- *
- * Ranks are threads of one process sharing an address space. After
- * hipDeviceEnablePeerAccess, device pointers are valid across peer GPUs, so
- * ranks exchange scratch and flag pointers through a per-group rendezvous.
+// Derived from Code000-211/RadianceHy4Flash, StillDeadcode/radiance (v2.13.0),
+// and Pearcenator/RadianceTP4-Lab, modified for KTQ.
+/* 2-rank and 4-rank all-reduce shims and IPC buffer init/fini for Hy4-flash iHC junctions
+ * (ar_rmsnorm_ihc_junction at world_size == 2 and world_size == 4).
  */
 
 #include "r4d_args.h"
 #include "r4d.h"
 #include "r4d_ar_arc2.h"
+#include "r4d_ar_wide.h"
 #include "r4d_ihc.h"
 
 #include <hip/hip_runtime.h>
@@ -32,10 +31,9 @@
 #include <vector>
 
 #define R4D_AR_MAX_BLOCKS 512
+#define R4D_AR_MAX_RANKS  4
 #define HIPOK(e) do { hipError_t _e = (e); if (_e != hipSuccess) \
     throw std::runtime_error(std::string("hip: ") + hipGetErrorString(_e)); } while (0)
-
-/* ------------------------------------------------------------------ host IPC helpers */
 
 int r4d_ar_max_blocks(void) { return R4D_AR_MAX_BLOCKS; }
 
@@ -107,11 +105,13 @@ int r4d_caught(const char* who, const char* what) {
 struct Rendezvous {
     std::mutex              m;
     std::condition_variable cv;
-    int  arrived    = 0;
-    int  epoch      = 0;
-    long scratch[2] = { 0, 0 };
-    long flags[2]   = { 0, 0 };
-    int  dev[2]     = { 0, 0 };
+    uint32_t arrived_mask = 0;
+    int  epoch        = 0;
+    int  failed       = 0;
+    int  failed_epoch = -1;
+    long scratch[R4D_AR_MAX_RANKS] = { 0 };
+    long flags[R4D_AR_MAX_RANKS]   = { 0 };
+    int  dev[R4D_AR_MAX_RANKS]     = { 0 };
 };
 
 std::mutex                                       g_rv_mu;
@@ -124,26 +124,62 @@ Rendezvous& rv_for(long long group) {
     return *r;
 }
 
-int rv_barrier(Rendezvous& rv) {
+int rv_barrier(Rendezvous& rv, int rank, int world) {
+    if (world <= 0 || world > R4D_AR_MAX_RANKS || rank < 0 || rank >= world) return RAD_E_INVAL;
+    const uint32_t bit = 1u << (unsigned)rank;
+    const uint32_t all = (1u << (unsigned)world) - 1u;
     std::unique_lock<std::mutex> lk(rv.m);
     const int e = rv.epoch;
-    if (++rv.arrived == 2) {
-        rv.arrived = 0;
+    rv.arrived_mask |= bit;
+    if (rv.arrived_mask == all) {
+        const bool bad = rv.failed != 0;
+        if (bad) rv.failed_epoch = e;
+        rv.arrived_mask = 0;
+        rv.failed = 0;
         rv.epoch++;
         rv.cv.notify_all();
-        return RAD_OK;
+        return bad ? RAD_E_STATE : RAD_OK;
     }
     const bool ok = rv.cv.wait_for(lk, std::chrono::seconds(60),
                                    [&] { return rv.epoch != e; });
-    if (!ok) --rv.arrived;
-    return ok ? RAD_OK : RAD_E_STATE;
+    if (!ok) {
+        rv.arrived_mask &= ~bit;
+        return RAD_E_STATE;
+    }
+    return rv.failed_epoch == e ? RAD_E_STATE : RAD_OK;
 }
 
+void rv_fail(Rendezvous& rv, int rank, int world) {
+    if (world <= 0 || world > R4D_AR_MAX_RANKS || rank < 0 || rank >= world) return;
+    const uint32_t bit = 1u << (unsigned)rank;
+    const uint32_t all = (1u << (unsigned)world) - 1u;
+    std::lock_guard<std::mutex> lk(rv.m);
+    rv.failed = 1;
+    rv.arrived_mask |= bit;
+    if (rv.arrived_mask == all) {
+        rv.failed_epoch = rv.epoch;
+        rv.arrived_mask = 0;
+        rv.failed = 0;
+        rv.epoch++;
+        rv.cv.notify_all();
+    }
+}
+
+struct RvFailGuard {
+    Rendezvous* rv;
+    int         rank;
+    int         world;
+    RvFailGuard(Rendezvous& r, int rk, int w) : rv(&r), rank(rk), world(w) {}
+    void disarm() { rv = nullptr; }
+    ~RvFailGuard() { if (rv) rv_fail(*rv, rank, world); }
+};
+
 struct ArInst {
+    int  rank = 0, world = 0;
     long my_scratch = 0, my_flags = 0, my_seq = 0;
     long my_stage = 0;
-    long peer_scratch = 0;
-    long peer_flags = 0;
+    long peer_scratch[3] = { 0, 0, 0 };
+    long peer_flags[3]   = { 0, 0, 0 };
     long slot_bytes = 0;
     long slot16 = 0;
     long max_numel = 0;
@@ -151,12 +187,20 @@ struct ArInst {
     int  nb_cap = 0;
     int  host = 0;
     long jparts = 0;
+    long gate_ctr = 0;
 };
+
+bool param_present(const RadParam* p, int n_p, const char* k) {
+    if (!p || !k) return false;
+    for (int i = 0; i < n_p; ++i)
+        if (p[i].key && std::strcmp(p[i].key, k) == 0) return true;
+    return false;
+}
 
 long long pgeti_hi(const RadParam* p, int n_p, const char* k, long long dflt) {
     if (!p || !k) return dflt;
     for (int i = 0; i < n_p; ++i) {
-        if (std::strcmp(p[i].key, k) != 0) continue;
+        if (!p[i].key || std::strcmp(p[i].key, k) != 0) continue;
         if (p[i].kind == RAD_P_INT)   return p[i].ival;
         if (p[i].kind == RAD_P_RANGE) return p[i].ihi;
     }
@@ -166,6 +210,11 @@ long long pgeti_hi(const RadParam* p, int n_p, const char* k, long long dflt) {
 long align16(long v) { return (v + 15) & ~15L; }
 long kSeqWords(long nbw) { return 2L * nbw + 32; }
 constexpr long kWakeBytes = 64;
+
+static long link_gate(const RadArgs* a) {
+    long long g = 0;
+    return rad_args_geti(a, "link_gate", &g) ? (long)g : 0L;
+}
 
 void free_inst(ArInst* in) {
     if (!in) return;
@@ -179,87 +228,100 @@ void free_inst(ArInst* in) {
     ar_ipc_free(in->my_seq);
     ar_ipc_free(in->my_stage);
     ar_ipc_free(in->jparts);
-    in->my_scratch = in->my_flags = in->my_seq = in->my_stage = in->jparts = 0;
+    in->my_scratch = in->my_flags = in->my_seq = in->my_stage = in->jparts = in->gate_ctr = 0;
 }
 
-int build(ArInst* in, long long group, int rank, long long max_numel, int host) {
-    if (rank < 0 || rank >= 2) return RAD_E_INVAL;
+int build(ArInst* in, long long group, int rank, int world, long long max_numel, int host) {
+    if (world != 2 && world != 4) return RAD_E_SHAPE;
+    if (rank < 0 || rank >= world) return RAD_E_INVAL;
     if (max_numel <= 0) return RAD_E_INVAL;
 
+    in->rank = rank;
+    in->world = world;
     in->host = host;
     in->max_numel = (long)max_numel;
     in->slot_bytes = align16((long)max_numel * 2L);
-    if (!host) {
+    if (world == 2 && !host) {
         const long coded = align16(ar_coded2_bytes(in->slot_bytes / 16));
         if (coded > in->slot_bytes) in->slot_bytes = coded;
     }
     in->slot16 = in->slot_bytes / 16;
 
-    const int maxb = r4d_ar_max_blocks();
+    const int maxb = (world == 2) ? r4d_ar_max_blocks() : R4D_AR_WIDE_MAX_BLOCKS;
     if (maxb <= 0) return RAD_E_DEVICE;
     in->max_blocks = maxb;
     if (const char* e = std::getenv("R4D_AR_MAX_BLOCKS")) {
         const int cap = std::atoi(e);
         if (cap > 0 && cap < in->max_blocks) in->max_blocks = cap;
     }
-    in->nb_cap = 24;
+    in->nb_cap = (world == 2) ? 24 : R4D_AR_NB_DESIGN;
     if (in->nb_cap > in->max_blocks) in->nb_cap = in->max_blocks;
 
-    const long flag_bytes = (3L * (long)maxb) * 4 + kWakeBytes;
+    const int  nslots     = (world == 2) ? 2 : (2 * world);
+    const long flag_words = (long)maxb * ((world == 2) ? 1 : world);
+    const long sc_bytes   = (long)nslots * in->slot_bytes;
+    const long fl_bytes   = (flag_words + 2L * maxb) * 4 + kWakeBytes;
     int dev = 0;
+
+    Rendezvous& rv = rv_for(group);
+    RvFailGuard alloc_guard(rv, rank, world);
 
     R4D_TRY("ar_ipc_alloc",
         if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
         if (host) {
-            in->my_scratch = ar_host_alloc(2L * in->slot_bytes);
-            in->my_flags   = ar_host_alloc(flag_bytes);
+            in->my_scratch = ar_host_alloc(sc_bytes);
+            in->my_flags   = ar_host_alloc(fl_bytes);
         } else {
-            in->my_scratch = ar_ipc_alloc(2L * in->slot_bytes, 1);
-            in->my_flags   = ar_ipc_alloc(flag_bytes, 1);
+            in->my_scratch = ar_ipc_alloc(sc_bytes, 1);
+            in->my_flags   = ar_ipc_alloc(fl_bytes, 1);
         }
         in->my_seq = ar_ipc_alloc(kSeqWords(maxb) * 4, 0));
 
-    if (host) {
+    if (host && world == 2) {
         R4D_TRY("ar_ipc_alloc(stage)",
-            in->my_stage = ar_ipc_alloc(2L * in->slot_bytes, 0));
+            in->my_stage = ar_ipc_alloc(sc_bytes, 0));
     }
-    R4D_TRY("ar_ipc_alloc(jparts)",
-        in->jparts = ar_ipc_alloc((long)sizeof(r4d_ihc::JuncSplit), 0));
+    if (world == 2) {
+        R4D_TRY("ar_ipc_alloc(jparts)",
+            in->jparts = ar_ipc_alloc((long)sizeof(r4d_ihc::JuncSplit), 0));
+    }
+    in->gate_ctr = in->my_seq + 2L * maxb * 4;
 
-    Rendezvous& rv = rv_for(group);
     {
         std::lock_guard<std::mutex> lk(rv.m);
         rv.scratch[rank] = in->my_scratch;
         rv.flags[rank]   = in->my_flags;
         rv.dev[rank]     = dev;
     }
-    auto clear_rv = [&]() {
-        std::lock_guard<std::mutex> lk(rv.m);
-        if (rv.scratch[rank] == in->my_scratch) rv.scratch[rank] = 0;
-        if (rv.flags[rank] == in->my_flags)     rv.flags[rank] = 0;
-    };
-    int rc = rv_barrier(rv);
-    if (rc != RAD_OK) { clear_rv(); return rc; }
+    alloc_guard.disarm();
+    int rc = rv_barrier(rv, rank, world);
+    if (rc != RAD_OK) return rc;
 
-    const int peer = 1 - rank;
-    if (!rv.scratch[peer] || !rv.flags[peer]) { clear_rv(); return RAD_E_STATE; }
-    in->peer_scratch = rv.scratch[peer];
-    in->peer_flags   = rv.flags[peer];
-    if (!host && rv.dev[peer] != dev)
-        R4D_TRY("ar_ipc_enable_peer", ar_ipc_enable_peer((long)rv.dev[peer]));
-
-    rc = rv_barrier(rv);
-    if (rc != RAD_OK) clear_rv();
-    return rc;
+    RvFailGuard peer_guard(rv, rank, world);
+    int j = 0;
+    for (int r = 0; r < world; ++r) {
+        if (r == rank) continue;
+        if (!rv.scratch[r] || !rv.flags[r]) return RAD_E_STATE;
+        in->peer_scratch[j] = rv.scratch[r];
+        in->peer_flags[j]   = rv.flags[r];
+        ++j;
+        if (!host && rv.dev[r] != dev)
+            R4D_TRY("ar_ipc_enable_peer", ar_ipc_enable_peer((long)rv.dev[r]));
+    }
+    peer_guard.disarm();
+    return rv_barrier(rv, rank, world);
 }
 
 struct CacheKey {
     long long group;
     int       rank;
+    int       world;
     long long numel;
     int       host;
+    int       kind;
     bool operator==(const CacheKey& o) const {
-        return group == o.group && rank == o.rank && numel == o.numel && host == o.host;
+        return group == o.group && rank == o.rank && world == o.world &&
+               numel == o.numel && host == o.host && kind == o.kind;
     }
 };
 
@@ -280,7 +342,7 @@ int acquire(const CacheKey& k, ArInst** out) {
     }
     ArInst* in = new (std::nothrow) ArInst();
     if (!in) return RAD_E_NOMEM;
-    int rc = build(in, k.group, k.rank, k.numel, k.host);
+    int rc = build(in, k.group, k.rank, k.world, k.numel, k.host);
     if (rc != RAD_OK) { free_inst(in); delete in; return rc; }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -305,18 +367,20 @@ void release(ArInst* in) {
     delete in;
 }
 
-int ar_ln_init(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
+int ar_init_common(const RadParam* p, int n_p, int rank, int world, int want_world,
+                   int host, int kind, void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
-    if (ws_param != world || world != 2) return RAD_E_SHAPE;
+    if (ws_param != world || world != want_world) return RAD_E_SHAPE;
+    if (pgeti_hi(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
     const long long M = pgeti_hi(p, n_p, "M", 0);
     const long long K = pgeti_hi(p, n_p, "n", 0);
     if (M <= 0 || K <= 0) return RAD_E_INVAL;
 
     ArInst* in = nullptr;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire(CacheKey{ group, rank, M * K, host }, &in);
+    int rc = acquire(CacheKey{ group, rank, world, M * K, host, kind }, &in);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -347,12 +411,24 @@ long ar_coded(const RadArgs* a, const ArInst* in, long words16) {
 /* ------------------------------------------------------------------ init / fini */
 
 extern "C" int r4d_rad_ar_ln_init(const RadParam* p, int n_p, int rank, int world, void** out) {
-    return ar_ln_init(p, n_p, rank, world, 0, out);
+    return ar_init_common(p, n_p, rank, world, 2, 0, 0, out);
 }
 
 extern "C" int r4d_rad_ar_ln_host_init(const RadParam* p, int n_p, int rank, int world,
                                        void** out) {
-    return ar_ln_init(p, n_p, rank, world, 1, out);
+    return ar_init_common(p, n_p, rank, world, 2, 1, 0, out);
+}
+
+extern "C" int r4d_rad_ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world,
+                                       void** out) {
+    const int kind = (param_present(p, n_p, "ihc_eps") && param_present(p, n_p, "tail")) ? 1 : 0;
+    return ar_init_common(p, n_p, rank, world, 4, 0, kind, out);
+}
+
+extern "C" int r4d_rad_ar_hc_wide_host_init(const RadParam* p, int n_p, int rank, int world,
+                                            void** out) {
+    const int kind = (param_present(p, n_p, "ihc_eps") && param_present(p, n_p, "tail")) ? 1 : 0;
+    return ar_init_common(p, n_p, rank, world, 4, 1, kind, out);
 }
 
 extern "C" void r4d_rad_ar_fini(void* instance) {
@@ -469,7 +545,7 @@ int r4d_ihc_junction_args(const RadArgs* a, r4d_ihc::R4dIhcJunction* o) {
 
 extern "C" int r4d_rad_ar_rmsnorm_ihc_junction(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
-    if (!in) return RAD_E_STATE;
+    if (!in || in->world != 2) return RAD_E_STATE;
     r4d_ihc::R4dIhcJunction j;
     const int rc = r4d_ihc_junction_args(a, &j);
     if (rc != RAD_OK) return rc;
@@ -486,7 +562,7 @@ extern "C" int r4d_rad_ar_rmsnorm_ihc_junction(const RadArgs* a, RadStream s) {
 
     const long words16 = (long)(j.M * (long long)j.r.n / 8);
     const long coded = j.r.n % 256 == 0 ? ar_coded(a, in, words16) : 0;
-    const int chain = r4d_geti_or(a, "chain", 0) != 0 && j.M <= 64 ? 1 : 0;
+    const int chain = r4d_chain_ok(a, j.M, 64) ? 1 : 0;
     int parts = 0;
     if (cfgv.nblocks <= 0 && in->jparts && j.M >= 1 && j.M <= (long long)r4d_ihc::kSplitRows) {
         const int cap = in->nb_cap < in->max_blocks ? in->nb_cap : in->max_blocks;
@@ -494,9 +570,35 @@ extern "C" int r4d_rad_ar_rmsnorm_ihc_junction(const RadArgs* a, RadStream s) {
             if (j.M * b <= (long long)cap) { parts = b; break; }
         if (parts > 1) nblocks = (int)(j.M * (long long)parts);
     }
-    const int e = r4d_ar_ihc_junction_2rank(in->peer_scratch, in->my_scratch, in->peer_flags,
+    const int e = r4d_ar_ihc_junction_2rank(in->peer_scratch[0], in->my_scratch, in->peer_flags[0],
                                             in->my_flags, in->my_seq, in->slot16, in->jparts, &j,
                                             (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq,
                                             in->my_stage, chain, coded ? 1 : 0);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
+}
+
+extern "C" int r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    r4d_ihc::R4dIhcJunction j;
+    const int rc = r4d_ihc_junction_args(a, &j);
+    if (rc != RAD_OK) return rc;
+    if (j.hc != 2 && j.hc != 4 && j.hc != 8) return RAD_E_UNSUPPORTED;
+    if (j.ap != (long long)j.r.n) return RAD_E_STRIDE;
+    if (j.M * (long long)j.r.n > in->max_numel) return RAD_E_SHAPE;
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    int nb = (int)j.M < R4D_AR_WIDE_MAX_BLOCKS ? (int)j.M : R4D_AR_WIDE_MAX_BLOCKS;
+    if (nb < 1) nb = 1;
+    const int chain = r4d_chain_ok(a, j.M, 64) ? 1 : 0;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const int e = r4d_ar_ihc_junction_4rank(
+        in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+        in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+        in->my_scratch, in->my_flags, in->my_seq, in->slot16, &j, in->rank,
+        (long)(uintptr_t)s, nb, cfgv.drain, cfgv.acq, cfgv.pub, chain,
+        early, early ? in->gate_ctr : 0L, in->host);
+    if (e != 0) return RAD_E_SHAPE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }

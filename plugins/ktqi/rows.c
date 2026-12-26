@@ -172,7 +172,7 @@ static const RadConstraint c_moe_dn[] = {
 #define N_MOE_DN (int)(sizeof c_moe_dn / sizeof c_moe_dn[0])
 static const RadConstraint c_moe_dng[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),

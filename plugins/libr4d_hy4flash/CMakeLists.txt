@@ -2,11 +2,10 @@
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 # libr4d_hy4flash -- RDNA 4 (gfx12xx) OOT delta kernel library for Hy4-flash.
 #
-# Stock Radiance v2.13.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock Hy4-flash
-# trunk, MLA, Engram, iHC, DFly2/DFly2.1, indexer, vision, 4-rank AR iHC junction, and disk-backed
-# embed_lookup_q ops. This delta plugin builds only the 9 HIP units serving the 12 ops / 14 base
-# rows (+ 1 host-mailbox collective twin = 15 total rows) not served by stock v2.13.0 on gfx1201,
-# with zero stock overlap.
+# Stock Radiance v2.13.0 libr4d.so, libgeneric.so, and libavx.so serve baseline Hy4-flash ops.
+# This plugin builds 12 HIP units serving 21 op schemas and 24 base device rows (+ 2 host-mailbox
+# collective twins = 26 total rows): pure OOT delta kernels at R4D_PRIO_ONLY (50) and upgraded
+# RDNA 4 Hy4/Hy4.1-flash overrides (MLA sink/KV, DFly2.1, TP4 AR iHC junction) at R4D_PRIO_HY4 (600).
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
@@ -90,7 +89,13 @@ if(R4D_BUILD_HIP)
     "r4d_keyed|"
     # Engram dequant, small-group FP8 quant, rotated FP8 quant
     "r4d_quant_act_fp8|"
-    # TP2 AR iHC junction collective
+    # DFly2.1 32-thread dfly_sel and aligned q_split_rope
+    "r4d_dfly|"
+    # Upgraded <32 KiB MLA paged/selected sink attention
+    "r4d_mla_sink|"
+    # 0-spill rotated MLA KV project and staged expand_gate fusions
+    "r4d_mla_kv_bf16|"
+    # TP2 and TP4 AR iHC junction collectives
     "r4d_ar_entry|"
     "r4d_ar_ihc_junction|"
   )
