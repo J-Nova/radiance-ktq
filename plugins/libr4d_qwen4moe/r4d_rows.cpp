@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 eddie168
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_qwen4moe.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 53 exports for libr4d_qwen4moe.
  *
- * RDNA 4 (gfx1201) delta kernel library for Qwen4-35B-A3B and Qwen 4 dense on Radiance v2.11.0.
- * Stock Radiance v2.11.0 libr4d.so serves QSA (h256/bs4/gqa4&8), DFlash2 fused convs,
+ * RDNA 4 (gfx1201) delta kernel library for Qwen4-35B-A3B and Qwen 4 dense on Radiance v2.13.0.
+ * Stock Radiance v2.13.0 libr4d.so serves QSA (h256/bs4/gqa4&8), DFlash2 fused convs,
  * qsa_work_bkey_tail, LDS-staged qsa_score_bf16_h16, and chained BF16 HyperConn (hc_write,
  * hc_read, hc_write_read). This plugin exports:
  *   - qsa_score_bf16_h16:              Wave32 WMMA 16-head QSA indexer block score (heads 9..16)

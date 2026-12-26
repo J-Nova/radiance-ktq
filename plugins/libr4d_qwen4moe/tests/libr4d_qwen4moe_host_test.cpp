@@ -111,7 +111,7 @@ TEST(exports_match_abi_and_plugin_info) {
     CHECK_EQ(qs->n_params, 7);
     CHECK_EQ(qs->n_operands, 7);
 
-    /* Stock v2.11.0 ops must not be shadowed by libr4d_qwen4moe. */
+    /* Stock v2.13.0 ops must not be shadowed by libr4d_qwen4moe. */
     CHECK(find_schema("dflash_conv_had_quant_i8g") == nullptr);
     CHECK(find_schema("dflash_conv_add_rmsnorm") == nullptr);
     CHECK(find_schema("qsa_work_bkey_tail") == nullptr);

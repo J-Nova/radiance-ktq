@@ -7,7 +7,7 @@
  *        partial tail pages tail=0..3, zero-context padded slot, strided gate view g_ld=512).
  *      - Split-KV decode fallback (num_seqs < 32).
  *   2. attn_qsa_quad_ghq_h256_gqa4_bs4_i8 (TP4 n_head=4, kv_heads=1):
- *      - BQ=4 quad-row sparse QSA prefill (non-multiple-of-4 num_seqs=35/37/39, 4-way divergent
+ *      - BQ=4 quad-row sparse QSA prefill (non-multiple-of-4 num_seqs=37/38/39/64, 4-way divergent
  *        and re-syncing block tables, 4 distinct NaN-poisoned partial tail pages, zero-context slot).
  *      - Split-KV decode fallback (num_seqs < 32).
  *   3. Exact FP64 host reference verification of bf16 out, f32 q8_scale, and int8 FWHT128 q8.

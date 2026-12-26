@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 eddie168
-/* libr4d_qwen4moe_claim_test.cpp -- verify ABI 52 kernel plugin exports for libr4d_qwen4moe.so. */
+/* libr4d_qwen4moe_claim_test.cpp -- verify ABI 53 kernel plugin exports for libr4d_qwen4moe.so. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -66,7 +66,7 @@ void claims(const std::string& so) {
                   std::strcmp(s->op, "router_topk") != 0 &&
                   std::strcmp(s->op, "router_topk_scatter") != 0 &&
                   std::strcmp(s->op, "router_gemm_topk_scatter") != 0,
-                  "no stock v2.11.0 op shadowed");
+                  "no stock v2.13.0 op shadowed");
         }
     }
     check(kc_fn != nullptr && kc_fn() == 23, "rad_kernel_count == 23");

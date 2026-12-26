@@ -4581,7 +4581,7 @@ TEST(qwen4_f32_router_option_env_mtp_and_refusals) {
         CHECK(!has_op(fb, "router_gemm_topk_scatter_f32"));
     }
 
-    /* 2. ABI 52 plugin-options: f32-router=on enables F32 moe_logits + OOT router_*_f32 ops
+    /* 2. ABI 53 plugin-options: f32-router=on enables F32 moe_logits + OOT router_*_f32 ops
      *    on both trunk MoE layers and native MTP MoE layer, and passes step linting. */
     {
         EnvGuard eg(nullptr);
