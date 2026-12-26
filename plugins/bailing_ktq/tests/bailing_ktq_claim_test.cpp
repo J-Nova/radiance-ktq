@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* bailing_ktq_claim_test.cpp -- verify ABI 52 claim exports and probe() for bailing_ktq.so via dlopen. */
+/* bailing_ktq_claim_test.cpp -- verify ABI 53 claim exports and probe() for bailing_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>

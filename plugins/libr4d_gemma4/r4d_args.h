@@ -88,7 +88,7 @@ static inline int r4d_trace_on(void) {
     return on;
 }
 
-/* Honor RADIANCE_CHAIN_UNBOUNDED (default ON on Radiance v2.12.0; opt-out with =0/off/false). */
+/* Honor RADIANCE_CHAIN_UNBOUNDED (default ON on Radiance v2.13.0; opt-out with =0/off/false). */
 static inline bool r4d_chain_unbounded(void) {
     static const bool on = [] {
         const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");

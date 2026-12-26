@@ -3,8 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
-/* hyv4flash_engram.h -- the Engram memory in front of a layer (HYV4FlashEngramLayer,
- * kernels/engram.md).
+/* hyv4flash_engram.h -- the Engram memory in front of a layer (HYV4FlashEngramLayer).
  *
  *   ids  = engram_ids(tokens)          [T, heads] hashed bi- and trigram ids, the history window a
  *                                      CONV state of the layer's own (one issue a layer a step)
@@ -18,9 +17,9 @@
  *   val  = engram_value(e) + bias      [T, n]
  *   h   += engram_gate(key, val, h)    per stream, in place; masked rows (pad, image, video) untouched
  *
- * The norms' eps is HF's `nn.RMSNorm(dim)` default, finfo(dtype).eps (DECISIONS U1):
- * RADIANCE_HY4_ENGRAM_EPS=f32 (1.19e-7, the default: HF in f32, vLLM, llama.cpp and the friend's
- * reference `ref/reference.py`), bf16 (0.0078125: HF run in bf16), or a number. */
+ * The norms' eps is HF's `nn.RMSNorm(dim)` default, finfo(dtype).eps:
+ * RADIANCE_HY4_ENGRAM_EPS=f32 (1.19e-7, the default: HF in f32, vLLM, llama.cpp),
+ * bf16 (0.0078125: HF run in bf16), or a number. */
 #ifndef HYV4FLASH_ENGRAM_H
 #define HYV4FLASH_ENGRAM_H
 
@@ -194,7 +193,7 @@ struct Engram {
      * keep the same last ngram - 1 ids. `hist_layer` is the layer bound to the group (the first
      * Engram layer's; the others read its window), and `hist_advance` says whose engram_ids issues
      * move the window on: the last Engram layer of the step, so that the window every layer of the
-     * step hashes is the one the step opened with (kernels/engram.md). */
+     * step hashes is the one the step opened with. */
     int hist_layer = 0;
     bool hist_advance = true;
     bool table_bf16 = true, roundtrip = false;
@@ -330,9 +329,8 @@ struct Engram {
         hashless = weight_enc(b, tn, &me) && w.hashless_const[(size_t)idx];
         if (hashless)
             rad_note(b, "hyv4flash: layer %d's Engram hash constants are not in the checkpoint; "
-                        "write them with data/hy4flash_engram_tables.py <checkpoint> "
-                        "tables.safetensors and convert with rad-convert --add "
-                        "tables.safetensors, or the model cannot serve", l);
+                        "reconvert the container with Engram hash constants or add them via "
+                        "rad-convert --add before serving", l);
 
         const char* hn = nm.f("blk.%d.engram_head_norm.weight", l);
         RAD_ARCH_TRY(map_join(b, nm, hn, nm.ckpt("%s.lookup_per_head_norms.", ep), ".weight", H));
@@ -351,7 +349,7 @@ struct Engram {
         RAD_ARCH_TRY(map_copy(b, vn, nm.ckpt("%s.value_proj.weight", ep)));
         for (const char* n : { kn, vn })
             if (!is_plain_bf16(b, n))
-                return refuse("a quantised Engram projection is not served yet (WP10)");
+                return refuse("a quantised Engram projection is not served yet");
         key_w = decl_w(b, kn, RAD_BF16, { s.hc * E, W }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
         key_b = decl_w(b, kb, RAD_F32, { s.hc * E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
         key_g = decl_w(b, kg, RAD_F32, { s.hc * E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
@@ -545,8 +543,8 @@ struct Engram {
         }
         auto fail_hashless = [&]() {
             rad_step_fail(c, "hyv4flash: the container has no Engram hash constants "
-                             "(blk.<l>.engram_mult, engram_vocab_sizes, engram_offsets); convert "
-                             "with rad-convert --add the output of data/hy4flash_engram_tables.py");
+                             "(blk.<l>.engram_mult, engram_vocab_sizes, engram_offsets); "
+                             "reconvert with Engram hash constants or add them via rad-convert --add");
             return false;
         };
         if (hashless) return fail_hashless();

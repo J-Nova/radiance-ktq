@@ -22,7 +22,7 @@
  *   vision: a 27-layer ViT (1152 wide, patch 16) and a two-convolution projector with a newline
  *     row closing each merged row (hyv4flash_vision.h); the trunk then rotates at M-RoPE positions
  *
- * ============================== THE GRAPH (PLAN sec. 1.2) ==============================
+ * ============================== THE GRAPH ==============================
  *
  * A step: the token embedding copied into every stream; per layer the Engram add in front of
  * layers 1, 11, 21 and 31 (hyv4flash_engram.h), the attention connection (ihc_pre, attn_norm),
@@ -30,13 +30,13 @@
  * feed-forward connection, the feed-forward (hyv4flash_moe.h), ihc_post; at the end the head's
  * collapse (ihc_pre over hc_head), the final norm and the lm_head into the declared logits.
  *
- * Served: one, two or four ranks (PLAN sec. 1.5: whole heads a rank, the dense and shared widths
+ * Served: one, two or four ranks (whole heads a rank, the dense and shared widths
  * split, KTQ routed experts sliced by width across ranks by default with whole-expert EP
  * fallback, the lm_head by vocabulary, two exact all-reduces a layer, the rest replicated;
- * split_ranks, Ffn::place), the text trunk, bf16 or quantised (PLAN Section 4.3): the routed experts in
+ * split_ranks, Ffn::place), the text trunk, bf16 or quantised: the routed experts in
  * KTQ (mad codebook) or plain bf16, the trunk linears bf16 or int8 (Lin: rotated or not,
  * IQ8R, the IQR trellis such as u5), the lm_head bf16 or int8, the Engram table bf16 or E4M3 rows. Refused
- * by name: other worlds, a trunk linear in another form, a quantised embedding, kv_b (DECISIONS U2),
+ * by name: other worlds, a trunk linear in another form, a quantised embedding, kv_b,
  * Engram projection or f32 parameter. Pictures and video through the tower
  * (hyv4flash_vision.h; the trunk then rotates at M-RoPE positions, `imrope_gptj`). DFly2 is
  * served at one, two or four ranks (split as the sparse layers) as a block drafter (hyv4flash_dfly.h)
@@ -45,7 +45,7 @@
  * dfly_num_hidden_layers > 0, and declaration skips DFly2 cleanly if its weights are absent
  * from the container or checkpoint); elsewhere it says why it is not served.
  *
- * The caches (PLAN sec. 1.3): the sliding layers' latent rows in a window group (block 16), the sparse
+ * The caches: the sliding layers' latent rows in a window group (block 16), the sparse
  * layers' in a full group of block 4 (a page is one indexer group, so the indexer's table is the
  * attention's), the indexer's pooled keys (block 4, one rotated key a page) and its raw-key tail
  * (a linear state of ratio + speculation rows), and each Engram layer's token history (a CONV
@@ -173,7 +173,7 @@ struct Layer {
     Ffn ffn{};
     Tap t_stream_in{}, t_attn_x{}, t_attn_post{}, t_mid{}, t_ffn_x{}, t_ffn_post{}, t_ffn_in{},
         t_resid{};
-    /* The iHC junctions (WP16.2): attention -> feed-forward, and the feed-forward -> the next
+    /* The iHC junctions: attention -> feed-forward, and the feed-forward -> the next
      * layer's attention (or the head; tail 0 when an Engram opens the next layer). */
     Junction j_mid{}, j_end{};
     /* Control-vector projection of the wide stream, after this layer's final write. */
@@ -237,8 +237,7 @@ static std::unique_ptr<Model> models[MAX_SLOTS];
  * sizes to size the activation arena's levels, lends the memory above a level to the expert slab
  * while steps stay that small, and arms the prefill stager above the largest level. Such a declare
  * must leave the state step() reads alone, so it fills this model instead (nemotronh's and
- * glm5next's probe_model); the engine runs one per (level, rank) in parallel threads. The friend's
- * plugin measured the loan at 10.6 -> 24 tok/s decode on the real model at TP2 (tiered experts). */
+ * glm5next's probe_model); the engine runs one per (level, rank) in parallel threads. */
 static thread_local std::unique_ptr<Model> probe_model;
 
 /* ------------------------------------------------------------------ the config */
@@ -422,9 +421,8 @@ struct Decl {
     /* Where a single-plane weight's handle is recorded, by declared name (the drafter's ops read
      * them); null records nothing. */
     std::map<std::string, rad_weight>* rec = nullptr;
-    /* The ranks a RAD_SHARD_ROW / RAD_SHARD_COL weight splits over (the drafter at TP,
-     * kernels/dfly2.md sec. 3.6). At one rank every weight is declared whole and unsharded, as the
-     * container holds it. */
+    /* The ranks a RAD_SHARD_ROW / RAD_SHARD_COL weight splits over (the drafter at TP).
+     * At one rank every weight is declared whole and unsharded, as the container holds it. */
     int world = 1;
     /* A drafter linear stored quantised in a form the trunk's `Lin` reads is not declared here: the
      * drafter's own declare takes it over (hyv4flash_dfly.h proj), sliced at TP. Until the drafter
@@ -1051,7 +1049,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     return RAD_OK;
 }
 
-/* This rank's share of the model (PLAN sec. 1.5, Shape's comment): whole heads a rank on both
+/* This rank's share of the model: whole heads a rank on both
  * attention kinds, the dense MLP's and the shared expert's widths evenly. 1, 2 or 4 ranks. The
  * routed experts' placement follows their format (Ffn::place). */
 static int split_ranks(Shape& s, int world, int rank) {
@@ -1225,7 +1223,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* Pictures: the tower is served wherever the checkpoint has one and the caller left room for
      * a pass (--mm-max-patches; rad-convert declares it too, so the container carries it). The
-     * trunk then rotates at the step's three-component positions (PLAN D6), which only a program
+     * trunk then rotates at the step's three-component positions, which only a program
      * declaring an encoder is handed. */
     const bool vit_weights = s.v_layers > 0 && s.v_embd > 0 && s.v_patch > 0 &&
                              s.v_merge > 0 && ctx->max_enc_patches > 0;
@@ -1391,7 +1389,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* Every rank computes the whole latent rows (kv_a, its norm and rope are replicated; only the
      * heads split) and pools the whole indexer keys, so the host tier keeps each paged group once
-     * a slot (WP16.0c). The sliding window's latent is the same rows. The indexer's raw-key tail
+     * a slot. The sliding window's latent is the same rows. The indexer's raw-key tail
      * (LINEAR) and the Engram history (CONV) travel in the checkpoint store and stay per rank. */
     m.cut.groups[0] = m.kv_sparse;
     m.cut.groups[1] = m.kv_sliding;
@@ -1429,7 +1427,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              "Hy4-flash (hyv4flash): %lld layers over %lld streams, %lld sparse + %lld sliding "
              "MLA (window %lld, dense to %lld keys), %lld latent MoE of %lld experts top-%lld, "
              "%zu Engram tables (eps %g), %s %s, vision %s; TP%d (rank %d: %lld/%lld sparse "
-             "and %lld/%lld sliding heads, experts %s), sparse kv %s, bf16%s",
+             "and %lld/%lld sliding heads, experts %s), sparse kv %s%s",
              (long long)s.n_layer, (long long)s.hc, (long long)n_sparse,
              (long long)(s.n_layer - n_sparse), (long long)s.window, (long long)s.dense_limit,
              (long long)n_moe, (long long)s.n_expert, (long long)s.top_k, s.engram_layers.size(),
@@ -1588,7 +1586,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
     }
 
-    /* A junction (WP16.2) runs the chain from a block's reduction to the next block's input norm
+    /* A junction runs the chain from a block's reduction to the next block's input norm
      * in one launch; the taps behind it read what the chain would have left. */
     const RadBatch* queries = batch;
     const QueryRows rows{nullptr, T};
@@ -1739,7 +1737,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
 /* Chained launches, with a drafter and without: the decode step is launch-bound and the rows that
  * have a chained form (GEMM, norm, rope, kv_store, add, silu_mul, MoE, gather) chain; the others
- * keep their barrier. Bit-identical: the same kernels launched with the barrier bit (WP16.1a).
+ * keep their barrier. Bit-identical: the same kernels launched with the barrier bit.
  * The sparse latent group can stream (--kv-resident): the attention declares the streamed store
  * and the resolve (hyv4flash_attn.h).
  *
@@ -1770,7 +1768,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     return RAD_OK;
 }
 
-/* The recording key's own part (WP13.0). The core keys a pass by shapes and the context bound it
+/* The recording key's own part. The core keys a pass by shapes and the context bound it
  * rounds; what this step issues also depends on exact positions: whether any row is past the dense
  * limit (a selecting step issues the query side and qsa_select on the sparse layers, plan().select)
  * and whether the prefill sequences start at 0 (plan().nonabs). Without this, a verify of 6 rows at

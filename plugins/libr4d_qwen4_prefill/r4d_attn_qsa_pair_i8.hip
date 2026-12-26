@@ -14,7 +14,7 @@
  *     and 0 extra launches.
  *   - Zero-LDS int8 K/V path: K unpacks int8 -> f16 without per-dim scale muls (k_scale folded
  *     once per key in softmax); V uses 8x global_load_tr_b128 directly into transposed WMMA
- *     fragments with v_scale * 128 folded into P before f16 conversion.
+ *     fragments with v_scale * 64 folded into P before f16 conversion.
  *   - Single-launch fused epilogue writes gated bf16 `out`, unnormalized 128-wide FWHT int8
  *     codes `q8`, and per-group f32 scales `q8_scale` directly from registers.
  *
@@ -217,7 +217,7 @@ __device__ __forceinline__ void qsa_step_16keys(
         m_ref = mnew;
     }
 
-    /* Compute p_raw -> l_i, and fold (128 * v_scale) into f16 P fragment for PV WMMA.
+    /* Compute p_raw -> l_i, and fold (64 * v_scale) into f16 P fragment for PV WMMA.
      * Guard masked slots so uninitialized NaN/Inf v_scale bytes in partial tail pages never poison pv. */
     float pv[8];
     float lsum = 0.0f;

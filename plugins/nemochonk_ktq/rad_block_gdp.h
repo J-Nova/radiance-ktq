@@ -4,7 +4,7 @@
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for KTQ and libr4d_nemochonk.
 /* rad_block_gdp.h: NemoChonk Gated DeltaProduct (GDP) linear-attention mixer over LinearQ.
  *
- * Mixer pipeline per `M` sublayer (32 sublayers in NemoChonk-Nano-95B-A7B-Preview):
+ * Mixer pipeline per `M` sublayer (32 sublayers in Nano-95B, 40 in Flash-422B):
  *   x               normed hidden state from the wide-residual reader
  *   [q | k | v | z] = [wq; wk; wv; wo_gate] x     fused LinearQ (`gdp_in`)
  *   [a | b]         = [w_decay; w_beta] x         BF16 GEMM (`gdp_ab`, 24 + 72 rows)
@@ -19,7 +19,7 @@
  *
  * Step execution and speculation:
  *   Steps run decode-first via batch_split(). Decode sequences run `ple_conv` plus `gdp_update`
- *   (or stock v2.11.0 22-operand fused `gdp_update` when group=128 and per-seq len <= 48).
+ *   (or stock 22-operand fused `gdp_update` when group=128 and per-seq len <= 48).
  *   Prefill sequences run `ple_conv` plus `gdp_chunk`. When max_spec > 0, `gdp_update` uses
  *   `state_form = "anchor"` so speculative verify windows replay cleanly from committed state.
  *   Tensor parallelism splits whole heads evenly across ranks.
@@ -48,7 +48,7 @@ inline int64_t rad_gdp_anchor_tmax(int64_t head_k, int64_t head_v, int64_t house
 }
 
 struct GdpQ {
-    /* The release's geometry (params.json `gdp`, sec.1). Head counts are this rank's. */
+    /* The release's geometry (params.json `gdp`). Head counts are this rank's. */
     struct Config {
         int64_t n_head      = 0;    /* this rank's heads (24 / world) */
         int64_t n_head_all  = 0;    /* the checkpoint's (24) */
@@ -56,9 +56,9 @@ struct GdpQ {
         int64_t head_v      = 64;   /* v_head_dim */
         int64_t householder = 3;    /* num_householder */
         int64_t conv_width  = 4;    /* conv_kernel_size */
-        int64_t chunk       = 64;   /* gdp_chunk's block, in steps (FLA's BT, sec.7) */
-        double  norm_eps          = 1e-5;      /* o_norm's eps (norm_eps, sec.1) */
-        double  l2_eps            = 1e-6;      /* q/k L2 eps, inside the root (sec.4) */
+        int64_t chunk       = 64;   /* gdp_chunk's block, in steps (FLA's BT) */
+        double  norm_eps          = 1e-5;      /* o_norm's eps (norm_eps) */
+        double  l2_eps            = 1e-6;      /* q/k L2 eps, inside the root */
         double  decay_lower_bound = -INFINITY; /* gdp.decay.lower_bound (-20.0 on Flash, -inf on Nano) */
 
         int64_t q_dim()    const { return n_head * head_k; }
@@ -81,7 +81,7 @@ struct GdpQ {
         rad_buf out  = 0;   /* [max_tok, n_embd]     wo's output (this rank's partial sum) */
     };
 
-    /* Checkpoint names, Mistral-native (`layers.N.attention.*`, sec.2). */
+    /* Checkpoint names, Mistral-native (`layers.N.attention.*`). */
     struct Src {
         const char *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo_gate = nullptr;
         const char *w_decay = nullptr, *w_beta = nullptr;
@@ -191,21 +191,21 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     RAD_ARCH_TRY(map_copy(b, dt_n, s.dt_bias));
     RAD_ARCH_TRY(map_copy(b, gn_n, s.o_norm));
 
-    /* [a | b]: one decay row a head, then `householder` beta rows a head (head-major, sec.2). The
+    /* [a | b]: one decay row a head, then `householder` beta rows a head (head-major). The
      * two-part split gives a rank its heads' rows of each. */
     w_ab = decl_w(b, ab_n, RAD_BF16, { ab_dim, g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,
                   grp, 0, { H, n * H });
     /* The taps shard with their channels, [q|k|v] in three parts. */
     w_conv = decl_w(b, cv_n, RAD_BF16, { conv_dim, cfg.conv_width }, RAD_ACCESS_PER_TOKEN,
                     RAD_SHARD_ROW, grp, 0, { qd, kd, vd });
-    /* bf16 in the checkpoint, f32 in the model (ML5/gdp.py:786-791, ML5/model.py:251-254). */
+    /* Promoted from bf16 checkpoint tensors to f32 in the model. */
     w_a_log   = decl_w(b, al_n, RAD_F32, { H }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp);
     w_dt_bias = decl_w(b, dt_n, RAD_F32, { H }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp);
-    /* Per element, all heads ([1536], used raw: no +1, sec.5). */
+    /* Per element, all heads (used raw: no +1). */
     w_gain    = decl_w(b, gn_n, RAD_F32, { zd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp);
     if (!w_ab || !w_conv || !w_a_log || !w_dt_bias || !w_gain) return RAD_E_INVAL;
 
-    /* [wq; wk; wv; wo_gate] as one GEMM over the same input (sec.2 "Fusions": vLLM's wqkv_gate).
+    /* [wq; wk; wv; wo_gate] as one GEMM over the same input (vLLM's wqkv_gate).
      * Four row parts, so a rank owns its heads' slice of each. */
     const char* in_base = nm.f("blk.%d.gdp_in", l);
     if (!in.mapped)
@@ -221,7 +221,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                          RAD_WEIGHTS(w_ab)),
                { w.h.x }, { w.ab });
 
-    /* The short convolution: depthwise, causal, no bias, silu (sec.3); its window holds raw inputs.
+    /* The short convolution: depthwise, causal, no bias, silu; its window holds raw inputs.
      * ple_conv at dilation one with no residual is exactly that. */
     op_conv = rw(b, RAD_OP(b, "ple_conv",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", conv_dim),
@@ -230,7 +230,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                            RAD_WEIGHTS(w_conv)),
                  { w.in }, { w.qkv });
 
-    const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* sec.4: 128^-0.5 on q^ */
+    const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* 128^-0.5 on q^ */
     const bool bounded_decay = std::isfinite(cfg.decay_lower_bound) && cfg.decay_lower_bound < 0.0;
     const bool has_rsplit = rad_op_declared(b, "nemo_gdp_update_rsplit") != 0;
     const bool has_nemo_chunk =
@@ -324,7 +324,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     /* Fused 4-in-1 GDP post-update (silu*core + head_v=64 RMSNorm + gain + FWHT128 + int8 quant)
      * when libr4d_nemochonk is loaded and gdp_out consumes rotated int8 activations; falls back to
-     * stock v2.11.0 gdp_gate_norm_had_quant_i8g (same operand order) when OOT op is absent. */
+     * stock gdp_gate_norm_had_quant_i8g (same operand order) when OOT op is absent. */
     op_post_i8 = 0;
     op_gate = op_norm = op_gain = 0;
     const bool post_shape_ok = (out.probed_i8 && (og8 == 128 || og8 == 256) &&

@@ -4,8 +4,8 @@
  * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
-/* ktqi_moe.h -- what the routed-expert ops' host files share (moe.c: the device rows' host side; moe_ref.c: the host
- * reference). The ops: include/ktqi_moe_abi.h. */
+/* ktqi_moe.h -- shared routed-expert host declarations (moe.c: device rows; moe_ref.c: host reference).
+ * Op ABI: common/ktqimport/include/ktqi_moe_abi.h; moe_ktq_down_ragged_gather schema is defined inline here. */
 #ifndef KTQI_MOE_H
 #define KTQI_MOE_H
 
@@ -13,7 +13,7 @@
 #include "ktqi_moe_abi.h"
 
 #if KTQI_MOE_IFACE_VERSION != 8
-#error "ktqi's routed-expert rows are written against KTQI_MOE_IFACE_VERSION 8 (include/ktqi_moe_abi.h)"
+#error "ktqi's routed-expert rows are written against KTQI_MOE_IFACE_VERSION 8 (common/ktqimport/include/ktqi_moe_abi.h)"
 #endif
 
 #ifdef __cplusplus

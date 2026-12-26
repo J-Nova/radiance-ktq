@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_gemma4.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 53 exports for libr4d_gemma4.
  *
  * Pure host C++ (no <hip/hip_runtime.h>), so host claim tests and schema checks build without ROCm.
- * Exports chained RDNA 4 (gfx1201) delta kernels accelerating Gemma 4 Dense (31B, 12B, E4B, E2B):
- *   - ar_sandwich_rmsnorm:   TP2/TP4 pure-BF16 AR + [post-norm + add + scalar] + pre-norm (0 q8/s8)
- *   - ar_rmsnorm_quant_i8:   TP4 M=1..4 wide chained AR + sandwich norm + per-row int8 quant
- *   - rmsnorm_quant_i8:      TP1 chained sandwich norm + per-row int8 quant (M=1..64)
- *   - logits_gemm:           chained int8 lm_head (M=1..2 MVM + M>=3 WMMA + 2048-wave cliff guard)
- *   - cast:                  chained vectorized bf16->bf16 copy (replaces SDMA blit for M<=64)
- *   - q_norm_rope:           chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE (h128/256/512)
- *   - attn_paged[_qrow]:     chained 0-spill WMMA split-KV (h256 gqa=4/8 window>=1) and
- *                            chained scalar split-KV (h512 gqa=4/8/16 decode)
+ * Exports chained RDNA 4 (gfx1201) delta kernels accelerating Gemma 4 Dense (31B, 12B, E4B, E2B)
+ * and 26B-A4B MoE:
+ *   - ar_sandwich_rmsnorm:       TP2/TP4 pure-BF16 AR + [post-norm + add + scalar] + pre-norm (0 q8/s8)
+ *   - g4_ar_sandwich_rmsnorm_rot: TP2/TP4 AR + sandwich RMSNorm + 1..4 plane suh + FWHT128 f16 rotation
+ *   - ar_rmsnorm_quant_i8:       TP4 M=1..4 wide chained AR + sandwich norm + per-row int8 quant
+ *   - g4_sandwich_rmsnorm:       single-card pure-BF16 sandwich RMSNorm into bf16 y (0 q8/s8)
+ *   - rmsnorm_quant_i8:          TP1 chained sandwich norm + per-row int8 quant (M=1..64)
+ *   - logits_gemm:               chained int8 lm_head (M=1..2 MVM + M=3..64 chained WMMA + M>64 WMMA + 2048-wave cliff guard)
+ *   - cast:                      chained vectorized bf16->bf16 copy (replaces SDMA blit for M<=64)
+ *   - q_norm_rope:               chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE (h128/256/512)
+ *   - attn_paged[_qrow]:         chained 0-spill WMMA split-KV (h256 NS=2 DQ=128 gqa=4/8 window>=1 and
+ *                                h512 NS=4 DQ=128 gqa=4/8/16 decode/verify)
  */
 
 #include "r4d_plugin.h"
@@ -45,7 +48,7 @@
 #define C_P2P       C_EQ(RAD_FACT_P2P, 1)
 
 /* ==================================================================================== schemas */
-/* Every schema below matches Radiance v2.12.0 abi/rad_op_schemas.h verbatim (0 rad-schemas disagree). */
+/* Every stock op schema below matches Radiance v2.13.0 abi/rad_op_schemas.h verbatim (0 rad-schemas disagree). */
 
 /* kRadSp_9 + kRadSo_292 */
 static const RadParamSpec pArSandwichRmsNorm[] = {
@@ -342,7 +345,7 @@ static const RadConstraint cAttnH256Gqa8WinI8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
-/* h512 WMMA split-KV decode/verify + 16-wave R=64 WMMA prefill (31B/12B/E4B/E2B global layers). */
+/* h512 WMMA split-KV decode/verify + 16-wave R=64 WMMA prefill (12B TP1 gqa=16 qrow/paged, 31B/E2B gqa=8, E4B gqa=4). */
 static const RadConstraint cAttnH512Gqa16Bf16[] = {
     C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
@@ -375,7 +378,7 @@ static const RadConstraint cAttnH512Gqa4I8[] = {
 };
 
 static const RadKernelInfo kKernels[] = {
-    /* 0..2: Collective AR + sandwich norm / quant (auto-paired with _host twins below) */
+    /* 0..4: Collective AR + sandwich norm / quant (auto-paired with _host twins below) */
     { "g4_ar_sandwich_rmsnorm_2rank_bf16", "ar_sandwich_rmsnorm", "ar",
       "Chained TP2 collective AR + [post-norm + residual add + scalar] + pre-RMSNorm into bf16 y",
       "world_size=2, M >= 1 (chained M <= 64), n % 16 == 0 (16..30720), bf16",
@@ -424,7 +427,7 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_g4_ar_rmsnorm_quant_i8_4rank, nullptr, nullptr, nullptr,
       r4d_shape_g4_ar_rmsnorm_quant_i8, nullptr, nullptr, 0 },
 
-    /* 3: Standalone chained pure-BF16 sandwich RMSNorm + w4a8 int8 quant */
+    /* 5..6: Standalone chained pure-BF16 sandwich RMSNorm + w4a8 int8 quant */
     { "g4_sandwich_rmsnorm_bf16", "g4_sandwich_rmsnorm", "norm",
       "Chained single-read pure-BF16 sandwich RMSNorm ([post-norm + add + scalar] + pre-RMSNorm)",
       "M >= 1 (chained M <= 128), n % 16 == 0 (16..30720), bf16",
@@ -442,7 +445,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_g4_rmsnorm_quant_i8, nullptr, nullptr, nullptr,
       r4d_shape_g4_rmsnorm_quant_i8, nullptr, nullptr, 0 },
 
-    /* 4: Chained int8 lm_head logits_gemm with 2048-wave cliff guard */
+    /* 7: Chained int8 lm_head logits_gemm with 2048-wave cliff guard */
     { "g4_logits_gemm_i8", "logits_gemm", "vocab",
       "Chained int8 lm_head logits_gemm (M=1..2 MVM, M>=3 WMMA, 2048-wave cliff guard)",
       "M >= 1 (chained M <= 64), n_embd % 128 == 0, bf16 x, r4d.i8lm.r128 weight, f32 logits",
@@ -477,7 +480,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_g4_gelu_mul_bf16, nullptr, nullptr, nullptr,
       r4d_shape_g4_gelu_mul_bf16, nullptr, nullptr, 0 },
 
-    /* 5: Chained vectorized bf16->bf16 copy (replaces SDMA blit for M <= 64) */
+    /* 8: Chained vectorized bf16->bf16 copy (replaces SDMA blit for M <= 64) */
     { "g4_cast_bf16_bf16", "cast", "elem",
       "Chained coalesced vectorized bf16->bf16 2D row/inner-strided copy",
       "M 1..64, n 1..16384, bf16 -> bf16",
@@ -487,7 +490,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_g4_cast_bf16, nullptr, nullptr, nullptr,
       r4d_shape_g4_cast_bf16, nullptr, nullptr, 0 },
 
-    /* 6..8: Chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE */
+    /* 9..11: Chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE */
     { "g4_q_norm_rope_h128_bf16", "q_norm_rope", "attn",
       "Chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE in place (head_dim=128)",
       "M >= 1 (chained M <= 64), head_dim=128, neox, rotary/head ladder, bf16",
@@ -513,7 +516,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_g4_q_norm_rope, nullptr, nullptr, nullptr,
       r4d_shape_g4_q_norm_rope, nullptr, nullptr, 0 },
 
-    /* 9..16: Chained 0-spill WMMA split-KV windowed decode (h256, gqa=4/8, window>=1) */
+    /* 12..19: Chained 0-spill WMMA split-KV windowed decode (h256, gqa=4/8, window>=1) */
     { "g4_attn_paged_h256_gqa4w_bf16", "attn_paged", "attn",
       "Chained 0-spill WMMA split-KV windowed causal attention (h256, gqa=4, bf16 KV)",
       "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len 1..16, bf16 KV",
@@ -587,38 +590,38 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
 
-    /* 17..24: Chained scalar split-KV h512 decode/verify (12B TP1 gqa=16 + E4B/E2B global) */
+    /* 20..31: Chained 0-spill WMMA split-KV h512 decode/verify (12B TP1 gqa=16 + 31B/E4B/E2B global) */
     { "g4_attn_qrow_h512_gqa16_bf16", "attn_paged_qrow", "attn",
-      "Chained split-KV causal qrow attention (head_dim=512, gqa=16, bf16 KV)",
+      "Chained 0-spill WMMA split-KV causal qrow attention (head_dim=512, gqa=16, bf16 KV)",
       "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
-      "Eliminates 12B TP1 global-layer chain drains on attn_paged_qrow",
+      "NS=4 DQ=128 split-KV WMMA eliminating 12B TP1 global-layer chain drains on attn_paged_qrow",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
       ROW(cAttnH512Gqa16Bf16), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_h512_gqa16_bf16,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
     { "g4_attn_qrow_h512_gqa16_i8", "attn_paged_qrow", "attn",
-      "Chained split-KV causal qrow attention (head_dim=512, gqa=16, i8 KV)",
+      "Chained 0-spill WMMA split-KV causal qrow attention (head_dim=512, gqa=16, i8 KV)",
       "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
-      "Eliminates 12B TP1 global-layer chain drains on attn_paged_qrow (i8 KV)",
+      "NS=4 DQ=128 split-KV WMMA eliminating 12B TP1 global-layer chain drains on attn_paged_qrow (i8 KV)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
       ROW(cAttnH512Gqa16I8), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_h512_gqa16_i8,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
     { "g4_attn_paged_h512_gqa16_bf16", "attn_paged", "attn",
-      "Chained split-KV causal paged attention (head_dim=512, gqa=16, bf16 KV)",
+      "Chained 0-spill WMMA split-KV causal paged attention (head_dim=512, gqa=16, bf16 KV)",
       "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
-      "Chained h512 gqa=16 paged decode/verify for 12B TP1",
+      "NS=4 DQ=128 split-KV WMMA h512 gqa=16 paged decode/verify for 12B TP1",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
       ROW(cAttnH512Gqa16Bf16), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_h512_gqa16_bf16,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
     { "g4_attn_paged_h512_gqa16_i8", "attn_paged", "attn",
-      "Chained split-KV causal paged attention (head_dim=512, gqa=16, i8 KV)",
+      "Chained 0-spill WMMA split-KV causal paged attention (head_dim=512, gqa=16, i8 KV)",
       "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
-      "Chained h512 gqa=16 paged decode/verify for 12B TP1 (i8 KV)",
+      "NS=4 DQ=128 split-KV WMMA h512 gqa=16 paged decode/verify for 12B TP1 (i8 KV)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
       ROW(cAttnH512Gqa16I8), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_h512_gqa16_i8,
@@ -679,18 +682,18 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
     { "g4_attn_paged_h512_gqa4_bf16", "attn_paged", "attn",
-      "Chained split-KV causal paged attention (head_dim=512, gqa=4, bf16 KV)",
+      "Chained 0-spill WMMA split-KV causal paged attention (head_dim=512, gqa=4, bf16 KV)",
       "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
-      "Chained h512 gqa=4 paged decode/verify for E4B global layers",
+      "NS=4 DQ=128 split-KV WMMA h512 gqa=4 paged decode/verify for E4B global layers",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
       ROW(cAttnH512Gqa4Bf16), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_h512_gqa4_bf16,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
     { "g4_attn_paged_h512_gqa4_i8", "attn_paged", "attn",
-      "Chained split-KV causal paged attention (head_dim=512, gqa=4, i8 KV)",
+      "Chained 0-spill WMMA split-KV causal paged attention (head_dim=512, gqa=4, i8 KV)",
       "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
-      "Chained h512 gqa=4 paged decode/verify for E4B global layers (i8 KV)",
+      "NS=4 DQ=128 split-KV WMMA h512 gqa=4 paged decode/verify for E4B global layers (i8 KV)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
       ROW(cAttnH512Gqa4I8), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_h512_gqa4_i8,
@@ -849,6 +852,6 @@ extern "C" int rad_kernel_chain(int i) {
 extern "C" int rad_kernel_collective(int i) {
     /* Return 2: every P2P launch releases the engine's DMA link gate early via r4d_ar_link_landed
      * right after peer arrival (before the trailing norm/quant passes) and returns RAD_LINK_ENDED;
-     * _host twins leave the gate untouched and return RAD_OK (ABI 52 rad_abi.h). */
+     * _host twins leave the gate untouched and return RAD_OK (ABI 53 rad_abi.h). */
     return is_collective_kernel(rad_kernel_at(i)) ? 2 : 0;
 }

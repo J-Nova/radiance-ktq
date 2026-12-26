@@ -3,8 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
-/* hyv4flash_indexer.h -- the compressed indexer of a sparse layer (HYV4FlashCompressedIndexer,
- * PLAN sec. 1.4, kernels/indexer.md).
+/* hyv4flash_indexer.h -- the compressed indexer of a sparse layer (HYV4FlashCompressedIndexer).
  *
  * Every step, for every sequence: the token keys (index_key, its norm), parked in the tail
  * (qsa_tail_store) and, for each group of `ratio` the step closes, staged (qsa_work), pooled in
@@ -18,7 +17,7 @@
  * group_topk - 1, signed, own 1: the query's own group is never a candidate and always appended).
  * The table and lengths it writes are what mla_attn_sel_sink reads: the latent group's pages are
  * the indexer's groups (both groups of block 4). At or below the limit HF attends densely, which is
- * what the selection would give (kernels/indexer.md sec. 1), so nothing of the query side runs.
+ * what the selection would give, so nothing of the query side runs.
  *
  * RADIANCE_HY4_INDEXER=fp8 (Shape::ix_fp8) swaps the key cache and the score for vLLM's IndexPool
  * numerics on GLM's forms: idx_pool_gated_fp8 keeps the pooled, normed, rotated key in f32 and
@@ -28,8 +27,7 @@
  * (Shape::ix_i8, with ix_fp8 set as "the packed wiring") is the same wiring with symmetric int8
  * codes at an f32 scale amax / 127 a key and a query head row: idx_pool_gated_i8, dsa_query_i8 and
  * dsa_score at dtype int8 (iu8 WMMA, int32 sums). Selection is qsa_select's in all modes. The exact
- * path stays the default: HF is the parity reference, and both quantised forms move near-ties
- * (notes/wp14.md, notes/idxint8.md). */
+ * path stays the default: HF is the parity reference, and both quantised forms move near-ties. */
 #ifndef HYV4FLASH_INDEXER_H
 #define HYV4FLASH_INDEXER_H
 
@@ -77,7 +75,7 @@ struct IndexWire {
         blocks = (g.max_ctx + s.ix_pool - 1) / s.ix_pool + 1;
         ring = s.ix_pool + g.max_spec;
 #ifdef KTQ_TEST_HOOKS
-        /* RADIANCE_HY4_TEST_RING=<delta> (test-only hook, WP13.0): a ring smaller or larger by delta rows,
+        /* RADIANCE_HY4_TEST_RING=<delta> (test-only hook): a ring smaller or larger by delta rows,
          * to show the rollback gate's probes can fail. Compiled only when KTQ_TEST_HOOKS is defined. */
         if (const char* e = std::getenv("RADIANCE_HY4_TEST_RING"); e && *e)
             ring = std::max<int64_t>(1, ring + std::strtoll(e, nullptr, 10));
@@ -368,7 +366,7 @@ struct Indexer {
             RAD_ARCH_TRY(t_sel.declare(b, nm, T, "index_sel", l, RAD_I32, s.ix_group_topk,
                                        w.sel_ids));
             RAD_ARCH_TRY(t_nsel.declare(b, nm, T, "index_nsel", l, RAD_I32, 1, w.nsel));
-            /* The scores the selection read, a row's groups by index (WP4: the selection is
+            /* The scores the selection read, a row's groups by index (the selection is
              * checked against its own scores, the scores against HF's). */
             RAD_ARCH_TRY(t_score.declare(b, nm, T, "index_score", l, RAD_F32, w.blocks, w.score));
             op_tap_nsel0 = mk(b, "fill",

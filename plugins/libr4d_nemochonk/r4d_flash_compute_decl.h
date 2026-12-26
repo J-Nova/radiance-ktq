@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_flash_compute_decl.h: Declarations and schema contracts for Flash-422B compute kernels
- * added in libr4d_nemochonk (Wave 2 Coder B). Include from r4d_plugin.h / r4d_rows.cpp /
- * r4d_shapes.cpp during integration. */
+ * added in libr4d_nemochonk. Include from r4d_plugin.h, r4d_rows.cpp, and r4d_shapes.cpp. */
 #ifndef R4D_NEMOCHONK_FLASH_COMPUTE_DECL_H
 #define R4D_NEMOCHONK_FLASH_COMPUTE_DECL_H
 
@@ -22,7 +21,7 @@ extern "C" {
  *             [2] ids (OUT i32 [M, top_k]), [3] ew (OUT f32 [M, top_k]) */
 int r4d_rad_nemo_router_sigmoid_topk(const RadArgs* a, RadStream s);
 
-/* 3. Chained fused sigmoid router top-k + stable counting scatter (stock layout + bias_logit).
+/* 2. Chained fused sigmoid router top-k + stable counting scatter (stock layout + bias_logit).
  * Op schema: "nemo_router_sigmoid_topk_scatter" (or stock name if bias_logit is optional).
  *   Params:   M (int, M*top_k <= 1024), n_expert (int 1..512), n_local (opt int, def n_expert),
  *             top_k (int 1..32), norm (opt int, def 1), route_scale (f64), dtype (str "f32"),
@@ -36,14 +35,14 @@ int r4d_rad_nemo_router_sigmoid_topk(const RadArgs* a, RadStream s);
  *   Note:     Also add optional P_INTO("bias_logit") to "nemo_router_sigmoid_gemm_topk_scatter". */
 int r4d_rad_nemo_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s);
 
-/* 4. Wide 8-wave FP8 WMMA prefill dsa_token_score for heads = 8 (Flash-422B, n = 128, M >= 65).
+/* 3. Wide 8-wave FP8 WMMA prefill dsa_token_score for heads = 8 (Flash-422B, n = 128, M >= 65).
  * Same stock "dsa_token_score" schema as r4d_rad_nemo_dsa_token_score_h4, with C_EQ("heads", 8).
  * Index KV cache row stride remains 132 B (128 E4M3 + 4 f32 scale); idx_kw=136 is w.kw width. */
 int r4d_rad_nemo_dsa_token_score_h8(const RadArgs* a, RadStream s);
 int r4d_rad_nemo_dsa_token_score_fast(const RadArgs* a, RadStream s);
 
-/* 5. Flash-422B extended kpar2 picker (superset of r4d_nemo_i8_kpar2_pick_ex in r4d_plugin.h).
- * Coordinator integration guide for r4d_plugin.h & r4d_rows.cpp:
+/* 4. Flash-422B extended kpar2 picker (superset of r4d_nemo_i8_kpar2_pick_ex in r4d_plugin.h).
+ * Notes for r4d_plugin.h and r4d_rows.cpp:
  *   - Fold this logic into r4d_nemo_i8_kpar2_pick_ex (keep group==128 N==3072 unchanged).
  *   - Add r4d_rows.cpp rows for:
  *     * group=128, N=5632, K in {384, 640, 896}, M 1..32 (K in {384, 640}) or M 1..8 (K=896)

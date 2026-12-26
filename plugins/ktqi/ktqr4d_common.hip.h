@@ -26,8 +26,7 @@
 #include "ktqi_a8.h"
 #include "ktqi_ragged_abi.h"
 
-// The class count this translation unit is built for: 2 (one weight, two class records in the argument block; the dense
-// op uses class 0). The four-class form, with its own kernel files, is not part of this tree.
+// The class count for dense/two-class helpers in this header is 2 (the dense op uses class 0; 4-class MoE lives in ktqi_moe.hip.h).
 #define KTQR4D_NCLS 2
 #define KTQR4D_GD4 0
 #define KTQR4D_BDIM blockDim.x
