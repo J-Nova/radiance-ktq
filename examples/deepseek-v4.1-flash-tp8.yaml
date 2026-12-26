@@ -1,4 +1,5 @@
 # DeepSeek-V4.1-Flash KTQ-v1 on 8x RDNA 4 32 GiB (TP8 Fast Serving Profile)
+# with stock Radiance v2.13.0 and radiance-ktq (ktq-2.13.0-r0.7.9+).
 #
 # Complete model configuration:
 #   - BF16 Vision tower + Engram host/VRAM tables + DSpark native MXFP4 drafter (block size 5).

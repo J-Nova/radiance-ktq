@@ -1,11 +1,14 @@
-# Gemma 4 31B Dense KTQ-v1 (and legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.11.0.
-# Matches keptn/gemma4-31b-exl3 (BF16 vision tower + assistant/MTP head).
+# Gemma 4 31B Dense KTQ-v1 (and legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.13.0 and radiance-ktq (ktq-2.13.0-r0.7.9+).
+# Serves BF16 unified vision/video and audio towers plus the assistant/MTP head.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/gemma4-31b-tp2.yaml
 #
 # Notes:
-#   - For 1 card (3.25 / 4.07 / 4.89 bpw), set `tp: 1` and remove `p2p: on` and `tp-wire: wht6`.
-#   - The assistant/MTP head rejects `draft-coupling: on` in stock v2.11.0 (leave `draft-coupling` unset).
+#   - Recommended TP2 tiers: m562 (24.87 GiB) or m600 (26.15 GiB).
+#   - For 1x 32 GiB card (TP1 tiers m412 at 19.75 GiB or m487 at 22.31 GiB), set `tp: 1` and remove
+#     `p2p: on` and `tp-wire: wht6`.
+#   - Retains full compatibility with legacy `gemma4-31b-exl3-*.rad` containers.
+#   - The assistant/MTP head rejects `draft-coupling: on` in stock v2.13.0 (leave `draft-coupling` unset).
 #   - Keeps the BF16 vision tower in host RAM (`vision-tower-placement: ram`) to maximize KV headroom.
 
 server:
@@ -14,7 +17,7 @@ server:
 
 models:
   gemma4-31b-ktq:
-    model: /path/to/gemma4-31b-exl3-4.07bpw.rad
+    model: /path/to/gemma4-31b-ktq-v1-m562.rad
     tp: 2
     p2p: on
     tp-wire: wht6

@@ -1,4 +1,4 @@
-# Nemotron-3.5-Embed-8B KTQ-v1 on 1x RDNA 4 with stock Radiance v2.11.0.
+# Nemotron-3.5-Embed-8B KTQ-v1 on 1x RDNA 4 with stock Radiance v2.13.0 and radiance-ktq (ktq-2.13.0-r0.7.9+).
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/nemotron35-embed-8b-tp1.yaml
 #

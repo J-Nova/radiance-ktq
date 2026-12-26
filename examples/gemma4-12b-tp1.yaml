@@ -1,0 +1,32 @@
+# Gemma 4 12B Dense KTQ-v1 (and legacy EXL3-V3) on 1x RDNA 4 (16 GiB RX 9070 or 32 GiB R9700)
+# with stock Radiance v2.13.0 and radiance-ktq (ktq-2.13.0-r0.7.9+).
+# Preserves BF16 unified vision/video and unified audio towers + 4-layer Assistant/MTP drafter.
+# Run with:
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/gemma4-12b-tp1.yaml
+#
+# Notes:
+#   - Recommended tiers: m487 (8.30 GiB) or m407 (7.26 GiB) on 1x 16 GiB; m600 (9.71 GiB) on 1x 24/32 GiB.
+#   - Global i8 KV cache uses only ~8 KiB/token (40 SWA layers + 8 K=V global layers = ~2.0 GiB at full 262K).
+#   - On 16 GiB cards at full 262K context, keep `vision-tower-placement: ram` (and add `embedding-placement: ram`
+#     if serving BF16-embedding containers).
+#   - The Assistant/MTP head rejects `draft-coupling: on` (leave `draft-coupling` unset).
+
+server:
+  host: 127.0.0.1
+  port: 8080
+
+models:
+  gemma4-12b-ktq:
+    model: /path/to/gemma4-12b-ktq-v1-m487.rad
+    tp: 1
+    kv-cache-dtype: i8
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    num-speculative-tokens: 6
+    draft-window: adaptive
+    vision-tower-placement: ram
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64

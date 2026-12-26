@@ -1,12 +1,15 @@
-# Gemma 4 26B-A4B MoE KTQ-v1 (and legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.11.0.
-# Matches keptn/gemma-4-26b-a4b-exl3 (BF16 vision/video tower + DFlash).
+# Gemma 4 26B-A4B MoE KTQ-v1 (and MedGemma 2 26B-A4B, legacy EXL3-V3) on 2x RDNA 4
+# with stock Radiance v2.13.0 and radiance-ktq (ktq-2.13.0-r0.7.9+).
+# Serves BF16 vision/video towers and DFlash speculation when present in the container.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/gemma4-26b-a4b-tp2.yaml
 #
 # Notes:
 #   - Keeps BF16 vision and video towers when present in the .rad container.
+#   - For TP1 single-card serving (1x 16 GiB m325, 1x 24 GiB m425, or 1x 32 GiB m475/m500),
+#     set `tp: 1`, remove `p2p: on` and `tp-wire: wht6`, and set `vision-tower-placement: ram`.
 #   - Speculation (`--draft-coupling`):
-#     * DFlash1 drafters reject `draft-coupling: on` in stock v2.11.0
+#     * DFlash1 drafters reject `draft-coupling: on` in stock v2.13.0
 #       (omit `draft-coupling` or use `draft-coupling: off`).
 #     * DFlash2 drafters support `num-speculative-tokens: auto`, `draft-window: adaptive`,
 #       and `draft-coupling: on`.
@@ -17,7 +20,7 @@ server:
 
 models:
   gemma4-26b-a4b-ktq:
-    model: /path/to/gemma-4-26b-a4b-exl3.rad
+    model: /path/to/gemma4-26b-a4b-ktq-v1-m475-dflash.rad
     tp: 2
     p2p: on
     tp-wire: wht6
@@ -25,6 +28,6 @@ models:
     max-num-batched-tokens: 4096
     max-num-seqs: 8
     kv-cache-dtype: i8
-    # Optional DFlash1 speculation (keep draft-coupling unset/off):
-    # num-speculative-tokens: auto
-    # draft-window: adaptive
+    # Enabled for -dflash containers (keep draft-coupling unset for DFlash1):
+    num-speculative-tokens: auto
+    draft-window: adaptive
