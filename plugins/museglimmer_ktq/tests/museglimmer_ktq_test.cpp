@@ -2932,6 +2932,7 @@ void test_qkv_norm_rope_kv_store_fallback() {
             b.undeclared.insert("muse_rope_table");
             RadBuildCtx ctx = build_ctx(0, world);
             ctx.max_tok = 1024;
+            ctx.max_spec = 15;
             ctx.kv_dtype = kv_dt;
             ctx.tp_wire_lossy = 0;
             assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
@@ -2976,6 +2977,7 @@ void test_qkv_norm_rope_kv_store_fallback() {
         MetaKV mk = muse_meta();
         RadBuilder b;
         RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         unsetenv("RADIANCE_MUSE_FUSE_QK_KV");
         assert(count_op(b, "muse_qk_norm_rope_kv") == 0);
@@ -2998,6 +3000,7 @@ void test_qkv_norm_rope_kv_store_fallback() {
         b.undeclared.insert("muse_rope_table");
         b.refuse.insert("qkv_norm_rope_kv_store");
         RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         assert(count_op(b, "qkv_norm_rope_kv_store") == 0);
         auto pk = kit(b, { 16 }, {});
