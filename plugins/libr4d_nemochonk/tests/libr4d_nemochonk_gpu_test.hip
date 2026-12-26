@@ -11476,7 +11476,7 @@ void test_r2_pr4a(int n_k, const RadKernelInfo* (*ka)(int)) {
             return sgn * std::ldexp(1.0f + (float)man / 8.0f, exp - 7);
         };
         const int N = 256, ne = 8, top_k = 2, n0 = 4, n1 = 4;
-        for (int K : {1024, 4096}) {
+        for (int K : {896, 1024, 4096}) {
             const int n_grp = K / 32;
             std::vector<uint8_t> hw0((size_t)n0 * N * (K / 2)), hw1((size_t)n1 * N * (K / 2));
             std::vector<uint8_t> hs0((size_t)n0 * N * n_grp),   hs1((size_t)n1 * N * n_grp);
