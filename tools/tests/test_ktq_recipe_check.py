@@ -1870,15 +1870,60 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertEqual(res_q4.returncode, 0, res_q4.stderr + res_q4.stdout)
             self.assertEqual(json.loads(res_q4.stdout)["layout"], "qwen35")
 
-            # 2. hy4 refuses trunk dense ktqi stems (only routed experts use ktqi in hyv4flash).
-            hy4_bad = Path(tmp) / "hy4_bad_ktqi.recipe"
-            hy4_bad.write_text("blk.*.attn_q_a.weight ktqi src=lvl codebook=mad\n", encoding="utf-8")
+            # 2. hy4 accepts trunk + dfly ktqi stems (cub/mad) and refuses unknown bogus stems.
+            hy4_good = Path(tmp) / "hy4_good_ktqi.recipe"
+            hy4_good.write_text(
+                "blk.*.attn_q_a.weight            ktqi src=lvl codebook=cub rate=5\n"
+                "blk.*.attn_gate.weight           ktqi src=lvl codebook=cub rate=5\n"
+                "blk.*.ffn_latent_in.weight       ktqi src=lvl codebook=cub rate=5.5\n"
+                "blk.*.ffn_gate_up_exps.*.weight  ktqi src=lvl codebook=cub rate=4.5\n"
+                "blk.*.ffn_down_exps.*.weight     ktqi src=lvl codebook=cub rate=4.5\n"
+                "dfly.blk.*.attn_q_b.weight       ktqi src=lvl codebook=cub rate=5\n"
+                "dfly.fusion.weight               ktqi src=lvl codebook=cub rate=6\n"
+                "dfly.correct_out.weight          ktqi src=lvl codebook=cub rate=6\n",
+                encoding="utf-8",
+            )
             hy4_dir = Path(tmp) / "hy4_case"
             hy4_dir.mkdir()
-            h_lvl, h_ckpt = _write_pair(str(hy4_dir), [], [])
+            hy4_lvl_bases = [
+                "model.layers.0.self_attn.q_a_proj",
+                "model.layers.0.self_attn.linear_gate",
+                "model.layers.0.mlp.routed_expert_down_proj",
+                "model.layers.0.mlp.experts.0.gate_proj",
+                "model.layers.0.mlp.experts.0.up_proj",
+                "model.layers.0.mlp.experts.0.down_proj",
+                "model.dfly_layers.0.self_attn.q_b_proj",
+                "model.dfly_layers.mtp_fusion.eh_proj",
+                "model.dfly_layers.logit_correction.out_proj",
+            ]
+            h_lvl, h_ckpt = _write_pair(
+                str(hy4_dir),
+                [t for b in hy4_lvl_bases for t in _roles(b)],
+                [],
+            )
+            res_hy4_ok = _run_cli(
+                "--arch", "hy4", "--strict", "--json",
+                "--act-set", "ktq.act.*=i8g128",
+                "--act-set", "ktq.act.dfly.blk.0.attn_q_b.weight=f16",
+                "--recipe", str(hy4_good), h_lvl, h_ckpt,
+            )
+            self.assertEqual(res_hy4_ok.returncode, 0, res_hy4_ok.stderr + res_hy4_ok.stdout)
+            self.assertTrue(json.loads(res_hy4_ok.stdout)["ok"])
+
+            hy4_bad = Path(tmp) / "hy4_bad_ktqi.recipe"
+            hy4_bad.write_text("blk.*.bogus_proj.weight ktqi src=lvl codebook=mad\n", encoding="utf-8")
             res_hy4 = _run_cli("--arch", "hy4", "--recipe", str(hy4_bad), h_lvl, h_ckpt)
             self.assertNotEqual(res_hy4.returncode, 0)
             self.assertIn("not one the mapping knows", res_hy4.stderr)
+
+            # 2b. nemochonk / mistrallarge5 mtp.blk.*.ffn_*_exps.*.weight ktqi codebook=cub globs resolve cleanly.
+            mtp_exp_globs = ktq_recipe_check.ktq_globs("mtp.blk.92.ffn_up_exps.*.weight", layout="nemochonk")
+            self.assertIn("mtp_layers.0.experts.*.w1.trellis", mtp_exp_globs)
+            self.assertIn("mtp.layers.0.mlp.experts.*.up_proj.trellis", mtp_exp_globs)
+            self.assertEqual(
+                ktq_recipe_check.detect_layout(["layers.0.experts.0.w1.trellis"], []),
+                ("nemochonk", None),
+            )
 
             # 3. gemma4 accepts ple_gate, ple_proj, and ple_model_proj under ktqi.
             g4_rec = Path(tmp) / "g4_ple.recipe"
