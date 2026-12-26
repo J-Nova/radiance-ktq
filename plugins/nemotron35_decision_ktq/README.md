@@ -6,8 +6,8 @@ Claims `("ministral3", "ktq")` and `("ministral3", "exl3")` with `RAD_ARCH_CLAIM
 
 ## Highlights
 
-- **Single-pass bidirectional trunk:** Runs 34 Ministral-3 layers without KV cache up to 32,768 tokens per pass (`ministral_rope` YaRN, `llama_4_scaling_beta`, BF16 RMSNorm, `embed_attn` `causal=0`). Returns logits at requested readout rows (`<SPECIAL_100>`, id `100`, or full rows under `--kld`).
-- **KTQ and stock rotated INT8 (`i8a8h`):** Serves `ktqi` (`mad` codebook, 1/8-bit steps, optional `a8g128` `KtqAq` prefill) and per-tensor `i8a8h` trunk weights together. Keeps embeddings and norms in BF16, and serves `output.weight` in BF16 or `ktqi`.
+- **Single-pass bidirectional trunk:** Runs 34 Ministral-3 layers without KV cache up to 32,768 tokens per pass (`ministral_rope` YaRN, `llama_4_scaling_beta`, BF16 RMSNorm, `attn_dense` `causal=0`) and chunks FFN execution via plugin option `ffn-chunk` (default `8192`, `0` = whole step). Returns logits at requested readout rows (`<SPECIAL_100>`, id `100`, or full rows under `--kld`).
+- **KTQ and stock rotated INT8 (`i8a8h`):** Serves `ktqi` (`mad`/`cub` codebooks, 1/8-bit steps, optional `a8g128`/`fp8g128`/`i8g128` prefill with `KtqAq`/`KtqNtPrep`) and per-tensor `i8a8h` trunk weights together. Keeps embeddings and norms in BF16, and serves `output.weight` in BF16 or `ktqi`.
 - **Strict bidirectional guard:** Refuses decode passes (`RAD_PHASE_DECODE`) and chunked-prefill continuations instead of corrupting bidirectional attention.
 - **Decision API proxy:** Use [`tools/decision_proxy.py`](../../tools/decision_proxy.py) to serve `/v1/systemone` and `/v1/decisions` (`choice`, `noul`, `score`). The proxy works with any OpenAI `/v1/completions` backend supporting `max_tokens=1` and `logprobs`.
 

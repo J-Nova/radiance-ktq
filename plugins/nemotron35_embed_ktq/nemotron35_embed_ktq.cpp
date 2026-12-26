@@ -77,9 +77,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         Model* pm;
         ~ProbeReset() { if (pm) *pm = Model{}; }
     } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
-    m.rerank =
-        !std::strcmp(rad_meta_gets(meta, "architectures", ""), "Mistral3ForSequenceClassification");
     const char* architecture = rad_meta_gets(meta, "architectures", "");
+    m.rerank = !std::strcmp(architecture, "Mistral3ForSequenceClassification");
     if (*architecture && !m.rerank && std::strcmp(architecture, "Mistral3Model"))
         return RAD_E_UNSUPPORTED;
     if (m.rerank && (std::strcmp(rad_meta_gets(meta, "pooling", ""), "avg") ||
@@ -208,9 +207,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.cast, S, brows(m.mean, S), brows(m.pooled, S));
 }
 
+inline int option_count() { return ministral3_option_count(); }
+inline const RadOptionSpec* option_at(int i) { return ministral3_option_at(i); }
+
 }  // namespace nemotron35_embed_ktq
 
 #ifndef RAD_ARCH_NO_EXPORTS
+extern "C" int rad_plugin_option_count(void) { return nemotron35_embed_ktq::option_count(); }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return nemotron35_embed_ktq::option_at(i);
+}
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     nemotron35_embed_ktq,
     "nemotron35_embed_ktq",
