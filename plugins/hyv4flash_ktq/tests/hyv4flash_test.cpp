@@ -2631,7 +2631,7 @@ void test_engram_option_placement() {
 
     /* Exported option metadata includes "engram-placement". */
     assert(hyv4flash::kPluginOptionsCount >= 1);
-    assert(std::strcmp(hyv4flash::kPluginOptions[0].name, "engram-placement") == 0);
+    assert(std::strcmp(hyv4flash::kPluginOptions[0].key, "engram-placement") == 0);
 
     auto run_opt = [](const char* opt_key, const char* opt_val, bool use_kv,
                       int want_dom, const char* want_site) {

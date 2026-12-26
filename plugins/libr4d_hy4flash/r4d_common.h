@@ -29,6 +29,12 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t h) {
     return __builtin_bit_cast(float, (uint32_t)h << 16);
 }
 
+// f32 -> bf16 rounded to nearest even, as the high half of a word whose low half is not zero.
+__device__ __forceinline__ uint32_t bf16_hi_rne(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return u + 0x7fffu + ((u >> 16) & 1u);
+}
+
 // Rounds as (__hip_bfloat16)f does: a NaN stays NaN, quieted; everything else rounds to nearest
 // even. Kept in whole 32-bit registers for uniform LLVM 22/24 codegen.
 __device__ __forceinline__ uint32_t bf16_hi_rne_nan(float f) {
@@ -40,6 +46,16 @@ __device__ __forceinline__ uint32_t bf16_hi_rne_nan(float f) {
 // Two such words as one bf16 pair, `lo`'s high half in the low half: one byte permute.
 __device__ __forceinline__ uint32_t bf16_pack_hi(uint32_t lo, uint32_t hi) {
     return __builtin_amdgcn_perm(hi, lo, 0x07060302u);
+}
+
+// Two floats as a bf16 pair (`lo` in the low half), rounded as f32_to_bf16 rounds.
+__device__ __forceinline__ uint32_t bf16x2_rne(float lo, float hi) {
+    return bf16_pack_hi(bf16_hi_rne(lo), bf16_hi_rne(hi));
+}
+
+// Two floats as a bf16 pair, rounded as (__hip_bfloat16) rounds.
+__device__ __forceinline__ uint32_t bf16x2_rne_nan(float lo, float hi) {
+    return bf16_pack_hi(bf16_hi_rne_nan(lo), bf16_hi_rne_nan(hi));
 }
 
 // A bf16 pair word's two values as floats: a shift and a mask, no conversion.
