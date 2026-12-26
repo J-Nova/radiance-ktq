@@ -956,6 +956,8 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
         has_ling_attn = any(".attention." in n for n in all_names)
         if has_nh:
             layout = "nemotronh"
+        elif has_deepseek41:
+            layout = "deepseek41"
         elif has_nemochonk:
             layout = "nemochonk"
         elif has_ministral3:

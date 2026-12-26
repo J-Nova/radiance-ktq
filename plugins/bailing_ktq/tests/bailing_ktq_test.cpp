@@ -1091,7 +1091,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[1].get(), "all_reduce") == 85);
         assert(count_issued(b, v[1].get(), "add") == 0);
-        assert(count_issued(b, v[1].get(), "add_rmsnorm") == 84);
+        assert(count_issued(b, v[1].get(), "add_rmsnorm") == 48);
+        assert(count_issued(b, v[1].get(), "ktqi_nt_prep") == 37);
 
         assert(count_issued(b, v[2].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[2].get(), "all_reduce") == 85);
@@ -1119,7 +1120,8 @@ void test_tp2_prime_and_tp4_optimizations() {
             /* 1 embed + 42 attn + 2 dense MLP + 40 MoE * 2 passes = 125 */
             assert(count_issued(b, v[0].get(), "all_reduce") == 125);
             assert(count_issued(b, v[0].get(), "add") == 0);
-            assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
+            assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
+            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
         }
     }
 
@@ -1188,7 +1190,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[0].get(), "all_reduce") == 85);
         assert(count_issued(b, v[0].get(), "add") == 0);
-        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
+        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
         assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[1].get(), "all_reduce") == 3);
     }
@@ -1271,7 +1274,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[0].get(), "all_reduce") == 85);
         assert(count_issued(b, v[0].get(), "add") == 0);
-        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
+        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
         assert(count_issued(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
         assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 0);
         assert(count_issued(b, v[0].get(), "gemm_nt_f32") == 0);
@@ -1295,7 +1299,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         CHECK_PASSES(b, v);
         assert(count_issued(b, v[0].get(), "fill") == 1);
         assert(count_issued(b, v[0].get(), "add") == 0);
-        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
+        assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
         assert(count_issued(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
         assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 0);
         assert(count_issued(b, v[0].get(), "gemm_nt_f32") == 0);
@@ -2015,7 +2020,8 @@ void test_control_vector() {
             assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 83);
             assert(count_issued(b, v[0].get(), "all_reduce") == 2);
         } else {
-            assert(count_issued(b, v[0].get(), "add_rmsnorm") == 82);
+            assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
+            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
         }
         assert(count_issued(b, v[4].get(), "all_reduce") == (world == 4 ? 3 : world == 2 ? 1 : 0));
     }
@@ -2996,11 +3002,12 @@ void test_prefill_hardening() {
             assert(count_issued(b, v[0].get(), "ktqi_actq") == 46);
             assert(count_issued(b, v[0].get(), "add") == 0);
 
-            /* T=4 and T=16 (!aq_in.takes(T)): all 85 collectives fuse into ar_rmsnorm! */
+            /* T=4 and T=16 (!aq_in.takes(T)): all 85 collectives fuse into ar_rmsnorm, while
+             * L0..L1 non-AR MlpKTQ::aq_down activates form="f16" (2 ktqi_actq). */
             for (int pi : { 1, 2 }) {
                 assert(count_issued(b, v[(size_t)pi].get(), "ar_rmsnorm") == 85);
                 assert(count_issued(b, v[(size_t)pi].get(), "all_reduce") == 0);
-                assert(count_issued(b, v[(size_t)pi].get(), "ktqi_actq") == 0);
+                assert(count_issued(b, v[(size_t)pi].get(), "ktqi_actq") == 2);
                 assert(count_issued(b, v[(size_t)pi].get(), "add") == 0);
             }
 
@@ -3102,11 +3109,11 @@ void test_prefill_hardening() {
             0, 2);
         CHECK_PASSES(b, v);
         assert(count_issued(b, v[0].get(), "ktqi_actq") == 32);
-        assert(count_issued(b, v[1].get(), "ktqi_actq") == 0);
+        assert(count_issued(b, v[1].get(), "ktqi_actq") == 32);
         assert(count_issued(b, v[2].get(), "ktqi_actq") == 32);
         assert(count_issued(b, v[3].get(), "ktqi_actq") == 32);
         assert(count_issued(b, v[4].get(), "ktqi_actq") == 1);
-        assert(count_issued(b, v[5].get(), "ktqi_actq") == 0);
+        assert(count_issued(b, v[5].get(), "ktqi_actq") == 1);
     }
 
     /* (e) LingKdaKtq op_pf_out skips KTQ .record weights and clamps BF16 wt_output bytes to
@@ -3428,7 +3435,8 @@ void test_issue_255_router_f16_adaptive_mla() {
             assert(cnt_op(b2, v2[0].get(), "ar_rmsnorm") == 85);
             assert(cnt_op(b2, v2[0].get(), "ktqi_actq") == 0);
             assert(cnt_op(b2, v2[1].get(), "ktqi_actq") == 40);
-            assert(cnt_op(b2, v2[1].get(), "add_rmsnorm") == 44);
+            assert(cnt_op(b2, v2[1].get(), "add_rmsnorm") == 8);
+            assert(cnt_op(b2, v2[1].get(), "ktqi_nt_prep") == 37);
             assert(cnt_op(b2, v2[2].get(), "ktqi_actq") == 1);
             assert(cnt_op(b2, v2[3].get(), "ar_rmsnorm") == 2);
             assert(cnt_op(b2, v2[3].get(), "ktqi_actq") == 0);
@@ -3730,6 +3738,351 @@ void test_issue_396_fused_group_router() {
     printf("  -> OK\n");
 }
 
+void test_v2130_ntprep_aq_f16_opts_calib() {
+    printf("[TEST] v2.13.0 parity: ar_slots_bounded, plugin-options, KtqNtPrep, form=f16 AQ, calib_dir...\n");
+    EXPERTS_PLAIN = 0;
+    HAS_VIT_WEIGHTS = 0;
+    HAS_LINEAR_PROJ_WEIGHTS = 0;
+    FORCE_BETA_KTQI = 0;
+    FORCE_TOK_KTQI = 0;
+    FORCE_TOK_TQ = 0;
+    FORCE_ROUTER_BF16 = 0;
+
+    auto count_issued = [](const RadBuilder& b_, const RadCtx* c_, const char* name) {
+        int n = 0;
+        for (const auto& is : c_->issues)
+            if (const auto* o = b_.op_of(is.op); o && o->op == name) ++n;
+        return n;
+    };
+
+    /* 1. probe() ar_slots_bounded == 1 and RadOptionSpec table + plugin-options: int8-verify. */
+    {
+        MetaBuild mb;
+        RadModelMeta* m_probe = mb.finish(42, true, false);
+        RadArchProbe pr{};
+        assert(bailing_ktq::probe(m_probe, &pr) == RAD_OK && pr.ar_slots_bounded == 1);
+        assert(bailing_ktq::option_count() == 1);
+        const RadOptionSpec* os = bailing_ktq::option_at(0);
+        assert(os && os->key && std::strcmp(os->key, "int8-verify") == 0 &&
+               os->type == RAD_OPT_ENUM && os->deflt && std::strcmp(os->deflt, "auto") == 0 &&
+               os->n_values == 3 && os->help != nullptr);
+        assert(bailing_ktq::option_at(-1) == nullptr && bailing_ktq::option_at(1) == nullptr);
+
+        reg_ling_ktqi(42, false, true);
+        MetaBuild mb_opt;
+        RadModelMeta* m = mb_opt.finish(42, false, false);
+        for (int l = 0; l < 42; ++l) {
+            char k[128];
+            if ((l + 1) % 6 == 0) {
+                std::snprintf(k, sizeof k, "ktq.act.blk.%d.attn_q.weight", l);
+                mb_opt.kv(k, "a8g128");
+            } else {
+                for (const char* sfx : { "attn_qkv", "attn_forget", "attn_gate" }) {
+                    std::snprintf(k, sizeof k, "ktq.act.blk.%d.%s.weight", l, sfx);
+                    mb_opt.kv(k, "a8g128");
+                }
+            }
+            if (l < 2) {
+                std::snprintf(k, sizeof k, "ktq.act.blk.%d.ffn_gate_up.weight", l);
+                mb_opt.kv(k, "a8g128");
+                std::snprintf(k, sizeof k, "ktq.act.blk.%d.ffn_down.weight", l);
+                mb_opt.kv(k, "a8g128");
+            }
+        }
+        mb_opt.kp.clear();
+        mb_opt.vp.clear();
+        for (size_t i = 0; i < mb_opt.keys.size(); ++i) {
+            mb_opt.kp.push_back(mb_opt.keys[i].c_str());
+            mb_opt.vp.push_back(mb_opt.vals[i].c_str());
+        }
+        m->n_kv = (int)mb_opt.keys.size();
+        m->kv_key = mb_opt.kp.data();
+        m->kv_val = mb_opt.vp.data();
+
+        /* int8-verify=off lowers int8_verify to 0 and expands form=f16 band to M=2..128. */
+        RadParam opt_off{};
+        opt_off.key = "int8-verify";
+        opt_off.kind = RAD_P_STR;
+        opt_off.sval = "off";
+        m->options = &opt_off;
+        m->n_options = 1;
+        {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 1, 256, 0);
+            assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            for (const auto& op : b.ops) {
+                if (op.op != "ktqi_dense") continue;
+                const RecParam* iv = rad_fake::param(&op, "int8_verify");
+                assert(iv && iv->ival == 0);
+            }
+            const auto& mdl = bailing_ktq::g_model[0];
+            assert(mdl.layers[0].kda.aq_in.min_rows == KTQI_AQ_MIN_ROWS);
+            assert(mdl.layers[0].kda.aq_in.op_f16 != 0 &&
+                   mdl.layers[0].kda.aq_in.f16_max_rows == KTQI_AQ_MIN_ROWS - 1);
+            assert(mdl.layers[0].mlp.aq_down.op_f16 != 0 &&
+                   mdl.layers[0].mlp.aq_down.f16_max_rows == KTQI_AQ_MIN_ROWS - 1);
+            auto pf64 = rad_fake::kit(b, {}, { 64 }, 64);
+            auto v = rad_fake::run_passes(b, bailing_ktq::step, { pf64.get() }, 0, 1);
+            CHECK_PASSES(b, v);
+            assert(count_issued(b, v[0].get(), "ktqi_actq") == 46);
+        }
+
+        /* Invalid int8-verify option is rejected cleanly. */
+        RadParam opt_bad{};
+        opt_bad.key = "int8-verify";
+        opt_bad.kind = RAD_P_STR;
+        opt_bad.sval = "invalid";
+        m->options = &opt_bad;
+        m->n_options = 1;
+        {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 1, 128, 0);
+            assert(bailing_ktq::declare(&b, m, &ctx) == RAD_E_INVAL);
+        }
+        m->options = nullptr;
+        m->n_options = 0;
+    }
+
+    /* 2. KtqNtPrep across Mode::Unfused, Mode::Fg, MlpKTQ, and MoeQKTQ shared gate_up. */
+    {
+        reg_ling_ktqi(42, false, true);
+        for (int l = 2; l < 42; ++l) {
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_shexp.weight", l);
+            V3_ALL_NAMES.push_back(nm);
+            V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 96, KTQI_CB_MAD, 1, 1536, 2560, 0 });
+        }
+        V3_WEIGHTS = V3_ALL.data();
+        N_V3 = (int)V3_ALL.size();
+
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, false, false);
+
+        /* 2a. TP1 Unfused KDA (35) + MlpKTQ (2) + MoeQKTQ shared (40) = 77 ktqi_nt_prep ops. */
+        {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 1, 128, 0);
+            assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            assert(bailing_ktq::g_model[0].layers[0].kda.prep_in.op != 0 &&
+                   bailing_ktq::g_model[0].layers[0].kda.prep_in.planes == 3);
+            assert(bailing_ktq::g_model[0].layers[0].mlp.prep_in.op != 0 &&
+                   bailing_ktq::g_model[0].layers[0].mlp.prep_in.planes == 2);
+            assert(bailing_ktq::g_model[0].layers[2].moe.prep_sh_gu.op != 0 &&
+                   bailing_ktq::g_model[0].layers[2].moe.prep_sh_gu.planes == 2);
+            auto dc1 = rad_fake::kit(b, { 1 }, {});
+            auto ver4 = rad_fake::kit(b, { 4 }, {});
+            auto pf32 = rad_fake::kit(b, {}, { 32 }, 32);
+            auto v = rad_fake::run_passes(b, bailing_ktq::step,
+                                          { dc1.get(), ver4.get(), pf32.get() }, 0, 1);
+            CHECK_PASSES(b, v);
+            for (int pi : { 0, 1, 2 })
+                assert(count_issued(b, v[(size_t)pi].get(), "ktqi_nt_prep") == 77);
+        }
+
+        /* 2b. TP2 exact wire keeps 85 ar_rmsnorm at T=4 and issues prep_in.issue_plain (77). */
+        {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+            assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            auto dc1 = rad_fake::kit(b, { 1 }, {});
+            auto ver4 = rad_fake::kit(b, { 4 }, {});
+            auto v = rad_fake::run_passes(b, bailing_ktq::step, { dc1.get(), ver4.get() }, 0, 2);
+            CHECK_PASSES(b, v);
+            assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 85);
+            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 77);
+            assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 85);
+            assert(count_issued(b, v[1].get(), "ktqi_nt_prep") == 77);
+        }
+
+        /* 2c. nt_prep_off test pin disables ktqi_nt_prep cleanly. */
+        rad::ktq::ktq_test_pins().nt_prep_off = true;
+        {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 1, 128, 0);
+            assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            assert(rad_fake::count_op(b, "ktqi_nt_prep") == 0);
+        }
+        rad::ktq::ktq_test_pins().nt_prep_off = false;
+    }
+
+    /* 2d. Mode::Fg with a8g128 on TP2 exact: T=4 keeps 85 ar_rmsnorm + 35 ktqi_nt_prep plain. */
+    {
+        V3_ALL.clear();
+        V3_ALL_NAMES.clear();
+        V3_ALL_NAMES.reserve(256);
+        V3_ALL.reserve(256);
+        const int64_t E = 2560, W = 4096, QW = 6144, FF = 6144, V = 157184;
+        auto add = [&](const char* fmt, int l, int64_t rows, int64_t cols, int stacked, int r16 = 0) {
+            char nm[96];
+            std::snprintf(nm, sizeof nm, fmt, l);
+            V3_ALL_NAMES.push_back(nm);
+            V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, KTQI_CB_MAD, stacked, rows, cols, r16 });
+        };
+        for (int l = 0; l < 42; ++l) {
+            if ((l + 1) % 6 == 0) {
+                add("blk.%d.attn_q.weight", l, QW, E, 0);
+                add("blk.%d.attn_output.weight", l, E, W, 0);
+            } else {
+                add("blk.%d.attn_qkv.weight", l, 3 * W, E, 0);
+                add("blk.%d.attn_fg.weight", l, 2 * W, E, 1);
+                add("blk.%d.attn_output.weight", l, E, W, 0);
+            }
+            if (l < 2) {
+                add("blk.%d.ffn_gate_up.weight", l, 2 * FF, E, 1);
+                add("blk.%d.ffn_down.weight", l, E, FF, 0);
+            }
+        }
+        V3_ALL_NAMES.push_back("output.weight");
+        V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 96, KTQI_CB_MAD, 0, V, E, 1 });
+        V3_WEIGHTS = V3_ALL.data();
+        N_V3 = (int)V3_ALL.size();
+
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, false, false);
+        for (int l = 0; l < 42; ++l) {
+            char k[128];
+            if ((l + 1) % 6 == 0) {
+                std::snprintf(k, sizeof k, "ktq.act.blk.%d.attn_q.weight", l);
+                mb.kv(k, "a8g128");
+            } else {
+                for (const char* sfx : { "attn_qkv", "attn_fg" }) {
+                    std::snprintf(k, sizeof k, "ktq.act.blk.%d.%s.weight", l, sfx);
+                    mb.kv(k, "a8g128");
+                }
+            }
+        }
+        mb.kp.clear();
+        mb.vp.clear();
+        for (size_t i = 0; i < mb.keys.size(); ++i) {
+            mb.kp.push_back(mb.keys[i].c_str());
+            mb.vp.push_back(mb.vals[i].c_str());
+        }
+        m->n_kv = (int)mb.keys.size();
+        m->kv_key = mb.kp.data();
+        m->kv_val = mb.vp.data();
+
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+        assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        assert(bailing_ktq::g_model[0].layers[0].kda.aq_in.op_f16 == 0);
+        assert(bailing_ktq::g_model[0].layers[0].kda.prep_in.op != 0 &&
+               bailing_ktq::g_model[0].layers[0].kda.prep_in.min_rows == 2 &&
+               bailing_ktq::g_model[0].layers[0].kda.prep_in.max_rows == 16);
+        auto dc1 = rad_fake::kit(b, { 1 }, {});
+        auto ver4 = rad_fake::kit(b, { 4 }, {});
+        auto ver32 = rad_fake::kit(b, { 32 }, {});
+        auto v = rad_fake::run_passes(b, bailing_ktq::step,
+                                      { dc1.get(), ver4.get(), ver32.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, v[0].get(), "ktqi_actq") == 42);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 2);
+        assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 85);
+        assert(count_issued(b, v[1].get(), "ktqi_nt_prep") == 37);
+        assert(count_issued(b, v[1].get(), "ktqi_actq") == 0);
+        assert(count_issued(b, v[2].get(), "ktqi_actq") == 42);
+        assert(count_issued(b, v[2].get(), "ktqi_nt_prep") == 2);
+    }
+
+    /* 3. form="f16" AQ on TP1/TP4 (a8g128 + fp8g128/i8g128 + q_lora=256) and aq_f16_off pin. */
+    {
+        reg_ling_ktqi(6, false, true);
+        V3_ALL.push_back({ "blk.5.attn_q_a.weight", 64, KTQI_CB_MAD, 0, 256, 2560, 0 });
+        V3_ALL.push_back({ "blk.5.attn_q_b.weight", 64, KTQI_CB_MAD, 0, 6144, 256, 0 });
+        V3_WEIGHTS = V3_ALL.data();
+        N_V3 = (int)V3_ALL.size();
+
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(6, false, false);
+        for (size_t i = 0; i < mb.keys.size(); ++i)
+            if (mb.keys[i] == "q_lora_rank") mb.vals[i] = "256";
+        mb.kv("ktq.act.blk.0.ffn_down.weight", "fp8g128");
+        mb.kv("ktq.act.blk.1.ffn_down.weight", "i8g128");
+        mb.kv("ktq.act.blk.5.attn_q_a.weight", "a8g128");
+        mb.kv("ktq.act.blk.5.attn_q_b.weight", "fp8g128");
+        mb.kp.clear();
+        mb.vp.clear();
+        for (size_t i = 0; i < mb.keys.size(); ++i) {
+            mb.kp.push_back(mb.keys[i].c_str());
+            mb.vp.push_back(mb.vals[i].c_str());
+        }
+        m->n_kv = (int)mb.keys.size();
+        m->kv_key = mb.kp.data();
+        m->kv_val = mb.vp.data();
+
+        for (int world : { 1, 4 }) {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, world, 128, 0);
+            assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            const auto& mdl = bailing_ktq::g_model[0];
+            assert(mdl.layers[0].mlp.aq_down.op_f16 != 0);
+            assert(mdl.layers[1].mlp.aq_down.op_f16 != 0);
+            assert(mdl.layers[5].attn.aq_in.op_f16 != 0);
+            assert(mdl.layers[5].attn.aq_qb.op_f16 != 0);
+            auto ver4 = rad_fake::kit(b, { 4 }, {});
+            auto v = rad_fake::run_passes(b, bailing_ktq::step, { ver4.get() }, 0, world);
+            CHECK_PASSES(b, v);
+            assert(count_issued(b, v[0].get(), "ktqi_actq") == 4);
+        }
+
+        rad::ktq::ktq_test_pins().aq_f16_off = true;
+        {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 1, 128, 0);
+            assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            assert(bailing_ktq::g_model[0].layers[0].mlp.aq_down.op_f16 == 0);
+            assert(bailing_ktq::g_model[0].layers[5].attn.aq_in.op_f16 == 0);
+        }
+        rad::ktq::ktq_test_pins().aq_f16_off = false;
+    }
+
+    /* 4. RadBuildCtx::calib_dir / calib_layer_lo..hi / calib_tokens parity with BF16 experts. */
+    {
+        reg_ling_ktqi(42, false, true);
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, false, false);
+        EXPERTS_PLAIN = 1;
+        {
+            EnvGuard ce("RADIANCE_CALIB_EXPERTS");
+            setenv("RADIANCE_CALIB_EXPERTS", "0", 1);
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+            ctx.calib_dir = "/tmp/bailing_calib_dir";
+            ctx.calib_layer_lo = 2;
+            ctx.calib_layer_hi = 4;
+            ctx.calib_tokens = 256;
+            assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            const auto& mdl = bailing_ktq::g_model[0];
+            /* calib_dir forces EP (whole experts per rank) instead of width-sharded. */
+            assert(mdl.layers[2].moe.c.n_expert == 256);
+            assert(mdl.layers[2].moe.c.n_ff_exp == 768);
+            assert(mdl.layers[2].moe.op_gram_gu != 0 && mdl.layers[2].moe.op_gram_dn != 0);
+            assert(mdl.layers[3].moe.op_gram_gu != 0 && mdl.layers[3].moe.op_gram_dn != 0);
+            assert(mdl.layers[4].moe.op_gram_gu == 0 && mdl.layers[4].moe.op_gram_dn == 0);
+            assert(mdl.layers[2].moe.c.calib_out_dir() &&
+                   std::string(mdl.layers[2].moe.c.calib_out_dir()) == "/tmp/bailing_calib_dir");
+            assert(mdl.layers[2].moe.c.calib_rows_goal() == 256);
+
+            auto ver4 = rad_fake::kit(b, { 4 }, {});
+            auto v = rad_fake::run_passes(b, bailing_ktq::step, { ver4.get() }, 0, 2);
+            CHECK_PASSES(b, v);
+            assert(count_issued(b, v[0].get(), "gram_accum") == 4);
+        }
+        EXPERTS_PLAIN = 0;
+    }
+
+    reg_ling_ktqi(42, true, true);
+    printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -3748,6 +4101,7 @@ int main() {
     test_issue_255_router_f16_adaptive_mla();
     test_int8_records();
     test_issue_396_fused_group_router();
+    test_v2130_ntprep_aq_f16_opts_calib();
     assert(radtest::failures().load() == 0);
     printf("bailing_ktq_test: all checks passed\n");
     return 0;

@@ -2803,8 +2803,17 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                                RAD_SHARD_COL, grp_layer(l), 0, nullptr, &wt_sh_dn,
                                                g.world, sh_lo, sh_hi, sh_tot));
             if (!c.situ && sh_limit <= 0 && w.aq) {
-                RAD_ARCH_TRY(aq_sh_dn.declare(b, c.rows, c.n_ff_shared, "silu_mul", 0.0, 0.0,
-                                              g.act_dtype, {&wt_sh_dn}, w.aq, w.sgu, 0, 0, 0));
+                if (ktq_act_is_twopass_prefill_str(wt_sh_dn.act)) {
+                    const bool prev_f16w = w.aq->allow_f16_weights;
+                    w.aq->allow_f16_weights = true;
+                    const int rc_shd = aq_sh_dn.declare(b, c.rows, c.n_ff_shared, "silu_mul", 0.0, 0.0,
+                                                        g.act_dtype, {&wt_sh_dn}, w.aq, w.sgu, 0, 0, 0);
+                    w.aq->allow_f16_weights = prev_f16w;
+                    RAD_ARCH_TRY(rc_shd);
+                } else {
+                    RAD_ARCH_TRY(aq_sh_dn.declare(b, c.rows, c.n_ff_shared, "silu_mul", 0.0, 0.0,
+                                                  g.act_dtype, {&wt_sh_dn}, w.aq, w.sgu, 0, 0, 0));
+                }
                 if (aq_sh_dn.aq) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq));
                 if (aq_sh_dn.aq_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq_xb));
                 if (aq_sh_dn.aq_f16) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq_f16));
@@ -4010,7 +4019,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
             calib_done = true;
             if (layer == 0)
                 std::fprintf(stderr, "radiance: calibration wrote layer Hessians after %lld "
-                                     "tokens to %s%s\n", calib_rows, dir,
+                                     "tokens to %s%s\n", calib_rows, dir ? dir : "(null)",
                              (a && bb && ce) ? "" : ", with errors");
         }
     }
