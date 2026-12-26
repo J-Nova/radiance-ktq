@@ -1,4 +1,4 @@
-# gemma4-26b-a4b-ktq.recipe -- Gemma 4 26B-A4B (padded: experts 768, dense arm 2560) over an
+# gemma4-26b-a4b-ktq.recipe -- Gemma 4 26B-A4B (padded: experts 768, dense arm 2560) over a
 # KTQ output level <level>.
 #
 #   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
