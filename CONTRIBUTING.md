@@ -52,7 +52,7 @@ All plugin work happens publicly on [`git.radiance.stilldeadco.de/ktquant/radian
 ```
 
 - **Types:** `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `chore`. Mark breaking changes with `!` after `<scope>` and a `BREAKING CHANGE:` footer.
-- **Scopes:** `ktqi`, `ktquant`, `hyv4flash`, `libr4d_hy4flash`, `libr4d_bailing`, `ricursive_ktq`, `libr4d_ricursive`, `qwen4_ktq`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `qwen35_ktq`, `gemma4_ktq`, `libr4d_gemma4`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `deepseek41_ktq`, `libr4d_deepseek41`, `museglimmer_ktq`, `libr4d_museglimmer`, `nemochonk_ktq`, `libr4d_nemochonk`, `docker`, `tools`, `examples`, `docs`, `release`, `repo`.
+- **Scopes:** `ktqi`, `ktqi_heph`, `ktquant`, `hyv4flash`, `libr4d_hy4flash`, `libr4d_bailing`, `ricursive_ktq`, `libr4d_ricursive`, `qwen4_ktq`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `qwen35_ktq`, `gemma4_ktq`, `libr4d_gemma4`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `deepseek41_ktq`, `libr4d_deepseek41`, `museglimmer_ktq`, `libr4d_museglimmer`, `nemochonk_ktq`, `libr4d_nemochonk`, `docker`, `tools`, `examples`, `docs`, `release`, `repo`.
 
 ## Required Verification Before Merging
 

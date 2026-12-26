@@ -33,7 +33,7 @@ python3 tools/radisa_audit_oot.py build-hip/radiance_home --target gfx1201 --str
 
 ## Repository Map
 
-- `plugins/`: Kernel plugins (`ktqi`, `libr4d_*` delta kernels), `ktquant` importer/recipes, and `*_ktq` architecture plugins.
+- `plugins/`: Kernel plugins (`ktqi`, `ktqi_heph`, `libr4d_*` delta kernels), `ktquant` importer/recipes, and `*_ktq` architecture plugins.
 - `common/`: Shared `ktqimport` codecs (`ktq_hpack`, `ktq_eblock`), `ktq_arch` block helpers, `r4d_chain.h`, and common tests.
 - `tools/`: Lint, CI config/recipe validators, ABI sync (`bump_radiance_version.py`), ISA/chain/spill audits, and release scripts.
 - `docs/`: Canonical docs (`BUILD.md`, `ENVIRONMENT.md`, `AUTOMATION.md`, `FEATURE_PARITY.md`, `GLOSSARY.md`).
