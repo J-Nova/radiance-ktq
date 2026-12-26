@@ -2500,7 +2500,6 @@ void test_tp4_dsa_row_shard() {
             assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 256, 512, &e_qn) == RAD_OK);
             assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 256, 512, &e_qr) == RAD_OK);
             assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 128, 512, &e_hd) == RAD_OK);
-            b.encs.insert(b.encs.begin(), { ".index_head.", e_hd });
             b.encs.insert(b.encs.begin(), { ".index_query_rope.", e_qr });
             b.encs.insert(b.encs.begin(), { ".index_query_nope.", e_qn });
             b.encs.insert(b.encs.begin(), { ".index_key.", e_hd });
