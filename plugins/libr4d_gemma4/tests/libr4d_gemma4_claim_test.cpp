@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
     const int ns = sc_count();
     const int nk = k_count();
     assert(ns == 12);
-    assert(nk == 40);  /* 35 base + 5 _host twins */
+    assert(nk == 44);  /* 39 base + 5 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
         }
     }
     assert(n_coll == 10);
-    assert(n_attn_scratch == 20);
+    assert(n_attn_scratch == 24);
     assert(p2p_ar.size() == 5 && host_ar.size() == 5);
     for (const auto& kv : p2p_ar) {
         const auto it = host_ar.find(kv.first + "_host");
@@ -270,12 +270,19 @@ int main(int argc, char** argv) {
             assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
         }
 
-        /* h512 decode rows sit at priority 55 (above WINDOW=50, below PREFILL=60). */
+        /* h512 decode + prefill rows sit at priority 65 (above WINDOW=50 and PREFILL=60) with uncapped q_len >= 1. */
         for (const char* nm : { "g4_attn_qrow_h512_gqa16_i8", "g4_attn_qrow_h512_gqa8_bf16",
                                 "g4_attn_qrow_h512_gqa8_i8", "g4_attn_qrow_h512_gqa4_bf16",
-                                "g4_attn_qrow_h512_gqa4_i8" }) {
+                                "g4_attn_qrow_h512_gqa4_i8", "g4_attn_qrow_h512_gqa2_bf16",
+                                "g4_attn_qrow_h512_gqa2_i8" }) {
             const RadKernelInfo* k = by_name[nm];
-            assert(k != nullptr && k->priority == R4D_PRIO_G4_ATTN_H512);
+            assert(k != nullptr && k->priority == R4D_PRIO_G4_ATTN_H512 && k->priority > 60);
+            const RadConstraint* cq = find_constraint(k, "q_len");
+            assert(cq != nullptr && cq->op == RAD_C_GE && cq->ival == 1);
+            int n_qlen_c = 0;
+            for (int ci = 0; ci < k->n_constraints; ++ci)
+                if (std::strcmp(k->constraints[ci].key, "q_len") == 0) ++n_qlen_c;
+            assert(n_qlen_c == 1);
         }
         const RadKernelInfo* h512 = by_name["g4_attn_qrow_h512_gqa16_i8"];
         RadParam pa[] = {
@@ -321,6 +328,6 @@ int main(int argc, char** argv) {
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_gemma4_claim_test (12 schemas, 40 chained kernels [35+5 host], 10 collectives [abi=2])\n");
+    std::printf("PASS libr4d_gemma4_claim_test (12 schemas, 44 chained kernels [39+5 host], 10 collectives [abi=2])\n");
     return 0;
 }

@@ -325,12 +325,12 @@ static const RadConstraint cQNormRopeH512[] = {
 
 /* h256 windowed WMMA split-KV decode/verify (E4B gqa=4 W=512, E2B gqa=8 W=512; prefill and window=0 stay on stock). */
 static const RadConstraint cAttnH256Gqa4WinBf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 8), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 256), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH256Gqa4WinI8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 8), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 256), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -345,34 +345,44 @@ static const RadConstraint cAttnH256Gqa8WinI8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
-/* h512 WMMA split-KV decode/verify (12B TP1 gqa=16 qrow/paged, 31B/E2B gqa=8, E4B gqa=4; prefill stays on stock). */
+/* h512 WMMA split-KV decode/verify + MT_Q=2 R=128 FlashAttention prefill (gqa=2/4/8/16, bf16 & i8 KV). */
 static const RadConstraint cAttnH512Gqa16Bf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa16I8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnH512Gqa8Bf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa8I8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnH512Gqa4Bf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa4I8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnH512Gqa2Bf16[] = {
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH512Gqa2I8[] = {
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 2),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -691,12 +701,48 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
     { "g4_attn_paged_h512_gqa4_i8", "attn_paged", "attn",
-      "Chained 0-spill WMMA split-KV causal paged attention (head_dim=512, gqa=4, i8 KV)",
-      "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
-      "NS=4 DQ=128 split-KV WMMA h512 gqa=4 paged decode/verify for E4B global layers (i8 KV)",
+      "Chained 0-spill WMMA split-KV + R=128 FlashAttention (head_dim=512, gqa=4, i8 KV)",
+      "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len >= 1, i8 KV",
+      "NS=4 DQ=128 split-KV decode/verify and MT_Q=2 R=128 prefill for E4B/31B-TP4 global layers (i8 KV)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
       ROW(cAttnH512Gqa4I8), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_h512_gqa4_i8,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_h512_gqa2_bf16", "attn_paged_qrow", "attn",
+      "Chained 0-spill WMMA split-KV + R=128 FlashAttention qrow (head_dim=512, gqa=2, bf16 KV)",
+      "head_dim=512, gqa=2, block_size=16, causal=1, window >= 0, q_len >= 1, bf16 KV",
+      "NS=4 DQ=128 split-KV decode/verify and MT_Q=2 R=128 prefill for E4B-TP4 / 31B-TP8 global layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa2Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa2_bf16,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_h512_gqa2_i8", "attn_paged_qrow", "attn",
+      "Chained 0-spill WMMA split-KV + R=128 FlashAttention qrow (head_dim=512, gqa=2, i8 KV)",
+      "head_dim=512, gqa=2, block_size=16, causal=1, window >= 0, q_len >= 1, i8 KV",
+      "NS=4 DQ=128 split-KV decode/verify and MT_Q=2 R=128 prefill for E4B-TP4 / 31B-TP8 global layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa2I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa2_i8,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h512_gqa2_bf16", "attn_paged", "attn",
+      "Chained 0-spill WMMA split-KV + R=128 FlashAttention paged (head_dim=512, gqa=2, bf16 KV)",
+      "head_dim=512, gqa=2, block_size=16, causal=1, window >= 0, q_len >= 1, bf16 KV",
+      "NS=4 DQ=128 split-KV decode/verify and MT_Q=2 R=128 prefill for E4B-TP4 / 31B-TP8 global layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa2Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa2_bf16,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h512_gqa2_i8", "attn_paged", "attn",
+      "Chained 0-spill WMMA split-KV + R=128 FlashAttention paged (head_dim=512, gqa=2, i8 KV)",
+      "head_dim=512, gqa=2, block_size=16, causal=1, window >= 0, q_len >= 1, i8 KV",
+      "NS=4 DQ=128 split-KV decode/verify and MT_Q=2 R=128 prefill for E4B-TP4 / 31B-TP8 global layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa2I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h512_gqa2_i8,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
 };
