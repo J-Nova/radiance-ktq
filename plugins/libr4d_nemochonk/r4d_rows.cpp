@@ -3711,13 +3711,25 @@ static bool env_on(const char* name) {
     return !(e && e[0] == '0' && !e[1]);
 }
 
-static bool env_opt_in(const char* name) {
-    const char* e = std::getenv(name);
-    return e && e[0] == '1' && !e[1];
+static bool is_overlap_collective(const RadKernelInfo* k) {
+    if (!k || !k->constraints) return false;
+    for (int j = 0; j < k->n_constraints; ++j) {
+        if (k->constraints[j].key &&
+            std::strcmp(k->constraints[j].key, "overlap") == 0 &&
+            k->constraints[j].op == RAD_C_EQ &&
+            k->constraints[j].ival == 1)
+            return true;
+    }
+    return false;
 }
 
 static bool is_unchained_prefill(const RadKernelInfo* k) {
     if (!k) return false;
+    if (k->launch == r4d_rad_nemo_ar_nrank_wres_write_read_wht6_i8g ||
+        k->launch == r4d_rad_nemo_ar_nrank_wres_write_read2_wht6_i8g ||
+        k->launch == r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm) {
+        return is_overlap_collective(k);
+    }
     return k->launch == r4d_rad_nemo_gemm_nt_f32_wmma ||
            k->launch == r4d_rad_nemo_mqa_sparse_pair_h256 ||
            k->launch == r4d_rad_nemo_gdp_chunk ||
@@ -3725,17 +3737,14 @@ static bool is_unchained_prefill(const RadKernelInfo* k) {
            k->launch == r4d_rad_nemo_dsa_token_score_h8 ||
            k->launch == r4d_rad_nemo_ar_wres_write_read_wht6_i8g ||
            k->launch == r4d_rad_nemo_ar_wres_write_read2_wht6_i8g ||
-           k->launch == r4d_rad_nemo_ar_wres_write_readout_wht6_rmsnorm ||
-           k->launch == r4d_rad_nemo_ar_nrank_wres_write_read_wht6_i8g ||
-           k->launch == r4d_rad_nemo_ar_nrank_wres_write_read2_wht6_i8g ||
-           k->launch == r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm;
+           k->launch == r4d_rad_nemo_ar_wres_write_readout_wht6_rmsnorm;
 }
 
 static const std::vector<const RadKernelInfo*>& active_kernels() {
     static const std::vector<const RadKernelInfo*> v = [] {
         const bool en_kpar2    = env_on("RADIANCE_NEMO_I8KPAR2");
         const bool en_ext      = env_on("RADIANCE_NEMO_I8KPAR2_EXT");
-        const bool en_iq8r     = env_opt_in("RADIANCE_NEMO_I8KPAR2_IQ8R");
+        const bool en_iq8r     = env_on("RADIANCE_NEMO_I8KPAR2_IQ8R");
         const bool en_relu2    = env_on("RADIANCE_NEMO_RELU2_I8G");
         const bool en_mqa_oq   = env_on("RADIANCE_NEMO_MQA_PAIR_OQ");
         const bool en_dsa_fast = env_on("RADIANCE_NEMO_DSA_SCORE_FAST");
@@ -3769,18 +3778,6 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     const auto& v = active_kernels();
     if (i < 0 || (size_t)i >= v.size()) return nullptr;
     return v[(size_t)i];
-}
-
-static bool is_overlap_collective(const RadKernelInfo* k) {
-    if (!k || !k->constraints) return false;
-    for (int j = 0; j < k->n_constraints; ++j) {
-        if (k->constraints[j].key &&
-            std::strcmp(k->constraints[j].key, "overlap") == 0 &&
-            k->constraints[j].op == RAD_C_EQ &&
-            k->constraints[j].ival == 1)
-            return true;
-    }
-    return false;
 }
 
 extern "C" int rad_kernel_collective(int i) {

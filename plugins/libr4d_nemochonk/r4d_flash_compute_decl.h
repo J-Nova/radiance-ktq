@@ -71,7 +71,7 @@ static inline int r4d_nemo_i8_kpar2_pick_flash(long long N, long long K, long lo
         const long long ngrp = K / 128;
         const int grid = (pref == 64) ? 64 : 128;
         const int kw   = (grid == 64 && (ngrp % 6) == 0) ? 6 : 3;
-        if (grid * kw > 384 || ngrp < (long long)kw) return 0;
+        if ((!r4d_nemo_i8_chain_unbounded() && grid * kw > 384) || ngrp < (long long)kw) return 0;
         if (out_np)   *out_np   = 2;
         if (out_kw)   *out_kw   = kw;
         if (out_grid) *out_grid = grid;
@@ -85,9 +85,11 @@ static inline int r4d_nemo_i8_kpar2_pick_flash(long long N, long long K, long lo
         const long long kmin = (group == 128) ? 384 : 1024;
         if (K < kmin || K > 12288 || (K % group) != 0) return 0;
         const long long ngrp = K / group;
-        const int grid = 64;
-        const int kw = (ngrp == 22) ? 2 : (((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3));
-        if (grid * kw > 384 || ngrp < (long long)kw) return 0;
+        /* Exact paired grid = N / 32 for 1536 (48) and 1792 (56); 64 (full GPU) for 1024; 56 for 896. */
+        const int grid = (N >= 1536 && blocks_pref == 0) ? (int)(N / 32)
+                                                         : ((N == 896) ? 56 : 64);
+        const int kw = (ngrp == 22) ? 4 : (((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3));
+        if ((!r4d_nemo_i8_chain_unbounded() && grid * kw > 384) || ngrp < (long long)kw) return 0;
         if (out_np)   *out_np   = 1;
         if (out_kw)   *out_kw   = kw;
         if (out_grid) *out_grid = grid;
