@@ -3133,10 +3133,74 @@ void test_issue_202_draft_head_off_zero_tok_and_head_junctions() {
         assert(h_add == 0 && h_scale == 0);
         if (world == 1) {
             assert(h_junc == 8 && h_ar_sw == 0 && h_ar == 0);
+        } else if (world == 2) {
+            /* TP2 column-shards ln_pre (b_e on Rank 0, b_hn on Rank 1) and fuses j_pre + 8 layer ARs. */
+            assert(h_junc == 0 && h_ar_sw == 9 && h_ar == 1);
+            /* Verify Rank 1 (b_hn persistent path) passes lint_step cleanly too. */
+            RadBuilder b1;
+            RadBuildCtx ctx1 = spec_ctx(1, 2, 3);
+            ctx1.tp_wire_lossy = 1; ctx1.tp_wire_min_bytes = 131072;
+            assert(gemma4_ktq::declare(&b1, &meta, &ctx1) == RAD_OK);
+            RadCtx ct1; ct1.b = &b1; ct1.rank = 1; ct1.world = 2; ct1.batch = &tb;
+            RadCtx ch1; ch1.b = &b1; ch1.rank = 1; ch1.world = 2; ch1.batch = &hb;
+            RadCtx cr1; cr1.b = &b1; cr1.rank = 1; cr1.world = 2; cr1.batch = &rb;
+            gemma4_ktq::step(&ct1, &tb);
+            gemma4_ktq::step(&ch1, &hb);
+            gemma4_ktq::step(&cr1, &rb);
+            assert(ct1.step_fail.empty() && ch1.step_fail.empty() && cr1.step_fail.empty());
+            assert(report_lint(lint_step(b1, { &ct1, &ch1, &cr1 })) == 0);
         } else {
             /* Only embed_lookup's all_reduce (BF16 tok table) runs standalone; all 8 head ARs fold. */
             assert(h_junc == 0 && h_ar_sw == 8 && h_ar == 1);
         }
+    }
+
+    /* 4. Quantized Assistant Head (mtp.blk.0..3.* ktqi): fuses gelu_mul into ktqi_actq and
+     *    g4_ar_sandwich_rmsnorm_rot across j_pre, j_am, and j_ma at TP2 (Issue #507). */
+    {
+        fill_container(0, 12, 88);
+        for (int l = 0; l < 4; ++l) {
+            const bool gl = (l == 3);
+            const int64_t qd = 32 * (gl ? 512 : 256);
+            auto add_h = [&](const char* nm, int st, int64_t r, int64_t c) {
+                g_v3.push_back({ "mtp.blk." + std::to_string(l) + "." + nm + ".weight", 88, KTQI_CB_MAD, st, r, c });
+            };
+            add_h("attn_q", 0, qd, 1024);
+            add_h("attn_o", 0, 1024, qd);
+            add_h("ffn_gate_up", 1, 2 * 4096, 1024);
+            add_h("ffn_down", 0, 1024, 4096);
+        }
+        g_v3.push_back({ "mtp.pre_proj.weight", 96, KTQI_CB_MAD, 0, 1024, 2 * 5376 });
+        g_v3.push_back({ "mtp.post_proj.weight", 96, KTQI_CB_MAD, 0, 5376, 1024 });
+        g_v3.push_back({ "mtp.output.weight", 88, KTQI_CB_MAD, 0, 262144, 1024 });
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = spec_ctx(0, world, 3);
+            assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+            RadBatch tb = decode_batch(), hb = decode_batch(), rb = decode_batch();
+            hb.draft_pass = -1; hb.n_draft_out = hb.n_tok;
+            rb.draft_pass = 1;
+            RadCtx ct; ct.b = &b; ct.rank = 0; ct.world = world; ct.batch = &tb;
+            RadCtx ch; ch.b = &b; ch.rank = 0; ch.world = world; ch.batch = &hb;
+            RadCtx cr; cr.b = &b; cr.rank = 0; cr.world = world; cr.batch = &rb;
+            gemma4_ktq::step(&ct, &tb);
+            gemma4_ktq::step(&ch, &hb);
+            gemma4_ktq::step(&cr, &rb);
+            assert(ct.step_fail.empty() && ch.step_fail.empty() && cr.step_fail.empty());
+            assert(report_lint(lint_step(b, { &ct, &ch, &cr })) == 0);
+            int h_gelu = 0, h_rot = 0, h_ktqi = 0;
+            for (const std::string& o : issued_ops(b, cr)) {
+                h_gelu += (o == "gelu_mul");
+                h_rot  += (o == "g4_ar_sandwich_rmsnorm_rot");
+                h_ktqi += (o == "ktqi_dense");
+            }
+            assert(h_ktqi == 19);   /* pre_proj + 4x4 body + output + post_proj */
+#ifdef KTQI_AQ_HAS_FORM_F16
+            assert(h_gelu == 0);    /* all 4 head ffn_down linears fuse gelu_mul into ktqi_actq */
+            if (world == 2) assert(h_rot == 8);   /* j_pre + 4 j_am + 3 j_ma */
+#endif
+        }
+        g_v3.clear();
     }
 
     printf("  -> OK (draft_head_off, T <= 0 guard, Assistant Head 8 fused junctions + h512 qrow)\n");
@@ -3789,7 +3853,7 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
         }
     }
 
-    /* 3. TP2 wht6 trunk_overlap OFF by default (opt-in via RADIANCE_G4_WHT6_OVERLAP=1), and
+    /* 3. TP2 wht6 trunk_overlap ON by default (opt-out via RADIANCE_G4_WHT6_OVERLAP=0), and
      *    g4_junc_ar_exact 160 KiB floor keeping c=2 verify (T=14, 150.5 KiB) fused & chained. */
     {
         fill_container(0, 12, 64);
@@ -3802,15 +3866,15 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
         ctx.tp_wire_min_bytes = 131072;
         ctx.max_tok = 4096;
         {
+            setenv("RADIANCE_G4_WHT6_OVERLAP", "0", 1);
             RadBuilder boff;
             assert(gemma4_ktq::declare(&boff, &meta, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_G4_WHT6_OVERLAP");
             assert(!gemma4_ktq::g_model[0].overlap);
         }
 
-        setenv("RADIANCE_G4_WHT6_OVERLAP", "1", 1);
         RadBuilder b;
         assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
-        unsetenv("RADIANCE_G4_WHT6_OVERLAP");
         assert(gemma4_ktq::g_model[0].overlap);
 
         /* T = 2048 runs trunk_overlap with lane-1 wht6 (exact=0, overlap=1) all_reduce. */

@@ -687,7 +687,7 @@ void nemo_gemm_i8_kpar2_dyn_kernel(
     uint32_t n_rows, uint32_t c_ld, uint32_t cols, uint32_t M,
     uint32_t b_ld, uint32_t sb_ld)
 {
-    static_assert(KW == 2u || KW == 3u || KW == 4u || KW == 6u, "KW must be 2, 3, 4, or 6");
+    static_assert(KW >= 2u && KW <= 6u, "KW must be 2..6");
     static_assert(!PRELOAD || CH::on, "PRELOAD requires chained launch");
     if constexpr (CH::on) {
         if constexpr (PRELOAD) NEMO_CHAIN_PREWAIT_FLUSH();
@@ -1339,7 +1339,7 @@ int env_kpar2_kw() {
     const char* e = std::getenv("RADIANCE_NEMO_KPAR2_KW");
     if (!e || !*e) return 0;
     const int k = std::atoi(e);
-    return (k == 2 || k == 3 || k == 4 || k == 6) ? k : 0;
+    return (k == 2 || k == 3 || k == 4 || k == 5 || k == 6) ? k : 0;
 }
 
 bool env_kpar2_preload() {
@@ -1445,7 +1445,7 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
     const int kw_env    = env_kpar2_kw();
     if (kw_env > 0 && nkb >= (long long)kw_env &&
         (i8_chain_unbounded() || (long long)grid_n * kw_env <= 384) &&
-        (nt == 1u || kw_env == 3 || kw_env == 6)) {
+        (nt == 1u || kw_env == 3 || kw_env == 5 || kw_env == 6)) {
         kw = kw_env;
     }
     const bool ch       = allow_chain && (r4d_geti_or(a, "chain", 0) != 0) &&
@@ -1484,9 +1484,11 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
     }
     if (is_sgl) {
         if (kw == 6) NEMO_I8D_NT(6u, 128u, true);
+        if (kw == 5) NEMO_I8D_NT(5u, 128u, true);
         if (kw == 3) NEMO_I8D_NT(3u, 128u, true);
     }
     if (kw == 6) NEMO_I8D_NT(6u, 128u, false);
+    if (kw == 5) NEMO_I8D_NT(5u, 128u, false);
     if (kw == 4) NEMO_I8D_NT1(4u, 128u, false);
     if (kw == 2) NEMO_I8D_NT1(2u, 128u, false);
     NEMO_I8D_NT(3u, 128u, false);

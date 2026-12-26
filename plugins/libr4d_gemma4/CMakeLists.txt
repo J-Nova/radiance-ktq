@@ -71,6 +71,7 @@ if(R4D_BUILD_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_ar_sandwich.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_rmsnorm_quant_i8.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_logits_i8.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_gemm_bf16.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_elem.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_attn.hip
   )
