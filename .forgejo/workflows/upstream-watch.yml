@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       force_version:
-        description: 'Optional Radiance version (e.g. 2.11.0) to analyze or dry-run manually'
+        description: 'Optional Radiance version (e.g. 2.13.0) to analyze or dry-run manually'
         required: false
         default: ''
       open_draft_pr:
