@@ -3112,12 +3112,12 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(1, 1024, 5120) == 10, "V: Qwen3.8 attn_k (1024x5120, cb=8) unchanged ks=10");
         check(ktqi_ks_slices_for_test(1, 5120, 6144) == 8, "V: Qwen3.8 attn_o (5120x6144, cb=40) unchanged ks=8");
         check(ktqi_ks_slices_for_test(1, 34816, 5120) == 2, "V: Qwen3.8 gate_up unchanged ks=2");
-        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 5, "V: Muse TP2 o_proj (6656x2048) relaxes under-filled min_blocks=3 -> ks=5 (260 WGs)");
-        check(ktqi_ks_slices_for_test(1, 6656, 1024) == 2, "V: Muse TP4 o_proj (6656x1024) relaxes under-filled min_blocks=3 -> ks=2 (104 WGs)");
-        check(ktqi_ks_slices_for_test(7, 2048, 5376) == 14, "V: Gemma4-31B TP2 SWA k/v (2048x5376) relaxes under-filled min_blocks=3 -> ks=14 (224 WGs)");
-        check(ktqi_ks_slices_for_test(7, 4096, 5376) == 14, "V: Gemma4-31B TP2 SWA q (4096x5376) relaxes under-filled min_blocks=3 -> ks=14 (448 WGs)");
-        check(ktqi_ks_slices_for_test(7, 5376, 4096) == 10, "V: Gemma4-31B TP2 SWA o (5376x4096) relaxes under-filled min_blocks=3 -> ks=10 (420 WGs)");
-        check(ktqi_ks_slices_for_test(7, 2048, 6656) == 17, "V: Muse TP2 q/gate (2048x6656) relaxes under-filled min_blocks=3 -> ks=17 (272 WGs)");
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 5, "V: Muse TP2 o_proj (6656x2048, T=1) relaxes under-filled min_blocks=3 -> ks=5 (260 WGs)");
+        check(ktqi_ks_slices_for_test(1, 6656, 1024) == 2, "V: Muse TP4 o_proj (6656x1024, T=1) relaxes under-filled min_blocks=3 -> ks=2 (104 WGs)");
+        check(ktqi_ks_slices_for_test(7, 2048, 5376) == 7, "V: Gemma4-31B TP2 SWA k/v (2048x5376, T=7 verify) keeps min_blocks=6 -> ks=7");
+        check(ktqi_ks_slices_for_test(7, 4096, 5376) == 7, "V: Gemma4-31B TP2 SWA q (4096x5376, T=7 verify) keeps min_blocks=6 -> ks=7");
+        check(ktqi_ks_slices_for_test(7, 5376, 4096) == 5, "V: Gemma4-31B TP2 SWA o (5376x4096, T=7 verify) keeps min_blocks=6 -> ks=5");
+        check(ktqi_ks_slices_for_test(7, 2048, 6656) == 8, "V: Muse TP2 q/gate (2048x6656, T=7 verify) keeps min_blocks=6 -> ks=8");
         check(ktqi_ks_slices_for_test(1, 128, 128) == 1, "V: tiny K=128 (nkb=1) -> ks=1");
         /* Cliff-safe ks_slices: Gemma 4 12B down_proj (cbs=30, K=15360): s=17 -> 2040 waves (cliff), steps to s=16 (1920 waves). */
         check(ktqi_ks_slices_for_test(1, 3840, 15360) == 16, "V: Gemma4-12B down_proj (3840x15360) escapes 2040-wave cliff -> ks=16");
