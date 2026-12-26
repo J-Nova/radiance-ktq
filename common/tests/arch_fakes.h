@@ -502,10 +502,11 @@ extern "C" int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* 
     if (!b || w == 0 || w > b->weights.size() || !order) return RAD_E_INVAL;
     RecWeight& rw = b->weights[w - 1];
     if (rw.d.shard != RAD_SHARD_NONE || rw.d.rank < 1 || n != rw.d.shape[0]) return RAD_E_SHAPE;
-    std::vector<uint8_t> seen((size_t)n, 0);
+    std::vector<int32_t> sorted(order, order + n);
+    std::sort(sorted.begin(), sorted.end());
     for (int64_t i = 0; i < n; ++i) {
-        if (order[i] < 0 || order[i] >= n || seen[(size_t)order[i]]) return RAD_E_INVAL;
-        seen[(size_t)order[i]] = 1;
+        if (sorted[(size_t)i] < 0) return RAD_E_INVAL;
+        if (i > 0 && sorted[(size_t)i] == sorted[(size_t)(i - 1)]) return RAD_E_INVAL;
     }
     rw.row_order.assign(order, order + n);
     return RAD_OK;

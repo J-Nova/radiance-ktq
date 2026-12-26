@@ -28,6 +28,7 @@
 #define RAD_BLOCK_GDP_H
 
 #include <arch/rad_linear.h>
+#include "rad_nemo_trellis.h"
 
 #include <cmath>
 #include <cstdio>
@@ -201,7 +202,12 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     /* [wq; wk; wv; wo_gate] as one GEMM over the same input (sec.2 "Fusions": vLLM's wqkv_gate).
      * Four row parts, so a rank owns its heads' slice of each. */
-    RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.gdp_in", l), cfg.in_dim(), g.n_embd,
+    const char* in_base = nm.f("blk.%d.gdp_in", l);
+    if (!in.mapped)
+        RAD_ARCH_TRY(in.probe(b, nm, g, in_base, { s.wq, s.wk, s.wv, s.wo_gate }));
+    RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", in_base), cfg.in_dim(), g.n_embd,
+                                     { qd, kd, vd, zd }));
+    RAD_ARCH_TRY(in.declare(b, nm, g, in_base, cfg.in_dim(), g.n_embd,
                             RAD_SHARD_ROW, grp, { s.wq, s.wk, s.wv, s.wo_gate }, w.h, w.in, 0,
                             { qd, kd, vd, zd }));
     op_ab = rw(b, RAD_OP(b, "gemm_nt",
@@ -297,6 +303,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     const char* on = nm.f("blk.%d.gdp_out", l);
     if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
+    RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", on), g.n_embd, zd));
 
     /* Support per-linear int8 scale groups (128 or 256) so TP4 gdp_out (K/rank=384) can run
      * IQ8R group=128 natively while the rest of the trunk stays group=256. */

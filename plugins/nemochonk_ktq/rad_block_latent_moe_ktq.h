@@ -23,6 +23,7 @@
 #define RAD_ML5_RELU2_ROUND 1
 #include <arch/rad_linear.h>
 #include <rad_expert_split.h>
+#include "rad_nemo_trellis.h"
 #include "rad_block_moe_q_ktq.h"
 #include "rad_block_wide_resid.h"
 
@@ -142,9 +143,21 @@ struct NemoChonkRelu2Mlp {
         hup = up_out;
         out = output;
         n_embd = g.n_embd;
+        if (!up.mapped) RAD_ARCH_TRY(up.probe(b, nm, g, up_base, { src_up }));
         if (!down.mapped) RAD_ARCH_TRY(down.probe(b, nm, g, down_base, { src_down }));
-        const int64_t down_g8 = down.probed_i8 ? down.probed_g8 : 0;
-        const bool do_shard = shard && can_shard_tp(g, width, down_g8);
+        int64_t shard_align = down.probed_i8 ? down.probed_g8 : 0;
+        {
+            RadEncoding up_enc{}, dn_enc{};
+            if (weight_enc(b, nm.f("%s.weight", up_base), &up_enc) && linear_is_trellis(up_enc)) {
+                const int64_t ra = linear_w8h_row_align(up_enc);
+                if (ra > shard_align) shard_align = ra;
+            }
+            if (weight_enc(b, nm.f("%s.weight", down_base), &dn_enc) && linear_is_trellis(dn_enc)) {
+                const int64_t ca = linear_w8h_col_align(dn_enc);
+                if (ca > shard_align) shard_align = ca;
+            }
+        }
+        const bool do_shard = shard && can_shard_tp(g, width, shard_align);
         sharded = do_shard;
         n_ff = do_shard ? (width / g.world) : width;
         op_act_i8 = 0;
@@ -152,6 +165,8 @@ struct NemoChonkRelu2Mlp {
         up_relu2_rows = 0;
         op_ar = 0;
         if (!in.x || !hup || !out || n_ff <= 0 || !(clamp > 0)) return RAD_E_INVAL;
+        RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", up_base), n_ff, g.n_embd));
+        RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", down_base), g.n_embd, n_ff));
         const RadWeightGroup grp = grp_layer(layer);
         RAD_ARCH_TRY(up.declare(b, nm, g, up_base, n_ff, g.n_embd,
                                 do_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp,
@@ -278,10 +293,12 @@ struct NemoChonkDense {
 
     /* The scratch, once for every dense layer; `in` and `out` are the caller's. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const NemoChonkFfnShape& s,
-                            Wire* w, int64_t ff_g8 = 0, bool need_ff_x = true) {
+                            Wire* w, int64_t ff_g8 = 0, bool need_ff_x = true,
+                            int64_t shard_align = 0) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
-        const int64_t dff = NemoChonkRelu2Mlp::local_width(g, s.dense_ff, true, ff_g8);
+        const int64_t dff = NemoChonkRelu2Mlp::local_width(
+            g, s.dense_ff, true, shard_align > 0 ? shard_align : ff_g8);
         w->up = decl_b(b, nm.f("mistrallarge5_dense.up"), RAD_BF16, { g.max_tok, dff });
         w->ff.x = need_ff_x
             ? decl_b(b, nm.f("mistrallarge5_dense.ff"), RAD_BF16, { g.max_tok, dff })
@@ -662,7 +679,7 @@ struct NemoChonkMoe {
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const NemoChonkFfnShape& s,
                             const Config& c, Wire* w, bool need_eff_x = true, int64_t fc2_g8 = 0,
                             int64_t sff_g8 = 0, bool need_mx_act = true, bool need_sff_x = true,
-                            bool with_expert_wire = true) {
+                            bool with_expert_wire = true, int64_t sff_align = 0) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
         RAD_ARCH_TRY(check_config(s, c));
@@ -671,7 +688,8 @@ struct NemoChonkMoe {
         const bool i8 = g.i8_group > 0 || sff_g8 > 0;
         const int64_t g8 = sff_g8 > 0 ? sff_g8 : (g.i8_group > 0 ? g.i8_group : (int64_t)RAD_SCALE_GROUP);
         const int64_t sff = NemoChonkRelu2Mlp::local_width(
-            g, s.shared_ff, NemoChonkRelu2Mlp::want_shard_shared(), sff_g8);
+            g, s.shared_ff, NemoChonkRelu2Mlp::want_shard_shared(),
+            sff_align > 0 ? sff_align : sff_g8);
         w->sup = decl_b(b, nm.f("mistrallarge5_moe.shared_up"), RAD_BF16, { T, sff });
         w->sff.x = need_sff_x
             ? decl_b(b, nm.f("mistrallarge5_moe.shared_ff"), RAD_BF16, { T, sff })
@@ -763,10 +781,11 @@ struct NemoChonkMoe {
         char lat_in_buf[64];
         std::snprintf(lat_in_buf, sizeof lat_in_buf, "blk.%d.ffn_latent_in", l);
         const char* lat_in = resolve_stem(b, nm, lat_in_buf);
+        const char* fc1_src = nm.ckpt("%s.routed_expert_down_proj.weight", pre);
+        if (!fc1.mapped) RAD_ARCH_TRY(fc1.probe(b, nm, g, lat_in, { fc1_src }));
+        RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", lat_in), s.latent, s.embd));
         RAD_ARCH_TRY(fc1.declare(b, nm, g, lat_in, s.latent, s.embd,
-                                 RAD_SHARD_NONE, grp,
-                                 { nm.ckpt("%s.routed_expert_down_proj.weight", pre) },
-                                 w.shortcut, w.lat.x));
+                                 RAD_SHARD_NONE, grp, { fc1_src }, w.shortcut, w.lat.x));
 
         /* ---- probe routed experts before declaring lat_q (KTQ and BF16 experts read BF16 lat.x directly). */
         MoeQKTQ::Src ms{};
@@ -1078,11 +1097,23 @@ struct NemoChonkMoe {
         const char* fc2_src  = nm.ckpt("%s.routed_expert_up_proj.weight", pre);
         if (!fc2.mapped) RAD_ARCH_TRY(fc2.probe(b, nm, g, fc2_base, { fc2_src }));
         /* Column-shard fc2 on TP2 (k_loc=384 for Nano latent=768) and TP4 (k_loc=384 for Flash
-         * latent=1536) when g8=128; never shard on TP8 (k_loc=192 % 128 != 0). */
+         * latent=1536) when g8=128 and k_loc satisfies the encoding's column alignment (128 for
+         * rotated i8, 256 for W8hForm::Trellis); never shard on TP8 (k_loc=192 % 128 != 0) or on
+         * trellis weights where k_loc=384 % 256 != 0. */
+        int64_t fc2_ca = 128;
+        {
+            RadEncoding fc2_enc{};
+            if (weight_enc(b, nm.f("%s.weight", fc2_base), &fc2_enc)) {
+                const int64_t ca = linear_w8h_col_align(fc2_enc);
+                if (ca > fc2_ca) fc2_ca = ca;
+            }
+        }
         fc2_sharded = (want_shard_fc2() && (g.world == 2 || g.world == 4) &&
                        fc2.probed_i8 && fc2.probed_g8 == 128 &&
                        w.ln.q8_fed && w.ln.q8_rot && w.ln.g8 == 128 &&
-                       (s.latent % ((int64_t)g.world * 128)) == 0);
+                       (s.latent % ((int64_t)g.world * fc2_ca)) == 0);
+        RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", fc2_base), s.embd,
+                                         fc2_sharded ? (s.latent / g.world) : s.latent));
         op_fc2_ar = 0;
         if (fc2_sharded) {
             const int64_t k_loc = s.latent / g.world;
@@ -1386,8 +1417,8 @@ private:
         } else {
             step_fc1(c, batch, T);
         }
-        const bool use_side = want_side_shared() && want_prefill_overlap() && g.world > 1 &&
-                              T <= moe.c.rows;
+        const bool use_side = T > 64 && want_side_shared() && want_prefill_overlap() &&
+                              g.world > 1 && T <= moe.c.rows;
         SharedSide sd{ c, &shared, T, 0 };
         const SideOps so{ &SharedSide::thunk, &sd };
         const SideOps* sop = use_side ? &so : nullptr;
