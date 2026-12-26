@@ -1527,10 +1527,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     if (lay.pf_next_w && nx_b >= 16)
                         lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, nx_b);
                 } else {
-                    lay.pf_next_w = m.wt_head.is_ktqi ? m.wt_head.w_codes : m.w_out;
-                    const int64_t hd_b = m.wt_head.is_ktqi
-                        ? std::min<int64_t>(m.wt_head.codes_bytes, pf_cap)
-                        : pf_cap;
+                    lay.pf_next_w = ktq_pf_w(m.wt_head);
+                    const int64_t hd_b = std::min<int64_t>(m.wt_head.codes_bytes, pf_cap);
                     if (lay.pf_next_w && hd_b >= 16)
                         lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, hd_b);
                 }

@@ -1034,7 +1034,7 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
             return -1;
         if (g.cb == KTQI_CB_MAD && g.act.kind == KTQ_ACT_A8G && g.act.group == 128) {   /* the GEMV's rows + KS */
             const int64_t T = g.M < KTQI_MAD_MAX_ROWS ? g.M : KTQI_MAD_MAX_ROWS;
-            const int64_t need = mad_region_bytes(T, g.K) + ks_bytes(T, g.N, g.K);
+            const int64_t need = mad_region_bytes(T, g.K) + ks_bytes(T, g.N, g.K, g.m, g.cb);
             if (need > pl.total) pl.total = need;
         }
         /* When wcache = 1 on a stacked gate_up shape at prefill M >= 1024, ensure top-of-scratch
