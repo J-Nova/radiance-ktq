@@ -97,7 +97,7 @@ __device__ __forceinline__ void r4d_ar8_link_wake(const Ds41Ar8PeerTab* __restri
         r4d_ar8_store_sys_rlx(&ptab->flags[p][(size_t)WS * R4D_AR8_MAX_BLOCKS], 1u);
 }
 
-/* ABI 52 collective early link-gate release (rad_kernel_collective() == 2):
+/* ABI 53 collective early link-gate release (rad_kernel_collective() == 2):
  * Read the engine's host-resident 64-bit link gate word once on kernel start, then decrement it
  * atomically at system scope once the last participating block observes final peer arrival. */
 __device__ __forceinline__ unsigned int r4d_ar8_link_word(const long long* gate, unsigned int tid) {
