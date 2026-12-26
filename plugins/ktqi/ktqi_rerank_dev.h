@@ -44,7 +44,7 @@ static inline int64_t ktqi_rerank_cone_bytes(int64_t M, int64_t R, int64_t N) {
     return ((32 + 84 * mr) + 255) / 256 * 256;
 }
 
-/* The two launches (scores a workgroup a (row, candidate), then the per-row sort). RAD_OK or a negative RAD_E_*. */
+/* Launches optional pre-rotation, scoring (cone-grouped or 1-WG-per-pair fallback), and per-row sort. Returns RAD_OK or a negative RAD_E_*. */
 int ktqi_launch_rerank(const KtqiRerankCall* c, void* stream);
 /* The device row's first stage alone (tests): the M rows' rotated activations, f16 bits [M][K], into out (device). */
 int ktqi_rerank_rotate_rows(const KtqiRerankCall* c, uint16_t* out, void* stream);

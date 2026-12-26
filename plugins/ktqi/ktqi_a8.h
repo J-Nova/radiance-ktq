@@ -7,7 +7,7 @@
  * side and its host tests share. Plain C; the index maps and the quantiser's arithmetic are KTQI_HD (host and device
  * compile the same lines, so the host tests check what the kernels compute).
  *
- * THE PATH. A weight in codebook mad whose activation mode (op parameter act, include/ktq_act.h) is a8t or
+ * THE PATH. A weight in codebook mad whose activation mode (op parameter act, common/ktqimport/include/ktq_act.h) is a8t or
  * a8g<G> takes it at a launch of M >= KTQI_A8_MIN_ROWS real rows; below, the f16 path (nt_pass) as for act f16.
  * One prefill step, per weight:
  *   1. actq (ktqi_a8_prep.hip): each row's x scaled by suh (suh.1 for a stacked gate_up's up half, a second plane)
@@ -22,7 +22,7 @@
  *      loop; at the store the block's 128 output rows rotated back (the output Hadamard of KTQ's
  *      W = diag(suh) Hb W_hat Hb diag(svh)), times WS / sqrt(128), times svh.
  *
- * WS, the int8 grid's step: mad's value is fp16(q * 4 K_INV), K_INV = fp16 0x1EEE (common/ktqi_decode.h), so
+ * WS, the int8 grid's step: mad's value is fp16(q * 4 K_INV), K_INV = fp16 0x1EEE (common/ktqimport/common/ktqi_decode.h), so
  * q = rint(value / WS) exactly (|q| <= 127; checked for all 65536 states by tests/ktqi_twopass_host_test.c). */
 #ifndef KTQI_A8_H
 #define KTQI_A8_H
