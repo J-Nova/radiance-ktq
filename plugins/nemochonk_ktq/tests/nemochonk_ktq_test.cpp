@@ -7016,13 +7016,15 @@ void test_v2130_kvstream_dflash2_repl_parity_and_host_table() {
     {
         /* 4b. gdp.decay.lower_bound == 0.0 accepted, > 0.0 refused, invalid mtp.shortcut_moe refused. */
         NanoMetaFixture fx(0);
-        for (auto& kv : fx.kvs)
-            if (kv.first == "gdp.decay.lower_bound") kv.second = "0.0";
-        fx.kk.clear(); fx.vv.clear();
-        for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
-        fx.meta.n_kv = (int)fx.kk.size();
-        fx.meta.kv_key = fx.kk.data();
-        fx.meta.kv_val = fx.vv.data();
+        fx.kvs.push_back({ "gdp.decay.lower_bound", "0.0" });
+        auto refresh_fx = [](NanoMetaFixture& f) {
+            f.kk.clear(); f.vv.clear();
+            for (const auto& kv : f.kvs) { f.kk.push_back(kv.first.c_str()); f.vv.push_back(kv.second.c_str()); }
+            f.meta.n_kv = (int)f.kk.size();
+            f.meta.kv_key = f.kk.data();
+            f.meta.kv_val = f.vv.data();
+        };
+        refresh_fx(fx);
         RadBuildCtx ctx{};
         ctx.world_size = 1; ctx.rank = 0; ctx.max_tok = 256;
         ctx.max_ctx = 4096; ctx.max_seqs = 2; ctx.max_spec = 0; ctx.kv_dtype = RAD_BF16;
@@ -7033,6 +7035,7 @@ void test_v2130_kvstream_dflash2_repl_parity_and_host_table() {
         }
         for (auto& kv : fx.kvs)
             if (kv.first == "gdp.decay.lower_bound") kv.second = "0.1";
+        refresh_fx(fx);
         RadBuilder b{};
         NanoMetaFixture::fill_encs(b, 128, false);
         assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_E_UNSUPPORTED);
