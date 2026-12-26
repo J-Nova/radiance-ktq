@@ -416,6 +416,7 @@ struct Dsp {
     rad_buf fin = 0, rows = 0, head_bf = 0, logits = 0, cand_ = 0, unary = 0, pairs = 0, gath = 0, tokens = 0;
     rad_buf draws = 0, state = 0;
     rad_buf sh_in_q8 = 0, sh_in_s8 = 0, sh_iqr_q8 = 0, sh_iqr_s8 = 0;
+    rad_buf moe_in_q8 = 0, moe_in_s8 = 0, moe_ff_q8 = 0, moe_ff_s8 = 0;
     ActQ act{};
     MoeQ::Wire mw{};
     rad_weight fc = 0, main_norm = 0, norm = 0, mk1 = 0, mk2 = 0;
@@ -547,6 +548,7 @@ struct Model {
     std::map<rad_op, KtqOpInfo>        ktq_ops;
     rad_buf sh_in_q8 = 0, sh_in_s8 = 0;    /* lazy [max_tok, D] i8 / f32 for IQR/i8 shared gate_up */
     rad_buf sh_iqr_q8 = 0, sh_iqr_s8 = 0;  /* lazy [max_tok, g.n_ff] i8 / f32 for IQR/i8 shared down */
+    rad_buf moe_in_q8 = 0, moe_in_s8 = 0, moe_ff_q8 = 0, moe_ff_s8 = 0;
     int64_t win_bs = 0;
     /* model-wide weights and ops */
     rad_weight token = 0, head = 0, final_gain = 0, tmap = 0, ple_table = 0;
@@ -2248,7 +2250,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                             RAD_STR("dtype", "bf16"), RAD_INT("row", rows) },
                           {}, { m.ekvp }, { m.ekv });
             if (!L.e_gath) return RAD_E_INVAL;
-        else {
+        } else {
             L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, m.ekv);
             if (L.e_kv_rows) {
                 L.e_gemm1 = linear(b, m, 1, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
