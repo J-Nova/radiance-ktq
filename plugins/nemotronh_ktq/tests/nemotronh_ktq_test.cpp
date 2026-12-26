@@ -634,9 +634,10 @@ void test_shared_experts_bf16_and_ktq() {
                         if (w.name == dn_rec) {
                             saw_r = true;
                             if (world == 4) {
+                                const int sh_m = (sm == kSharedMixedF16) ? 72 : 64;
                                 assert(w.span_set &&
-                                       w.span_lo == ktqi_row_words(tp4_lo[rank], 64) &&
-                                       w.span_hi == ktqi_row_words(tp4_hi[rank], 64));
+                                       w.span_lo == ktqi_row_words(tp4_lo[rank], sh_m) &&
+                                       w.span_hi == ktqi_row_words(tp4_hi[rank], sh_m));
                             } else {
                                 assert(!w.span_set);
                             }
