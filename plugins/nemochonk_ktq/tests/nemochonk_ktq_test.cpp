@@ -6648,6 +6648,79 @@ void test_issue508_cub_fp8g128_trunk_and_mtp_ws4() {
 }
 
 void test_issue561_tp_sdsa_i8g128_and_cub_moe() {
+    auto mk_ktqi_enc = [](int m, int cb, int stacked, int64_t rows, int64_t cols) {
+        RadEncoding e{};
+        assert(ktqi_encoding_make(m, cb, stacked, rows, cols, &e) == RAD_OK);
+        return e;
+    };
+    auto step_model_once = [](RadBuilder& b, int world, int rank, int64_t T, int64_t S,
+                              int draft_pass, int64_t n_draft_out) {
+        std::vector<int32_t> tok((size_t)T, 7), pos((size_t)T), slots((size_t)T);
+        for (int64_t i = 0; i < T; ++i) {
+            pos[(size_t)i] = (int32_t)(64 + i);
+            slots[(size_t)i] = (int32_t)i;
+        }
+        const int64_t pitch = 256;
+        std::vector<int32_t> bt((size_t)(S * pitch), 0);
+        std::vector<int32_t> cu((size_t)(S + 1), 0);
+        std::vector<int32_t> ctxl((size_t)S, 64);
+        std::vector<int32_t> seqused((size_t)S, 0);
+        std::vector<int32_t> out_ids((size_t)S, 0);
+        std::vector<int32_t> seq_ids((size_t)S, 0);
+        std::vector<int32_t> nacc((size_t)S, 1);
+        std::vector<int32_t> sidx((size_t)(S * 4), 0);
+        const int64_t per_s = T / S;
+        for (int64_t s = 0; s < S; ++s) {
+            cu[(size_t)(s + 1)] = (int32_t)((s == S - 1) ? T : (s + 1) * per_s);
+            const int32_t slen = cu[(size_t)(s + 1)] - cu[(size_t)s];
+            seqused[(size_t)s] = 64 + slen;
+            out_ids[(size_t)s] = cu[(size_t)(s + 1)] - 1;
+            seq_ids[(size_t)s] = (int32_t)s;
+            sidx[(size_t)(s * 4)] = (int32_t)s;
+        }
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.slot_mapping = slots.data();
+            kb.block_table = bt.data();
+            kb.block_table_pitch = pitch;
+            kb.seqused = seqused.data();
+            kb.state_index = sidx.data();
+            kb.state_index_pitch = 4;
+            kb.block_size = 16;
+            kvb.push_back(kb);
+        }
+        RadBatch batch{};
+        batch.n_tok = T;
+        batch.n_seq = S;
+        batch.draft_pass = draft_pass;
+        batch.phase = (draft_pass == 0 && T >= 64) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+        batch.max_q_len = (int32_t)(T / S);
+        batch.max_q_len_prefill = (batch.phase == RAD_PHASE_PREFILL) ? (int32_t)T : 0;
+        batch.n_tok_decode = (batch.phase == RAD_PHASE_PREFILL) ? 0 : T;
+        batch.n_seq_decode = (batch.phase == RAD_PHASE_PREFILL) ? 0 : S;
+        batch.n_out = S;
+        batch.out_ids = out_ids.data();
+        batch.n_draft_out = n_draft_out;
+        batch.draft_out_ids = n_draft_out > 0 ? out_ids.data() : nullptr;
+        batch.seq_ids = seq_ids.data();
+        batch.token_ids = tok.data();
+        batch.positions = pos.data();
+        batch.cu_seqlens = cu.data();
+        batch.ctx_lens = ctxl.data();
+        batch.num_accepted = nacc.data();
+        batch.kv = kvb.data();
+        batch.n_kv_groups = (int)kvb.size();
+        RadCtx c{ &b, &batch };
+        c.rank = rank;
+        c.world = world;
+        c.slot_base = 0;
+        nemochonk_ktq::step(&c, &batch);
+        assert(c.step_fail.empty());
+        return c;
+    };
+
     for (int world : { 2, 4 }) {
         /* 1. RADIANCE_KTQ_PREFILL=i8g128 env override + cub trunk + cub trunk/MTP MoE at TP2 & TP4 */
         setenv("RADIANCE_KTQ_PREFILL", "i8g128", 1);
