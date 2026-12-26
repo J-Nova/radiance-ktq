@@ -687,7 +687,7 @@ void nemo_gemm_i8_kpar2_dyn_kernel(
     uint32_t n_rows, uint32_t c_ld, uint32_t cols, uint32_t M,
     uint32_t b_ld, uint32_t sb_ld)
 {
-    static_assert(KW == 2u || KW == 3u || KW == 4u || KW == 6u, "KW must be 2, 3, 4, or 6");
+    static_assert(KW >= 2u && KW <= 6u, "KW must be 2..6");
     static_assert(!PRELOAD || CH::on, "PRELOAD requires chained launch");
     if constexpr (CH::on) {
         if constexpr (PRELOAD) NEMO_CHAIN_PREWAIT_FLUSH();
