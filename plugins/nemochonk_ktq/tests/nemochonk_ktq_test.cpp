@@ -7209,7 +7209,7 @@ void test_issue561_tp_sdsa_i8g128_and_cub_moe() {
         b.encs.push_back({ "ffn_gate_inp.weight", mk_bf16() });
         b.encs.push_back({ "ffn_up_exps.", mk_ktqi_enc(72, KTQI_CB_CUB, 0, 4096, 768) });
         b.encs.push_back({ "ffn_down_exps.", mk_ktqi_enc(72, KTQI_CB_CUB, 0, 768, 4096) });
-        b.encs.push_back({ "gdp_in.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 16896, 3072) });
+        b.encs.push_back({ "gdp_in.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 18432, 3072) });
         b.encs.push_back({ "gdp_out.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 3072, 1536) });
         b.encs.push_back({ "attn_qkv.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 8704, 3072) });
         b.encs.push_back({ "attn_idx_wq_b.weight", mk_ktqi_enc(72, KTQI_CB_CUB, 0, 512, 3072) });
