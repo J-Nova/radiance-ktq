@@ -18,32 +18,32 @@ __device__ __forceinline__ hu4 few_order(hu4 v) {
     return hu4{ __builtin_amdgcn_perm(v[1], v[0], 0x06040200u), __builtin_amdgcn_perm(v[1], v[0], 0x07050301u), __builtin_amdgcn_perm(v[3], v[2], 0x06040200u), __builtin_amdgcn_perm(v[3], v[2], 0x07050301u) };
 }
 
-/* down, K 2048: lane l owns block l of a column, two columns (a ring) a turn, the next two in flight. w, ws: the job's first column; y: its first row there. */
+/* down, K 2048 / side: lane l owns block l of a column, two columns (a ring) a turn, the next two in flight; narrower columns lie side by side in the wave, as in the decode kernels. w, ws: the job's first column; y: its first row there. */
 template <int R4> struct FewColumn { Block<R4> r; uint32_t e, f; };
 template <int NR, int R4, int FC>
-__device__ __forceinline__ void few_down(const uint8_t* w, const uint8_t* ws, int wrow, int erow, const uint8_t* a, const float* as, long ar, long asr, const int* src, uint16_t* y, long yr, int tiles) {
+__device__ __forceinline__ void few_down(const uint8_t* w, const uint8_t* ws, int wrow, int erow, const uint8_t* a, const float* as, long ar, long asr, const int* src, uint16_t* y, long yr, int tiles, int side) {
     constexpr int PR = HEPH_DOWN_RING;
-    const int tid = (int)threadIdx.x, lane = tid & 31, wave = uni(tid >> 5), cols = tiles * FC;
-    const uint32_t wv = (uint32_t)Rate<R4>::at(lane), fsh = 4 * (lane & 1);
+    const int tid = (int)threadIdx.x, lane = tid & 31, wave = uni(tid >> 5), cols = tiles * FC, lanes = 32 / side, turn = PR * side, block = lane & (lanes - 1), mine = (lane & -lanes) / lanes * PR;      /* mine: this lane's ring's first column in a turn */
+    const uint32_t wv = (uint32_t)(mine * wrow + Rate<R4>::at(block)), ev = (uint32_t)(mine * erow), fsh = 4 * (lane & 1);
     auto column = [&](int c) { return (c / FC) * 128 + wave * FC + c % FC; };
     auto fetch = [&](FewColumn<R4>& b, int c) {
-        const int col = column(min(c, cols - 1));
+        const int col = column(min(c, cols - 1 - (turn - PR)));
         load_block<R4>(w + (uint32_t)(col * wrow) + wv, b.r, lane & 1);
-        const uint8_t* const p = ws + (uint32_t)(col * erow);
-        b.e = *(HEPH_G(uint8_t))p; b.f = *(HEPH_G(uint8_t))(p + 1 + (lane >> 1));
+        const uint8_t* const p = ws + (uint32_t)(col * erow) + ev;
+        b.e = *(HEPH_G(uint8_t))p; b.f = *(HEPH_G(uint8_t))(p + 1 + (block >> 1));
     };
     FewColumn<R4> b[PR];
     each<PR>([&](auto Q) { fetch(b[decltype(Q)::value], decltype(Q)::value); });
     hu4 at[NR][4]; hf2 sa[NR]; uint32_t dead = 0;
     each<NR>([&](auto I) {
         constexpr int r = decltype(I)::value;
-        each<4>([&](auto G) { constexpr int g = decltype(G)::value; at[r][g] = *(HEPH_G(hu4))(a + r * ar + (uint32_t)(lane * 64) + 16 * g); });
-        sa[r] = *(HEPH_G(hf2))(as + r * asr + (uint32_t)(lane * 2));
+        each<4>([&](auto G) { constexpr int g = decltype(G)::value; at[r][g] = *(HEPH_G(hu4))(a + r * ar + (uint32_t)(block * 64) + 16 * g); });
+        sa[r] = *(HEPH_G(hf2))(as + r * asr + (uint32_t)(block * 2));
         dead |= (uint32_t)(src[r] < 0) << r;
     });
     each<NR>([&](auto I) { constexpr int r = decltype(I)::value; each<4>([&](auto G) { constexpr int g = decltype(G)::value; at[r][g] = few_order(at[r][g]); }); });
     const int row = (lane >> 1) & 3;
-    for (int c0 = 0; c0 < cols; c0 += PR) {
+    for (int c0 = 0; c0 < cols; c0 += turn) {
         uint32_t qt[PR][4]; float acc[PR][NR]; bool nan[PR];
         if constexpr (R4 != HEPH_RAW) each<PR>([&](auto Q) { constexpr int q = decltype(Q)::value; tail<R4>(b[q ^ 1].r.v, qt[q]); });
         each<PR>([&](auto Q) {
@@ -63,18 +63,19 @@ __device__ __forceinline__ void few_down(const uint8_t* w, const uint8_t* ws, in
                     acc[q][r] = fmaf(__builtin_amdgcn_ldexpf(g, ex[h]), sa[r][h], acc[q][r]);
                 });
             });
-            fetch(b[q], c0 + q + PR);
+            fetch(b[q], c0 + q + turn);
         });
-        /* the sums over the wave, two columns and up to four rows at once: a lane keeps one of the 2 NR sums */
+        /* the sums over a column's lanes, two columns and up to four rows at once: a lane keeps one of the 2 NR sums */
         float v[4] = { 0, 0, 0, 0 }, z;
         each<NR>([&](auto I) { constexpr int r = decltype(I)::value; v[r] = few_merge<1>(lane & 1, acc[0][r], acc[1][r]); });
         if constexpr (NR == 1) { z = r4d_dpp_xor_add<0x162>(v[0]); z = r4d_dpp_xor_add<0x164>(z); }
         else if constexpr (NR == 2) { z = few_merge<2>(lane & 2, v[0], v[1]); z = r4d_dpp_xor_add<0x164>(z); }
         else { const float t = few_merge<2>(lane & 2, v[0], v[1]), u = few_merge<2>(lane & 2, v[2], v[3]); z = few_merge<4>(lane & 4, t, u); }
-        z = r4d_dpp_xor_add<0x168>(z); z += swap16_fi(z);
+        z = r4d_dpp_xor_add<0x168>(z);
+        if (side == 1) z += swap16_fi(z);
         if ((lane & 1) ? nan[1] : nan[0]) z = __uint_as_float(kNaN);
         const uint16_t o = (dead >> row & 1u) ? 0 : (uint16_t)(bf16_hi_rne_nan(z) >> 16);
-        if (lane < 2 * NR) ((HEPH_GW(uint16_t))y)[row * yr + column(c0) + (lane & 1)] = o;
+        if (block < 2 * NR) ((HEPH_GW(uint16_t))y)[row * yr + column(c0) + mine + (lane & 1)] = o;
     }
 }
 

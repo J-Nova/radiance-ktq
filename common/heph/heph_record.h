@@ -354,7 +354,7 @@ static inline int heph_encoding_read(const RadEncoding* e, HephWeight* w, const 
     *why = "a heph encoding this build has no spelling for";
     if (sscanf(e->transform, "%7[^.].%x/r%d/k%7s", kind, &tag, &w->ring, rate) != 4 || e->n_planes != 3) return RAD_E_FORMAT;
     k = atof(rate) * 4;
-    if (!(k >= 8 && k <= HEPH_RAW)) return RAD_E_FORMAT;
+    if (!(k >= 8 && k <= (double)HEPH_RAW)) return RAD_E_FORMAT;
     w->r4 = (int)k;
     w->code = heph_code_of(w->r4);
     w->rows = e->plane[1].extent[0];

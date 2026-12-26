@@ -198,7 +198,7 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
     }
     if (tid < 18) s_mag[tid] = (&kMag[0][0])[tid];
     lds_barrier();
-    if (end - first <= kFewRows && (UP || m.K == 2048)) {      /* a nearly empty job: its weights decoded in registers, no stages */
+    if (end - first <= kFewRows && (UP || m.K <= 2048)) {      /* a nearly empty job: its weights decoded in registers, no stages */
         const int n = end - first, tiles = min(width, (m.N - colb) / kCols);
         const uint8_t *const wc = w + (long)colb * wrow, *const ec = ws + (long)colb * m.erow;
         if constexpr (UP) {
@@ -211,7 +211,7 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
             lds_barrier();
             for (int t = 0; t < tiles; ++t) relu2_out<false, THREADS>(ob + t * 256, n, first, colb + t * kCols, reinterpret_cast<uint8_t*>(y_out), s_out, m, nullptr);
         } else
-            with_rows<kFewRows>(n, [&](auto NR) { few_down<decltype(NR)::value, R4, TEAM ? 8 : 16>(wc, ec, wrow, m.erow, a + (long)first * m.ar, as + (long)first * m.asr, m.ar, m.asr, s_src, reinterpret_cast<uint16_t*>(y_out) + (long)first * m.yr + colb, m.yr, tiles); });
+            with_rows<kFewRows>(n, [&](auto NR) { few_down<decltype(NR)::value, R4, TEAM ? 8 : 16>(wc, ec, wrow, m.erow, a + (long)first * m.ar, as + (long)first * m.asr, m.ar, m.asr, s_src, reinterpret_cast<uint16_t*>(y_out) + (long)first * m.yr + colb, m.yr, tiles, 2048 / m.K); });
         return;
     }
     /* a thread's activation loads share one row, its weight block one column; lanes 0 .. 15 of a half wave take 16 neighbouring columns at one place of K, so their LDS writes hit different banks */

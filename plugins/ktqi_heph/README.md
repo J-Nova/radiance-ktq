@@ -4,6 +4,8 @@ Output plugin: `kernels/ktqi_heph.so` (Plugin ABI 53). RDNA 4 (`gfx1201`) kernel
 
 **The record is fixed.** Released files use `heph.d1`, so it stays readable as it is. A better record gets a new name, and a build that does not know a record refuses its files by name.
 
+**The codes are compiled in.** A weight names its code (`tcq.<tag>` in its encoding, the full line in the file's metadata as `heph.code.<tag>`), and the kernels have the codes of `heph_code.h` built in as circuits. So a new code is a new tag and a plugin update; a build without it refuses the file by that name.
+
 A decoded weight is exact MXFP4 (E2M1 codes, one E8M0 scale a 32 columns), and the kernels take and give the native path's activations, routing and outputs. So an expert can be stored either way without any other part of a layer noticing.
 
 The idea of storing MXFP4 experts as a grid-aligned trellis is from "HEPH: 3-bit grid-aligned trellis quantization of MXFP4 mixture-of-experts" (anonymous OpenReview submission, ICLR 2027). No code or text of it is used. What differs here:
@@ -22,8 +24,9 @@ The idea of storing MXFP4 experts as a grid-aligned trellis is from "HEPH: 3-bit
 | `moe_heph_down` | 1 to 64 | weights decoded in registers, chained |
 | | above 64 | as up |
 
-Operands and parameters: [`common/heph/heph_abi.h`](../../common/heph/heph_abi.h). Weights are 768 columns wide (up) and 2,048 or 4,096 (down).
+Operands and parameters: [`common/heph/heph_abi.h`](../../common/heph/heph_abi.h). Weights are 768 columns wide (up) and 1,024, 2,048 or 4,096 (down).
 
+- **A quarter of an expert:** exponents have one byte a row and 2,048 columns, so a rank that holds 1,024 columns loads that segment and the down op's layout hook keeps the byte and the rank's own 8 bytes of fields (`heph_exps_slice`). Nothing is lost and the file does not change. Weights narrower than 1,024 columns have no kernel yet.
 - **Every row is written.** Rows of dropped slots and past the last expert's are zero.
 - **NaN:** an E8M0 byte of 255 gives NaN in the outputs that use it, as in MXFP4.
 - **Rates:** `HEPH_UP_SETS`, `HEPH_DOWN_SETS` and `HEPH_PREFILL_RATES` in `heph_dev.h` list what is built, now K 2.25, 2.5, 3, 3.25, 3.5, 3.75 and 4 (raw) for up and K 2, 2.5, 2.75, 3, 3.25, 3.5, 3.75 and 4 for down. An entry with several rates is a kernel that serves a layer mixing them in one launch (to 64 rows; prefill launches once a rate). A launch without a kernel is refused.

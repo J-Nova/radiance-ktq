@@ -196,7 +196,8 @@ __global__ __launch_bounds__(256) R4D_WAVES(8) HEPH_CODE_AT(MAXM <= 8 ? 65536 : 
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* ---- down: weights [N, K], K = 2048 BL. A lane owns block `lane` of a column (and block lane + 32 at K 4096), so a wave holds a whole column; the rows' activations stay in registers over a run of columns.
+/* ---- down: weights [N, K], K = 2048 BL or 2048 / SIDE. A lane owns block `lane` of a column (and block lane + 32 at K 4096), so a wave holds a whole column; the rows' activations stay in registers over a run of columns.
+ * Narrower columns lie side by side in the wave, SIDE rings of them: lane l has block l % (32 / SIDE) of ring l / (32 / SIDE), and the rest is the same with SIDE times as many columns a turn.
  * Two columns, one ring, a turn, and the next two in flight.
  * Above 32 rows, and from K 3.25 on above 20 (SHARE), the waves of a workgroup have parts from all over the launch and help one another at the end, as in up (heph_share.h): a wave claims kClaim turns at a time, before it asks for their weights,
  * and an expert of more rows than one pass takes goes in blocks of kBlock turns, every pass over a block before the next one. */
@@ -213,37 +214,39 @@ template <class RATES> constexpr int share_above() { return RATES::has(8) || RAT
  * To 8 rows the hint costs up to 1.5 %. */
 template <class RATES> constexpr bool once_from_9() { return !(RATES::has(13) || RATES::has(15)); }
 /* FORM: 0 to 8 rows, 1 above, 2 SHARE */
-template <int BL, int FORM, class RATES, class CH>
+template <int BL, int SIDE, int FORM, class RATES, class CH>
 __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_down_kernel(const uint8_t* __restrict__ aq, const float* __restrict__ as, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
                                                                     uint16_t* __restrict__ y, HephMeta m) {
     if constexpr (CH::on) r4d_chain_wait();
     read_ahead(off, m);
     constexpr bool SHARE = FORM == 2, ONCE = SHARE || (FORM == 1 && once_from_9<RATES>());
-    constexpr int RM = BL == 1 ? 4 : 2, PR = HEPH_DOWN_RING, kClaim = 2, kBlock = 16;
+    constexpr int RM = BL == 1 ? 4 : 2, PR = HEPH_DOWN_RING, TURN = PR * SIDE, LANES = 32 / SIDE, kClaim = 2, kBlock = 16;      /* LANES: a column */
+    static_assert(BL == 1 || SIDE == 1);
+    static_assert(LANES >= 8, "the sums of four rows of two columns take 8 lanes");
     __shared__ Live s_l;
     __shared__ Parts s_p;
-    const int tid = (int)threadIdx.x, lane = tid & 31, live = live_list(load_offsets(off, m.experts), s_l, m.experts), first = uni(s_l.first), end = uni(s_l.end), units = m.N / PR;
+    const int tid = (int)threadIdx.x, lane = tid & 31, live = live_list(load_offsets(off, m.experts), s_l, m.experts), first = uni(s_l.first), end = uni(s_l.end), units = m.N / TURN;
     const int wave = uni(SHARE ? (tid >> 5) * (int)gridDim.x + (int)blockIdx.x : (int)blockIdx.x * 8 + (tid >> 5)), waves = (int)gridDim.x * 8;
     const Split<RATES::B> split(s_l, m, live, first, end, units);
     At A, Z;
     split.cut(s_l, m, wave, waves, A, Z);
     /* units [u0, u1) of live expert i; returns the new u1: `share` may add units while the loop runs */
     auto part = [&](int i, int u0, int u1, Share* share) {
-        const int e = uni((int)s_l.exp[i]), ra = uni((int)s_l.r0[i]), rb = uni((int)s_l.r1[i]), bk = RATES::B == 1 ? 0 : split.run(i), wrow = m.wrow[bk], col0 = PR * u0;
-        int cols = PR * (u1 - u0);
+        const int e = uni((int)s_l.exp[i]), ra = uni((int)s_l.r0[i]), rb = uni((int)s_l.r1[i]), bk = RATES::B == 1 ? 0 : split.run(i), wrow = m.wrow[bk], col0 = TURN * u0, block = lane % LANES, side = lane / LANES * PR;      /* side: this lane's ring's first column in a turn */
+        int cols = TURN * (u1 - u0);
         const uint8_t* const wbase = entry(m.w, m.wstep, m.at, e) + (long)col0 * wrow;
         const uint8_t* const ebase = entry(m.e, m.estep, m.at, e) + (long)col0 * m.erow;
         RATES::with(m.r4[bk], [&](auto RR) {
             constexpr int R4 = decltype(RR)::value;
             typedef Column<R4> Col;
-            const uint32_t wv = (uint32_t)Rate<R4>::at(lane), fsh = 4 * (lane & 1);
+            const uint32_t wv = (uint32_t)(side * wrow + Rate<R4>::at(block)), ev = (uint32_t)(side * m.erow), fsh = 4 * (lane & 1);
             auto fetch = [&](auto O, Col (&b)[BL], int c) {
-                c = min(c, cols - 1);
+                c = min(c, cols - 1 - (TURN - PR));
                 each<BL>([&](auto L) {
                     constexpr int l = decltype(L)::value;
                     load_block<R4, decltype(O)::value != 0>(wbase + (uint32_t)(c * wrow) + Rate<R4>::at(32 * l) + wv, b[l].r, lane & 1);
-                    const uint8_t* const p = ebase + (uint32_t)(c * m.erow) + l * (1 + HEPH_SEG / 128);
-                    b[l].e = *(HEPH_G(uint8_t))p; b[l].f = *(HEPH_G(uint8_t))(p + 1 + (lane >> 1));
+                    const uint8_t* const p = ebase + (uint32_t)(c * m.erow) + l * (1 + HEPH_SEG / 128) + ev;
+                    b[l].e = *(HEPH_G(uint8_t))p; b[l].f = *(HEPH_G(uint8_t))(p + 1 + (block >> 1));
                 });
             };
             for (int rs = ra; rs < rb; rs += RM) with_rows<RM>(min(RM, rb - rs), [&](auto NRR) {
@@ -258,9 +261,9 @@ __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_down_kernel(const uint8
                         constexpr int r = decltype(I)::value;
                         each<BL>([&](auto L) {
                             constexpr int l = decltype(L)::value;
-                            const uint8_t* const ar = aq + (long)(rs + r) * m.ar + 2048 * l + (uint32_t)(lane * 64);
+                            const uint8_t* const ar = aq + (long)(rs + r) * m.ar + 2048 * l + (uint32_t)(block * 64);
                             each<4>([&](auto G) { raw[r][l][decltype(G)::value] = *(HEPH_G(hu4))(ar + 16 * decltype(G)::value); });
-                            const hf2 s2 = *(HEPH_G(hf2))(as + (long)(rs + r) * m.asr + 64 * l + (uint32_t)(lane * 2));
+                            const hf2 s2 = *(HEPH_G(hf2))(as + (long)(rs + r) * m.asr + 64 * l + (uint32_t)(block * 2));
                             sa[r][l][0] = s2[0]; sa[r][l][1] = s2[1];
                         });
                         slot[r] = vload(&sorted[rs + r]);
@@ -274,11 +277,11 @@ __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_down_kernel(const uint8
                         });
                     });
                 }
-                for (int c0 = 0; c0 < cols; c0 += PR) {
-                    if constexpr (SHARE) if (c0 + PR >= cols && share->own && rb - ra <= RM && u1 < units) {      /* the last turn: more units, before the next turn's weights are asked for */
+                for (int c0 = 0; c0 < cols; c0 += TURN) {
+                    if constexpr (SHARE) if (c0 + TURN >= cols && share->own && rb - ra <= RM && u1 < units) {      /* the last turn: more units, before the next turn's weights are asked for */
                         int at;
                         const int got = share->take(min(kClaim, units - u1), at);
-                        u1 += got; cols += PR * got;
+                        u1 += got; cols += TURN * got;
                     }
                     uint32_t qt[PR][BL][4]; float acc[PR][NR]; bool nan[PR];
                     if constexpr (R4 != HEPH_RAW) each<PR>([&](auto Q) { constexpr int q = decltype(Q)::value; each<BL>([&](auto L) { constexpr int l = decltype(L)::value; tail<R4>(b[q ^ 1][l].r.v, qt[q][l]); }); });
@@ -303,22 +306,23 @@ __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_down_kernel(const uint8
                                 });
                             });
                         });
-                        fetch(Once{}, b[q], c0 + q + PR);
+                        fetch(Once{}, b[q], c0 + q + TURN);
                         if constexpr (BL == 2 && R4 == 15) lds_fence();      /* K 3.75 at 4,096 columns spills otherwise */
                     });
-                    /* the sums over the wave, two columns and up to four rows at once: a lane keeps one of the 2 NR sums */
+                    /* the sums over a column's lanes, two columns and up to four rows at once: a lane keeps one of the 2 NR sums */
                     float v[4] = { 0, 0, 0, 0 }, z;
                     each<NR>([&](auto I) { constexpr int r = decltype(I)::value; v[r] = merge<1>(lane & 1, acc[0][r], acc[1][r]); });
                     if constexpr (NR == 1) { z = r4d_dpp_xor_add<0x162>(v[0]); z = r4d_dpp_xor_add<0x164>(z); }
                     else if constexpr (NR == 2) { z = merge<2>(lane & 2, v[0], v[1]); z = r4d_dpp_xor_add<0x164>(z); }
                     else { const float t = merge<2>(lane & 2, v[0], v[1]), u = merge<2>(lane & 2, v[2], v[3]); z = merge<4>(lane & 4, t, u); }
-                    z = r4d_dpp_xor_add<0x168>(z); z += swap16_fi(z);
+                    if constexpr (LANES > 8) z = r4d_dpp_xor_add<0x168>(z);
+                    if constexpr (LANES > 16) z += swap16_fi(z);
                     if ((lane & 1) ? nan[1] : nan[0]) z = __uint_as_float(kNaN);
                     const int row = (lane >> 1) & 3;
                     uint32_t dead = 0;
                     each<NR>([&](auto I) { constexpr int r = decltype(I)::value; dead |= (uint32_t)gone[r] << r; });
                     const uint16_t o = (dead >> row & 1u) ? 0 : (uint16_t)(bf16_hi_rne_nan(z) >> 16);
-                    if (lane < 2 * NR) ((HEPH_GW(uint16_t))y)[(long)(rs + row) * m.yr + col0 + c0 + (lane & 1)] = o;
+                    if (block < 2 * NR) ((HEPH_GW(uint16_t))y)[(long)(rs + row) * m.yr + col0 + c0 + side + (lane & 1)] = o;
                 }
             });
         });
@@ -371,9 +375,10 @@ int heph_launch_up(const uint16_t* x, const int32_t* sorted, const int32_t* offs
 int heph_launch_down(const uint8_t* a, const float* as, const int32_t* sorted, const int32_t* offset, uint16_t* y, const HephMeta& m, bool chain, void* stream) {
     const hipStream_t st = (hipStream_t)stream;
     const unsigned gw = (unsigned)groups(96, &chain);
-#define HEPH_DOWN(BL, FORM, CH, ...) R4D_EMIT(st, (heph_down_kernel<BL, FORM, Rates<__VA_ARGS__>, CH>), dim3(gw), dim3(256), 0, a, as, sorted, offset, y, m)
-#define HEPH_DOWN_CH(BL, FORM, ...) (chain ? HEPH_DOWN(BL, FORM, r4dchain, __VA_ARGS__) : HEPH_DOWN(BL, FORM, R4dUnchained, __VA_ARGS__))
-#define X(...) if (serves<Rates<__VA_ARGS__>>(m)) { if (m.K != 2048) return HEPH_DOWN_CH(2, 0, __VA_ARGS__); if (m.M > share_above<Rates<__VA_ARGS__>>()) return HEPH_DOWN_CH(1, 2, __VA_ARGS__); return m.M > 8 && once_from_9<Rates<__VA_ARGS__>>() ? HEPH_DOWN_CH(1, 1, __VA_ARGS__) : HEPH_DOWN_CH(1, 0, __VA_ARGS__); }
+#define HEPH_DOWN(BL, SIDE, FORM, CH, ...) R4D_EMIT(st, (heph_down_kernel<BL, SIDE, FORM, Rates<__VA_ARGS__>, CH>), dim3(gw), dim3(256), 0, a, as, sorted, offset, y, m)
+#define HEPH_DOWN_CH(BL, SIDE, FORM, ...) (chain ? HEPH_DOWN(BL, SIDE, FORM, r4dchain, __VA_ARGS__) : HEPH_DOWN(BL, SIDE, FORM, R4dUnchained, __VA_ARGS__))
+#define HEPH_DOWN_ROWS(SIDE, ...) { if (m.M > share_above<Rates<__VA_ARGS__>>()) return HEPH_DOWN_CH(1, SIDE, 2, __VA_ARGS__); return m.M > 8 && once_from_9<Rates<__VA_ARGS__>>() ? HEPH_DOWN_CH(1, SIDE, 1, __VA_ARGS__) : HEPH_DOWN_CH(1, SIDE, 0, __VA_ARGS__); }
+#define X(...) if (serves<Rates<__VA_ARGS__>>(m)) { if (m.K == 4096) return HEPH_DOWN_CH(2, 1, 0, __VA_ARGS__); if (m.K == 1024) HEPH_DOWN_ROWS(2, __VA_ARGS__) if (m.K == 2048) HEPH_DOWN_ROWS(1, __VA_ARGS__) }
     HEPH_DOWN_SETS(X)
 #undef X
     return RAD_E_UNSUPPORTED;
