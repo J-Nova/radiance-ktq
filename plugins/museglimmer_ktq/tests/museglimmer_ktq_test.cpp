@@ -3012,6 +3012,29 @@ void test_qkv_norm_rope_kv_store_fallback() {
         assert(count_issued(b, *passes[0], "rope") == 12);
         assert(count_issued(b, *passes[0], "kv_store") == kLayers);
     }
+
+    /* 4. Pure cub trunk (attn_output.weight = cub) enables muse_attn_paged_gate_rot and tree_rot. */
+    {
+        fill_ktq_trunk(88);
+        for (auto& w : g_weights) w.cb = KTQI_CB_CUB;
+        add_dflash2_i8_weights(2);
+        MetaKV mk = with_dflash2(muse_meta());
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.max_spec = 15;
+        ctx.draft_tree = 1;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        for (const auto& lay : museglimmer_ktq::g_model[0].layers) {
+            assert(lay.wo.codebook == KTQI_CB_CUB);
+            assert(lay.op_attn_gate_rot != 0);
+            assert(lay.op_attn_gate_tree_rot != 0);
+        }
+        auto pk = kit(b, { 16 }, {});
+        auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 2);
+        assert(passes.size() == 1 && passes[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(passes))) == 0);
+        assert(count_issued(b, *passes[0], "muse_attn_paged_gate_rot") == kLayers);
+    }
     std::printf("  -> OK\n");
 }
 
