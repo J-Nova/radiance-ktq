@@ -1,9 +1,11 @@
 # radup: Multi-Profile Radiance and OOT Plugin Lifecycle Manager
 
+> **Status: Archived / Superseded.** `tools/rad-pm/` has been retired from `radiance-ktq`, and `radup` lives in its own standalone repository. The 2026-12-11 design sections below are kept as historical reference.
+
 *   **Author:** keptn42
-*   **Status:** Proposed
+*   **Status:** Archived / Superseded (2026-12-11 proposal)
 *   **Date:** 2026-12-11
-*   **Repositories:** `codeberg.org/keptn42/radup` (primary Go CLI); `codeberg.org/keptn42/radiance-ktq` (OOT plugin manifest generator and legacy `rad-pm` retirement)
+*   **Repositories:** `codeberg.org/keptn42/radup` (primary Go CLI); `https://git.radiance.stilldeadco.de/ktquant/radiance-ktq` (OOT plugin manifest generator; legacy `tools/rad-pm/` retired)
 
 --------------------------------------------------------------------------------
 

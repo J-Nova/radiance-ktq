@@ -1,22 +1,22 @@
 # Release Automation and CI Fast-Path Guide
 
-This guide explains how `radiance-ktq` detects upstream `StillDeadcode/radiance` releases, classifies risk, runs CPU CI and ROCm gates, and stages Draft releases.
+This guide explains how `radiance-ktq` detects upstream `radiance/radiance-ro` releases, classifies risk, runs CPU CI and ROCm gates, and stages Draft releases.
 
 ## 1. CPU CI Speedups (`.forgejo/workflows/ci.yml`)
 
-- **Concurrency Cancellation:** A new push cancels older in-progress CI runs on the same PR or on `main`, preventing redundant queued runs during batch merges.
-- **Fast PR Turnaround + Full `main` Matrix:** Pull requests run `checks` plus `host-build` (`clang`, all host CTests, and `rad-schemas` parity). Pushes to `main` and manual `workflow_dispatch` runs also execute `host-build-gcc-isolated` (`gcc`, all host CTests, and all 16 isolated per-plugin builds).
+- **Concurrency Cancellation:** A new push cancels older in-progress CI runs on the same PR or on `main`.
+- **Fast PR Turnaround + Full `main` Matrix:** Pull requests run `checks` plus `host-build` (`clang`, all host CTests, and `rad-schemas` parity). Pushes to `main` and `workflow_dispatch` runs also execute `host-build-gcc-isolated` (`gcc`, all host CTests, and all isolated per-plugin builds).
 - **Fail-Safe Docs-Only Fast Path (`tools/ci_change_filter.py`):** If every changed file is pure documentation or license metadata (`*.md`, `LICENSE`, `NOTICE`, `LICENSES/**`, `.gitea/**`), CI skips `host-build` and `host-build-gcc-isolated`. The `checks` job still runs Python unit tests, YAML/recipe checks, `CHANGELOG.md` and `CONTRIBUTORS.md` checks, ABI target sync, and privacy/ASCII lint. Any code, CMake, script, config, recipe, workflow, or empty diff runs the C++ jobs.
 
 ## 2. Upstream Release Watcher (`upstream-watch.yml`)
 
 `.forgejo/workflows/upstream-watch.yml` runs every 30 minutes via `tools/upstream_watch.py`:
 
-1. Compares `StillDeadcode/radiance` tags and Docker Hub `stilldeadcode/radiance:<ver>` against `radiance-target.json`.
+1. Compares `radiance/radiance-ro` tags and Docker Hub `stilldeadcode/radiance:<ver>` against `radiance-target.json`.
 2. Diffs `v<current>..v<latest>` and assigns a deterministic risk level:
    - **`LOW`:** Unchanged `RAD_ABI_VERSION` and zero deltas in vendored headers, `abi/`, `arch/common/`, tracked reference archs, `libr4d/`, or config flags.
    - **`MEDIUM`:** ABI bump, new config flags, or `abi/` / `arch/common/` / tracked arch / `libr4d/` deltas with zero vendored header touches and zero removed ABI rows.
-   - **`HIGH`:** Any vendored header in `radiance-target.json` touched (`rad_block_gemma4_unified.h`, `rad_block_ple.h`, `rad_qsa.h`, `radio.h`, `pixtral.h`, `ds41_vision.h`, `ds41_walk_geom.h`, `rad_deepseek41_chat.h`, `r4d_dflash_conv_body.h`), any removed `rad_abi_layout_rows.h` row, or unparseable `RAD_ABI_VERSION`.
+   - **`HIGH`:** Any vendored file listed in `radiance-target.json` touched, any removed `rad_abi_layout_rows.h` row, or unparseable `RAD_ABI_VERSION`.
 3. Runs `tools/bump_radiance_version.py`, pushes `feat/radiance-<ver>-port`, and opens a tracking Issue and Draft PR to trigger CPU CI.
 
 ## 3. Parallel ROCm Release Gate (`tools/auto_release_gate.sh`)
@@ -47,19 +47,19 @@ Verify all gates with `tools/check_release_ready.py`:
 python3 tools/check_release_ready.py \
   --version ktq-<ver>-r<rev> \
   --milestone r<rev> \
-  --tarball /path/to/radiance-ktq-ktq-<ver>-r<rev>-linux-x86_64-gfx1201.tar.gz \
+  --tarball /path/to/radiance-ktq-<ver>-r<rev>-linux-x86_64-gfx1201.tar.gz \
   --gate-report /path/to/GATE_REPORT_ktq-<ver>-r<rev>.json \
   --require-radisa \
   --risk-level low
 ```
 
-Stage a **Draft** release on Codeberg with `tools/create_draft_release.py`:
+Stage a **Draft** release on `git.radiance.stilldeadco.de/ktquant/radiance-ktq` with `tools/create_draft_release.py` (uses `CODEBERG_TOKEN` by default until workflows migrate):
 
 ```bash
 CODEBERG_TOKEN="$(cat /path/to/token)" python3 tools/create_draft_release.py \
   --version ktq-<ver>-r<rev> \
   --milestone r<rev> \
-  --tarball /path/to/radiance-ktq-ktq-<ver>-r<rev>-linux-x86_64-gfx1201.tar.gz \
+  --tarball /path/to/radiance-ktq-<ver>-r<rev>-linux-x86_64-gfx1201.tar.gz \
   --gate-report /path/to/GATE_REPORT_ktq-<ver>-r<rev>.json \
   --require-radisa \
   --risk-level low
