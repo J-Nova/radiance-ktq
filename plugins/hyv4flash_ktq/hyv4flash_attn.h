@@ -157,6 +157,8 @@ struct Attn {
     rad_buf xa = 0, ya = 0;
     rad_kvgroup kv = 0;
     Lin q_a{}, q_nope{}, q_rope{}, kv_a{}, gate{}, out{};
+    rad::ktq::KtqAq aq_in{}, aq_q{};
+    rad::ktq::KtqNtPrep prep_in{}, prep_q{};
     rad_weight qa_gain = 0, kv_gain = 0, post_gain = 0, kv_b = 0, sinks = 0;
     rad_op op_qa_norm = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0;
     /* The q residual's norm writes q_nope's and q_rope's rotated int8 codes in its pass
@@ -264,6 +266,41 @@ struct Attn {
         }
         w.qa_raw = qfuse ? wire.qa_raw : 0;
         qa_out = qfuse ? w.qa_raw : w.qa;
+        RAD_ARCH_TRY(q_a.declare_weight(b, nm, g, nm.f("blk.%d.attn_q_a", l), s.q_lora, s.n_embd,
+                                        RAD_SHARD_NONE, grp, { nm.ckpt("%s.q_a_proj.weight", ap) }));
+        RAD_ARCH_TRY(kv_a.declare_weight(b, nm, g, nm.f("blk.%d.attn_kv_a", l), L + R, s.n_embd,
+                                         RAD_SHARD_NONE, grp,
+                                         { nm.ckpt("%s.kv_a_proj_with_mqa.weight", ap) }));
+        RAD_ARCH_TRY(gate.declare_weight(b, nm, g, nm.f("blk.%d.attn_gate", l), a.v_width(), s.n_embd,
+                                         RAD_SHARD_ROW, grp, { nm.ckpt("%s.linear_gate.weight", ap) }));
+        if (Codes* cs = codes_of(b)) {
+            const rad::ktq::KtqDenseWeight* kw[3] = {};
+            int nkw = 0;
+            if (q_a.is_ktq())  kw[nkw++] = &q_a.ktq;
+            if (kv_a.is_ktq()) kw[nkw++] = &kv_a.ktq;
+            if (gate.is_ktq()) kw[nkw++] = &gate.ktq;
+            if (nkw >= 2) {
+                auto decl_in_group = [&](std::initializer_list<const rad::ktq::KtqDenseWeight*> ws) -> int {
+                    RAD_ARCH_TRY(aq_in.declare(b, T, s.n_embd, "none", 0.0, 0.0, RAD_BF16, ws,
+                                               &cs->ktq_aq, xa, 0, 0, 0));
+                    RAD_ARCH_TRY(prep_in.declare(b, T, s.n_embd, RAD_BF16, ws, &cs->ktq_prep, xa,
+                                                 &aq_in));
+                    const rad::ktq::KtqAq* aqp = aq_in.any() ? &aq_in : nullptr;
+                    const rad::ktq::KtqNtPrep* prepp = prep_in.op ? &prep_in : nullptr;
+                    for (Lin* ln : { &q_a, &kv_a, &gate }) {
+                        if (!ln->is_ktq()) continue;
+                        const int ap_i = aqp ? rad::ktq::KtqAq::plane_of(ws, &ln->ktq) : -1;
+                        const int pp_i = prepp ? prep_in.plane_of(&ln->ktq) : -1;
+                        ln->ktq_aq = ap_i >= 0 ? aqp : nullptr;
+                        ln->ktq_aq_plane = ap_i >= 0 ? ap_i : 0;
+                        ln->ktq_prep = pp_i >= 0 ? prepp : nullptr;
+                    }
+                    return RAD_OK;
+                };
+                if (nkw == 3) RAD_ARCH_TRY(decl_in_group({ kw[0], kw[1], kw[2] }));
+                else          RAD_ARCH_TRY(decl_in_group({ kw[0], kw[1] }));
+            }
+        }
         q_a.lead = "attn_in";
         q_a.fed_codes = kv_a.fed_codes = gate.fed_codes = in_codes;   /* each takes them by its form */
         RAD_ARCH_TRY(q_a.declare(b, nm, g, nm.f("blk.%d.attn_q_a", l), s.q_lora, s.n_embd,
@@ -289,6 +326,28 @@ struct Attn {
         }
         if (!qfuse) op_qa_norm = decl_rmsnorm(b, T, s.q_lora, s.eps, qa_gain, qa_out, w.qa);
         HY4_NEED(op_qa_norm, "rmsnorm");
+        RAD_ARCH_TRY(q_nope.declare_weight(b, nm, g, nm.f("blk.%d.attn_q_nope", l), H * N, s.q_lora,
+                                           RAD_SHARD_ROW, grp, { qsrc }));
+        RAD_ARCH_TRY(q_rope.declare_weight(b, nm, g, nm.f("blk.%d.attn_q_rope", l), H * R, s.q_lora,
+                                           RAD_SHARD_ROW, grp, { qsrc }));
+        if (q_nope.is_ktq() && q_rope.is_ktq()) {
+            if (Codes* cs = codes_of(b)) {
+                std::initializer_list<const rad::ktq::KtqDenseWeight*> ws = { &q_nope.ktq, &q_rope.ktq };
+                RAD_ARCH_TRY(aq_q.declare(b, T, s.q_lora, "none", 0.0, 0.0, RAD_BF16, ws,
+                                          &cs->ktq_aq_q, w.qa, 0, 0, 0));
+                RAD_ARCH_TRY(prep_q.declare(b, T, s.q_lora, RAD_BF16, ws, &cs->ktq_prep_q, w.qa,
+                                            &aq_q));
+                const rad::ktq::KtqAq* aqp = aq_q.any() ? &aq_q : nullptr;
+                const rad::ktq::KtqNtPrep* prepp = prep_q.op ? &prep_q : nullptr;
+                for (Lin* ln : { &q_nope, &q_rope }) {
+                    const int ap_i = aqp ? rad::ktq::KtqAq::plane_of(ws, &ln->ktq) : -1;
+                    const int pp_i = prepp ? prep_q.plane_of(&ln->ktq) : -1;
+                    ln->ktq_aq = ap_i >= 0 ? aqp : nullptr;
+                    ln->ktq_aq_plane = ap_i >= 0 ? ap_i : 0;
+                    ln->ktq_prep = pp_i >= 0 ? prepp : nullptr;
+                }
+            }
+        }
         if (qfuse) q_nope.fed_codes = q_rope.fed_codes = &qcodes;
         q_nope.lead = "q_res";
         q_rope.feed = &q_nope;
@@ -327,19 +386,20 @@ struct Attn {
          * block size claims it. X-07: a sparse layer's row is the rotated int8 row under
          * --kv-cache-dtype i8 (routed through hy4_kv_store to avoid schema conflict with stock
          * libr4d kv_store). */
-        const bool ki8 = s.kv_i8 && !sliding;
-        op_store = ki8
+        const bool kq8 = (s.kv_i8 || s.kv_fp8) && !sliding;
+        const char* kv_dt = s.kv_fp8 ? s.kv_fp8_str : "i8";
+        op_store = kq8
             ? mk(b, "hy4_kv_store",
                  { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
                    RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                   RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
+                   RAD_STR("kv_dtype", kv_dt), RAD_INT("rope_dim", R) },
                  {}, { w.row }, {})
             : mk(b, "kv_store",
                  { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
                    RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
                    RAD_STR("kv_dtype", "bf16") },
                  {}, { w.row }, {});
-        HY4_NEED(op_store, ki8 ? "hy4_kv_store" : "kv_store");
+        HY4_NEED(op_store, kq8 ? "hy4_kv_store" : "kv_store");
         /* The row's norm, the key part's rotary and the store as one op, where a library has it and
          * nothing reads between them (the taps); declared after kv_store, whose block size the group
          * takes. The streamed store and the staged pass keep the three. */
@@ -363,13 +423,13 @@ struct Attn {
         /* The streamed store: kv_store's operands plus the residency map and the layer's mirror
          * row, added at issue. Declared only when the architecture can stream and --kv-resident
          * asks for a ring (rad_op_declared); the sliding window never streams. */
-        const char* stream_store_op = ki8 ? "hy4_kv_store_streamed" : "kv_store_streamed";
+        const char* stream_store_op = kq8 ? "hy4_kv_store_streamed" : "kv_store_streamed";
         if (!sliding && rad_op_declared(b, stream_store_op))
-            op_store_stream = ki8
+            op_store_stream = kq8
                 ? mk(b, "hy4_kv_store_streamed",
                      { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
                        RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                       RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
+                       RAD_STR("kv_dtype", kv_dt), RAD_INT("rope_dim", R) },
                      {}, { w.row }, {})
                 : mk(b, "kv_store_streamed",
                      { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
@@ -448,8 +508,9 @@ struct Attn {
                         RAD_STR("dtype", "bf16") },
                       { kv_b }, { in_ }, { out_ });
         };
-        const bool ki8 = s.kv_i8 && !sliding;
-        op_absorb = ki8
+        const bool kq8 = (s.kv_i8 || s.kv_fp8) && !sliding;
+        const char* kv_dt = s.kv_fp8 ? s.kv_fp8_str : "i8";
+        op_absorb = kq8
             ? mk(b, "mla_project_kv",
                  { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("k_dim", N),
                    RAD_INT("v_dim", a.v), RAD_INT("latent_dim", L), RAD_STR("mode", "absorb"),
@@ -478,8 +539,8 @@ struct Attn {
             }
             ps.push_back(RAD_F64("scale", scale));
             ps.push_back(RAD_STR("dtype", "bf16"));
-            if (ki8) {
-                ps.push_back(RAD_STR("kv_dtype", "i8"));
+            if (kq8) {
+                ps.push_back(RAD_STR("kv_dtype", kv_dt));
                 ps.push_back(RAD_STR("kv_rot", "wht128"));
             }
             ps.push_back(RAD_INT("stable", stable));
@@ -617,15 +678,22 @@ struct Attn {
         };
         t_in_norm.step(c, brows(xa, T), T);
         const int64_t M = rows.n;
+        const bool full_in = !rows.ids && M == T;
+        const rad::ktq::KtqAq* aqi = full_in ? aq_in.issue(c, T) : nullptr;
+        const rad::ktq::KtqNtPrep* prepi = (full_in && !aqi) ? prep_in.issue(c, T) : nullptr;
         /* kv_a can reuse the codes q_a normally makes. Produce their full plane even
          * when no query survives this chunk. A fused preceding junction already did so
          * when q_a itself is fed. */
         const bool full_codes = M < T && kv_a.fed && q_a.op_q && kv_a.q8 == q_a.q8;
         if (full_codes)
             RAD_ISSUE_N(c, q_a.op_q, T, brows(xa, T), brows(q_a.q8, T), brows(q_a.s8, T));
-        rows.spans([&](int64_t src, int64_t dst, int64_t count) {
-            q_a.step(c, act(xa), qa_out, T, src, count, dst, full_codes);
-        });
+        if (full_in && q_a.is_ktq()) {
+            q_a.step_ktq(c, xa, qa_out, T, 0, T, -1, aqi, prepi);
+        } else {
+            rows.spans([&](int64_t src, int64_t dst, int64_t count) {
+                q_a.step(c, act(xa), qa_out, T, src, count, dst, full_codes);
+            });
+        }
         if (M) {
             if (qfuse)
                 RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_NONE, RAD_W(qa_gain),
@@ -633,10 +701,15 @@ struct Attn {
             else
                 RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_W(qa_gain), brows(w.qa, M));
             t_q_resid.step(c, brows(w.qa, M), M);
-            q_nope.step(c, act(w.qa), w.q_nope, M);
-            q_rope.step(c, act(w.qa), w.q_rope, M);
+            const rad::ktq::KtqAq* aqq = aq_q.issue(c, M);
+            const rad::ktq::KtqNtPrep* prepq = aqq ? nullptr : prep_q.issue(c, M);
+            if (q_nope.is_ktq()) q_nope.step_ktq(c, w.qa, w.q_nope, M, 0, M, -1, aqq, prepq);
+            else                 q_nope.step(c, act(w.qa), w.q_nope, M);
+            if (q_rope.is_ktq()) q_rope.step_ktq(c, w.qa, w.q_rope, M, 0, M, -1, aqq, prepq);
+            else                 q_rope.step(c, act(w.qa), w.q_rope, M);
         }
-        kv_a.step(c, act(xa), w.row, T);
+        if (kv_a.is_ktq()) kv_a.step_ktq(c, xa, w.row, T, 0, T, -1, aqi, prepi);
+        else               kv_a.step(c, act(xa), w.row, T);
         const RadOperand rpos = rope_pos_of(s, batch, T);
         const bool qrope_folded = fold_qrope(p);
         const int64_t half = (L + R) / 2;
@@ -677,9 +750,13 @@ struct Attn {
                 RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, half, T), bcol(w.row, half, half, T),
                             praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
         }
-        rows.spans([&](int64_t src, int64_t dst, int64_t count) {
-            gate.step(c, act(xa), w.gate, T, src, count, dst);
-        });
+        if (full_in && gate.is_ktq()) {
+            gate.step_ktq(c, xa, w.gate, T, 0, T, -1, aqi, prepi);
+        } else {
+            rows.spans([&](int64_t src, int64_t dst, int64_t count) {
+                gate.step(c, act(xa), w.gate, T, src, count, dst);
+            });
+        }
         t_gate.step(c, brows(w.gate, M), M);
         return true;
     }

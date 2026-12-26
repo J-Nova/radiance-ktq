@@ -1812,6 +1812,425 @@ void test_dfly21_hy41_manifest_and_forward() {
     }
 }
 
+void add_cub_trunk_moe_head_encs(RadBuilder& b, int64_t n_vocab, bool with_dfly21 = false,
+                                 bool with_dfly2 = false) {
+    const RadEncoding bf = make_bf16_enc();
+    const RadEncoding efp8 = make_engram_fp8_enc();
+    auto cub = [](int m, int stacked, int64_t rows, int64_t cols) {
+        RadEncoding e{};
+        assert(ktqi_encoding_make(m, KTQI_CB_CUB, stacked, rows, cols, &e) == RAD_OK);
+        return e;
+    };
+
+    if (with_dfly21 || with_dfly2) {
+        const int64_t dff = with_dfly21 ? 1536 : 1536;
+        b.encs.push_back({ "dfly.blk.0.attn_norm.weight", bf });
+        b.encs.push_back({ "dfly.blk.0.attn_q_a.weight", cub(80, 0, 512, 512) });
+        b.encs.push_back({ "dfly.blk.0.attn_q_b.weight", cub(80, 0, 1024, 512) });
+        b.encs.push_back({ "dfly.blk.0.attn_kv_a.weight", bf });
+        b.encs.push_back({ "dfly.blk.0.attn_gate.weight", cub(80, 0, 512, 512) });
+        b.encs.push_back({ "dfly.blk.0.attn_output.weight", cub(80, 0, 512, 512) });
+        b.encs.push_back({ "dfly.blk.0.ffn_gate_up.weight", cub(80, 1, 2 * dff, 512) });
+        b.encs.push_back({ "dfly.blk.0.ffn_down.weight", cub(80, 0, 512, dff) });
+        b.encs.push_back({ "dfly.fusion.weight", cub(80, 0, 512, 1024) });
+        if (with_dfly21) {
+            b.encs.push_back({ "dfly.correct_gate.weight", cub(80, 0, 512, 1024) });
+            b.encs.push_back({ "dfly.correct_up.weight", cub(80, 0, 512, 1024) });
+            b.encs.push_back({ "dfly.correct_down.weight", cub(80, 0, 128, 512) });
+            b.encs.push_back({ "dfly.correct_out.weight", cub(80, 0, n_vocab, 128) });
+        } else {
+            b.encs.push_back({ "dfly.correct_gate.weight", cub(80, 0, 512, 1024) });
+            b.encs.push_back({ "dfly.correct_up.weight", cub(80, 0, 512, 1024) });
+            b.encs.push_back({ "dfly.correct_down.weight", cub(80, 0, 512, 512) });
+        }
+    }
+
+    /* Trunk cub K5.0 (m=80) across L0 dense MLP, MLA, latent_in/out, and shared_experts. */
+    b.encs.push_back({ ".attn_q_a.", cub(80, 0, 512, 512) });
+    b.encs.push_back({ ".attn_q_nope.", cub(80, 0, 512, 512) });
+    b.encs.push_back({ ".attn_q_rope.", cub(80, 0, 512, 512) });
+    b.encs.push_back({ ".attn_kv_a.", bf });
+    b.encs.push_back({ ".attn_gate.", cub(80, 0, 512, 512) });
+    b.encs.push_back({ ".attn_output.", cub(80, 0, 512, 512) });
+    b.encs.push_back({ ".ffn_gate_up.", cub(80, 1, 1024, 512) });
+    b.encs.push_back({ ".ffn_down.", cub(80, 0, 512, 512) });
+    b.encs.push_back({ ".ffn_latent_in.", cub(80, 0, 512, 512) });
+    b.encs.push_back({ ".ffn_latent_out.", cub(80, 0, 512, 512) });
+    b.encs.push_back({ ".ffn_gate_up_shexp.", cub(80, 1, 1024, 512) });
+    b.encs.push_back({ ".ffn_down_shexp.", cub(80, 0, 512, 512) });
+
+    /* Natural-order (r16 == 0) cub K6.0 (m=96) output.weight + cub K5.0 routed MoE. */
+    b.encs.push_back({ "output.weight", cub(96, 0, n_vocab, 512) });
+    b.encs.push_back({ "engram_table.weight", efp8 });
+    b.encs.push_back({ "engram_mult", bf });
+    b.encs.push_back({ "ffn_gate_up_exps.", cub(80, 1, 1024, 512) });
+    b.encs.push_back({ "ffn_down_exps.", cub(80, 0, 512, 512) });
+    b.encs.push_back({ "token_embd.weight", bf });
+    b.encs.push_back({ ".", bf });
+}
+
+void test_cub_fp8g128_trunk_moe_sharded_head_tp1_tp2_tp4() {
+    std::printf("[TEST] cub + fp8g128 ktqi trunk + cub routed MoE + sharded natural-order cub output.weight (TP1/TP2/TP4)...\n");
+
+    constexpr int64_t kHy4Vocab = 120832; /* 120832 / {1,2,4} = {120832, 60416, 30208}, all % 128 == 0 */
+    for (int world : { 1, 2, 4 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            Hy4Meta hm;
+            hm.build(true, false, true);
+            hm.m.n_vocab = kHy4Vocab;
+            hm.set("ktq.act.*", "fp8g128");
+            hm.set("ktq.act.output.weight", "f16");
+            RadModelMeta* meta = hm.refresh();
+
+            RadBuilder b{};
+            b.kv_block = 4;
+            add_cub_trunk_moe_head_encs(b, kHy4Vocab, false, false);
+
+            RadBuildCtx ctx = rad_fake::build_ctx(rank, world);
+            ctx.max_tok = 256;
+            ctx.max_ctx = 512;
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+            assert(b.asked_undeclared.empty());
+
+            const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+            assert(mdl.wt_head.is_ktqi && mdl.wt_head.codebook == KTQI_CB_CUB);
+            assert(!mdl.wt_head.replicated);
+            assert(std::strcmp(mdl.wt_head.act, "f16") == 0);
+            assert(mdl.head_vocab == kHy4Vocab / world);
+            assert(b.logits != 0 && b.bufs[b.logits - 1].d.dtype == RAD_F32);
+            assert(rad_fake::count_op(b, "logits_gemm") == 0);
+            assert(rad_fake::count_op(b, KTQI_OP_MOE_GU) == 3);
+            assert(rad_fake::count_op(b, KTQI_OP_MOE_DN) == 3);
+            assert(rad_fake::count_op(b, KTQI_OP_NT) > 0);
+            assert(rad_fake::count_op(b, KTQI_OP_ACTQ) > 0);
+
+            bool saw_cub_fp8_dense = false, saw_cub_f32_head = false;
+            bool saw_cub_moe = false, saw_silu_aq_f16 = false;
+            for (const auto& op : b.ops) {
+                if (op.op == KTQI_OP_NT) {
+                    assert(rad_fake::pstr(&op, "codebook") == "cub");
+                    if (rad_fake::pstr(&op, "act") == "fp8g128") saw_cub_fp8_dense = true;
+                    if (rad_fake::pstr(&op, "rate") == "6" &&
+                        rad_fake::pint(&op, "N") == kHy4Vocab / world &&
+                        rad_fake::pint(&op, "K") == 512 &&
+                        !op.writes.empty() && op.writes[0] == b.logits)
+                        saw_cub_f32_head = true;
+                }
+                if (op.op == KTQI_OP_MOE_GU || op.op == KTQI_OP_MOE_DN) {
+                    assert(rad_fake::pstr(&op, "codebook") == "cub");
+                    saw_cub_moe = true;
+                }
+                if (op.op == KTQI_OP_ACTQ && rad_fake::pstr(&op, "pre") == "silu_mul" &&
+                    rad_fake::pstr(&op, "form") == "f16")
+                    saw_silu_aq_f16 = true;
+            }
+            assert(saw_cub_fp8_dense && saw_cub_f32_head && saw_cub_moe && saw_silu_aq_f16);
+
+            /* Decode (T=2, KtqAq form="f16"), short prefill (T=16), and wide prefill (T=256 >= 129, fp8g128). */
+            auto dec = rad_fake::kit(b, { 1, 1 }, {});
+            for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
+            auto pf_short = rad_fake::kit(b, {}, { 16 }, 0);
+            auto pf_wide = rad_fake::kit(b, {}, { 256 }, 0);
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, rank, world));
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf_short.get() }, rank, world));
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf_wide.get() }, rank, world));
+        }
+    }
+
+    /* Pipelined prefill (RADIANCE_HY4_PIPE=1) across cub + fp8g128 ktqi trunk at TP2. */
+    {
+        ScopedEnv pipe_on("RADIANCE_HY4_PIPE", "1");
+        ScopedEnv pipe_min("RADIANCE_HY4_PIPE_MIN", "64");
+        for (int rank = 0; rank < 2; ++rank) {
+            Hy4Meta hm;
+            hm.build(true, false, true);
+            hm.m.n_vocab = kHy4Vocab;
+            hm.set("ktq.act.*", "fp8g128");
+            hm.set("ktq.act.output.weight", "f16");
+            RadModelMeta* meta = hm.refresh();
+            RadBuilder b{};
+            b.kv_block = 4;
+            add_cub_trunk_moe_head_encs(b, kHy4Vocab, false, false);
+            RadBuildCtx ctx = rad_fake::build_ctx(rank, 2);
+            ctx.max_tok = 256;
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+            auto pf_pipe_f16 = rad_fake::kit(b, {}, { 128 }, 0);  /* 64 + 64 pieces (aq_f16 band) */
+            auto pf_pipe_fp8 = rad_fake::kit(b, {}, { 256 }, 0);  /* 128 + 128 / wide pieces */
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf_pipe_f16.get() }, rank, 2));
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf_pipe_fp8.get() }, rank, 2));
+        }
+    }
+
+    /* Exercise KtqNtPrep multi-suh f16 pre-rotation across sibling cub projections (act=f16). */
+    {
+        ScopedEnv no_aq_f16("KTQ_FUSE_AQ_F16", "0");
+        Hy4Meta hm;
+        hm.build(false, false, false);
+        hm.m.n_vocab = kHy4Vocab;
+        RadModelMeta* meta = hm.refresh();
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_cub_trunk_moe_head_encs(b, kHy4Vocab, false, false);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 2);
+        ctx.max_tok = 64;
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, KTQI_OP_PREP) > 0);
+        auto dec = rad_fake::kit(b, { 1, 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 32 }, 0);
+        auto v_dec = rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, 0, 2);
+        CHECK_PASSES(b, v_dec);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v_dec[0]), KTQI_OP_PREP) > 0);
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, 0, 2));
+    }
+
+    /* Unpadded custom vocab where per-rank shard % 128 != 0 (256 / 4 = 64) is refused cleanly;
+     * 128-row padded custom vocab (300 -> 384 via ktq.head_pad=1) shards and slices cleanly at TP1/TP2. */
+    {
+        Hy4Meta hm_bad;
+        hm_bad.build(false, false, false);
+        hm_bad.m.n_vocab = 256;
+        RadModelMeta* bad_meta = hm_bad.refresh();
+        RadBuilder b_bad{};
+        b_bad.kv_block = 4;
+        add_cub_trunk_moe_head_encs(b_bad, 256, false, false);
+        RadBuildCtx ctx_bad = rad_fake::build_ctx(0, 4);
+        int rc_bad = RAD_OK;
+        stderr_of([&] { rc_bad = hyv4flash::declare(&b_bad, bad_meta, &ctx_bad); });
+        assert(rc_bad == RAD_E_SHAPE);
+
+        for (int world : { 1, 2 }) {
+            for (int rank = 0; rank < world; ++rank) {
+                Hy4Meta hm_pad;
+                hm_pad.build(false, false, false);
+                hm_pad.m.n_vocab = 300;
+                hm_pad.set("ktq.head_pad", "1");
+                RadModelMeta* pad_meta = hm_pad.refresh();
+                RadBuilder b_pad{};
+                b_pad.kv_block = 4;
+                add_cub_trunk_moe_head_encs(b_pad, 384, false, false);
+                RadBuildCtx ctx_pad = rad_fake::build_ctx(rank, world);
+                assert(hyv4flash::declare(&b_pad, pad_meta, &ctx_pad) == RAD_OK);
+                const auto& mdl_pad = *hyv4flash::models[rad_build_slot(&ctx_pad)];
+                assert(mdl_pad.head_padded && mdl_pad.logits_pad != 0 && mdl_pad.op_logits_slice != 0);
+                assert(mdl_pad.head_vocab == 300 / world);
+                auto dec_pad = rad_fake::kit(b_pad, { 1, 1 }, {});
+                auto pf_pad = rad_fake::kit(b_pad, {}, { 16 }, 0);
+                CHECK_PASSES(b_pad, rad_fake::run_passes(b_pad, hyv4flash::step, { dec_pad.get() }, rank, world));
+                CHECK_PASSES(b_pad, rad_fake::run_passes(b_pad, hyv4flash::step, { pf_pad.get() }, rank, world));
+            }
+        }
+    }
+}
+
+void test_cub_dfly21_and_dfly2_ktqi_head_rerank() {
+    std::printf("[TEST] ktqi (cub) DFly2.1 + DFly2 projections + ktqi output.weight (decl_ktqi_rerank) TP1/TP2/TP4...\n");
+
+    constexpr int64_t kHy4Vocab = 120832;
+    auto make_hy41_cub_meta = [](Hy4Meta& hm) -> RadModelMeta* {
+        hm.build(false, true, false);
+        hm.m.n_vocab = kHy4Vocab;
+        hm.set("ktq.act.*", "fp8g128");
+        hm.set("ktq.act.output.weight", "f16");
+        hm.set("dfly_block_size", "8");
+        hm.set("dfly_sample_from_anchor", "1");
+        hm.set("dfly_rms_norm_eps", "1e-5");
+        hm.set("dfly_attn_post_proj_norm", "0");
+        hm.set("dfly_mtp_fusion", "fuse012");
+        hm.set("dfly_use_mtp_fuse012", "1");
+        hm.set("dfly_enable_hidden_correction", "0");
+        hm.set("dfly_enable_logit_correction", "1");
+        hm.set("dfly_logit_correction_rank", "128");
+        hm.set("dfly_logit_correction_intermediate_size", "512");
+        hm.set("dfly_logit_correction_num_slots", "7");
+        hm.set("dfly_enable_confidence_head", "1");
+        hm.set("dfly_confidence_head_with_lc", "1");
+        hm.set("dfly_intermediate_size", "1536");
+        hm.set("dfly_mlp_type", "dense");
+        hm.set("dfly_attn_causal", "1");
+        hm.set("dfly_enable_ihc", "0");
+        hm.set("dfly_has_own_lm_head", "0");
+        return hm.refresh();
+    };
+
+    /* 1. DFly2.1 with cub projections (incl. logit_correction.out_proj [120832, 128]) + cub output.weight + coupled rerank. */
+    for (int world : { 1, 2, 4 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            Hy4Meta hm;
+            RadModelMeta* meta = make_hy41_cub_meta(hm);
+            RadBuilder b{};
+            b.kv_block = 4;
+            add_cub_trunk_moe_head_encs(b, kHy4Vocab, /*with_dfly21=*/true, /*with_dfly2=*/false);
+
+            RadBuildCtx ctx = rad_fake::spec_ctx(rank, world, 7);
+            ctx.draft_coupling = 1;
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+            assert(b.asked_undeclared.empty());
+            assert(b.drafter.kind == RAD_DRAFT_BLOCK && b.drafter_name == "dfly2.1");
+            assert(b.drafter.depth == 7 && b.drafter.block == 7);
+
+            /* 7 rounds of decl_ktqi_rerank resolved against sharded natural-order cub output.weight. */
+            assert(rad_fake::count_op(b, KTQI_OP_RERANK) == 7);
+            assert(rad_fake::count_op(b, "logits_gemm") == 0);
+            bool saw_correct_out_ktq = false;
+            for (const auto& op : b.ops) {
+                if (op.op == KTQI_OP_RERANK) {
+                    assert(op.resolved);
+                    assert(rad_fake::pstr(&op, "codebook") == "cub");
+                    assert(rad_fake::pint(&op, "N") == kHy4Vocab / world);
+                    assert(rad_fake::pint(&op, "K") == 512);
+                    assert(rad_fake::pint(&op, "R") == 8);
+                    if (world > 1)
+                        assert(rad_fake::pint(&op, "vocab_off") == (int64_t)rank * (kHy4Vocab / world));
+                }
+                if (op.op == KTQI_OP_NT && rad_fake::pint(&op, "K") == 128 &&
+                    rad_fake::pint(&op, "N") == kHy4Vocab / world)
+                    saw_correct_out_ktq = true;
+            }
+            assert(saw_correct_out_ktq);
+
+            auto dec = rad_fake::kit(b, { 1, 1 }, {});
+            for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
+            auto d_ctx = rad_fake::context_pass(b, *dec);
+            auto d_full = rad_fake::query_pass(b, 2, 7, 7);
+            auto d_short = rad_fake::query_pass(b, 2, 4, 4);
+            std::vector<int32_t> anchors = { 0, 1 };
+            std::vector<int32_t> seq_ids = { 0, 1 };
+            d_full->b.anchor_rows = anchors.data();
+            d_full->b.seq_ids = seq_ids.data();
+            d_short->b.anchor_rows = anchors.data();
+            d_short->b.seq_ids = seq_ids.data();
+
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, rank, world));
+            auto vf = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_full.get() }, rank, world);
+            CHECK_PASSES(b, vf);
+            const auto ops_full = rad_fake::issued_ops(b, *vf[1]);
+            assert(rad_fake::count_issued(ops_full, "logits_gemm") == 0);
+            assert(rad_fake::count_issued(ops_full, KTQI_OP_NT) > 7);
+            assert(rad_fake::count_issued(ops_full, "mtp_couple_propose") == 7);
+
+            auto vs = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_short.get() }, rank, world);
+            CHECK_PASSES(b, vs);
+        }
+    }
+
+    /* 2. DFly2 (hidden_correction, !enable_lc) issues ktqi_rerank on every draft round + f32 row_topk_merge at TP2. */
+    for (int world : { 1, 2 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            Hy4Meta hm;
+            hm.build(false, true, false);
+            hm.m.n_vocab = kHy4Vocab;
+            hm.set("ktq.act.*", "fp8g128");
+            hm.set("ktq.act.output.weight", "f16");
+            hm.set("dfly_intermediate_size", "1536");
+            RadModelMeta* meta = hm.refresh();
+            RadBuilder b{};
+            b.kv_block = 4;
+            add_cub_trunk_moe_head_encs(b, kHy4Vocab, /*with_dfly21=*/false, /*with_dfly2=*/true);
+
+            RadBuildCtx ctx = rad_fake::spec_ctx(rank, world, 5);
+            ctx.draft_coupling = 1;
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+            assert(b.drafter.kind == RAD_DRAFT_BLOCK && b.drafter_name == "dfly2");
+            assert(rad_fake::count_op(b, KTQI_OP_RERANK) == 5);
+
+            auto dec = rad_fake::kit(b, { 1, 1 }, {});
+            for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
+            auto d_ctx = rad_fake::context_pass(b, *dec);
+            auto d_qry = rad_fake::query_pass(b, 2, 6, 5);
+            std::vector<int32_t> anchors = { 0, 1 };
+            std::vector<int32_t> seq_ids = { 0, 1 };
+            d_qry->b.anchor_rows = anchors.data();
+            d_qry->b.seq_ids = seq_ids.data();
+
+            auto v = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_qry.get() }, rank, world);
+            CHECK_PASSES(b, v);
+            const auto ops_q = rad_fake::issued_ops(b, *v[1]);
+            assert(rad_fake::count_issued(ops_q, KTQI_OP_RERANK) == 5);
+            assert(rad_fake::count_issued(ops_q, "mtp_couple_propose") == 5);
+        }
+    }
+}
+
+void test_probe_ar_slots_bounded_and_kv_fp8() {
+    std::printf("[TEST] probe() ar_slots_bounded=1 + kv_fp8_ok=1 and RAD_F8E4M3 KV cache...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(false, true, false);
+    hm.m.n_vocab = 512;
+    hm.set("dfly_intermediate_size", "1536");
+    meta = hm.refresh();
+
+    RadArchProbe pr{};
+    assert(hyv4flash::probe(meta, &pr) == RAD_OK);
+    assert(pr.ar_slots_bounded == 1);
+    assert(pr.kv_fp8_ok == 1);
+    assert(pr.chain_pays == RAD_CHAIN_ALWAYS);
+
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_cub_trunk_moe_head_encs(b, 512, false, true);
+
+    RadBuildCtx ctx = rad_fake::spec_ctx(0, 2, 5);
+    ctx.kv_dtype = RAD_F8E4M3;
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+    assert(b.asked_undeclared.empty());
+
+    const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+    assert(mdl.s.kv_fp8);
+    assert(mdl.kv_sparse != 0 && mdl.kv_sliding != 0);
+    const auto& g_sparse = b.kv_groups[mdl.kv_sparse - 1].d;
+    const auto& g_sliding = b.kv_groups[mdl.kv_sliding - 1].d;
+    assert(g_sparse.dtype == RAD_F8E4M3);
+    assert(g_sparse.head_dim == 328);
+    assert(rad_kv_row_elems(g_sparse.dtype, g_sparse.head_dim) == 656);
+    assert(g_sliding.dtype == RAD_BF16);
+    assert(g_sliding.head_dim == 288);
+
+    bool found_fp8_store = false, found_fp8_sel = false;
+    for (const auto& op : b.ops) {
+        if (op.op == "hy4_kv_store" && !op.optional &&
+            rad_fake::pstr(&op, "kv_dtype") == "fp8_e4m3" && rad_fake::pint(&op, "rope_dim") == 64)
+            found_fp8_store = true;
+        if (op.op == "mla_attn_sel_sink" && rad_fake::pstr(&op, "kv_dtype") == "fp8_e4m3" &&
+            rad_fake::pstr(&op, "kv_rot") == "wht128")
+            found_fp8_sel = true;
+    }
+    assert(found_fp8_store && found_fp8_sel);
+
+    auto dec = rad_fake::kit(b, { 1, 1 }, {});
+    auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+    auto d_ctx = rad_fake::context_pass(b, *dec);
+    auto d_qry = rad_fake::query_pass(b, 1, 6, 5);
+    std::vector<int32_t> anchors = { 0 };
+    d_qry->b.anchor_rows = anchors.data();
+    CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, 0, 2));
+    CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, 0, 2));
+    CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_qry.get() }, 0, 2));
+
+    /* Unsupported KV dtype (RAD_I4R) and non-128 sparse kv_lora_rank under RAD_F8E4M3 are refused. */
+    {
+        RadBuilder b_i4r{};
+        b_i4r.kv_block = 4;
+        RadBuildCtx c_i4r = rad_fake::build_ctx(0, 1);
+        c_i4r.kv_dtype = RAD_I4R;
+        int rc = RAD_OK;
+        stderr_of([&] { rc = hyv4flash::declare(&b_i4r, meta, &c_i4r); });
+        assert(rc == RAD_E_UNSUPPORTED);
+    }
+    {
+        Hy4Meta bad_hm;
+        bad_hm.build(false, false, false);
+        bad_hm.set("kv_lora_rank", "96");
+        RadModelMeta* bad_meta = bad_hm.refresh();
+        RadBuilder b_bad{};
+        b_bad.kv_block = 4;
+        RadBuildCtx bad_ctx = rad_fake::build_ctx(0, 1);
+        bad_ctx.kv_dtype = RAD_F8E4M3;
+        int rc = RAD_OK;
+        stderr_of([&] { rc = hyv4flash::declare(&b_bad, bad_meta, &bad_ctx); });
+        assert(rc == RAD_E_UNSUPPORTED);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1833,6 +2252,9 @@ int main() {
     test_pipe_tp2_and_max_out_rows();
     test_prefetch_beside();
     test_engram_host_tables_i8_and_hpack();
+    test_cub_fp8g128_trunk_moe_sharded_head_tp1_tp2_tp4();
+    test_cub_dfly21_and_dfly2_ktqi_head_rerank();
+    test_probe_ar_slots_bounded_and_kv_fp8();
     assert(radtest::failures().load() == 0);
     std::printf("hyv4flash_test: all checks passed\n");
     return 0;

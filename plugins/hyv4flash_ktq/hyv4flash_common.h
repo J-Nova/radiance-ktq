@@ -13,6 +13,9 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
 
+#include "ktq_dense_op.h"
+#include "ktq_kernel_opts.h"
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -83,10 +86,12 @@ struct Shape {
      * components). */
     std::string mrope_sparse, mrope_sliding;
     bool mrope = false;
-    /* X-07 (--kv-cache-dtype i8): the sparse latent cache holds the rotated int8 row
-     * ([L int8 codes | L/128 f32 scales | R bf16 rope], 656 B at L=512, R=64); sliding,
-     * indexer, tail, and Engram groups stay bf16. */
+    /* X-07 / FP8 (--kv-cache-dtype i8 or fp8): the sparse latent cache holds the rotated 8-bit
+     * row ([L codes | L/128 f32 scales | R bf16 rope], 656 B at L=512, R=64); sliding, indexer,
+     * tail, and Engram groups keep their declared dtypes. */
     bool kv_i8 = false;
+    bool kv_fp8 = false;
+    const char* kv_fp8_str = "fp8_e4m3";
 
     /* This rank's share (set by split_ranks; at one rank the whole). The attention's
      * heads are whole and contiguous a rank (q_nope, q_rope, kv_b, attn_gate and the sinks by
@@ -278,6 +283,33 @@ struct Codes {
     std::vector<Pair> pairs;
     int n_linear = 0;              /* int8 linears reading a pair */
     int n_fed = 0;                 /* of them, those reading codes another op wrote (Lin::feed) */
+    int n_ktq = 0;                 /* ktqi linears declared under this scope */
+    rad::ktq::KtqAqBuf ktq_aq{}, ktq_aq_q{};
+    rad::ktq::KtqNtPrepBuf ktq_prep{}, ktq_prep_q{};
+    void init_ktq(const char* prefix, std::initializer_list<std::pair<int64_t, int>> sites,
+                  std::initializer_list<std::pair<int64_t, int>> q_sites = {}) {
+        const int64_t f16_cap = std::max<int64_t>(rad::ktq::ktq_aq_f16_max_rows(),
+                                                  (int64_t)(KTQI_FP8_MIN_ROWS - 1));
+        auto setup = [&](const char* tag, std::initializer_list<std::pair<int64_t, int>> st,
+                         rad::ktq::KtqAqBuf& aq, rad::ktq::KtqNtPrepBuf& prep) {
+            if (!nm || rows <= 0 || st.size() == 0) return;
+            aq.name = nm->f("%s_ktqi_aq", tag);
+            aq.rows = rows;
+            aq.width = rad::ktq::ktq_aq_row_width(st);
+            aq.name_xb = nm->f("%s_ktqi_aq_xb", tag);
+            aq.rows_xb = std::min<int64_t>(rows, (int64_t)KTQI_AQ_XB_MAX_ROWS);
+            aq.width_xb = rad::ktq::ktq_aq_xb_row_width(st);
+            aq.name_f16 = nm->f("%s_ktqi_aq_f16", tag);
+            aq.rows_f16 = std::min<int64_t>(rows, f16_cap);
+            aq.width_f16 = rad::ktq::ktq_aq_f16_row_width(st);
+            aq.allow_f16_weights = true;
+            prep.name = nm->f("%s_ktqi_nt_prep", tag);
+            prep.rows = rows;
+            prep.width = rad::ktq::ktq_nt_prep_row_width(st);
+        };
+        setup(prefix, sites, ktq_aq, ktq_prep);
+        if (nm && q_sites.size() > 0) setup(nm->f("%s_q", prefix), q_sites, ktq_aq_q, ktq_prep_q);
+    }
     /* The pair at width `k` and scale group `g8` (128, IQ8R 256), declared on first use. A `tag`
      * names a pair of its own, which only the linears and producers of that role write: the codes
      * of a shared input must survive until its last reader (Lin::feed), whatever other linear of
@@ -452,8 +484,17 @@ struct Lin : LinearFP8 {
      * both weights, so the two must be one encoding -- its planes' runs and row-blocks included,
      * which is what rad_enc_equal sees and what the fold needs to agree on. */
     RadEncoding wenc{};
-    rad_weight pf_weight() const { return w; }
+    rad::ktq::KtqDenseWeight ktq{};
+    rad_op op_ktq = 0;
+    const rad::ktq::KtqAq* ktq_aq = nullptr;
+    int ktq_aq_plane = 0;
+    const rad::ktq::KtqNtPrep* ktq_prep = nullptr;
+    bool ktq_weight_ready = false;
+    bool is_ktq() const { return ktq.is_ktqi; }
+    rad_weight pf_weight() const { return is_ktq() ? ktq.pf_weight() : w; }
+    int64_t pf_bytes(int64_t want) const { return is_ktq() ? ktq.pf_bytes(want) : want; }
     ActFP8 with_codes(const ActFP8& a) const {
+        if (is_ktq()) return a;
         ActFP8 r = a;
         if (q8 && !r.q8) {
             r.q8 = q8;
@@ -469,14 +510,64 @@ struct Lin : LinearFP8 {
         }
         return r;
     }
+    int declare_weight(RadBuilder* b, Names& nm, const Geom& g, const char* base, int64_t n_out,
+                       int64_t n_in, int shard, RadWeightGroup grp,
+                       std::initializer_list<const char*> src,
+                       std::initializer_list<int64_t> row_parts = {}, int64_t span_lo = 0,
+                       int64_t span_hi = 0, int64_t span_total = 0) {
+        const char* wn = nm.f("%s.weight", base);
+        if (!mapped) RAD_ARCH_TRY(map_linear(b, wn, src));
+        mapped = true;
+        if (ktq_weight_ready) return RAD_OK;
+        RadEncoding e{};
+        const bool known = weight_enc(b, wn, &e);
+        if (!known || !ktqi_encoding_is(&e)) return RAD_OK;
+        N = n_out;
+        K = n_in;
+        bf16 = false;
+        i8 = false;
+        iqr = false;
+        i8_rot = false;
+        fed = false;
+        form = CodeForm{};
+        wenc = e;
+        int64_t parts_arr[RAD_MAX_ROW_PARTS] = {};
+        int n_parts = 0;
+        if (g.world > 1 && shard == RAD_SHARD_ROW && row_parts.size() > 0) {
+            if (row_parts.size() > RAD_MAX_ROW_PARTS) return RAD_E_INVAL;
+            for (int64_t p : row_parts) parts_arr[n_parts++] = p;
+        }
+        const int shard_use = g.world > 1 ? shard : RAD_SHARD_NONE;
+        if (span_hi > 0) {
+            const int64_t total = span_total > 0 ? span_total
+                                                 : (shard_use == RAD_SHARD_ROW ? n_out * g.world : span_hi);
+            RAD_ARCH_TRY(rad::ktq::decl_ktq_weight_span(
+                b, wn, n_out, n_in, shard_use, grp, n_parts, n_parts ? parts_arr : nullptr, &ktq,
+                g.world, span_lo, span_hi, total));
+        } else {
+            RAD_ARCH_TRY(rad::ktq::decl_ktq_weight(
+                b, wn, n_out, n_in, shard_use, grp, n_parts, n_parts ? parts_arr : nullptr, &ktq,
+                g.world));
+        }
+        if (Codes* c = codes_of(b)) ++c->n_ktq;
+        ktq_weight_ready = true;
+        return RAD_OK;
+    }
     int declare(RadBuilder* b, Names& nm, const Geom& g, const char* base, int64_t n_out,
                 int64_t n_in, int shard, RadWeightGroup grp,
                 std::initializer_list<const char*> src, const ActFP8& a, rad_buf y,
                 int64_t max_rows = 0, std::initializer_list<int64_t> row_parts = {},
                 int64_t span_lo = 0, int64_t span_hi = 0) {
+        if (!ktq_weight_ready)
+            RAD_ARCH_TRY(declare_weight(b, nm, g, base, n_out, n_in, shard, grp, src, row_parts,
+                                        span_lo, span_hi));
+        if (is_ktq()) {
+            if (!a.x || !y) return RAD_E_INVAL;
+            op_ktq = rad::ktq::decl_ktq_proj(b, max_rows > 0 ? max_rows : g.max_tok, N, K, "bf16",
+                                             ktq, a.x, y, ktq_aq, ktq_aq_plane, ktq_prep);
+            return op_ktq ? RAD_OK : RAD_E_INVAL;
+        }
         const char* wn = nm.f("%s.weight", base);
-        if (!mapped) RAD_ARCH_TRY(map_linear(b, wn, src));   /* a row map is the caller's */
-        mapped = true;
         RadEncoding e{};
         const bool known = weight_enc(b, wn, &e);
         const bool plain = !known || (rad_enc_is(&e, "plain") && e.n_planes == 1 &&
@@ -489,9 +580,9 @@ struct Lin : LinearFP8 {
                 char en[256];
                 rad_enc_format(&e, en, sizeof en);
                 fprintf(stderr, "radiance: hyv4flash: '%s' is %s; a trunk linear is served bf16, "
-                                "int8 (i8*bf16[1x128], optionally /fwht128, or IQ8R) or in a form "
-                                "the rotated int8 GEMM decodes (the IQR trellis, rotated u4/u5 "
-                                "with a zero point)\n", wn, en);
+                                "ktqi (cub/mad), int8 (i8*bf16[1x128], optionally /fwht128, or IQ8R) "
+                                "or in a form the rotated int8 GEMM decodes (the IQR trellis, "
+                                "rotated u4/u5 with a zero point)\n", wn, en);
                 return RAD_E_DTYPE;
             }
             form = code_form(b, wn);
@@ -533,6 +624,7 @@ struct Lin : LinearFP8 {
      * launch gives it, which is what keeps the pair byte-identical from one launch (the row's claim
      * and its oracle's). */
     int declare_dual(RadBuilder* b, Lin& mate, rad_buf x, rad_buf y, rad_buf mate_y, int64_t rows) {
+        if (is_ktq() || mate.is_ktq()) return RAD_OK;
         if (bf16 || mate.bf16 || !q8 || !s8) return RAD_OK;
         if (!iqr || !mate.iqr || !form.rot) return RAD_OK;
         if (!mate.fed || mate.q8 != q8 || mate.s8 != s8 || mate.g8 != g8) return RAD_OK;
@@ -571,8 +663,23 @@ struct Lin : LinearFP8 {
                     brow_slice(y, yr, rows, N), RAD_W(w2), RAD_W(ws2),
                     brow_slice(dual_y, yr, rows, dual_n));
     }
+    void step_ktq(RadCtx* c, rad_buf in_x, rad_buf y, int64_t T, int64_t r0 = 0, int64_t rows = 0,
+                  int64_t y0 = -1, const rad::ktq::KtqAq* aqi = nullptr,
+                  const rad::ktq::KtqNtPrep* prepi = nullptr) const {
+        const int64_t n = rows > 0 || !T ? rows : T - r0;
+        if (n <= 0) return;
+        if (r0 == 0 && y0 < 0 && (rows <= 0 || (T > 0 && rows == T))) {
+            rad::ktq::issue_ktq_proj(c, op_ktq, n, ktq, in_x, y, aqi, prepi);
+        } else {
+            rad::ktq::issue_ktq_proj_rows(c, op_ktq, n, r0, ktq, in_x, K, y, N, aqi, y0, prepi);
+        }
+    }
     void step(RadCtx* c, const ActFP8& a, rad_buf y, int64_t T, int64_t r0 = 0, int64_t rows = 0,
               int64_t y0 = -1, bool codes_ready = false) const {
+        if (is_ktq()) {
+            step_ktq(c, a.x, y, T, r0, rows, y0);
+            return;
+        }
         const int64_t n = rows > 0 || !T ? rows : T - r0;
         /* The pair's second Lin: within the band the first Lin's launch writes this product. */
         if (dual_mate && n <= kDualMaxM) return;
@@ -590,6 +697,7 @@ struct Lin : LinearFP8 {
     /* The input's codes alone, for a caller whose epilogue reads them (the gated GEMM of a gated
      * MLP): issued when this linear quantises its own input, nothing when they are fed. */
     void quantise(RadCtx* c, const ActFP8& a, int64_t T, int64_t r0 = 0, int64_t rows = 0) const {
+        if (is_ktq()) return;
         if (rows <= 0) rows = T - r0;
         if (!i8 || !op_q || rows <= 0 || !a.q8 || !a.s8 || a.g8 <= 0) return;
         RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a.q8, r0, rows, K),

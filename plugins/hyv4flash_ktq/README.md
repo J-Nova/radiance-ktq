@@ -9,11 +9,12 @@ The legacy `"exl3"` claim emits a deprecation note and is scheduled for removal 
 
 ## Capabilities
 
-- **Attention and KV cache:** Serves sparse and sliding-window gated MLA with a compressed indexer. Set `--kv-cache-dtype i8` for rotated `int8` sparse latent KV caches, or keep `bf16`.
-- **Routed MoE:** Serves KTQ (`mad` codebook) routed experts via `ktqi.so`, width-sharded across TP2/TP4 by default (`RADIANCE_HY4_EXPERTS_WHOLE=1` or `RADIANCE_EXPERTS_WHOLE=1` selects whole-expert EP). Supports tiered placement (`expert-profile`, `expert-pin-top`, `host-pool-mib`).
+- **KTQ trunk and LM head:** Serves `ktqi` (`cub` `K4.5..K8.0` and `mad` `K0.125..K8.0`) trunk linears across layer 0 dense MLP, MLA projections, latent MoE `latent_in`/`latent_out`, and `shared_experts`, with `fp8g128`, `a8g128`, and `f16` activation paths, shared single-read input rotation (`KtqNtPrep` and `KtqAq` `form="f16"`), and fused `silu_mul` + Hadamard rotation on `down` projections. Supports sharded natural-order (`r16 == 0`) `ktqi` `output.weight` across TP1, TP2, and TP4 (`120832 / world` aligns to 128 on all three), optional 128-row padded heads (`ktq.head_pad` / `ktq.head_pad_rows`), and full backward compatibility with BF16, FP8, `i8`, and `IQR` containers.
+- **Attention and KV cache:** Serves sparse and sliding-window gated MLA with a compressed indexer. Supports `--kv-cache-dtype fp8` (`kv_fp8_ok = 1`), `--kv-cache-dtype i8` (rotated 8-bit sparse latent KV cache), and `bf16`.
+- **Routed MoE:** Serves KTQ (`cub` and `mad` codebooks) routed experts via `ktqi.so`, width-sharded across TP2/TP4 by default (`RADIANCE_HY4_EXPERTS_WHOLE=1` or `RADIANCE_EXPERTS_WHOLE=1` selects whole-expert EP). Supports tiered placement (`expert-profile`, `expert-pin-top`, `host-pool-mib`).
 - **Engram tables:** Supports BF16, FP8 E4M3, affine plane, `ktq_hpack`, and `ktq_eblock` tables. Hy4.1-flash disables the E4M3 row round trip (`engram_fp8_embedding=0`). Defaults `RADIANCE_HY4_ENGRAM_EPS=f32` and disk read-ahead on (`RADIANCE_HY4_ENGRAM_AHEAD=0` disables read-ahead). Configure `ktq_eblock` placement with `plugin-options: engram-placement:` (`disk` or `ram`) or `RADIANCE_KTQ_EBLOCK_PLACEMENT`.
-- **Speculation and multimodal:** Supports DFly2 (Hy4-flash) and DFly2.1 (Hy4.1-flash) block drafters. Keeps native BF16 vision and video (`mm-max-patches: 0` disables vision to save VRAM) and CAST v3 control vectors.
-- **Engine contracts:** Sets `RAD_ARCH_MULTI_INSTANCE`, `chain_pays = RAD_CHAIN_ALWAYS`, `kv_stream_ok = 1`, `control_vector_ok = 1`, `shape_probe_ok = 1`, and `pf_weight` support.
+- **Speculation and multimodal:** Supports DFly2 (Hy4-flash) and DFly2.1 (Hy4.1-flash) block drafters, including `ktqi` (`cub` and `mad`) DFly2/DFly2.1 projections (`fusion`, `attn_*`, `ffn_*`, `logit_correction.{gate,up,down,out}_proj`), `ktqi` trunk `output.weight` reuse, and `ktqi_rerank` candidate rescoring. Keeps native BF16 vision and video (`mm-max-patches: 0` disables vision to save VRAM) and CAST v3 control vectors.
+- **Engine contracts:** Sets `RAD_ARCH_MULTI_INSTANCE`, `chain_pays = RAD_CHAIN_ALWAYS`, `ar_slots_bounded = 1`, `kv_fp8_ok = 1`, `kv_stream_ok = 1`, `control_vector_ok = 1`, `shape_probe_ok = 1`, and `pf_weight` support.
 
 ## Quick Launch (TP2 on Stock Radiance `v2.13.0`)
 
