@@ -1,5 +1,5 @@
 # qwen4-35b-a3b-ktq-hybrid-df2.recipe -- Qwen/Qwen4-35B-A3B hybrid layout with DFlash2 drafter
-# (RadixArk/Qwen4-35B-A3B-Dflash2), served by qwen4moe_ktq over an exllamav3 output level <level>.
+# (RadixArk/Qwen4-35B-A3B-Dflash2), served by qwen4_ktq over a KTQ output level <level>.
 #
 # Layout:
 # - Routed MoE experts (256 experts x 40 layers, >92% of GPU weights): KTQ (codebook mad) from <level>.

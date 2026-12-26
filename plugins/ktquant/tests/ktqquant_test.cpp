@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* ktqquant_test.cpp -- the `ktqi` quantiser (KTQ's imports) through its plugin ABI, the way rad-convert drives
- * it: dlopen the built .so, take rad_quant_at(0), call encoding / row_block / quantize / decode. The fixture is built
+ * it: dlopen the built .so, take rad_quant_at(0..3), call encoding / row_block / quantize / decode. The fixture is built
  * here, in C++ (no python): an ourq-style level (fractional trellises in exllamav3's layout, stamp.json) for the mad
  * codebook, the mad and hash stamp forms, and the rows=r16 head. */
 #include "rad_quant.h"
@@ -309,7 +309,7 @@ void test_ktqi() {
         rad_enc_clear(&ex);
         rad_enc_copy_str(ex.scheme, "ktq");
         check(QI->decode(&ex, &w, cp.data(), 0, 128, full.data()) == RAD_E_UNSUPPORTED,
-              "ktqi: the decode hook declines an ktq encoding");
+              "ktqi: the decode hook declines a ktq encoding");
     }
     /* stacked: gate rows, then up rows; suh / suh.1 */
     {

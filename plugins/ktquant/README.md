@@ -1,17 +1,17 @@
 # ktqquant
 
-Output plugin: `quantizers/ktqquant.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
+Output plugin: `quantizers/ktqquant.so` (Plugin ABI 53, stock Radiance `v2.13.0`).
 
 Codebook: **mad**.
 
-`ktqquant.so` is the `rad-convert` quantizer importer plugin for all KTQ architectures (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemochonk_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `hyv4flash_ktq`, `ricursive_ktq`, `museglimmer_ktq`, and `deepseek41_ktq`). It does not run quantization itself: it imports pre-quantized fractional-rate trellis level directories (written by `ourq` or `exllamav3`, plus an optional `stamp.json`) bit-for-bit into Radiance `.rad` containers using the `ktqi` encoding (`common/ktqimport/include/ktqi_encoding.h`). It handles checkpoint-to-container name mapping, rate checks, stacked `gate_up` `suh.1` packing, R16 head row order, and the C99 reference decode hook used by `rad-kbench`.
+`ktqquant.so` imports pre-quantized trellis levels for all KTQ architectures (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemochonk_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `hyv4flash_ktq`, `ricursive_ktq`, `museglimmer_ktq`, `deepseek41_ktq`). It does not run quantization itself. It copies level directories (written by `ourq` or `exllamav3`, with optional `stamp.json`) bit-for-bit into `.rad` containers using `ktqi` (`common/ktqimport/include/ktqi_encoding.h`). The plugin handles name mapping, rate checks, stacked `gate_up` `suh.1` packing, R16 head row order, and the C99 decode hook for `rad-kbench`.
 
 Validated model recipes live in [`plugins/ktquant/recipes/`](recipes/README.md).
 
 ## Registered Quantizers
 
 - `rad_quant_at(0)`: `ktqi` (canonical quantizer name).
-- `rad_quant_at(1)`: `exl3i` (legacy compatibility alias).
+- `rad_quant_at(1)`: `exl3i` (deprecated compatibility alias for `ktqi`, removed in `r0.9.0`).
 - `rad_quant_at(2)`: `ktq_hpack` (per-row lossless canonical Huffman packer for host lookup tables).
 - `rad_quant_at(3)`: `ktq_eblock` (lossless block packer for BF16 host lookup tables larger than memory).
 
@@ -33,7 +33,7 @@ When `stamp.json` is present in `src`, `ktqquant` checks its last run's `args.co
 
 ### Host Lookup Tables (`ktq_hpack`, `ktq_eblock` and per-row `rtn` int8)
 
-Host-resident lookup tables (`token_embd.weight`, Qwen 4 `blk.*.ple_ngram.weight`, Gemma 4 `ple_token_embd.weight`, and Hy4-flash `blk.*.engram_table.weight`) support two compact host formats served with zero VRAM, and Hy4.1-flash a third:
+Host-resident lookup tables (`token_embd.weight`, Qwen 4 `blk.*.ple_ngram.weight`, Gemma 4 `ple_token_embd.weight`, and Hy4-flash / Hy4.1-flash `blk.*.engram_table.weight`) support three compact host formats served with zero VRAM:
 
 1. **Per-row int8 planes (`embed_lookup_planes`):** uses stock `rtn` with `block=1x*` (`block[1] == 0`, one scale per row):
 
@@ -63,7 +63,14 @@ blk.*.engram_table.weight ktq_hpack payload=bf16 [ratio=0.75]
 blk.*.engram_table.weight ktq_eblock [exc=0.000244]
 ```
 
-Stores 11 bits a value instead of 16, bit-exact, for tables whose rows are a multiple of 16 values wide (48 to 1024) and whose exponents cluster, as the Engram tables of Hy4.1-flash do. `rad-convert` streams it in bands, with about 0.6 GiB of memory of its own for a 165 M row table, where `ktq_hpack` holds the packed table in memory. (Its resident size reads higher, because pages of the mapped source file count; the kernel can take those back.) Served by `hyv4flash_ktq`; the other plugins' tables are not tested with it. Every 16-row block carries a check, and a lookup refuses a damaged block. `exc` is the room for rows the exponent table does not cover, as a fraction of the rows (default 1/4096); a table that needs more is refused with the value to pass. The layout is in `common/ktqimport/include/ktq_eblock.h` and `common/ktqimport/include/ktq_eblock_codec.h`.
+- Stores 11 bits per BF16 value, bit-exact, for tables with clustered exponents and row widths in multiples of 16 (`48..1024`).
+- Streams in bands during `rad-convert` (~0.6 GiB working memory for a 165 M row table).
+- Checks every 16-row block on lookup and refuses damaged blocks.
+- Tested and served by `hyv4flash_ktq`. Layout headers live in `common/ktqimport/include/ktq_eblock.h` and `ktq_eblock_codec.h`.
+
+| Option | Values | Description |
+|---|---|---|
+| `exc` | `(0, 1]` (default `1/4096`, `~0.000244`) | Fraction of rows reserved for exponent-table exceptions. `rad-convert` refuses undersized caps and prints the required value. |
 
 ## Tensor Name Mappings
 
@@ -162,7 +169,7 @@ Oracle decoding uses `ktqi_decode_rows` (`common/ktqimport/common/ktq_decode.c` 
 
 ```bash
 cmake -S . -B build-ktqquant -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.13.0-sdk> \
   -DKTQ_BUILD_HIP=OFF
 cmake --build build-ktqquant --target ktqquant ktqquant_test -j
 ctest --test-dir build-ktqquant -R '^ktqquant' -L host --output-on-failure

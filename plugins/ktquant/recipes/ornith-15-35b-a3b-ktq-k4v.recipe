@@ -1,19 +1,5 @@
-# ornith-15-35b-a3b-ktq-k4v.recipe -- the tower variant of ornith-15-35b-a3b-ktq-k4.recipe: the same
-#   routed qwen35moe container over exllamav3's output level <level>, plus the vision tower's weights. The
-#   first recipe stays as it is, so the released text-only containers keep their exact rows; the changes
-#   here are the title, the tower's 21 rows at the bottom, and the convert note here below.
-# Ornith-1.5-35B-A3B (ornith-ai/Ornith-1.5-35B-A3B rev 10fbf86f) as the routed
-# qwen35moe build over exllamav3's output level <level>. The
-# trunk linears and every routed expert import the level's KTQ trellises (uniform 4.0 bpw, codebook mad) as
-# ktqi planes; the shared expert, the router, the norms and the GDN's small tensors stay what the checkpoint
-# is; the head imports the level's own quantised lm_head as ktqi (K8, no bf16 cast). The MTP layer
-# is in: everything of it with a trunk shape rides the ordinary classes at the virtual layer
-# N = n_layers (the attention, the router, the shared expert and the expert twins -- the wildcards below already
-# cover blk.40.*), its fused fc takes the mtp.fc name and its three root singles their mtp names. The vision
-# tower comes with this variant: 21 cast rows, the v.* container names the stock block reads
-# (<arch/rad_block_vit.h>), and the convert keeps the checkpoint's vision_config -- the container
-# carries the tower's weights and the build declares it beside the experts
-# (plugins/qwen35_ktq/qwen35_ktq.cpp, the routed build's media gate, the dense build's path).
+# ornith-15-35b-a3b-ktq-k4v.recipe -- Ornith 1.5 35B-A3B (ornith-ai/Ornith-1.5-35B-A3B rev 10fbf86f)
+# multimodal container served by qwen35_ktq over a KTQ output level <level>.
 #
 #   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
 #   python3 -B -I tools/ktq_recipe_check.py <level> <checkpoint> \
@@ -21,20 +7,10 @@
 #   rad-convert <checkpoint> --recipe plugins/ktquant/recipes/ornith-15-35b-a3b-ktq-k4v.recipe \
 #       --set quantization_config.quant_method=ktq \
 #       -o ornith-15-35b-a3b-ktq-k4v.rad
-#       (no --set vision_config.depth=0: this container carries the tower)
 #
-# The --set key makes the container's descriptor `ktq`, which selects qwen35moe_ktq: without it the
-# convert is refused, the container would be (unquantised) and no plugin claims that for this architecture.
-#
-# What each ktqi line reads, per container weight: the trunk arm
-# (plugins/ktquant/ktq_quant.cpp, kDense), the expert arms, the layer prefixes
-# model.language_model.layers.<L>[.mlp.experts.<E>] and the MTP forms (prefix_for: the twin at layer
-# = n_layers, the head's virtual layer, and the mtp.* scopes), the trellis and the suh / svh
-# planes -- one KTQ linear per name, the level's own tensors. codebook=mad is checked against
-# the level's stamp.json (stamp_agrees), which tools/ktq_level_stamp.py writes once. The rtn / cast
-# lines read the checkpoint through the arch's maps: the embeddings and the final norm (qwen35_ktq.cpp),
-# the plain classes (the blocks' src fields: rad_block_attn_gated_ktq.h, rad_block_gdn_ktq.h
-# for a / b, common/ktq_arch/rad_block_moe_q_ktq.h for ffn_norm, router, shared expert and its gate).
+# Matches ornith-15-35b-a3b-ktq-k4.recipe and adds the 21 BF16 vision tower rows (v.*).
+# Trunk linears, routed experts, output head (lm_head), and MTP projections (virtual layer
+# blk.40.* + mtp.fc.weight) import KTQ trellises (codebook mad) from <level>.
 # First match wins; one rule per weight.
 
 # -- the trunk, from the level. a / b stay plain: 10416 rows are not in 128s at this model

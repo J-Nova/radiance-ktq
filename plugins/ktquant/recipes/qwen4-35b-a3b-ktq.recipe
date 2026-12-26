@@ -1,5 +1,5 @@
-# qwen4-35b-a3b-ktq.recipe -- Qwen/Qwen4-35B-A3B (rev 849378c8) as the routed qwen4moe
-# KTQ build over an exllamav3 output level <level>.
+# qwen4-35b-a3b-ktq.recipe -- Qwen/Qwen4-35B-A3B (rev 849378c8) served by qwen4_ktq
+# over a KTQ output level <level>.
 #
 # Imports KTQ (codebook mad) trellises for trunk attention/GDN linears, all routed experts
 # (40 trunk layers + MTP layer blk.40), shared experts, and lm_head. Preserves BF16 HyperConn

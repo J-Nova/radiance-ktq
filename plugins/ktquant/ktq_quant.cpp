@@ -3,96 +3,20 @@
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance quant/ and Hero422/rad-exl3-mix, modified for KTQ.
-/* ktq_quant.cpp -- the `ktqi` quantiser: IMPORTS KTQ trellises (any rate m / 16 in 1/8 steps,
- * codebook mad) from one exllamav3-layout level directory (src=DIR) into the ktqi encoding
- * (ktqimport/include/ktqi_encoding.h) for the qwen35_ktq architecture of this tree. Nothing is
- * quantised here: the trellis is the level's (the KTQ quantizer writes it).
+/* ktq_quant.cpp -- `ktqi` quantiser: imports KTQ trellises (any rate m / 16 in 1/8 steps,
+ * codebook mad) from an exllamav3-layout level directory (src=DIR) into the ktqi encoding
+ * (ktqimport/include/ktqi_encoding.h) for all KTQ architecture plugins. Nothing is quantized
+ * here: the KTQ quantizer writes the trellis beforehand.
  *
- * A name that is not one of the mapped weights is DECLINED (RAD_E_UNSUPPORTED) and the next recipe
- * rule decides it.
+ * Unmapped weight names decline with RAD_E_UNSUPPORTED so the next recipe rule handles them.
+ * See plugins/ktquant/README.md for the per-architecture tensor mapping tables.
  *
- * WHICH NAMES (the qwen35_ktq architecture of this tree):
- *   blk.<L>.attn_qg.weight    ->  self_attn.q_proj            (query AND gate, one tensor)
- *   blk.<L>.attn_k.weight     ->  self_attn.k_proj
- *   blk.<L>.attn_v.weight     ->  self_attn.v_proj
- *   blk.<L>.attn_output.weight->  self_attn.o_proj
- *   blk.<L>.ffn_gate.weight   ->  mlp.gate_proj
- *   blk.<L>.ffn_up.weight     ->  mlp.up_proj
- *   blk.<L>.ffn_down.weight   ->  mlp.down_proj
- *   blk.<L>.ffn_gate_up_exps.<E>.weight
- *                              ->  mlp.experts.<E>.gate_proj | mlp.experts.<E>.up_proj (one expert,
- *                                   stacked like the dense twin, gate rows first; the qwen4exp
- *                                   architecture's routed experts, the rule of design 3.1 -- whose
- *                                   one-rate-for-all-experts half holds only under rate=, see resolve_i)
- *   blk.<L>.ssm_qkv.weight    ->  linear_attn.in_proj_qkv
- *   blk.<L>.ssm_z.weight      ->  linear_attn.in_proj_z
- *   blk.<L>.ssm_out.weight    ->  linear_attn.out_proj
- *   blk.<L>.ssm_ab.weight     ->  linear_attn.in_proj_ab      (a | b | padding to 128 rows, as one
- *                                                              trellis: the quantizer's fused key;
- *                                                              qwen35_ktq maps it)
- *   output.weight             ->  lm_head                     (top-level; the embed fallback is
- *                                                              plain)
- *   token_embd.weight         ->  model.language_model.embed_tokens   (ktqi only: a trellis token
- *                                 table, served by ktqi's embed_ktqi from the stored record)
- *   gemma4_ktq (Gemma 4 dense) shares the checkpoint's layer prefix and the ffn / k / v names; it
- *   adds
- *   blk.<L>.attn_q.weight     ->  self_attn.q_proj            (q alone: Gemma 4 has no output gate)
- *   blk.<L>.attn_o.weight     ->  self_attn.o_proj
- *   blk.<L>.ple_gate.weight   ->  per_layer_input_gate        (Gemma 4 E-series PLE gate)
- *   blk.<L>.ple_proj.weight   ->  per_layer_projection        (Gemma 4 E-series PLE projection)
- *   ple_model_proj.weight     ->  model.language_model.per_layer_model_projection
- *   blk.<L>.ffn_gate_up.weight stacks mlp.gate_proj | mlp.up_proj as for Qwen's MLP. A Gemma 4
- *   global layer (k == v) has no v_proj, hence no blk.<L>.attn_v.weight. Gemma 4 26B-A4B places
- *   routed experts directly under the layer at model.language_model.layers.<L>.experts.<E>
- *   (no mlp.). exllamav3 keeps each model's names, so prefix_for selects the form from the level
- *   index.
- *   blk.<L>.ssm_in.weight is REFUSED by name: 10416 rows at this model is not in 128s, so the
- *   architecture serves ssm_qkv ktq beside plain a/b (the GDN ops' optional gate/beta operands).
- *   blk.<L>.ffn_down_exps.<E>.weight
- *                            ->  mlp.experts.<E>.down_proj   (one expert, K at the expert's width; the
- *                                 qwen4exp architecture's declared MoE containers, the row rule of design
- *                                 3.1: per expert ktqi planes, imported whole like the dense twin)
- *   Ling-3.0 / LingSante (bailing_ktq, under model.layers.<L> and model.word_embeddings):
- *   blk.<L>.attn_qkvfg.weight->  attention.qkvfg_proj (or qkv_proj|f_proj|g_proj with equal suh)
- *   blk.<L>.attn_qkv.weight   ->  attention.qkv_proj          (fused KDA q|k|v)
- *   blk.<L>.attn_fg.weight    ->  attention.f_proj | attention.g_proj (stacked KDA f|g)
- *   blk.<L>.attn_q.weight     ->  attention.q_proj
- *   blk.<L>.attn_k.weight     ->  attention.k_proj
- *   blk.<L>.attn_v.weight     ->  attention.v_proj
- *   blk.<L>.attn_q_a.weight   ->  attention.q_a_proj
- *   blk.<L>.attn_q_b.weight   ->  attention.q_b_proj
- *   blk.<L>.attn_forget.weight->  attention.f_proj
- *   blk.<L>.attn_gate.weight  ->  attention.g_proj            (KDA 4096-row gate; MLA 32-row g_proj stays bf16)
- *   blk.<L>.attn_output.weight->  attention.o_proj | attention.dense
- *   blk.<L>.ffn_gate_up_shexp.weight -> mlp.shared_experts.{gate,up}_proj (or mlp.shared_expert.{gate,up}_proj)
- *   blk.<L>.ffn_down_shexp.weight    -> shared_experts.down_proj | mlp.shared_experts.down_proj | mlp.shared_expert.down_proj
- *   mtp.eh_proj.weight        ->  model.layers.<n_layers>.eh_proj
- *   Nemotron-H (nemotronh_ktq, under language_model.backbone.layers.<L>.mixer):
- *   blk.<L>.ssm_in_z.weight   ->  in_proj_z   (or in_proj[0..Wa))
- *   blk.<L>.ssm_in_xbc.weight ->  in_proj_xbc (or in_proj[Wa..Wa+xbc))
- *   blk.<L>.ssm_dt.weight     ->  in_proj_dt  (or in_proj[Wa+xbc..Wa+xbc+dt))
- *   blk.<L>.ssm_out.weight    ->  out_proj
- *   blk.<L>.attn_{q,k,v,output}.weight -> {q,k,v,o}_proj
- *   blk.<L>.ffn_latent_{in,out}.weight -> fc{1,2}_latent_proj
- *   blk.<L>.ffn_{up,down}_shexp.weight -> shared_experts.{up,down}_proj
- *   blk.<L>.ffn_up_exps.<E>.weight     -> mixer.experts.<E>.up_proj   (ungated: 4 planes, no suh.1)
- *   blk.<L>.ffn_down_exps.<E>.weight   -> mixer.experts.<E>.down_proj
- *   token_embd.weight                  -> language_model.backbone.embeddings
- *   output.weight                      -> language_model.lm_head
- *   Ricursive (ricursive_ktq, under model.layers.<L>) and Muse Glimmer (museglimmer_ktq, under
- *   model.language_model.layers.<L>):
- *   blk.<L>.attn_{q,k,v,output}.weight -> self_attn.{q,k,v,o}_proj
- *   blk.<L>.attn_gate.weight           -> self_attn.g_proj | self_attn.gate_proj (attn_g alias)
- *   blk.<L>.ffn_gate_up.weight         -> mlp.gate_proj | mlp.up_proj
- *   blk.<L>.ffn_down.weight            -> mlp.down_proj
- *   output.weight                      -> lm_head
- * The MTP layer is imported at both arms that read it: the dense mtp.mlp_gate_up /
- * mtp.mlp_down names under the head's scope, and an expert twin at layer = n_layers (blk.<n>.
- * ffn_gate_up_exps.<E> / ffn_down_exps.<E>, the head's own routed experts, once
- * mtp.layers.0.mlp.experts.<E> or model.layers.<n>.mlp.experts.<E>) -- the routed build's
- * serial drafter. A layer past the head stays E_NOTFOUND.
- * The visual tower is skipped: model.visual.* has no mapped recipe weight, nothing asks for it.
- * A routed expert is never rows=r16: the R16 row order is the output head's.
+ * Key invariants:
+ * - blk.<L>.ssm_in.weight is refused by name (10,416 rows are not divisible by 128).
+ * - MTP routed experts map at layer = n_layers (mtp.layers.0.mlp.experts.<E>) and dense MTP
+ *   stems map under mtp.*; layers past n_layers return RAD_E_NOTFOUND.
+ * - Visual tower weights (model.visual.*) have no KTQ mapping and pass through to later rules.
+ * - Routed experts never use rows=r16; R16 row order is reserved for the output head.
  */
 #include "rad_quant.h"
 #include "rad_abi_layout.h"
@@ -241,7 +165,7 @@ bool parse_name(const char* s, Name* out) {
                     &at) == 2 &&
         at > 0 && s[at] == 0) {
         out->kind = Name::kMoE;
-        out->stacked = true;    /* the routed experts, gate rows first (design notes 3.1) */
+        out->stacked = true;    /* stacked routed experts, gate rows first */
         out->part[0] = "gate_proj";
         out->part[1] = "up_proj";
         return out->layer >= 0 && out->expert >= 0;
@@ -329,7 +253,7 @@ int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_
             std::snprintf(prefix, n, "mtp");
         return RAD_OK;
     }
-    if (nm->kind == Name::kMoE) {   /* one expert's projections, at the checkpoint's MoE path (design 3.1) */
+    if (nm->kind == Name::kMoE) {   /* one expert's projections at the checkpoint's MoE path */
         char p0[192], p1[192], g4[192] = {}, nh[192] = {}, nh2[192] = {};
         if (nm->layer < s->n_layers()) {
             std::snprintf(p0, sizeof p0, "model.language_model.layers.%d.mlp.experts.%lld",
@@ -507,8 +431,8 @@ int fetch(ktq::Source* s, const std::string& name, const char* dtype,
  *
  *   blk.*.ffn_down.weight    ktqi src=$LEVEL_DIR codebook=mad
  *
- * IMPORTS a trellis written by the KTQ quantizer (rad-exl3-mix quantize/ourq.py: exllamav3's
- * layout, one level a directory, fractional K included) or by exllamav3 into the ktqi encoding
+ * IMPORTS a trellis written by the KTQ quantizer (ktq-tooling: exllamav3's
+ * layout, one level per directory, fractional K included) or by exllamav3 into the ktqi encoding
  * (include/ktqi_encoding.h). Nothing is quantised. The rate comes from the trellis' last
  * dimension, 16 K = m (even, 2..128; a stacked weight's parts must agree; rate= checks it when
  * given).
@@ -856,12 +780,10 @@ std::string part_base(const char* prefix, const Name& nm, int i) {
     return prefix[0] ? std::string(prefix) + "." + nm.part[i] : std::string(nm.part[i]);
 }
 
-/* The rate agreement this checks is the one a weight can see: the parts of ONE stacked weight
- * (gate vs up of the same expert) must agree. Design 3.1 point 4 asks more -- every expert of the
- * layer at the same rate -- but the importer resolves one weight at a time and never sees a second
- * expert, so the cross-expert half holds exactly when the recipe names rate=: the op.m check below
- * then turns any expert off the recipe's rate into a refusal. Without rate= the source's rates pass
- * expert by expert, mixed across experts as they please. */
+/* Check rate agreement within one stacked weight (gate and up halves of the same expert).
+ * Cross-expert uniform rates are enforced only when the recipe specifies rate=: the op.m
+ * check below refuses any expert whose rate differs. Without rate=, mixed per-expert rates
+ * from the source directory pass through as-is. */
 int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, ktq::Source* s,
               const char* prefix, int* m, std::string* why) {
     const int n_part = nm.part[1] ? 2 : 1;

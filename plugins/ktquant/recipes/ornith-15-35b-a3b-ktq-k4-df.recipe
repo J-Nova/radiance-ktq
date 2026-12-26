@@ -1,5 +1,5 @@
 # ornith-15-35b-a3b-ktq-k4-df.recipe -- Ornith 1.5 35B-A3B with a DFlash (v1) drafter in place
-# of the MTP head, served by qwen35moe_ktq over exllamav3's output level <level>.
+# of the MTP head, served by qwen35_ktq over a KTQ output level <level>.
 #
 #   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
 #   python3 -B -I tools/ktq_recipe_check.py \

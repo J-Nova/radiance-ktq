@@ -1,5 +1,5 @@
 # nemotron-3.5-bolt-74b-a9b-ktq.recipe -- NVIDIA Nemotron-3.5-Bolt-74B-A9B (nemotron_h_omni /
-# nemotron_h_puzzle) over an KTQ output level <level>.
+# nemotron_h_puzzle) over a KTQ output level <level>.
 #
 #   tools/ktq_level_stamp.py <level>        # once, before converting
 #   tools/ktq_recipe_check.py \
