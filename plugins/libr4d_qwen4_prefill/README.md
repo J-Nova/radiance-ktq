@@ -10,8 +10,7 @@ This plugin adds multi-row (`BQ=2` and `BQ=4`) prefill kernels for `num_seqs >= 
 
 The plugin exports 1 op schema and 2 kernel rows at priority `250`.
 It matches stock Radiance `v2.13.0` ABI 53 `attn_paged_gate_had_quant` with zero schema disagreements.
-It exports `rad_kernel_chain == 2` for chained decode (`num_seqs < 32`).
-Prefill (`num_seqs >= 32`) launches unchained kernels so AQL keeps the barrier bit.
+It exports `rad_kernel_chain == 2` across both prefill (`num_seqs >= 32`) and split-KV decode (`num_seqs < 32`).
 
 | Kernel Row | Op | Target | Role |
 |---|---|---|---|

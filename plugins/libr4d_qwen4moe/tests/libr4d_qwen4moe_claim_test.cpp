@@ -97,7 +97,10 @@ void claims(const std::string& so) {
             if (is_ar || is_rgts)
                 check(k->init != nullptr && k->fini != nullptr, "stateful row has init and fini");
 
-            if (std::strcmp(k->name, "qsa_score_bf16_h16") == 0) saw_qsa = true;
+            if (std::strcmp(k->name, "qsa_score_bf16_h16") == 0) {
+                saw_qsa = true;
+                check(k->priority > 50, "qsa_score_bf16_h16 priority outranks stock R4D_PRIO_ONLY (50)");
+            }
             if (std::strcmp(k->name, "gather_hc_write_bf16") == 0) saw_gw = true;
             if (std::strcmp(k->name, "gather_hc_write_read_bf16") == 0) {
                 saw_gwr = true;

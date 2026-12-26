@@ -73,7 +73,7 @@ See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) f
 - **2-bit MTP draft head (`mtp-draft-head-q2`):** Defaults to `on`.
   Set it via ABI 53 `plugin-options: { qwen4_ktq: { mtp-draft-head-q2: auto|on|off } }`.
   `on` uses the 2-bit MTP head, `auto` skips unreranked multi-GPU layouts, and `off` uses `lm_head`.
-  Native MTP uses flat `ngroup = 1` GemmaRMSNorm matching stock `v2.13.0`.
+  Native MTP uses grouped `ngroup = hc` GemmaRMSNorm matching stock `v2.13.0`.
 - **Docker flags:** Pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` for pinned host pools and `libavx` `io_uring`.
 
 ## Maturity Tier
