@@ -60,24 +60,16 @@ static uint16_t f2h(float f) { return ktq_half_from_double((double)f); }
 static float h2f(uint16_t h) { return ktq_half_to_float(h); }
 
 /* ---------------------------------------------------------------- the device launchers, stubbed */
-<<<<<<< HEAD
 static int n_nt[4], n_nt_cub, n_actq, n_wdec, n_gemm, n_mad, n_prep;
-=======
-static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad, n_prep;
 static int n_fp8_actq, n_fp8_wdec, n_fp8_gemm, n_fp8_gemmd;
->>>>>>> 832cfb6 (perf(ktqi): add RDNA 4 FP8 E4M3 two-pass prefill path)
 static KtqiGemm last_nt, last_mad;
 static KtqiA8Args last_actq, wdec_log[64], gemm_log[64];
 static KtqiFp8Args last_fp8_actq, fp8_wdec_log[64], fp8_gemm_log[64];
 static KtqiPrepArgs last_prep;
-<<<<<<< HEAD
-static void reset_calls(void) { n_nt[3] = n_nt_cub = n_actq = n_wdec = n_gemm = n_mad = n_prep = 0; }
-=======
 static void reset_calls(void) {
-    n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = n_prep = 0;
+    n_nt[3] = n_nt_cub = n_actq = n_wdec = n_gemm = n_mad = n_prep = 0;
     n_fp8_actq = n_fp8_wdec = n_fp8_gemm = n_fp8_gemmd = 0;
 }
->>>>>>> 832cfb6 (perf(ktqi): add RDNA 4 FP8 E4M3 two-pass prefill path)
 int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; memcpy(&last_nt, a, sizeof last_nt); return RAD_OK; }
 int ktqi_launch_nt_cub(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt_cub; memcpy(&last_nt, a, sizeof last_nt); return RAD_OK; }
 int ktqi_launch_mad_gemv(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; memcpy(&last_mad, a, sizeof last_mad); return RAD_OK; }
@@ -763,17 +755,16 @@ static void test_refusals(void) {
         check(ktq_act_parse(good_act[i], &am) == 0 && row_takes(rf, "mad", good_act[i]) == is_nt && row_takes(ra, "mad", good_act[i]) == !is_nt, msg);
     }
     check(!row_takes(rf, "mad", "a8g2048") && !row_takes(ra, "mad", "a8g2048"), "H: a8g2048 (parses) has no row");
-<<<<<<< HEAD
-    /* a codebook other than mad/cub: no dense or A8 row takes it; cub takes f16 only (never A8) */
-=======
     check(!row_takes(rf, "mad", "fp8g2048") && !row_takes(ra, "mad", "fp8g2048"), "H: fp8g2048 (parses) has no row");
-    /* fp8 refusals on ktqi_gemm_nt: non-mad codebook, group not dividing K, rows past scratch */
+    /* fp8 refusals on ktqi_gemm_nt: unknown codebook, cub below K4.5, group not dividing K, rows past scratch */
     {
         RadArgs a;
         memset(&a, 0, sizeof a);
         a.p = params(2048, 5120, 5120, "4", "other", "fp8g128");
         a.n_p = 6;
-        check(rf->scratch(&a) < 0, "H: FP8 on a codebook other than mad refused by the scratch hook");
+        check(rf->scratch(&a) < 0, "H: FP8 on an unknown codebook refused by the scratch hook");
+        a.p = params(2048, 5120, 5120, "4.375", "cub", "fp8g128");
+        check(rf->scratch(&a) < 0, "H: FP8 on cub below K4.5 refused by the scratch hook");
         a.p = params(2048, 5120, 1536, "4", "mad", "fp8g1024");
         check(rf->scratch(&a) < 0, "H: fp8g1024 with K 1536 refused by the scratch hook");
     }
@@ -783,12 +774,11 @@ static void test_refusals(void) {
     rc = run(rf, 1024, 4096, 5120, 5120, "4", 64, "mad", "fp8g128", 0, RAD_BF16, -1, &o);
     check(rc == RAD_E_SCRATCH && n_fp8_actq + n_nt[3] == 0, "H: fp8g128 rows past the scratch refused");
     free_ops(&o);
-    /* a codebook other than mad: no dense or A8 row takes it */
->>>>>>> 832cfb6 (perf(ktqi): add RDNA 4 FP8 E4M3 two-pass prefill path)
+    /* a codebook other than mad/cub: no dense or A8 row takes it; cub takes f16 and fp8* (never A8) */
     check(!row_takes(rf, "other", "f16") && !row_takes(ra, "other", "a8g128") && !row_takes(ra, "other", "a8t") &&
-          row_takes(rf, "mad", "f16") && row_takes(rf, "cub", "f16") && !row_takes(ra, "cub", "a8g128") &&
-          !row_takes(ra, "cub", "f16"),
-          "H: dense row takes mad/cub f16 only; A8 row takes mad only");
+          row_takes(rf, "mad", "f16") && row_takes(rf, "cub", "f16") && row_takes(rf, "cub", "fp8g128") &&
+          !row_takes(ra, "cub", "a8g128") && !row_takes(ra, "cub", "f16"),
+          "H: dense row takes mad/cub (f16, fp8*); A8 row takes mad only");
     /* A8 on cub or an unknown codebook: refused by the scratch hook and at launch */
     rc = run(ra, 2048, 2048, 5120, 5120, "6", 96, "cub", "a8g128", 0, RAD_BF16, 1 << 20, &o);
     check(rc == RAD_E_UNSUPPORTED && n_actq + n_nt[3] + n_nt_cub == 0, "H: A8 on cub refused at launch");
@@ -3469,7 +3459,7 @@ static void test_narrow_ks_and_nt_prep(void) {
         int found_schema = 0;
         for (int i = 0; i < rad_kernel_schema_count(); ++i) {
             const RadOpSchema* sc = rad_kernel_schema_at(i);
-            if (sc && strcmp(sc->op, KTQI_OP_PREP) == 0 && sc->n_params == 3 && sc->n_operands == KTQI_PREP_N_OPD)
+            if (sc && strcmp(sc->op, KTQI_OP_PREP) == 0 && sc->n_params == 11 && sc->n_operands == KTQI_PREP_N_OPD)
                 found_schema = 1;
         }
         check(found_schema, "V: ktqi_nt_prep schema exported");
@@ -3562,6 +3552,97 @@ static void test_narrow_ks_and_nt_prep(void) {
         tp[KTQI_PREP_OUT].data = (char*)out + 8;
         check(rp->launch(&ap, 0) == RAD_E_ALIGN, "V: ktqi_nt_prep 8-B aligned out ptr refused");
         tp[KTQI_PREP_OUT].data = out;
+
+        /* Fused pre-stage opd_shape, 15-operand dispatch (rmsnorm + res + post + scale), and refusals */
+        {
+            void* x2  = amalloc((size_t)(T * K * 2));
+            void* gn  = amalloc((size_t)K * 4);
+            void* hh  = amalloc((size_t)(T * K * 2));
+            void* res = amalloc((size_t)(T * K * 2));
+            void* wp  = amalloc((size_t)K * 2);
+            void* scl = amalloc(16);
+            RadOpdDesc df;
+            RadParam p_sw[12] = {
+                RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", 3),
+                RAD_STR("pre", "rmsnorm"), RAD_F64("eps", 1e-5), RAD_F64("wadd", 1.0),
+                RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", 1),
+                RAD_F64("post_eps", 1e-8), RAD_INT("chain", 1), RAD_F64("limit", 12.0)
+            };
+            check(rp->opd_shape(p_sw, 11, KTQI_PREP_X, &df) == RAD_OK && df.dtype == RAD_BF16 && df.shape[1] == K,
+                  "V: ktqi_nt_prep opd_shape rmsnorm x");
+            check(rp->opd_shape(p_sw, 11, KTQI_PREP_H, &df) == RAD_OK && !(df.flags & RAD_OPD_F_ABSENT),
+                  "V: ktqi_nt_prep opd_shape rmsnorm h present");
+            check(rp->opd_shape(p_sw, 11, KTQI_PREP_RES, &df) == RAD_OK && !(df.flags & RAD_OPD_F_ABSENT),
+                  "V: ktqi_nt_prep opd_shape rmsnorm res present");
+            check(rp->opd_shape(p_sw, 11, KTQI_PREP_WPOST, &df) == RAD_OK && !(df.flags & RAD_OPD_F_ABSENT),
+                  "V: ktqi_nt_prep opd_shape rmsnorm wpost present");
+            check(rp->opd_shape(p_sw, 11, KTQI_PREP_SCALAR, &df) == RAD_OK && !(df.flags & RAD_OPD_F_ABSENT),
+                  "V: ktqi_nt_prep opd_shape rmsnorm scalar present");
+            check(rp->opd_shape(p_sw, 11, KTQI_PREP_X2, &df) == RAD_OK && (df.flags & RAD_OPD_F_ABSENT),
+                  "V: ktqi_nt_prep opd_shape rmsnorm x2 absent");
+
+            tp[KTQI_PREP_X].dtype = RAD_BF16;
+            tp[KTQI_PREP_G].data = gn; tp[KTQI_PREP_G].dtype = RAD_F32; tp[KTQI_PREP_G].rank = 1;
+            tp[KTQI_PREP_G].shape[0] = K; tp[KTQI_PREP_G].stride[0] = 1;
+            tp[KTQI_PREP_H].data = hh; tp[KTQI_PREP_H].dtype = RAD_BF16; tp[KTQI_PREP_H].rank = 2;
+            tp[KTQI_PREP_H].shape[0] = T; tp[KTQI_PREP_H].shape[1] = K;
+            tp[KTQI_PREP_H].stride[0] = K; tp[KTQI_PREP_H].stride[1] = 1;
+            tp[KTQI_PREP_RES] = tp[KTQI_PREP_H]; tp[KTQI_PREP_RES].data = res;
+            tp[KTQI_PREP_XO]  = tp[KTQI_PREP_X];
+            tp[KTQI_PREP_WPOST].data = wp; tp[KTQI_PREP_WPOST].dtype = RAD_BF16; tp[KTQI_PREP_WPOST].rank = 1;
+            tp[KTQI_PREP_WPOST].shape[0] = K; tp[KTQI_PREP_WPOST].stride[0] = 1;
+            tp[KTQI_PREP_SCALAR].data = scl; tp[KTQI_PREP_SCALAR].dtype = RAD_BF16; tp[KTQI_PREP_SCALAR].rank = 1;
+            tp[KTQI_PREP_SCALAR].shape[0] = 1; tp[KTQI_PREP_SCALAR].stride[0] = 1;
+
+            ap.p = p_sw; ap.n_p = 11;
+            reset_calls();
+            check(rp->launch(&ap, 0) == RAD_OK && n_prep == 1 && last_prep.pre == KTQI_AQ_PRE_RMSNORM &&
+                  last_prep.res_on == 1 && last_prep.g == gn && last_prep.h == hh && last_prep.res == res &&
+                  last_prep.xo == x && last_prep.gp == wp && last_prep.scl == scl && last_prep.wadd == 1.0f &&
+                  last_prep.eps > 0.99e-5f && last_prep.post_eps < 1.01e-8f && last_prep.chain == 1,
+                  "V: ktqi_nt_prep sandwich (pre=rmsnorm res=1 post=1 scale=1) dispatches cleanly");
+
+            /* Fused pre-stage refusals */
+            tp[KTQI_PREP_X].dtype = RAD_F16;
+            check(rp->launch(&ap, 0) == RAD_E_DTYPE, "V: ktqi_nt_prep fused pre rejects f16 x");
+            tp[KTQI_PREP_X].dtype = RAD_BF16;
+            tp[KTQI_PREP_G].data = NULL;
+            check(rp->launch(&ap, 0) == RAD_E_INVAL, "V: ktqi_nt_prep pre=rmsnorm missing gain refused");
+            tp[KTQI_PREP_G].data = gn;
+
+            RadParam p_bad_res[5] = { RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", 2),
+                                      RAD_STR("pre", "silu_mul"), RAD_INT("res", 1) };
+            ap.p = p_bad_res; ap.n_p = 5;
+            check(rp->launch(&ap, 0) == RAD_E_SCHEMA, "V: ktqi_nt_prep res=1 without pre=rmsnorm refused");
+
+            RadParam p_bad_post[4] = { RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", 2), RAD_INT("post", 1) };
+            ap.p = p_bad_post; ap.n_p = 4;
+            check(rp->launch(&ap, 0) == RAD_E_SCHEMA, "V: ktqi_nt_prep post=1 without res=1 refused");
+
+            /* sigmoid_mul requires x2 */
+            RadParam p_sig[4] = { RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", 2), RAD_STR("pre", "sigmoid_mul") };
+            ap.p = p_sig; ap.n_p = 4;
+            check(rp->launch(&ap, 0) == RAD_E_INVAL, "V: ktqi_nt_prep sigmoid_mul missing x2 refused");
+            tp[KTQI_PREP_X2] = tp[KTQI_PREP_H]; tp[KTQI_PREP_X2].data = x2;
+            tp[KTQI_PREP_H].data = NULL;
+            reset_calls();
+            check(rp->launch(&ap, 0) == RAD_OK && n_prep == 1 && last_prep.pre == KTQI_AQ_PRE_SIGMOID_MUL &&
+                  last_prep.x2 == x2 && last_prep.h == NULL && last_prep.res_on == 0,
+                  "V: ktqi_nt_prep sigmoid_mul dispatches cleanly");
+
+            /* swiglu_clamped limit check and 2*K input */
+            void* x_pair = amalloc((size_t)(T * 2 * K * 2));
+            RadParam p_cl[5] = { RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", 2),
+                                 RAD_STR("pre", "swiglu_clamped"), RAD_F64("limit", -1.0) };
+            ap.p = p_cl; ap.n_p = 5;
+            check(rp->launch(&ap, 0) == RAD_E_SHAPE, "V: ktqi_nt_prep swiglu_clamped requires 2*K x and positive limit");
+            p_cl[4].dval = 7.5;
+            tp[KTQI_PREP_X].data = x_pair; tp[KTQI_PREP_X].shape[1] = 2 * K; tp[KTQI_PREP_X].stride[0] = 2 * K;
+            reset_calls();
+            check(rp->launch(&ap, 0) == RAD_OK && n_prep == 1 && last_prep.pre == KTQI_AQ_PRE_SWIGLU_CLAMPED &&
+                  last_prep.limit == 7.5f, "V: ktqi_nt_prep swiglu_clamped dispatches cleanly");
+            free(x_pair); free(x2); free(gn); free(hh); free(res); free(wp); free(scl);
+        }
 
         /* 3. ktqi_dense consumer aq_f16 dispatch across act=f16 (T=1..2048), stacked, and act=a8g128. */
         {
@@ -4618,7 +4699,6 @@ static void test_replay_stability_across_model_unload(void) {
     printf("X replay stability across model unload: %d checks\n", CHECKS - n0);
 }
 
-<<<<<<< HEAD
 /* Y: PR-3 host dispatch checks: EP K-split at M=4, compact ragged decode scratch, BM128 mult=40,
  * WS4 E=512 up rw=96 auto-select window [65, 105], and 1-WG decode unit scratch. */
 static void test_pr3_ragged_ssuh_ws4_dispatch(void) {

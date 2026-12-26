@@ -24,6 +24,8 @@
 #include "ktqi_pin.h"
 #include "ktqi_chain.hip.h"
 #include "ktqi_a8q.hip.h"
+#include "ktqi_abi.h"
+#include "ktqi_a8_dev.h"
 #ifndef KTQI_A8_ROW_BYTES
 #define KTQI_A8_ROW_BYTES(K) (((int64_t)(K) + 4 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* ktqi_moe_dev.h's */
 #endif
@@ -1208,6 +1210,40 @@ static const void* ktqi_prep_multi_fn(int planes) {
 
 extern "C" int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* stream) {
   if (!a || a->M < 1 || a->K < 128 || (a->K % 128) != 0 || a->planes < 1 || a->planes > 6) return RAD_E_SHAPE;
+  if (a->pre != KTQI_AQ_PRE_NONE) {
+    KtqiAqArgs aq{};
+    aq.x = a->x;
+    for (int i = 0; i < KTQI_AQ_MAX_PLANES; ++i) aq.s[i] = a->s[i];
+    aq.out = (uint8_t*)a->out;
+    aq.x2 = a->x2;
+    aq.g = a->g;
+    aq.h = a->h;
+    aq.x_pitch = a->x_pitch;
+    aq.out_ld = a->out_pitch * 2;
+    aq.x2_pitch = a->x2_pitch;
+    aq.h_pitch = a->h_pitch;
+    aq.eps = a->eps;
+    aq.wadd = a->wadd;
+    aq.limit = a->limit;
+    aq.post_eps = a->post_eps;
+    aq.M = a->M;
+    aq.K = a->K;
+    aq.planes = a->planes;
+    aq.x_bf16 = a->x_bf16;
+    aq.pre = a->pre;
+    aq.g_f32 = a->g_f32;
+    aq.form = KTQI_AQ_FORM_F16;
+    aq.chain = a->chain;
+    aq.res = a->res;
+    aq.xo = a->xo;
+    aq.res_pitch = a->res_pitch;
+    aq.xo_pitch = a->xo_pitch;
+    aq.gp = a->gp;
+    aq.scl = a->scl;
+    aq.gp_f32 = a->gp_f32;
+    aq.scl_f32 = a->scl_f32;
+    return ktqi_aq_actq(&aq, stream);
+  }
   const long long tasks = (long long)a->M * (a->K / 128);
   if (tasks <= 0 || tasks > 0x3FFFFFFFLL) return RAD_E_SHAPE;
   const bool use_chain = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;

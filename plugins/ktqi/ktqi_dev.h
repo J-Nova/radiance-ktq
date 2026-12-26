@@ -57,19 +57,40 @@ typedef struct KtqiGemm {
 } KtqiGemm;
 
 /* Single-read multi-suh f16 input rotation (ktqi_nt_prep): reads x [M, K] (bf16/f16) once per (row, 128-K block)
- * and writes up to 6 rotated f16 planes [M, planes * K] for shared-input ktqi_dense consumers. */
+ * with optional fused pre-stage (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul, swiglu_clamped, residual add,
+ * sandwich post-norm + layer scalar) and writes up to 6 rotated f16 planes [M, planes * K] for shared-input
+ * ktqi_dense consumers. */
 typedef struct KtqiPrepArgs {
     const void* x;
     const void* s[6];
     void*       out;
+    const void* x2;
+    const void* g;
+    void*       h;
+    const void* res;
+    void*       xo;
+    const void* gp;
+    const void* scl;
     int64_t     x_pitch;   /* elements */
     int64_t     out_pitch; /* f16 elements */
+    int64_t     x2_pitch;
+    int64_t     h_pitch;
+    int64_t     res_pitch;
+    int64_t     xo_pitch;
+    float       eps;
+    float       wadd;
+    float       limit;
+    float       post_eps;
     int32_t     M;
     int32_t     K;
     int32_t     planes;
     int32_t     x_bf16;
     int32_t     chain;
-    int32_t     pad_;
+    int32_t     pre;
+    int32_t     g_f32;
+    int32_t     gp_f32;
+    int32_t     scl_f32;
+    int32_t     res_on;
 } KtqiPrepArgs;
 
 int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* stream);

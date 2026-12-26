@@ -5717,4 +5717,98 @@ TEST(qwen4exp_hybrid_cub_and_mad_a8g128) {
     TEST_CUB_WEIGHTS.clear();
 }
 
+TEST(qwen4_ktq_nt_prep_f16) {
+    TEST_SHARED_KTQ   = 1;
+    TEST_DENSE_KTQ    = 1;
+    TEST_HEAD_KTQ     = 0;
+    TEST_HEAD_I8      = 0;
+    TEST_TRUNK_I8     = 0;
+    TEST_PURE_SSM_AB  = 0;
+    TEST_N_EMBD       = 2048;
+    TEST_N_FF_EXP     = 512;
+    TEST_N_FF_SHEXP   = 512;
+    TEST_N_FF_DENSE   = 4096;
+    TEST_Q_DIM        = 4096;
+    TEST_KV_DIM       = 512;
+    TEST_GDN_CONV_DIM = 8192;
+    TEST_GDN_V_DIM    = 4096;
+    TEST_GDN_NV       = 32;
+
+    auto make_q4_meta = [&](bool moe, MetaVec& mv) {
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", moe ? "256" : "320");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("layer_types",
+               "[\"linear_attention\",\"linear_attention\",\"linear_attention\","
+               "\"indexed_attention\"]");
+        mv.add("linear_num_key_heads", "16");
+        mv.add("linear_num_value_heads", "32");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", moe ? "sigmoid" : "silu");
+        mv.add("indexer_n_heads", "16");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", moe ? "128" : "256");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        if (moe) {
+            mv.add("num_experts", "256");
+            mv.add("num_experts_per_tok", "8");
+            mv.add("moe_intermediate_size", "512");
+            mv.add("shared_expert_intermediate_size", "512");
+        }
+        return mv.build(moe ? "qwen4moe" : "qwen4", 4, 2048, 16, 2, 256, moe ? 512 : TEST_N_FF_DENSE);
+    };
+
+    /* 1. Qwen4 dense with act="f16": GdnHcKTQ, AttnQsaKTQ, and MlpHcKTQ share ktqi_nt_prep at TP1 & TP2. */
+    {
+        MetaVec mv;
+        RadModelMeta meta = make_q4_meta(false, mv);
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = make_ctx(0, world, 0);
+            ctx.max_tok = 64;
+            CHECK_EQ(qwen4_ktq::declare(&b, &meta, &ctx), RAD_OK);
+            int n_prep = 0;
+            for (const auto& op : b.ops) if (op.op == "ktqi_nt_prep") ++n_prep;
+            /* 3 GDN + 1 QSA attn + 4 stacked ffn_gate_up = 8 shared ktqi_nt_prep ops. */
+            CHECK_EQ(n_prep, 8);
+            auto kd = rad_fake::kit(b, { 1 }, {});
+            auto kp = rad_fake::kit(b, {}, { 32 });
+            auto v = rad_fake::run_passes(b, qwen4_ktq::step, { kd.get(), kp.get() }, 0, world);
+            CHECK(rad_fake::steps_ok(v));
+            CHECK_EQ(report_lint(lint_step(b, rad_fake::view(v))), 0);
+            CHECK_EQ(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "ktqi_nt_prep"), 8);
+            CHECK_EQ(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "ktqi_nt_prep"), 8);
+        }
+    }
+
+    /* 2. Qwen4 MoE with act="f16": GdnHcKTQ, AttnQsaKTQ, and MoeQKTQ shared-expert gate_up share ktqi_nt_prep. */
+    {
+        MetaVec mv;
+        RadModelMeta meta = make_q4_meta(true, mv);
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = make_ctx(0, world, 0);
+            ctx.max_tok = 64;
+            CHECK_EQ(qwen4moe_ktq::declare(&b, &meta, &ctx), RAD_OK);
+            int n_prep = 0;
+            for (const auto& op : b.ops) if (op.op == "ktqi_nt_prep") ++n_prep;
+            /* 3 GDN + 1 QSA attn + 4 stacked ffn_gate_up_shexp = 8 shared ktqi_nt_prep ops. */
+            CHECK_EQ(n_prep, 8);
+            auto kd = rad_fake::kit(b, { 1 }, {});
+            auto kp = rad_fake::kit(b, {}, { 32 });
+            auto v = rad_fake::run_passes(b, qwen4moe_ktq::step, { kd.get(), kp.get() }, 0, world);
+            CHECK(rad_fake::steps_ok(v));
+            CHECK_EQ(report_lint(lint_step(b, rad_fake::view(v))), 0);
+            CHECK_EQ(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "ktqi_nt_prep"), 8);
+            CHECK_EQ(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "ktqi_nt_prep"), 8);
+        }
+    }
+
+    TEST_SHARED_KTQ = 0;
+    TEST_DENSE_KTQ  = 0;
+}
+
 RAD_TEST_MAIN()

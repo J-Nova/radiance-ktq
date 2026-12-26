@@ -506,8 +506,110 @@ void test_ktq_aq_form_f16() {
 
 }  // namespace
 
+void test_ktq_nt_prep_fused_and_mixed() {
+    std::printf("[TEST] KtqNtPrep fused pre-stages (rmsnorm/res/sandwich/plain/act) & mixed f16 + a8g128...\n");
+    const int64_t K = 3840, qd = 2048, kvd = 512, max_tok = 512;
+
+    unsetenv("KTQ_FUSE_NT_PREP");
+    unsetenv("KTQ_FUSE_NT_PREP_MIN_T");
+
+    /* 1. Pure f16 group with pre="rmsnorm", declare_res, declare_sandwich, declare_plain, and issue* helpers. */
+    {
+        RadBuilder b{};
+        add_muse_attn_weights(&b, qd, kvd, K);
+        rad_fake::MetaKV mkv(RadModelMeta{});
+        KtqActScope act_scope(mkv.meta(), "test");
+
+        KtqDenseWeight wq{}, wgate{}, wk{};
+        assert(decl_ktq_weight(&b, "blk.0.attn_q.weight",    qd,  K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wq) == RAD_OK);
+        assert(decl_ktq_weight(&b, "blk.0.attn_gate.weight", qd,  K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wgate) == RAD_OK);
+        assert(decl_ktq_weight(&b, "blk.0.attn_k.weight",    kvd, K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wk) == RAD_OK);
+
+        const rad_weight w_g    = rad::arch::decl_w(&b, "g", RAD_BF16, { K }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_layer(0));
+        const rad_weight w_post = rad::arch::decl_w(&b, "post", RAD_BF16, { K }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_layer(0));
+        const rad_weight w_scl  = rad::arch::decl_w(&b, "scl", RAD_BF16, { 1 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_layer(0));
+        const rad_buf b_x    = rad::arch::decl_b(&b, "x", RAD_BF16, { max_tok, K });
+        const rad_buf b_res  = rad::arch::decl_b(&b, "res", RAD_BF16, { max_tok, K });
+        const rad_buf b_h    = rad::arch::decl_b(&b, "h", RAD_BF16, { max_tok, K });
+        const rad_buf b_q    = rad::arch::decl_b(&b, "q", RAD_BF16, { max_tok, qd });
+
+        KtqNtPrepBuf pbuf{ "nt_prep", max_tok, ktq_nt_prep_row_width({ { K, 3 } }), 0, 0 };
+        KtqNtPrep prep{};
+        assert(prep.declare(&b, max_tok, K, RAD_BF16, { &wq, &wgate, &wk }, &pbuf, b_x, nullptr,
+                            "rmsnorm", 1e-6, 1.0, 0, w_g, b_h) == RAD_OK);
+        assert(prep.op != 0 && prep.pre_kind == KTQI_AQ_PRE_RMSNORM && prep.sel_f16 && !prep.has_non_prep);
+        assert(prep.planes == 3 && prep.serves(&wq) && prep.serves(&wgate) && prep.serves(&wk));
+        assert(prep.plane_of(&wq) == 0 && prep.plane_of(&wgate) == 1 && prep.plane_of(&wk) == 2);
+
+        prep.declare_res(&b, b_res);
+        prep.declare_sandwich(&b, &pbuf, b_x, b_res, w_g, w_post, w_scl, 1e-6, 1.0, 1e-8, b_h);
+        prep.declare_plain(&b, b_h);
+        assert(prep.op_res != 0 && prep.op_sw != 0 && prep.op_plain != 0);
+
+        const rad_op op_q = decl_ktq_proj(&b, max_tok, qd, K, "bf16", wq, b_h, b_q, nullptr, 0, &prep);
+        assert(op_q != 0);
+
+        auto k8 = rad_fake::kit(b, {}, { 8 }, 0);
+        RadCtx ctx{};
+        ctx.b = &b; ctx.batch = &k8->b; ctx.rank = 0; ctx.world = 1;
+        assert(prep.issue(&ctx, 8, false) == &prep);
+        assert(prep.issue(&ctx, 8, true) == &prep);
+        assert(prep.issue_sandwich(&ctx, 8) == &prep);
+        assert(prep.issue_plain(&ctx, 8) == &prep);
+        assert(ctx.issues.size() == 4);
+        assert(ctx.issues[0].op == prep.op && ctx.issues[0].opd.size() == 11);
+        assert(ctx.issues[1].op == prep.op_res && ctx.issues[1].opd.size() == 13);
+        assert(ctx.issues[2].op == prep.op_sw && ctx.issues[2].opd.size() == 15);
+        assert(ctx.issues[3].op == prep.op_plain && ctx.issues[3].opd.size() == 8);
+
+        /* allow_single enables single-plane fused pre-stage (swiglu_clamped). */
+        const rad_buf b_pair = rad::arch::decl_b(&b, "pair", RAD_BF16, { max_tok, 2 * K });
+        KtqNtPrep prep1{};
+        assert(prep1.declare(&b, max_tok, K, RAD_BF16, { &wq }, &pbuf, b_pair, nullptr,
+                             "swiglu_clamped", 0.0, 0.0, 0, 0, 0, true, 7.0) == RAD_OK);
+        assert(prep1.op != 0 && prep1.planes == 1 && prep1.x_width == 2 * K && prep1.limit == 7.0);
+    }
+
+    /* 2. Mixed layer: {wq=f16, wgate=f16, wk=a8g128, wv=a8g128} -> selects only f16 siblings + has_non_prep. */
+    {
+        RadBuilder b{};
+        add_muse_attn_weights(&b, qd, kvd, K);
+        rad_fake::MetaKV mkv(RadModelMeta{});
+        mkv.set("ktq.act.blk.0.attn_k.weight", "a8g128");
+        mkv.set("ktq.act.blk.0.attn_v.weight", "a8g128");
+        KtqActScope act_scope(mkv.meta(), "test");
+
+        KtqDenseWeight wq{}, wgate{}, wk{}, wv{};
+        assert(decl_ktq_weight(&b, "blk.0.attn_q.weight",    qd,  K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wq) == RAD_OK);
+        assert(decl_ktq_weight(&b, "blk.0.attn_gate.weight", qd,  K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wgate) == RAD_OK);
+        assert(decl_ktq_weight(&b, "blk.0.attn_k.weight",    kvd, K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wk) == RAD_OK);
+        assert(decl_ktq_weight(&b, "blk.0.attn_v.weight",    kvd, K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wv) == RAD_OK);
+
+        const rad_weight w_g = rad::arch::decl_w(&b, "g", RAD_BF16, { K }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_layer(0));
+        const rad_buf b_x = rad::arch::decl_b(&b, "x", RAD_BF16, { max_tok, K });
+        const rad_buf b_h = rad::arch::decl_b(&b, "h", RAD_BF16, { max_tok, K });
+
+        KtqAqBuf abuf{ "aq", max_tok, ktq_aq_row_width({ { K, 4 } }), 0 };
+        KtqAq aq{};
+        assert(aq.declare(&b, max_tok, K, "rmsnorm", 1e-6, 1.0, RAD_BF16,
+                          { &wq, &wgate, &wk, &wv }, &abuf, b_x, 0, w_g, b_h) == RAD_OK);
+        assert(!aq.any()); /* mixed f16 + a8g128 leaves KtqAq off */
+
+        KtqNtPrepBuf pbuf{ "nt_prep", max_tok, ktq_nt_prep_row_width({ { K, 4 } }), 0, 0 };
+        KtqNtPrep prep{};
+        assert(prep.declare(&b, max_tok, K, RAD_BF16, { &wq, &wgate, &wk, &wv }, &pbuf, b_x, &aq,
+                            "rmsnorm", 1e-6, 1.0, 0, w_g, b_h) == RAD_OK);
+        assert(prep.op != 0 && prep.sel_f16 && prep.has_non_prep && prep.planes == 2 && prep.h == b_h);
+        assert(prep.serves(&wq) && prep.serves(&wgate) && !prep.serves(&wk) && !prep.serves(&wv));
+        assert(prep.plane_of(&wq) == 0 && prep.plane_of(&wgate) == 1 && prep.plane_of(&wk) == -1);
+    }
+
+    std::printf("  -> OK\n");
+}
+
 int main() {
     test_ktq_nt_prep_f16_and_env();
+    test_ktq_nt_prep_fused_and_mixed();
     test_ktq_aq_and_nt_prep_coexistence();
     test_ktq_aq_form_f16();
     test_dflash2_fc_i8_sharding_hardening();

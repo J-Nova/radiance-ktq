@@ -126,6 +126,40 @@ inline const KtqAq* issue_in_norm(RadCtx* c, int64_t T, bool pend, rad_op op_add
     return nullptr;
 }
 
+/* Extended input norm helper with optional shared multi-plane ktqi_nt_prep fallback (`prep`):
+ * uses KtqAq when aq.takes(T), else KtqNtPrep (with fused add_rmsnorm when prep.res_at(T) is true),
+ * else standalone add_rmsnorm / rmsnorm into h. */
+inline const KtqAq* issue_in_norm_prep(RadCtx* c, int64_t T, bool pend, rad_op op_add, rad_op op_addnorm,
+                                       rad_op op_norm, const KtqAq& aq, const KtqNtPrep& prep,
+                                       rad_buf x, rad_buf h, rad_weight w_norm,
+                                       const KtqNtPrep** out_prep) {
+    using rad::arch::brows;
+    if (out_prep) *out_prep = nullptr;
+    if (aq.takes(T)) {
+        if (pend && !aq.res_at(T)) {
+            RAD_ISSUE_N(c, op_add, T, brows(x, T), brows(h, T), brows(x, T));
+            pend = false;
+        }
+        return aq.issue(c, T, pend);
+    }
+    if (prep.takes(T)) {
+        if (pend && !prep.res_at(T)) {
+            RAD_ISSUE_N(c, op_add, T, brows(x, T), brows(h, T), brows(x, T));
+            pend = false;
+        }
+        const KtqNtPrep* p = prep.issue(c, T, pend);
+        if (out_prep) *out_prep = p;
+        return nullptr;
+    }
+    if (pend && !op_addnorm) {
+        RAD_ISSUE_N(c, op_add, T, brows(x, T), brows(h, T), brows(x, T));
+        pend = false;
+    }
+    if (pend) RAD_ISSUE_N(c, op_addnorm, T, brows(x, T), brows(h, T), RAD_W(w_norm), brows(h, T));
+    else      RAD_ISSUE_N(c, op_norm, T, brows(x, T), RAD_W(w_norm), brows(h, T));
+    return nullptr;
+}
+
 }  /* namespace rad::ktq */
 
 #endif /* KTQ_FUSE_H */

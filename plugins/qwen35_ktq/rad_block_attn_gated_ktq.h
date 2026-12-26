@@ -187,6 +187,7 @@ struct AttnGatedKTQ {
         rad_buf gate = 0;   /* [max_tok, q_dim]   sigmoid of the de-interleaved gate */
         rad_buf attn = 0;   /* [max_tok, q_dim]   attention output, then gated in place */
         KtqAqBuf* aq = nullptr;   /* AQ's shared row buffer (ktq_dense_op.h) */
+        KtqNtPrepBuf* nt_prep = nullptr;   /* shared multi-plane f16 rotation buffer */
         rad_buf cos_sin = 0;  /* [ktq_rope_rows, rot] f32, filled once a step by the model's rope_table; 0: no qk fusion */
     };
 
@@ -211,6 +212,7 @@ struct AttnGatedKTQ {
     rad_weight w_norm = 0, w_q_norm = 0, w_k_norm = 0;
     KtqDenseWeight wt_qg{}, wt_k{}, wt_v{}, wt_o{};
     KtqAq aq_in{}, aq_o{};   /* AQ: the norm for q / k / v, the gate's mul for o */
+    KtqNtPrep prep_in{};     /* fused rmsnorm + multi-plane f16 rotation for q / k / v */
     KtqI8In i8_in{}, i8_o{};   /* int8 groups (ktq_dense_op.h): q / k / v's pair from h, o's from the gated attention */
 
     rad_op op_norm = 0, op_qg = 0, op_kp = 0, op_vp = 0;
@@ -329,13 +331,22 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                                w.aq, w.x, 0, w_norm, 0));
     if (want_arn && (!aq_in.op || arn_aq)) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
     if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
+    if (!aq_in.op && w.nt_prep) {
+        const bool need_h = !ktq_aq_f16_weight(wt_qg) || !ktq_aq_f16_weight(wt_k) || !ktq_aq_f16_weight(wt_v);
+        RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype, {&wt_qg, &wt_k, &wt_v},
+                                     w.nt_prep, w.x, &aq_in, "rmsnorm", g.eps, g.wadd, 0, w_norm,
+                                     need_h ? w.h : 0));
+        if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+        prep_in.declare_plain(b, w.h);
+    }
+    const KtqNtPrep* prepa = prep_in.op ? &prep_in : nullptr;
     RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h, {&wt_qg, &wt_k, &wt_v}));
     op_qg = decl_ktq_proj(b, g.max_tok, qg_dim, g.n_embd, g.dtype, wt_qg, w.h, w.qg, &aq_in,
-                           KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_qg));
+                           KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_qg), prepa);
     op_kp = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, &aq_in,
-                           KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_k));
+                           KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_k), prepa);
     op_vp = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_v, w.h, w.v, &aq_in,
-                           KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_v));
+                           KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_v), prepa);
 
     op_q_norm = rw(b, RAD_OP(b, "rmsnorm",
                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
@@ -466,13 +477,16 @@ inline void AttnGatedKTQ::store_kv(RadCtx* c, const RadBatch* batch, bool pend, 
     const int64_t T = batch->n_tok;
 
     const KtqAq* aqi = nullptr;
-    if (pend && pend_ar && arn_at(T))
+    const KtqNtPrep* prepi = nullptr;
+    if (pend && pend_ar && arn_at(T)) {
         RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-    else
-        aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+        prepi = prep_in.issue_plain(c, T);
+    } else {
+        aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in, w.x, w.h, w_norm, &prepi);
+    }
     i8_in.issue(c, T);
-    issue_ktq_proj(c, op_kp, T, wt_k, w.h, w.k, aqi);
-    issue_ktq_proj(c, op_vp, T, wt_v, w.h, w.v, aqi);
+    issue_ktq_proj(c, op_kp, T, wt_k, w.h, w.k, aqi, prepi);
+    issue_ktq_proj(c, op_vp, T, wt_v, w.h, w.v, aqi, prepi);
     RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv,
                 brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
     RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
@@ -497,15 +511,17 @@ inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, b
 
     /* AQ: from KTQI_AQ_MIN_ROWS rows the norm writes q / k / v's planes, not h */
     const KtqAq* aqi = nullptr;
+    const KtqNtPrep* prepi = nullptr;
     if (pend && pend_ar && arn_at(T)) {
         RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+        prepi = prep_in.issue_plain(c, T);
     } else {
-        aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+        aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in, w.x, w.h, w_norm, &prepi);
     }
     i8_in.issue(c, T);
-    issue_ktq_proj(c, op_qg, T, wt_qg, w.h, w.qg, aqi);
-    issue_ktq_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi);
-    issue_ktq_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi);
+    issue_ktq_proj(c, op_qg, T, wt_qg, w.h, w.qg, aqi, prepi);
+    issue_ktq_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi, prepi);
+    issue_ktq_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi, prepi);
 
     if (op_qk_kv && T <= qk_rows && !rope_mixed(batch)) {
         RAD_ISSUE_N(c, op_qk_kv, T,
@@ -616,13 +632,14 @@ inline void AttnGatedKTQ::step_pieces(RadCtx* c, const RadBatch* batch, ArPieces
         const int64_t n  = p == 0 ? R : T - R;
         const int32_t* pos = (batch->rope_pos ? batch->rope_pos : batch->positions) + r0;
         const KtqAq* aqi = aq_in.issue_rows(c, r0, n);
-        if (!aqi)
+        const KtqNtPrep* prepi = aqi ? nullptr : prep_in.issue_rows(c, r0, n);
+        if (!aqi && !prepi)
             RAD_ISSUE_N(c, op_norm, n, brow_slice(w.x, r0, n, g.n_embd), RAD_W(w_norm),
                         brow_slice(w.h, r0, n, g.n_embd));
         i8_in.issue_rows(c, r0, n);
-        issue_ktq_proj_rows(c, op_qg, n, r0, wt_qg, w.h, g.n_embd, w.qg, qgw, aqi);
-        issue_ktq_proj_rows(c, op_kp, n, r0, wt_k,  w.h, g.n_embd, w.k,  kvw, aqi);
-        issue_ktq_proj_rows(c, op_vp, n, r0, wt_v,  w.h, g.n_embd, w.v,  kvw, aqi);
+        issue_ktq_proj_rows(c, op_qg, n, r0, wt_qg, w.h, g.n_embd, w.qg, qgw, aqi, -1, prepi);
+        issue_ktq_proj_rows(c, op_kp, n, r0, wt_k,  w.h, g.n_embd, w.k,  kvw, aqi, -1, prepi);
+        issue_ktq_proj_rows(c, op_vp, n, r0, wt_v,  w.h, g.n_embd, w.v,  kvw, aqi, -1, prepi);
         RAD_ISSUE_N(c, op_q_norm, n * g.n_head,
                     bcol_at(w.qg, r0, qgw, 0, hd, n), RAD_W(w_q_norm),
                     brow_slice(w.q, r0, n, qw));
