@@ -13,6 +13,7 @@
 
 #include "ktqr4d_common.hip.h"
 #include "ktqi_rate.hip.h"
+#include "ktqi_a8_dev.h"
 #include "ktqi_a8q.hip.h"
 #include "ktqi_fp8.h"
 #include "ktqi_fp8_dev.h"
@@ -78,6 +79,22 @@ __global__ void __launch_bounds__(256) ktqi_fp8_actq_kernel(KtqiFp8Args a) {
 extern "C" int ktqi_fp8_actq(const KtqiFp8Args* a, void* stream) {
   if (!a || a->M < 1 || a->K % 128 || a->group < 128 || a->group % 128 || a->K % a->group) return RAD_E_SHAPE;
   if (a->mats == 2 && !a->suh1) return RAD_E_INVAL;
+  if (a->i8) {
+    KtqiA8Args a8;
+    std::memset(&a8, 0, sizeof a8);
+    a8.x = a->x;
+    a8.suh = a->suh;
+    a8.suh1 = a->suh1;
+    a8.aq = (int8_t*)a->aq;
+    a8.sa = a->sa;
+    a8.x_pitch = a->x_pitch;
+    a8.M = a->M;
+    a8.K = a->K;
+    a8.group = a->group;
+    a8.mats = a->mats;
+    a8.x_bf16 = a->x_bf16;
+    return ktqi_a8_actq(&a8, stream);
+  }
   const long long tasks = (long long)a->mats * a->M * (a->K / a->group);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
   const void* fn;
@@ -96,11 +113,20 @@ extern "C" int ktqi_fp8_actq(const KtqiFp8Args* a, void* stream) {
              ? RAD_OK : RAD_E_DEVICE;
 }
 
-// ============================================================================= wdec (codebook-generic -> fp8_e4m3)
+// ============================================================================= wdec (codebook-generic -> fp8_e4m3 | int8)
 // One wave decodes a (16-row tile rt of chunk, 128-K block kb) via plan.decode(wd):
 // 8 tiles of 16x16 FP16 values, computes exact per-row absmax across all 128 K-elements
-// (lane ^ 16 exchange), stores f32 scale ws[kb][rt*16 + row], and packs to fp8_e4m3 fragment plane wq.
-template <class R>
+// (lane ^ 16 exchange), stores f32 scale ws[kb][rt*16 + row], and packs to fp8_e4m3 or signed int8 fragment plane wq.
+static __device__ __forceinline__ unsigned i8_pack4_h(const v8h& hv, int base, float inv) {
+  const int q0 = ktqi_a8_q((float)hv[base + 0], inv);
+  const int q1 = ktqi_a8_q((float)hv[base + 1], inv);
+  const int q2 = ktqi_a8_q((float)hv[base + 2], inv);
+  const int q3 = ktqi_a8_q((float)hv[base + 3], inv);
+  return (unsigned)(q0 & 0xFF) | (unsigned)(q1 & 0xFF) << 8 |
+         (unsigned)(q2 & 0xFF) << 16 | (unsigned)(q3 & 0xFF) << 24;
+}
+
+template <class R, bool I8 = false>
 static __device__ __forceinline__ void wdec_fp8_block(const KtqiFp8Args& a, const R& plan, int rt, int kb, int lane) {
   constexpr int NW = R::NW;
   const int WORDS = R::words(a.m);
@@ -137,7 +163,8 @@ static __device__ __forceinline__ void wdec_fp8_block(const KtqiFp8Args& a, cons
     for (int e = 0; e < 8; e++) amax = fmaxf(amax, fabsf((float)wf[t][e]));
   }
   amax = fmaxf(amax, x16_f(amax));
-  const float inv = ktqi_fp8_inv(amax), sc = ktqi_fp8_scale(amax);
+  const float inv = I8 ? ktqi_a8_inv(amax) : ktqi_fp8_inv(amax);
+  const float sc  = I8 ? ktqi_a8_scale(amax) : ktqi_fp8_scale(amax);
   if (lane < 16) a.ws[(size_t)kb * a.nc + (size_t)rt * 16 + lane] = sc;
 #pragma unroll
   for (int su = 0; su < 2; su++) {
@@ -145,16 +172,23 @@ static __device__ __forceinline__ void wdec_fp8_block(const KtqiFp8Args& a, cons
 #pragma unroll
     for (int t = 0; t < 4; t++) {
       const v8h hv = wf[su * 4 + t];
-      int pk0 = 0, pk1 = 0;
-      pk0 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf((float)hv[0] * inv, -448.0f), 448.0f),
-                                            fminf(fmaxf((float)hv[1] * inv, -448.0f), 448.0f), pk0, false);
-      pk0 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf((float)hv[2] * inv, -448.0f), 448.0f),
-                                            fminf(fmaxf((float)hv[3] * inv, -448.0f), 448.0f), pk0, true);
-      pk1 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf((float)hv[4] * inv, -448.0f), 448.0f),
-                                            fminf(fmaxf((float)hv[5] * inv, -448.0f), 448.0f), pk1, false);
-      pk1 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf((float)hv[6] * inv, -448.0f), 448.0f),
-                                            fminf(fmaxf((float)hv[7] * inv, -448.0f), 448.0f), pk1, true);
-      const unsigned d0 = (unsigned)pk0, d1 = (unsigned)pk1;
+      unsigned d0, d1;
+      if constexpr (I8) {
+        d0 = i8_pack4_h(hv, 0, inv);
+        d1 = i8_pack4_h(hv, 4, inv);
+      } else {
+        int pk0 = 0, pk1 = 0;
+        pk0 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf((float)hv[0] * inv, -448.0f), 448.0f),
+                                              fminf(fmaxf((float)hv[1] * inv, -448.0f), 448.0f), pk0, false);
+        pk0 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf((float)hv[2] * inv, -448.0f), 448.0f),
+                                              fminf(fmaxf((float)hv[3] * inv, -448.0f), 448.0f), pk0, true);
+        pk1 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf((float)hv[4] * inv, -448.0f), 448.0f),
+                                              fminf(fmaxf((float)hv[5] * inv, -448.0f), 448.0f), pk1, false);
+        pk1 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf((float)hv[6] * inv, -448.0f), 448.0f),
+                                              fminf(fmaxf((float)hv[7] * inv, -448.0f), 448.0f), pk1, true);
+        d0 = (unsigned)pk0;
+        d1 = (unsigned)pk1;
+      }
       const int send = (int)ktqi_fp8_wdec_send(lane, d0, d1);
       const unsigned recv = (unsigned)__builtin_amdgcn_permlanex16(send, send, 0x76543210, (int)0xFEDCBA98, false, false);
       unsigned lo, hi;
@@ -168,7 +202,7 @@ static __device__ __forceinline__ void wdec_fp8_block(const KtqiFp8Args& a, cons
   }
 }
 
-template <class R>
+template <class R, bool I8 = false>
 __global__ void __launch_bounds__(256) ktqi_fp8_wdec_kernel(KtqiFp8Args a) {
   const int lane = (int)threadIdx.x % WAVE32;
   const int ntc = a.nc / 16, nkb = a.K / 128;
@@ -176,7 +210,7 @@ __global__ void __launch_bounds__(256) ktqi_fp8_wdec_kernel(KtqiFp8Args a) {
   if (st >= (size_t)ntc * nkb) return;
   const int rt = (int)(st % ntc), kb = (int)(st / ntc);
   const R plan(lane, a.m);
-  wdec_fp8_block<R>(a, plan, rt, kb, lane);
+  wdec_fp8_block<R, I8>(a, plan, rt, kb, lane);
 }
 
 template <class R>
@@ -186,7 +220,9 @@ static int fp8_wdec_go(const KtqiFp8Args* a, void* stream) {
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&q};
   const unsigned nb = ktqi_cliff_rows((unsigned)((st + 7) / 8), 1u, 8u);
-  return hipLaunchKernel((const void*)ktqi_fp8_wdec_kernel<R>, dim3(nb), dim3(256), args, 0,
+  const void* fn = a->i8 ? (const void*)ktqi_fp8_wdec_kernel<R, true>
+                         : (const void*)ktqi_fp8_wdec_kernel<R, false>;
+  return hipLaunchKernel(fn, dim3(nb), dim3(256), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -226,8 +262,8 @@ extern "C" int ktqi_fp8_wdec(const KtqiFp8Args* a, void* stream) {
   return RAD_E_UNSUPPORTED;
 }
 
-// ============================================================================= fused FP8 GEMM (gemmd)
-template <class R, uint32_t PWA>
+// ============================================================================= fused FP8 / INT8 GEMM (gemmd)
+template <class R, uint32_t PWA, bool I8 = false>
 static __device__ __forceinline__ void ktqi_fp8_gemmd_body(ktqi_fp8_tile::Tile p, KtqiFp8Args a, unsigned* ctl) {
   if (blockIdx.y >= p.gn) return;
   constexpr int kWaves = (int)(PWA * ktqi_fp8_tile::kPWW);
@@ -251,7 +287,7 @@ static __device__ __forceinline__ void ktqi_fp8_gemmd_body(ktqi_fp8_tile::Tile p
     __syncthreads();
     if (st >= 8u) break;
     const int rt = (int)(bn * 8u + st);
-    for (int kb = wave; kb < nkb; kb += kWaves) wdec_fp8_block<R>(a, plan, rt, kb, lane);
+    for (int kb = wave; kb < nkb; kb += kWaves) wdec_fp8_block<R, I8>(a, plan, rt, kb, lane);
     __threadfence();
     __syncthreads();
     if (wave == 0) __hip_atomic_fetch_add(c + 1, lane == 0 ? 1u : 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -260,7 +296,7 @@ static __device__ __forceinline__ void ktqi_fp8_gemmd_body(ktqi_fp8_tile::Tile p
     while (__hip_atomic_load(c + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 8u) __builtin_amdgcn_s_sleep(2);
   __syncthreads();
   __threadfence();
-  ktqi_fp8_tile::ktq_fp8_body_at<PWA>(p, bm, bn);
+  ktqi_fp8_tile::ktq_fp8_body_at<PWA, I8>(p, bm, bn);
   __syncthreads();
   if (threadIdx.x == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
     __hip_atomic_store(c, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -269,18 +305,18 @@ static __device__ __forceinline__ void ktqi_fp8_gemmd_body(ktqi_fp8_tile::Tile p
   }
 }
 
-template <class R>
+template <class R, bool I8 = false>
 __global__ __launch_bounds__(ktqi_fp8_tile::kPWaves * ktqi_fp8_tile::kWave)
 __attribute__((amdgpu_waves_per_eu(R::NW == 3 ? 5 : 6, R::NW == 3 ? 5 : 6)))
 void ktqi_fp8_gemmd_kernel(ktqi_fp8_tile::Tile p, KtqiFp8Args a, unsigned* ctl) {
-  ktqi_fp8_gemmd_body<R, 2>(p, a, ctl);
+  ktqi_fp8_gemmd_body<R, 2, I8>(p, a, ctl);
 }
 
-template <class R>
+template <class R, bool I8 = false>
 __global__ __launch_bounds__(ktqi_fp8_tile::kPWW * ktqi_fp8_tile::kWave)
 __attribute__((amdgpu_waves_per_eu(R::NW == 3 ? 5 : 6, R::NW == 3 ? 5 : 6)))
 void ktqi_fp8_gemmd_64_kernel(ktqi_fp8_tile::Tile p, KtqiFp8Args a, unsigned* ctl) {
-  ktqi_fp8_gemmd_body<R, 1>(p, a, ctl);
+  ktqi_fp8_gemmd_body<R, 1, I8>(p, a, ctl);
 }
 
 #define KTQI_FP8D_SLOTS 256
@@ -333,13 +369,17 @@ static int fp8_gemmd_go(const KtqiFp8Args* a, unsigned* ctl, void* stream) {
     unsigned gn_pad = ktqi_cliff_rows(gn, gm64, kPWW);
     if (gn_pad > 65535u) gn_pad = gn;
     const dim3 grid64(gm64, gn_pad);
-    return hipLaunchKernel((const void*)ktqi_fp8_gemmd_64_kernel<R>, grid64, dim3(kPWW * kWave), args, 0,
+    const void* fn64 = a->i8 ? (const void*)ktqi_fp8_gemmd_64_kernel<R, true>
+                             : (const void*)ktqi_fp8_gemmd_64_kernel<R, false>;
+    return hipLaunchKernel(fn64, grid64, dim3(kPWW * kWave), args, 0,
                            (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
   }
   unsigned gn_pad = ktqi_cliff_rows(gn, gm128, kPWaves);
   if (gn_pad > 65535u) gn_pad = gn;
   const dim3 grid(gm128, gn_pad);
-  return hipLaunchKernel((const void*)ktqi_fp8_gemmd_kernel<R>, grid, dim3(kPWaves * kWave), args, 0,
+  const void* fn128 = a->i8 ? (const void*)ktqi_fp8_gemmd_kernel<R, true>
+                            : (const void*)ktqi_fp8_gemmd_kernel<R, false>;
+  return hipLaunchKernel(fn128, grid, dim3(kPWaves * kWave), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

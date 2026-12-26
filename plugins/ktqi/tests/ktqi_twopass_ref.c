@@ -333,3 +333,73 @@ void ktqi_ref_fp8_gemm(const uint8_t* aq, const float* sa, const uint8_t* wq, co
         }
     free(wr);
 }
+
+int ktqi_ref_i8g_wdec(const KtqiView* v, int64_t c0, int64_t nc, int8_t* wq, float* ws) {
+    uint16_t val[256];
+    int tr[256], tc[256], p;
+    int64_t tn, tk, kb, row;
+    float* tmp;
+    if (!chunk_ok(v, c0, nc) || v->cols % 128 != 0 || !wq || !ws) return -1;
+    tmp = (float*)malloc((size_t)(nc * v->cols) * sizeof(float));
+    if (!tmp) return -1;
+    for (p = 0; p < 256; ++p) ktq_pos_to_tile(p, &tr[p], &tc[p]);
+    for (tn = c0 / 16; tn < (c0 + nc) / 16; ++tn)
+        for (tk = 0; tk < v->cols / 16; ++tk) {
+            tile_values(v, tn, tk, val);
+            for (p = 0; p < 256; ++p) {
+                const int64_t n = 16 * tn + tc[p] - c0, k = 16 * tk + tr[p];
+                tmp[n * v->cols + k] = ktq_half_to_float(val[p]);
+            }
+        }
+    for (row = 0; row < nc; ++row)
+        for (kb = 0; kb < v->cols / 128; ++kb) {
+            float amax = 0.0f, inv, sc;
+            int64_t k;
+            for (k = kb * 128; k < (kb + 1) * 128; ++k) amax = fmaxf(amax, fabsf(tmp[row * v->cols + k]));
+            inv = ktqi_a8_inv(amax);
+            sc = ktqi_a8_scale(amax);
+            ws[ktqi_fp8_ws_off(row, kb, nc)] = sc;
+            for (k = kb * 128; k < (kb + 1) * 128; ++k)
+                wq[ktqi_fp8plane_off(row, k, v->cols)] = (int8_t)ktqi_a8_q(tmp[row * v->cols + k], inv);
+        }
+    free(tmp);
+    return 0;
+}
+
+void ktqi_ref_i8g_gemm(const int8_t* aq, const float* sa, const int8_t* wq, const float* ws,
+                       const uint16_t* svh, int mats, int64_t M, int64_t N, int64_t K, double* out) {
+    const int64_t nkb = K / 128;
+    int8_t* wr = (int8_t*)malloc((size_t)(N * K));
+    double z[128];
+    int64_t n, k, m, nb, kb;
+    for (n = 0; n < N; ++n)
+        for (k = 0; k < K; ++k) wr[n * K + k] = wq[ktqi_fp8plane_off(n, k, K)];
+    for (m = 0; m < M; ++m)
+        for (nb = 0; nb < N / 128; ++nb) {
+            const int mat = mats == 2 && nb * 128 >= N / 2;
+            const int8_t* a = aq + ((int64_t)mat * M + m) * K;
+            const float* s = sa + ((int64_t)mat * M + m) * nkb;
+            int i, b;
+            for (i = 0; i < 128; ++i) {
+                const int8_t* w = wr + (nb * 128 + i) * K;
+                double acc = 0.0;
+                for (kb = 0; kb < nkb; ++kb) {
+                    int32_t dot = 0;
+                    for (k = kb * 128; k < kb * 128 + 128; ++k)
+                        dot += (int32_t)a[k] * (int32_t)w[k];
+                    acc += (double)s[kb] * (double)ws[ktqi_fp8_ws_off(nb * 128 + i, kb, N)] * (double)dot;
+                }
+                z[i] = acc;
+            }
+            for (b = 1; b < 128; b <<= 1)
+                for (i = 0; i < 128; ++i)
+                    if (!(i & b)) {
+                        const double lo = z[i], hi = z[i | b];
+                        z[i] = lo + hi;
+                        z[i | b] = lo - hi;
+                    }
+            for (i = 0; i < 128; ++i)
+                out[m * N + nb * 128 + i] = z[i] / sqrt(128.0) * (double)ktq_half_to_float(svh[nb * 128 + i]);
+        }
+    free(wr);
+}

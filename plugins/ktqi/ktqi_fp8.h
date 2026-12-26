@@ -53,11 +53,11 @@ typedef struct KtqiFp8Plan {
 
 static inline int64_t ktqi_fp8_align(int64_t b) { return (b + KTQI_FP8_ALIGN - 1) / KTQI_FP8_ALIGN * KTQI_FP8_ALIGN; }
 
-/* The inputs per scale of an FP8 activation mode (ktq_act.h kinds: 3 fp8t, 4 fp8g): fp8t K, fp8g its group.
- * 0 for other modes or a group that does not divide K. */
+/* The inputs per scale of a two-pass FP8/INT8 activation mode (ktq_act.h kinds: 3 fp8t, 4 fp8g, 5 i8t, 6 i8g):
+ * fp8t/i8t K, fp8g/i8g its group. 0 for other modes or a group that does not divide K. */
 static inline int64_t ktqi_fp8_group(int kind, int group, int64_t K) {
-    if (kind == 3 && K >= 128 && K % 128 == 0) return K;
-    if (kind == 4 && group >= 128 && group % 128 == 0 && K % group == 0) return group;
+    if ((kind == 3 || kind == 5) && K >= 128 && K % 128 == 0) return K;
+    if ((kind == 4 || kind == 6) && group >= 128 && group % 128 == 0 && K % group == 0) return group;
     return 0;
 }
 

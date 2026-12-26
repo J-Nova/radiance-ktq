@@ -1235,9 +1235,9 @@ def parse_ktq_act_mode(val):
     """Validate an activation mode spelling against ktq_act_parse() in common/ktqimport/include/ktq_act.h."""
     if not isinstance(val, str):
         return None
-    if val in ("f16", "a8t", "fp8t"):
+    if val in ("f16", "a8t", "fp8t", "i8t"):
         return val
-    for prefix in ("a8g", "fp8g"):
+    for prefix in ("a8g", "fp8g", "i8g"):
         plen = len(prefix)
         if val.startswith(prefix) and len(val) > plen and "1" <= val[plen] <= "9" and val[plen:].isdigit():
             grp = int(val[plen:])
@@ -1294,7 +1294,7 @@ def validate_act_overrides(act_sets, layout="auto", level_names=None):
             )
         if parse_ktq_act_mode(val) is None:
             sys.exit(
-                "invalid activation mode %r for %r (expected f16, a8t, a8g<N>, fp8t, or fp8g<N> with N multiple of 128)"
+                "invalid activation mode %r for %r (expected f16, a8t, a8g<N>, fp8t, fp8g<N>, i8t, or i8g<N> with N multiple of 128)"
                 % (val, key)
             )
         m = re.fullmatch(r"(?:mtp\.)?blk\.(\d+)\.([a-z_0-9]+)\.weight", target)
