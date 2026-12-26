@@ -513,6 +513,39 @@ static const RadConstraint cMuseAttnPagedGqa8WinI8[] = {
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
+/* DFlash-2 bidirectional (causal=0) block-diffusion drafter attention (gqa=16 TP1/TP2, gqa=8 TP4):
+ * upgrades stock scalar attn_window_h128_gqa16 (and unchained M>64 c=5..8 launches) to chained
+ * Split-KV + WMMA kWR=128 (4x less KV cache HBM bandwidth). */
+static const RadConstraint cMuseAttnPagedGqa16BidirBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMuseAttnPagedGqa16BidirI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cMuseAttnPagedGqa8BidirBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMuseAttnPagedGqa8BidirI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cMuseAttnPagedGqa4BidirBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMuseAttnPagedGqa4BidirI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
 
 static const RadConstraint cMuseLogitSoftcapF32[] = {
     C_GE("M", 1),
@@ -918,6 +951,61 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
       ROW(cMuseAttnPagedGqa8WinI8), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gqa8_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    /* DFlash-2 bidirectional (causal=0) block-diffusion drafter attention (gqa=16 TP1/TP2, gqa=8 TP4) */
+    { "muse_attn_paged_h128_gqa16_bidir_bf16", "attn_paged", "attn",
+      "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=16, bf16 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=0, window >= 0, q_len 1..32, bf16 KV",
+      "Accelerates DFlash-2 query pass with WMMA 4x KV reuse and full c=1..8 chaining",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnPagedGqa16BidirBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa16_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa16_bidir_i8", "attn_paged", "attn",
+      "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=16, i8 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=0, window >= 0, q_len 1..32, i8 KV",
+      "Accelerates DFlash-2 query pass with WMMA 4x KV reuse and full c=1..8 chaining",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnPagedGqa16BidirI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa16_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa8_bidir_bf16", "attn_paged", "attn",
+      "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=8 TP4, bf16 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=0, window >= 0, q_len 1..32, bf16 KV",
+      "Accelerates TP4 DFlash-2 query pass with WMMA 2x KV reuse and full c=1..8 chaining",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA8,
+      ROW(cMuseAttnPagedGqa8BidirBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa8_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa8_bidir_i8", "attn_paged", "attn",
+      "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=8 TP4, i8 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=0, window >= 0, q_len 1..32, i8 KV",
+      "Accelerates TP4 DFlash-2 query pass with WMMA 2x KV reuse and full c=1..8 chaining",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA8,
+      ROW(cMuseAttnPagedGqa8BidirI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa8_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa4_bidir_bf16", "attn_paged", "attn",
+      "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=4, bf16 KV)",
+      "head_dim=128, gqa=4, block_size=16, causal=0, window >= 0, q_len 1..32, bf16 KV",
+      "Accelerates Glimmer 1.5 30B DFlash-2 (gqa=4 TP1/TP2/TP4) with WMMA 16x KV reuse and c=1..8 chaining",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnPagedGqa4BidirBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa4_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa4_bidir_i8", "attn_paged", "attn",
+      "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=4, i8 KV)",
+      "head_dim=128, gqa=4, block_size=16, causal=0, window >= 0, q_len 1..32, i8 KV",
+      "Accelerates Glimmer 1.5 30B DFlash-2 (gqa=4 TP1/TP2/TP4) with WMMA 16x KV reuse and c=1..8 chaining",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnPagedGqa4BidirI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa4_i8,
       r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     /* 23..24: Output tail (chained float4 logit_softcap + fused WMMA BF16 lm_head + softcap) */

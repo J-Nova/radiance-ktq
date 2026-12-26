@@ -867,7 +867,8 @@ struct KtqAq {
                     if (!aq_xb) continue;
                     out = aq_xb;
                 }
-                rad::arch::rw(b, o, { x_res_buf, branch_buf }, { out, x_res_buf });
+                if (h) rad::arch::rw(b, o, { x_res_buf, branch_buf }, { out, h, x_res_buf });
+                else   rad::arch::rw(b, o, { x_res_buf, branch_buf }, { out, x_res_buf });
                 (xb ? op_xb_sw : op_sw) = o;
             }
         }
@@ -889,7 +890,8 @@ struct KtqAq {
                 if (of && rad_op_resolved(b, of)) {
                     if (!aq_f16) aq_f16 = ab->get_f16(b);
                     if (aq_f16) {
-                        rad::arch::rw(b, of, { x_res_buf, branch_buf }, { aq_f16, x_res_buf });
+                        if (h) rad::arch::rw(b, of, { x_res_buf, branch_buf }, { aq_f16, h, x_res_buf });
+                        else   rad::arch::rw(b, of, { x_res_buf, branch_buf }, { aq_f16, x_res_buf });
                         op_f16_sw = of;
                         if (f16_min_rows == 0 || lo < f16_min_rows) f16_min_rows = lo;
                         if (f16_max_rows < hi) f16_max_rows = hi;
@@ -931,13 +933,13 @@ struct KtqAq {
         if (sw_scl)
             RAD_ISSUE_N(c, o, T, brows(sw_x, T),
                         RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
-                        brows(out, T), RAD_NONE, RAD_W(sw_g), RAD_NONE, brows(sw_res, T), brows(sw_x, T),
-                        RAD_W(sw_post), RAD_W(sw_scl));
+                        brows(out, T), RAD_NONE, RAD_W(sw_g), h ? brows(h, T) : RAD_NONE,
+                        brows(sw_res, T), brows(sw_x, T), RAD_W(sw_post), RAD_W(sw_scl));
         else
             RAD_ISSUE_N(c, o, T, brows(sw_x, T),
                         RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
-                        brows(out, T), RAD_NONE, RAD_W(sw_g), RAD_NONE, brows(sw_res, T), brows(sw_x, T),
-                        RAD_W(sw_post));
+                        brows(out, T), RAD_NONE, RAD_W(sw_g), h ? brows(h, T) : RAD_NONE,
+                        brows(sw_res, T), brows(sw_x, T), RAD_W(sw_post));
         return this;
     }
 
@@ -951,13 +953,14 @@ struct KtqAq {
         if (sw_scl)
             RAD_ISSUE_N(c, o, n, brow_slice(sw_x, r0, n, K),
                         RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
-                        brows(out, n), RAD_NONE, RAD_W(sw_g), RAD_NONE, brow_slice(sw_res, r0, n, K),
-                        brow_slice(sw_x, r0, n, K), RAD_W(sw_post), RAD_W(sw_scl));
+                        brows(out, n), RAD_NONE, RAD_W(sw_g), h ? brow_slice(h, r0, n, K) : RAD_NONE,
+                        brow_slice(sw_res, r0, n, K), brow_slice(sw_x, r0, n, K),
+                        RAD_W(sw_post), RAD_W(sw_scl));
         else
             RAD_ISSUE_N(c, o, n, brow_slice(sw_x, r0, n, K),
                         RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
-                        brows(out, n), RAD_NONE, RAD_W(sw_g), RAD_NONE, brow_slice(sw_res, r0, n, K),
-                        brow_slice(sw_x, r0, n, K), RAD_W(sw_post));
+                        brows(out, n), RAD_NONE, RAD_W(sw_g), h ? brow_slice(h, r0, n, K) : RAD_NONE,
+                        brow_slice(sw_res, r0, n, K), brow_slice(sw_x, r0, n, K), RAD_W(sw_post));
         return this;
     }
 
@@ -1208,9 +1211,13 @@ struct KtqI8In {
     rad_buf x = 0, q8 = 0, s8 = 0;
     int64_t K = 0, group = 0;
 
-    /* `site` names the pair's buffers (`<site>.q8`, `<site>.s8`); x_buf [max_tok, K] bf16, the members' input. */
+    bool active() const { return op_q != 0; }
+
+    /* `site` names the pair's buffers (`<site>.q8`, `<site>.s8`); x_buf [max_tok, K] bf16, the members' input.
+     * `allow_ktqi` permits mixing i8a8h and ktqi siblings in architectures that materialize `x_buf` alongside KtqAq
+     * and issue KtqI8In unconditionally. */
     int declare(RadBuilder* b, const char* site, int64_t max_tok, int64_t K_in, rad_buf x_buf,
-                std::initializer_list<KtqDenseWeight*> ws) {
+                std::initializer_list<KtqDenseWeight*> ws, bool allow_ktqi = false) {
         *this = KtqI8In{};
         const KtqDenseWeight* i8w = nullptr;
         const KtqDenseWeight* ktqw = nullptr;
@@ -1220,7 +1227,7 @@ struct KtqI8In {
             else if (w->is_ktq || w->is_ktqi) ktqw = w;
         }
         if (!i8w) return RAD_OK;
-        if (ktqw) {
+        if (ktqw && !allow_ktqi) {
             std::fprintf(stderr, "radiance: %s: %s: a shared-input group is int8 as a whole or not at all: '%s' is int8 "
                                  "and a sibling is a ktqi weight\n", ktq_log_tag(), site, i8w->name);
             return RAD_E_FORMAT;
@@ -1461,16 +1468,23 @@ inline rad_op decl_ktqi_rerank(RadBuilder* b, const KtqDenseWeight& head, const 
     const int64_t voff = head.replicated ? 0
                        : (head.span_lo > 0 ? head.span_lo
                                            : (head.rows >= g.n_vocab_all ? 0 : g.vocab_off));
-    RadParam rp[7] = {
+    const int64_t own_off = dh_shard ? g.vocab_off : 0;
+    const int64_t own_n   = dh_shard ? g.n_vocab   : g.n_vocab_all;
+    RadParam rp[9] = {
         RAD_RANGE("M", 1, sr),
         RAD_INT("R", rerank_r),
         RAD_INT("N", N),
         RAD_INT("K", g.n_embd),
         RAD_STR("rate", head.rate),
         RAD_STR("codebook", head.cb_name),
-        RAD_INT("vocab_off", voff),
     };
-    const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, dh_shard ? 7 : 6, hw, 3);
+    int np = 6;
+    if (dh_shard || voff != 0) rp[np++] = RAD_INT("vocab_off", voff);
+    if (own_off != voff || own_n != N) {
+        rp[np++] = RAD_INT("own_off", own_off);
+        rp[np++] = RAD_INT("own_n", own_n);
+    }
+    const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, np, hw, 3);
     if (!o || !rad_op_resolved(b, o)) return 0;
     if (rr_w) {
         for (int i = 0; i < 3; ++i) rr_w[i] = hw[i];

@@ -3234,20 +3234,35 @@ static void test_narrow_ks_and_nt_prep(void) {
         ktqi_test_pin(KTQI_PIN_T2_BM, 0);
         unsetenv("KTQI_T2_BM");
 
-        /* KTQI_F16_BM128 toggle (0/1, default 0). */
+        /* KTQI_F16_BM128 toggle (0/1, default 1). */
         unsetenv("KTQI_F16_BM128");
         ktqi_ks_env_reload_for_test();
-        check(ktqi_f16_bm128_on() == 0, "V: KTQI_F16_BM128 default disabled (0)");
-        setenv("KTQI_F16_BM128", "1", 1);
-        ktqi_ks_env_reload_for_test();
-        check(ktqi_f16_bm128_on() == 1, "V: KTQI_F16_BM128=1 enables BM128");
+        check(ktqi_f16_bm128_on() == 1, "V: KTQI_F16_BM128 default enabled (1)");
         setenv("KTQI_F16_BM128", "0", 1);
         ktqi_ks_env_reload_for_test();
         check(ktqi_f16_bm128_on() == 0, "V: KTQI_F16_BM128=0 disables BM128");
+        setenv("KTQI_F16_BM128", "1", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_f16_bm128_on() == 1, "V: KTQI_F16_BM128=1 enables BM128");
         setenv("KTQI_F16_BM128", "2", 1);
         ktqi_ks_env_reload_for_test();
-        check(ktqi_f16_bm128_on() == 0, "V: KTQI_F16_BM128 out-of-range falls back to 0");
+        check(ktqi_f16_bm128_on() == 1, "V: KTQI_F16_BM128 out-of-range falls back to 1");
         unsetenv("KTQI_F16_BM128");
+
+        /* KTQI_ALDS_MIN_ROWS toggle (2..17, default 9). */
+        unsetenv("KTQI_ALDS_MIN_ROWS");
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_alds_min_rows() == 9, "V: KTQI_ALDS_MIN_ROWS default 9");
+        setenv("KTQI_ALDS_MIN_ROWS", "5", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_alds_min_rows() == 5, "V: KTQI_ALDS_MIN_ROWS=5 sets 5");
+        setenv("KTQI_ALDS_MIN_ROWS", "17", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_alds_min_rows() == 17, "V: KTQI_ALDS_MIN_ROWS=17 disables MT=1 ALDS");
+        setenv("KTQI_ALDS_MIN_ROWS", "99", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_alds_min_rows() == 9, "V: KTQI_ALDS_MIN_ROWS out-of-range falls back to 9");
+        unsetenv("KTQI_ALDS_MIN_ROWS");
 
         setenv("KTQI_KS_OVERRIDE", "4", 1);
         ktqi_ks_env_reload_for_test();

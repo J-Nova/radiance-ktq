@@ -66,6 +66,8 @@ static inline const RadOpSchema* ktqi_rerank_schema(void) {
         { "rate",      RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
         { "codebook",  RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
         { "vocab_off", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "own_off",   RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "own_n",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec o[KTQI_RR_N_OPD] = {
         { "x",      RAD_OPD_IN,     0 },

@@ -1517,19 +1517,35 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
 inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
     if (T <= 0) return;
+    const int64_t qgr = cfg.act_i8 && cfg.act_g8 > 0 ? cfg.act_g8 : (int64_t)RAD_SCALE_GROUP;
+    const bool slice64 = cfg.act_i8 && T > 64 && T <= 128 &&
+                         ktq_fuse_env_on("KTQ_DFLASH_SLICE_IQR64", true);
+    auto issue_i8_gemm = [&](rad_op op, const DenseQ& wt, rad_buf aq, rad_buf as,
+                             int64_t K_in, rad_buf y, int64_t N_out) {
+        if (slice64) {
+            const int64_t sw = (K_in + qgr - 1) / qgr;
+            for (int64_t r0 = 0; r0 < T; r0 += 64) {
+                const int64_t rn = std::min<int64_t>(64, T - r0);
+                RAD_ISSUE_N(c, op, rn, brow_slice(aq, r0, rn, K_in), brow_slice(as, r0, rn, sw),
+                            RAD_W(wt.w), RAD_W(wt.s), brow_slice(y, r0, rn, N_out),
+                            RAD_NONE, wt.bref());
+            }
+        } else {
+            RAD_ISSUE_N(c, op, T, brows(aq, T), brows(as, T), RAD_W(wt.w), RAD_W(wt.s),
+                        brows(y, T), RAD_NONE, wt.bref());
+        }
+    };
 
     /* As wide as the prefill chunk, one launch per op (the fp8a8 pair covers every M). */
     RAD_ISSUE_N(c, op_qsrc, T, brows(w.src, T), brows(w.srcq, T), brows(w.srcs, T));
     if (fc_rows) {
-        RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
-                    brows(w.cpart, T), RAD_NONE, w_fc.bref());
+        issue_i8_gemm(op_cfc, w_fc, w.srcq, w.srcs, cfg.n_taps * g.n_embd, w.cpart, fc_rows);
         RAD_ISSUE_N(c, op_cgath, T * g.n_embd,
                     (fc_off == 0 && fc_rows == fc_share) ? brows(w.cpart, T)
                                                          : bcol(w.cpart, fc_off, fc_share, T),
                     brows(w.c, T));
     } else {
-        RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
-                    brows(w.c, T), RAD_NONE, w_fc.bref());
+        issue_i8_gemm(op_cfc, w_fc, w.srcq, w.srcs, cfg.n_taps * g.n_embd, w.c, g.n_embd);
     }
     if (op_cnorm_q) {
         RAD_ISSUE_N(c, op_cnorm_q, T, brows(w.c, T), RAD_NONE, RAD_W(w_hnorm),
@@ -1539,6 +1555,7 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_qc, T, brows(w.c, T), brows(w.cq, T), brows(w.cs, T));
     }
 
+    const int64_t kvd = kv_dim();
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
         const rad_kvgroup lkv = layer_kv(i);
@@ -1553,10 +1570,8 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
                         RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
                         brows(w.ck, T), brows(w.cv, T), RAD_NONE, RAD_NONE, RAD_NONE);
         } else {
-            RAD_ISSUE_N(c, op_ck[i], T, brows(w.cq, T), brows(w.cs, T),
-                        RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
-            RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
-                        RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T), RAD_NONE, w_v[i].bref());
+            issue_i8_gemm(op_ck[i], w_k[i], w.cq, w.cs, g.n_embd, w.ck, kvd);
+            issue_i8_gemm(op_cv[i], w_v[i], w.cq, w.cs, g.n_embd, w.cv, kvd);
         }
         if (op_cqkr[i]) {
             RAD_ISSUE_N(c, op_cqkr[i], T, brows(w.ck, T), brows(w.ck, T), brows(w.cv, T),
@@ -1624,6 +1639,26 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
         add_pending = false;
     };
 
+    const int64_t qd = q_dim(), kvd = kv_dim();
+    const int64_t qgr = cfg.act_i8 && cfg.act_g8 > 0 ? cfg.act_g8 : (int64_t)RAD_SCALE_GROUP;
+    const bool slice64 = cfg.act_i8 && T > 64 && T <= 256 &&
+                         ktq_fuse_env_on("KTQ_DFLASH_SLICE_IQR64", true);
+    auto issue_i8_gemm = [&](rad_op op, const DenseQ& wt, rad_buf aq, rad_buf as,
+                             int64_t K_in, rad_buf y, int64_t N_out) {
+        if (slice64) {
+            const int64_t sw = (K_in + qgr - 1) / qgr;
+            for (int64_t r0 = 0; r0 < T; r0 += 64) {
+                const int64_t rn = std::min<int64_t>(64, T - r0);
+                RAD_ISSUE_N(c, op, rn, brow_slice(aq, r0, rn, K_in), brow_slice(as, r0, rn, sw),
+                            RAD_W(wt.w), RAD_W(wt.s), brow_slice(y, r0, rn, N_out),
+                            RAD_NONE, wt.bref());
+            }
+        } else {
+            RAD_ISSUE_N(c, op, T, brows(aq, T), brows(as, T), RAD_W(wt.w), RAD_W(wt.s),
+                        brows(y, T), RAD_NONE, wt.bref());
+        }
+    };
+
     rad_buf cur_h = w.h;
     norm(op_anorm[0], op_aan[0], w_anorm[0]);
 
@@ -1656,12 +1691,9 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                         RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
                         brows(w.q, T), brows(w.k, T), brows(w.v, T), RAD_NONE, RAD_NONE);
         } else {
-            RAD_ISSUE_N(c, op_qp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                        RAD_W(w_q[i].w), RAD_W(w_q[i].s), brows(w.q, T), RAD_NONE, w_q[i].bref());
-            RAD_ISSUE_N(c, op_kp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                        RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.k, T), RAD_NONE, w_k[i].bref());
-            RAD_ISSUE_N(c, op_vp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                        RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.v, T), RAD_NONE, w_v[i].bref());
+            issue_i8_gemm(op_qp[i], w_q[i], w.h2q, w.h2s, g.n_embd, w.q, qd);
+            issue_i8_gemm(op_kp[i], w_k[i], w.h2q, w.h2s, g.n_embd, w.k, kvd);
+            issue_i8_gemm(op_vp[i], w_v[i], w.h2q, w.h2s, g.n_embd, w.v, kvd);
         }
         prefetch_beside(c, op_pfo[i], pfo_w[i], T);
         const rad_kvgroup lkv = layer_kv(i);
@@ -1707,8 +1739,7 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                         brows(w.attn, T));
         }
         RAD_ISSUE_N(c, op_qat, T, brows(w.attn, T), brows(w.atq, T), brows(w.ats, T));
-        RAD_ISSUE_N(c, op_op[i], T, brows(w.atq, T), brows(w.ats, T),
-                    RAD_W(w_o[i].w), RAD_W(w_o[i].s), brows(w.h, T), RAD_NONE, w_o[i].bref());
+        issue_i8_gemm(op_op[i], w_o[i], w.atq, w.ats, qd, w.h, g.n_embd);
         for (int j = 0; j < 2; ++j) prefetch_beside(c, op_pfa[i][j], pfa_w[i][j], T);
         /* Reduce before the closing convolution. It is linear with coefficients from the
          * replicated norm, so either order gives the same result; reducing first keeps x's
@@ -1744,17 +1775,14 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                         RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.ffq, T), brows(w.ffs, T),
                         RAD_NONE);
         } else if (op_act_q) {
-            RAD_ISSUE_N(c, op_gu[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                        RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.gate_up, T), RAD_NONE, w_gu[i].bref());
+            issue_i8_gemm(op_gu[i], w_gu[i], w.h2q, w.h2s, g.n_embd, w.gate_up, 2 * g.n_ff);
             RAD_ISSUE_N(c, op_act_q, T, brows(w.gate_up, T), brows(w.ffq, T), brows(w.ffs, T), RAD_NONE);
         } else {
-            RAD_ISSUE_N(c, op_gu[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                        RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.gate_up, T), RAD_NONE, w_gu[i].bref());
+            issue_i8_gemm(op_gu[i], w_gu[i], w.h2q, w.h2s, g.n_embd, w.gate_up, 2 * g.n_ff);
             RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
             RAD_ISSUE_N(c, op_qff, T, brows(w.ffn, T), brows(w.ffq, T), brows(w.ffs, T));
         }
-        RAD_ISSUE_N(c, op_dn[i], T, brows(w.ffq, T), brows(w.ffs, T),
-                    RAD_W(w_dn[i].w), RAD_W(w_dn[i].s), brows(w.h, T), RAD_NONE, w_dn[i].bref());
+        issue_i8_gemm(op_dn[i], w_dn[i], w.ffq, w.ffs, g.n_ff, w.h, g.n_embd);
         for (int j = 0; j < 2; ++j) prefetch_beside(c, op_pff[i][j], pff_w[i][j], T);
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
         {

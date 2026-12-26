@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
     const int ns = sc_count();
     const int nk = k_count();
     assert(ns == 18);
-    assert(nk == 49);  /* 43 base + 6 _host twins */
+    assert(nk == 55);  /* 49 base + 6 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -147,7 +147,7 @@ int main(int argc, char** argv) {
         }
     }
     assert(n_coll == 12);
-    assert(n_attn_scratch == 28);  /* 4 gate + 4 gate_rot + 4 gate_tree + 4 gate_tree_rot + 4 qrow_tree + 4 gqa16/16w + 4 gqa8/8w */
+    assert(n_attn_scratch == 34);  /* 4 gate + 4 gate_rot + 4 gate_tree + 4 gate_tree_rot + 4 qrow_tree + 4 gqa16/16w + 4 gqa8/8w + 6 bidir (gqa16/8/4) */
     assert(p2p_ar.size() == 6 && host_ar.size() == 6);
     for (const auto& kv : p2p_ar) {
         const auto it = host_ar.find(kv.first + "_host");
@@ -250,6 +250,16 @@ int main(int argc, char** argv) {
                    k->priority == R4D_PRIO_MUSE_ATTN && k->priority > 70);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
+        }
+        for (const char* nm : { "muse_attn_paged_h128_gqa16_bidir_bf16", "muse_attn_paged_h128_gqa16_bidir_i8",
+                                "muse_attn_paged_h128_gqa8_bidir_bf16",  "muse_attn_paged_h128_gqa8_bidir_i8",
+                                "muse_attn_paged_h128_gqa4_bidir_bf16",  "muse_attn_paged_h128_gqa4_bidir_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0);
+            const RadConstraint* cc = find_constraint(k, "causal");
+            assert(cc != nullptr && cc->op == RAD_C_EQ && cc->ival == 0);
+            const RadConstraint* cw = find_constraint(k, "window");
+            assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 0);
         }
         const RadKernelInfo* k_full = by_name["muse_attn_paged_h128_gqa16_i8"];
         RadParam p_full[] = {
