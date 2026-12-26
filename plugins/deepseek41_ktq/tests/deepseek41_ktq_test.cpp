@@ -1873,7 +1873,8 @@ static void test_glp_control_vector_and_dspark_coupling() {
             deepseek41::step(&fc, &b);
             assert(fc.step_fail.empty());
             assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc })) == 0);
-            assert(count_issued(fc, "hc_project") == (cv_flag ? 2 : 0));
+            assert(count_issued(fc, "hc_project") == (cv_flag ? 1 : 0));
+            assert(count_issued(fc, "hc_project_mean") == (cv_flag ? 1 : 0));
         };
         run_cv(1, RAD_PHASE_DECODE, 1);
         run_cv(0, RAD_PHASE_DECODE, 1);
@@ -2203,11 +2204,19 @@ static void test_query_norm_pairs_and_reuse_dedup() {
     assert(fc.step_fail.empty());
     assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc })) == 0);
 
-    fc.issues.clear();
+    RadCtx fc_ctx{};
+    fc_ctx.b = &fb; fc_ctx.slot_base = 0; fc_ctx.rank = 0; fc_ctx.world = 1;
+    RadBatch b_ctx = b;
+    b_ctx.draft_pass = -1; b_ctx.n_out = 0;
+    deepseek41::step(&fc_ctx, &b_ctx);
+    assert(fc_ctx.step_fail.empty());
+
+    RadCtx fc_draft{};
+    fc_draft.b = &fb; fc_draft.slot_base = 0; fc_draft.rank = 0; fc_draft.world = 1;
     cu[1] = 5; q_len[0] = 5; b.n_tok = 5; b.max_q_len = 5; b.n_out = 5; b.draft_pass = 1;
-    deepseek41::step(&fc, &b);
-    assert(fc.step_fail.empty());
-    assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc })) == 0);
+    deepseek41::step(&fc_draft, &b);
+    assert(fc_draft.step_fail.empty());
+    assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc, &fc_ctx, &fc_draft })) == 0);
 
     unsetenv("RADIANCE_DS41_Q_NORM_PAIR");
     unsetenv("RADIANCE_DS41_DEDUP_Q");
