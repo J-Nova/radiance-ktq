@@ -2157,7 +2157,7 @@ void sdsa_tp2_o_exchange_i8g_kernel(
 }
 
 /* Fused TP2 exact-wire AR + optional residual add + RMSNorm + FWHT128 + per-group int8 quant
- * at n = 768 (3 waves = 96 threads, supports overlap=1 CU cap and ABI 52 RAD_LINK_ENDED). */
+ * at n = 768 (3 waves = 96 threads, supports overlap=1 CU cap and ABI 53 RAD_LINK_ENDED). */
 template <bool WF32, int SUB, class CH>
 __global__ __launch_bounds__(kLatWpr)
 void ar_2rank_rmsnorm_had_quant_i8g_kernel(
@@ -2410,7 +2410,7 @@ extern "C" int r4d_rad_nemo_ar_wres_write(const RadArgs* a, RadStream s) {
     const long n   = (long)r4d_geti_or(a, "n", (long)tu->shape[1]);
     const int  ns  = (int)r4d_geti_or(a, "streams", 3);
     const float mf = (float)r4d_getf(a, "max_forget", 0.1);
-    /* Stock v2.11.0 ar_wres_write adds optional u2 locally in bf16 before the 2-rank exact AR. */
+    /* Stock ar_wres_write adds optional u2 locally in bf16 before the 2-rank exact AR. */
     const int  red_u2 = (tu2 && tu2->data) ? 1 : 0;
 
     if (M < 1 || n < 8 || (n & 7) != 0 || ns < 1 || ns > kMaxStreams) return R4D_NO(RAD_E_SHAPE);

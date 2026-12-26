@@ -3137,7 +3137,7 @@ void test_ar_host_twins(const RadKernelInfo* k_wr, const RadKernelInfo* k_wrr,
     HIPCHECK(hipStreamCreateWithFlags(&st[0], hipStreamNonBlocking));
     HIPCHECK(hipStreamCreateWithFlags(&st[1], hipStreamNonBlocking));
 
-    /* 17a: nemo_ar_wres_write_2rank_bf16_host (stock v2.11.0 local u+u2 before 2-rank AR) */
+    /* 17a: nemo_ar_wres_write_2rank_bf16_host (local u+u2 before 2-rank AR) */
     {
         auto hu0 = rbf(M * n), hu1 = rbf(M * n), hu2 = rbf(M * n), hS = rbf(M * ns * n);
         auto hwl = rf32(ns, -1.0f, 1.0f), hrl = rf32(ns, -1.0f, 1.0f);
@@ -7648,7 +7648,7 @@ void test_flash422b_nrank_host_twins(int n_k, const RadKernelInfo* (*ka)(int)) {
     HIPCHECK(hipSetDevice(0));
 }
 
-/* F9. Wave 2B MQA H=32 sparse prefill parity (rows 64/65/128, oq_g 0/128/256, len0 != len1)
+/* F9. Flash-422B MQA H=32 sparse prefill parity (rows 64/65/128, oq_g 0/128/256, len0 != len1)
  * plus env-gated RADIANCE_NEMO_BENCH_MQA32=1 microbench. */
 void test_flash422b_mqa_sparse_h32(const RadKernelInfo* k_h32, const RadKernelInfo* k_h32_stock) {
     check(k_h32 && k_h32_stock, "flash mqa_attn_sparse h32 rows present");
@@ -7867,7 +7867,7 @@ void test_flash422b_mqa_sparse_h32(const RadKernelInfo* k_h32, const RadKernelIn
     }
 }
 
-/* F10. Wave 2B GDP 22-operand fused path (with decay_lower_bound=-20.0) and OOT nemo_gdp_chunk
+/* F10. Flash-422B GDP 22-operand fused path (with decay_lower_bound=-20.0) and OOT nemo_gdp_chunk
  * (GVS=16 vs GVS=8 parity) plus env-gated RADIANCE_NEMO_BENCH_GDP_CHUNK=1 microbench. */
 void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadKernelInfo* k_chk) {
     check(k_upd && k_chk, "flash gdp_update_rsplit and nemo_gdp_chunk rows present");
@@ -8630,7 +8630,7 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
     }
 }
 
-/* F11. Wave 2B/3B kpar2 pre-wait weight preload & KW=2/3 parity (g=128 + K=5632 g=256 + IQ8R). */
+/* F11. Flash-422B kpar2 pre-wait weight preload & KW=2/3 parity (g=128 + K=5632 g=256 + IQ8R). */
 void test_gemm_i8a8_kpar2_iq8r_parity(int n_k, const RadKernelInfo* (*ka)(int)) {
     ScopedEnv env_blk("RADIANCE_NEMO_KPAR2_BLOCKS");
     ScopedEnv env_pre("RADIANCE_NEMO_I8KPAR2_PRELOAD");
@@ -8902,7 +8902,7 @@ void test_kpar2_bench(int n_k, const RadKernelInfo* (*ka)(int)) {
     }
 }
 
-/* ====================================================== Nano-95B Wave N1/N2 Parity & Microbench */
+/* ====================================================== Nano-95B Parity & Microbench */
 
 /* N1. GDP Split-V (VS in {1,4,8}, H=12 TP2 & H=6 TP4, g=128/256, bounded & unbounded)
  * plus env-gated RADIANCE_NEMO_BENCH_GDP_VS=1 L2-cold rotating-state A/B microbench. */
@@ -11450,7 +11450,7 @@ void test_nano_wave_n1_n2(int n_k, const RadKernelInfo* (*ka)(int)) {
     test_nano_collectives_tp4_tp2(n_k, ka);
 }
 
-/* Round 2 PR-4A GPU parity suite:
+/* Additional GPU parity suite:
  *   1. MXFP4 down_stream K=1024 (GPL=1, Nano TP4) and K=4096 (GPL=4, Nano TP1) at M={1,4,8}.
  *   2. sdsa_sparse_prep (Nano idx_k=3072/heads=4, Flash idx_k=5632/heads=8, odd heads=3),
  *      with gate bound and gate omitted, chain=0/1 bit-exact + CPU reference parity.

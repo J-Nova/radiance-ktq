@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp: Op schemas, kernel rows, and ABI 52 exports for libr4d_nemochonk.
+/* r4d_rows.cpp: Op schemas, kernel rows, and ABI 53 exports for libr4d_nemochonk.
  *
- * Host C++ only (no HIP runtime header). Declares exact stock ABI 52 schemas for overridden
+ * Host C++ only (no HIP runtime header). Declares exact stock ABI 53 schemas for overridden
  * stock ops and adds out-of-tree NemoChonk fused decode and prefill ops.
  */
 
@@ -68,7 +68,7 @@ static const RadOperandSpec oMqaSparse[] = {
     { "out",    RAD_OPD_OUT, 0 },
 };
 
-/* Exact stock v2.11.0 mqa_attn_sparse schema (with optional o_q, o_scale). */
+/* Exact stock mqa_attn_sparse schema (with optional o_q, o_scale). */
 static const RadOperandSpec oMqaSparseStock[] = {
     { "q",       RAD_OPD_IN,  0 },
     { "kv",      RAD_OPD_IN,  0 },
@@ -79,7 +79,7 @@ static const RadOperandSpec oMqaSparseStock[] = {
     { "o_scale", RAD_OPD_OUT, 1 },
 };
 
-/* Exact stock v2.11.0 dsa_token_score schema (kRadSp_56 / kRadSo_60). */
+/* Exact stock dsa_token_score schema (kRadSp_56 / kRadSo_60). */
 static const RadParamSpec pDsaTokenScore[] = {
     P_INT("M"),
     P_INT("n"),
@@ -280,7 +280,7 @@ static const RadOperandSpec oGdpChunk[] = {
     { "o",         RAD_OPD_OUT,    0 },
 };
 
-/* Exact stock ABI 52 layernorm schema (kRadSp_113 / kRadSo_134). */
+/* Exact stock ABI 53 layernorm schema (kRadSp_113 / kRadSo_134). */
 static const RadParamSpec pLayerNorm[] = {
     P_INT("M"),
     P_INT("n"),
@@ -329,7 +329,7 @@ static const RadParamSpec pArWresWriteReadout[] = {
     P_INTO("reduce_u2"),
     P_INTO("overlap"),
 };
-/* Exact stock ABI 52 ar_rmsnorm_had_quant_i8g schema (kRadSp_7 / kRadSo_10). */
+/* Exact stock ABI 53 ar_rmsnorm_had_quant_i8g schema (kRadSp_7 / kRadSo_10). */
 static const RadParamSpec pArRmsNormHadQuantI8g[] = {
     P_INT("M"),
     P_INT("n"),
@@ -3863,7 +3863,7 @@ extern "C" int rad_kernel_collective(int i) {
         k->init != r4d_rad_nemo_ar_nrank_host_init)
         return 0;
     /* Return 2 only for launches whose device kernel calls link_landed on every P2P path
-     * after its final handshake and returns RAD_LINK_ENDED when early != 0 (ABI 52). */
+     * after its final handshake and returns RAD_LINK_ENDED when early != 0 (ABI 53). */
     static const RadLaunchFn kReleasing[] = {
         r4d_rad_nemo_ar_wres_write_read_i8g,
         r4d_rad_nemo_ar_wres_write_read2_i8g,
