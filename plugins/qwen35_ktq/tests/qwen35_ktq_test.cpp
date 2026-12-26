@@ -5542,7 +5542,7 @@ void test_v2130_parity_and_fixes() {
         MetaKV mk(make_qwen35_meta(4));
         reg_all_ktqi(*mk.meta(), true);
         std::vector<V3Weight> v3 = V3_ALL;
-        for (auto& w : v3) w.cb = KTQI_CB_CUB;   /* cub f16 weights */
+        for (auto& w : v3) { w.cb = KTQI_CB_CUB; w.m = 72; }   /* cub f16 weights (K4.5+) */
         V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
         RadBuilder bc{};
         RadBuildCtx ctx = make_ctx(0, 1, 256, 262144);
@@ -5615,7 +5615,7 @@ void test_v2130_parity_and_fixes() {
                     char buf[96];
                     std::snprintf(buf, sizeof buf, pat, l);
                     df_names.push_back(buf);
-                    v3.push_back({ df_names.back().c_str(), 64, cb, stacked, r, c });
+                    v3.push_back({ df_names.back().c_str(), cb == KTQI_CB_CUB ? 72 : 64, cb, stacked, r, c });
                 };
                 add_dfw("dflash.blk.%d.attn_q.weight",      KTQI_CB_CUB, 0, 32 * 128, 5120);
                 add_dfw("dflash.blk.%d.attn_k.weight",      KTQI_CB_CUB, 0, 8 * 128,  5120);

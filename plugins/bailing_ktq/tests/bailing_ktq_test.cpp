@@ -3865,6 +3865,7 @@ void test_v2130_ntprep_aq_f16_opts_calib() {
             RadBuilder b{};
             undeclare_decomp(b);
             RadBuildCtx ctx = make_ctx(0, 1, 128, 0);
+            ctx.max_seqs = 4;
             assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
             assert(bailing_ktq::g_model[0].layers[0].kda.prep_in.op != 0 &&
                    bailing_ktq::g_model[0].layers[0].kda.prep_in.planes == 3);
@@ -3887,6 +3888,7 @@ void test_v2130_ntprep_aq_f16_opts_calib() {
             RadBuilder b{};
             undeclare_decomp(b);
             RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+            ctx.max_seqs = 4;
             assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
             auto dc1 = rad_fake::kit(b, { 1 }, {});
             auto ver4 = rad_fake::kit(b, { 4 }, {});
@@ -3969,6 +3971,7 @@ void test_v2130_ntprep_aq_f16_opts_calib() {
         RadBuilder b{};
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+        ctx.max_seqs = 32;
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
         assert(bailing_ktq::g_model[0].layers[0].kda.aq_in.op_f16 == 0);
         assert(bailing_ktq::g_model[0].layers[0].kda.prep_in.op != 0 &&
@@ -4019,6 +4022,7 @@ void test_v2130_ntprep_aq_f16_opts_calib() {
             RadBuilder b{};
             undeclare_decomp(b);
             RadBuildCtx ctx = make_ctx(0, world, 128, 0);
+            ctx.max_seqs = 4;
             assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
             const auto& mdl = bailing_ktq::g_model[0];
             assert(mdl.layers[0].mlp.aq_down.op_f16 != 0);
@@ -4055,6 +4059,7 @@ void test_v2130_ntprep_aq_f16_opts_calib() {
             RadBuilder b{};
             undeclare_decomp(b);
             RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+            ctx.max_seqs = 4;
             ctx.calib_dir = "/tmp/bailing_calib_dir";
             ctx.calib_layer_lo = 2;
             ctx.calib_layer_hi = 4;
