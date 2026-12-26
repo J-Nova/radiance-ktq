@@ -24,7 +24,7 @@ KTQ architecture plugin (`mad` codebook) for the Gemma 4 and MedGemma 2 family. 
   - Uses chained RDNA 4 `rmsnorm_quant_i8`, `logits_gemm` (`i8g128`), `cast` (`bf16`), and paged decode attention when `libr4d_gemma4.so` is loaded. `gemma4_ktq.so` stays self-contained when `libr4d_gemma4.so` is absent.
 - **Tensor parallelism (TP1 / TP2 / TP4) and `wht6` overlap:**
   - Row-shards `q`, `k`, `v`, and `ffn_gate_up`, and column-shards `attn_o` and `ffn_down`. Replicates shared global KV heads at TP4 (for example 2 heads on `26B-A4B` and `E4B`).
-  - Enables 2-lane prefill overlap under `--tp-wire exact` and `--tp-wire wht6` (`RADIANCE_G4_WHT6_OVERLAP=0` disables it). Uses a 160 KiB TP2 fused-junction floor (`RADIANCE_G4_WHT6_EXACT_KB` overrides it) so `c=2` verify (`M = 14`) stays chained.
+  - Enables 2-lane prefill overlap by default under `--tp-wire exact`, and keeps it opt-in (`RADIANCE_G4_WHT6_OVERLAP=1`) under `--tp-wire wht6` where 64-CU full-chunk `wht6` beats 8-CU sliced overlap. Uses a 160 KiB TP2 fused-junction floor (`RADIANCE_G4_WHT6_EXACT_KB` overrides it) so `c=2` verify (`M = 14`) stays chained.
   - Refuses uneven row shares by name.
 - **Token and per-layer embeddings:**
   - Supports BF16 (`embed_lookup`), `fwht128` (`embed_tq`), KTQ trellis (`embed_ktqi`), and host tables (`embed_lookup_planes`, `embed_lookup_packed`).

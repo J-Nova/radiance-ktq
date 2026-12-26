@@ -3900,7 +3900,7 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
         }
     }
 
-    /* 3. TP2 wht6 trunk_overlap ON by default (opt-out via RADIANCE_G4_WHT6_OVERLAP=0), and
+    /* 3. TP2 wht6 trunk_overlap OFF by default (opt-in via RADIANCE_G4_WHT6_OVERLAP=1), and
      *    g4_junc_ar_exact 160 KiB floor keeping c=2 verify (T=14, 150.5 KiB) fused & chained. */
     {
         fill_container(0, 12, 64);
@@ -3913,15 +3913,15 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
         ctx.tp_wire_min_bytes = 131072;
         ctx.max_tok = 4096;
         {
-            setenv("RADIANCE_G4_WHT6_OVERLAP", "0", 1);
             RadBuilder boff;
             assert(gemma4_ktq::declare(&boff, &meta, &ctx) == RAD_OK);
-            unsetenv("RADIANCE_G4_WHT6_OVERLAP");
             assert(!gemma4_ktq::g_model[0].overlap);
         }
 
+        setenv("RADIANCE_G4_WHT6_OVERLAP", "1", 1);
         RadBuilder b;
         assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_G4_WHT6_OVERLAP");
         assert(gemma4_ktq::g_model[0].overlap);
 
         /* T = 2048 runs trunk_overlap with lane-1 wht6 (exact=0, overlap=1) all_reduce. */
