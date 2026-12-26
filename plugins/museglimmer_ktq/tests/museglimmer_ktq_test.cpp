@@ -3002,7 +3002,8 @@ void test_qkv_norm_rope_kv_store_fallback() {
         RadBuildCtx ctx = build_ctx(0, 1);
         ctx.max_spec = 15;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
-        assert(count_op(b, "qkv_norm_rope_kv_store") == 0);
+        for (const auto& lay : museglimmer_ktq::g_model[0].layers)
+            assert(lay.op_qkv_store == 0);
         auto pk = kit(b, { 16 }, {});
         auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
         assert(passes.size() == 1 && passes[0]->step_fail.empty());
