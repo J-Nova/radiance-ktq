@@ -2821,6 +2821,7 @@ void test_hy4_rework_ktq_features() {
         auto build_mad = [&](int want_min) {
             RadBuilder b{};
             b.kv_block = 4;
+            b.encs.push_back({ "attn_output.weight", make_bf16_enc() });
             b.encs.push_back({ "output.weight", mad_h });
             b.encs.push_back({ ".ffn_latent_in.", mad80 });
             b.encs.push_back({ ".attn_q_a.", mad80 });
@@ -2860,6 +2861,7 @@ void test_hy4_rework_ktq_features() {
         for (int rank : { 0, 1 }) {
             RadBuilder b{};
             b.kv_block = 4;
+            b.encs.push_back({ "attn_output.weight", make_bf16_enc() });
             b.encs.push_back({ "output.weight", head_r16 });
             b.encs.push_back({ ".", make_bf16_enc() });
             RadBuildCtx ctx = rad_fake::build_ctx(rank, 2);
@@ -2925,6 +2927,7 @@ void test_hy4_rework_ktq_features() {
         b.encs.push_back({ "dfly.correct_up.weight", mad_gu });
         b.encs.push_back({ "dfly.correct_down.weight", mad_dn });
         b.encs.push_back({ "dfly.correct_out.weight", make_bf16_enc() });
+        b.encs.push_back({ "attn_output.weight", make_bf16_enc() });
         b.encs.push_back({ "output.weight", head_pad });
         b.encs.push_back({ ".", make_bf16_enc() });
 
