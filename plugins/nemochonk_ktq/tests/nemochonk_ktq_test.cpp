@@ -6792,8 +6792,22 @@ void test_heph_experts() {
         const auto* dn = find_op(h->b, HEPH_OP_DOWN);
         assert(op_param_i(*up, "ring") == 4 && op_param_i(*dn, "ring") == 2 && op_param_i(*up, "r4") != op_param_i(*dn, "r4"));
     }
-    /* Four ranks would cut the down exponents' segments; whole experts a rank are fine, at one rate. */
-    assert(heph_case(4, 0, true, std::vector<std::pair<int, int>>(32, { 12, 12 }))->rc == RAD_E_UNSUPPORTED);
+    /* Four ranks: a quarter of every expert. A rank reads the down exponents of the 2048 columns its own lie in, and the op says which of them those are. */
+    for (int rank = 0; rank < 4; ++rank) {
+        auto h = heph_case(4, rank, true, std::vector<std::pair<int, int>>(32, { 12, 14 }));
+        assert(h->rc == RAD_OK && h->moe.moe.heph_bank.launches.size() == 1);
+        const auto* e = find_weight(h->b, "blk.4.ffn_down_exps.5.weight.exps");
+        assert(e && e->d.shape[0] == 768 && e->d.shape[1] == 17 && e->d.shard == RAD_SHARD_COL && e->span_set && e->span_lo == rank / 2 * 17 && e->span_hi == e->span_lo + 17);
+        const auto* l = find_weight(h->b, "blk.4.ffn_down_exps.5.weight.labels");
+        assert(l && l->d.shape[1] == 1024 / 128 * 14 && l->d.shard == RAD_SHARD_COL && !l->span_set);
+        const auto* u = find_weight(h->b, "blk.4.ffn_up_exps.5.weight.exps");
+        assert(u && u->d.shape[0] == 1024 && u->d.shape[1] == 7 && u->d.shard == RAD_SHARD_ROW && !u->span_set);
+        const auto* dn = find_op(h->b, HEPH_OP_DOWN);
+        assert(dn && op_param_i(*dn, "K") == 1024 && op_param_i(*dn, "col") == rank % 2 * 1024 && op_param_i(*find_op(h->b, HEPH_OP_UP), "N") == 1024);
+        for (int64_t T : { 1, 64, 100 }) assert(issued(*h, T).size() == 2);
+    }
+    /* Eight ranks would hold 512 columns, which have no kernel; whole experts a rank are fine. */
+    assert(heph_case(8, 0, true, std::vector<std::pair<int, int>>(64, { 12, 12 }))->rc == RAD_E_UNSUPPORTED);
     {
         auto h = heph_case(4, 1, false, std::vector<std::pair<int, int>>(32, { 12, 12 }));
         assert(h->rc == RAD_OK && find_weight(h->b, "blk.4.ffn_down_exps.8.weight.labels") && !find_weight(h->b, "blk.4.ffn_down_exps.0.weight.labels"));
@@ -6804,7 +6818,7 @@ void test_heph_experts() {
         auto h = heph_case(1, 0, true, std::vector<std::pair<int, int>>(16, { 12, 12 }), false);
         assert(h->rc == RAD_E_UNSUPPORTED && !find_op(h->b, HEPH_OP_UP) && !find_weight(h->b, "blk.4.ffn_up_exps.0.weight.labels"));
     }
-    std::printf("  -> HEPH experts: TP2 slices, one launch a layer, mixed rates, router order and the missing library OK\n");
+    std::printf("  -> HEPH experts: TP2 and TP4 slices, one launch a layer, mixed rates, router order and the missing library OK\n");
 }
 
 }  // namespace

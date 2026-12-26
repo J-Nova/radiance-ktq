@@ -3,7 +3,8 @@
 /* heph_moe_bank.h -- a layer's routed experts as HEPH records (heph_record.h): declare and issue.
  *
  * The experts come in place order, one contiguous run a (up rate, down rate) pair (MoeQKTQ groups them and reorders the router). A rank holds whole experts or an even width
- * slice of each: up rows at multiples of the ring, down columns at multiples of HEPH_SEG.
+ * slice of each: up rows at multiples of the ring, down columns at multiples of HEPH_SEG, or at 1024. A slice narrower than HEPH_SEG loads the exponents of the whole segment it lies in, and the down
+ * op's layout hook keeps its part (heph_abi.h, `col`).
  *
  * Launches: an op takes HEPH_TABLES tables of equally many experts and a rate a table (heph_abi.h). So a layer is one launch a projection when every run is a multiple of
  * n / HEPH_TABLES experts, one rate included; else each run is a launch. */
@@ -27,7 +28,7 @@ struct HephMoeBank {
         int64_t n = 0;                 /* experts on this rank */
         int64_t top_k = 0, rows = 0;   /* rows: tokens a pass */
         int64_t D = 0, F = 0;          /* the experts' input width, this rank's intermediate width */
-        int64_t F_full = 0;
+        int64_t F_full = 0, F_at = 0;  /* the whole width, and where this rank's slice of it begins */
         double  limit = 0;             /* the clamp of the relu^2 */
         int     round = 0;
     };
@@ -51,10 +52,17 @@ struct HephMoeBank {
         return RAD_OK;
     }
 
+    /* Whether an even slice of F columns can be cut from the records and has kernels. */
+    static bool slice_ok(int64_t F) { return F % HEPH_SEG == 0 || (HEPH_SEG % F == 0 && heph_down_k_ok(F)); }
+    /* Whether layer l's experts are HEPH records that can't be served in slices of F columns. */
+    static bool refuses_slice(RadBuilder* b, rad::arch::Names& nm, int l, int64_t F) {
+        RadEncoding e{};
+        return !slice_ok(F) && rad_weight_encoding(b, nm.f("blk.%d.ffn_down_exps.0.weight", l), &e, nullptr, nullptr) == RAD_OK && heph_encoding_is(&e);
+    }
     /* Whether this rank's slice of the width cuts the records where they can be cut. */
     static int check_slice(int l, const Shape& s, const Run& r) {
-        if (s.F == s.F_full || (s.F % r.ring[0] == 0 && s.F % HEPH_SEG == 0)) return RAD_OK;
-        std::fprintf(stderr, "radiance: layer %d: HEPH experts of width %lld can't be sliced to %lld a rank (slices are multiples of %d columns); "
+        if (s.F == s.F_full || (s.F % r.ring[0] == 0 && s.F_at % s.F == 0 && slice_ok(s.F))) return RAD_OK;
+        std::fprintf(stderr, "radiance: layer %d: HEPH experts of width %lld can't be sliced to %lld a rank (slices are 1024 columns or multiples of %d); "
                              "serve them as whole experts a rank (RADIANCE_NEMO_WIDTH_SPLIT=0) or on fewer ranks\n",
                      l, (long long)s.F_full, (long long)s.F, (int)HEPH_SEG);
         return RAD_E_UNSUPPORTED;
@@ -71,7 +79,7 @@ struct HephMoeBank {
         }
         s = shape;
         launches.clear();
-        const bool slice = s.F != s.F_full;
+        const bool slice = s.F != s.F_full, piece = slice && s.F % HEPH_SEG != 0;      /* piece: of a segment of the down exponents */
         int ring[2] = { 1, 1 };      /* of the runs with a code; raw ones have none and take any */
         for (const Run& r : runs) {
             const int rc = check_slice(l, s, r);
@@ -90,6 +98,8 @@ struct HephMoeBank {
             const int64_t R = p ? s.D : s.F, C = p ? s.F : s.D;
             const int shard = !slice ? RAD_SHARD_NONE : p ? RAD_SHARD_COL : RAD_SHARD_ROW;
             for (int plane = 0; plane < 2; ++plane) {
+                const bool cut = piece && p && plane;
+                const int64_t seg = heph_exp_bytes(HEPH_SEG), at = s.F_at / HEPH_SEG * seg;
                 std::vector<rad_weight>& v = *(plane ? exps : labels)[p];
                 v.clear();
                 for (const Run& r : runs)
@@ -97,9 +107,10 @@ struct HephMoeBank {
                         const std::string w = nm.f("blk.%d.%s.%lld.weight", l, stem[p], (long long)gid(j));
                         const char* role = plane ? "exps" : "labels";
                         const rad_weight h = rad::arch::decl_view(b, nm.f("%s.%s", w.c_str(), role), w.c_str(), role, plane ? (uint32_t)RAD_U8 : (uint32_t)RAD_U32,
-                                                                  { R, plane ? heph_exp_bytes(C) : heph_row_words(C, r.r4[p]) }, RAD_ACCESS_CONDITIONAL, shard,
+                                                                  { R, cut ? seg : plane ? heph_exp_bytes(C) : heph_row_words(C, r.r4[p]) }, RAD_ACCESS_CONDITIONAL, shard,
                                                                   rad::arch::grp_expert_slot(l, (int)j, p));
                         if (!h) return RAD_E_INVAL;
+                        if (cut) RAD_ARCH_TRY(rad_weight_shard_span(b, h, at, at + seg));
                         v.push_back(h);
                     }
             }
@@ -126,6 +137,7 @@ struct HephMoeBank {
                         if (at >= r.base && at < r.base + r.len) ps.push_back(RAD_INT(r4_key[t], r.r4[p]));
                 }
                 if (!p) { ps.push_back(RAD_F64("limit", s.limit)); ps.push_back(RAD_INT("round", s.round)); }
+                else if (piece) ps.push_back(RAD_INT("col", s.F_at % HEPH_SEG));
                 const rad_op h = rad_decl_op(b, p ? HEPH_OP_DOWN : HEPH_OP_UP, ps.data(), (int)ps.size(), tab.data(), (int)tab.size());
                 a.op[p] = p ? rad::arch::rw(b, h, { mid[0], mid[1], sorted, eoff }, { out }) : rad::arch::rw(b, h, { in_x, in[0], in[1], sorted, eoff }, { mid[0], mid[1] });
                 if (!a.op[p]) return RAD_E_INVAL;

@@ -1344,7 +1344,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             for (const Layer& lay : m.layers) {
                 if (lay.bl.ffn != 'E') continue;
                 const int64_t lw = s.moe_ff_at(lay.bl.ffn_at);
-                if (lw % ((int64_t)world * 128) != 0) {
+                if (lw % ((int64_t)world * 128) != 0 ||
+                    rad::ktq::HephMoeBank::refuses_slice(b, m.nm, lay.bl.ffn_at, lw / world)) {
                     can_trunk_ws = false;
                     bad_width = lw;
                     bad_layer = lay.bl.ffn_at;
@@ -1354,7 +1355,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (m.want_mtp) {
                 const int ml = (int)s.n_sub;
                 const int64_t mw = s.moe_ff_at(ml);
-                if (mw % ((int64_t)world * 128) != 0) {
+                if (mw % ((int64_t)world * 128) != 0 ||
+                    rad::ktq::HephMoeBank::refuses_slice(b, m.nm, ml, mw / world)) {
                     can_mtp_ws = false;
                     if (bad_layer < 0) {
                         bad_width = mw;

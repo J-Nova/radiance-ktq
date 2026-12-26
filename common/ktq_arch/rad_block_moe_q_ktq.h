@@ -1989,6 +1989,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         hs.D = g.n_embd;
         hs.F = c.n_ff_exp;
         hs.F_full = c.n_ff_exp_full > 0 ? c.n_ff_exp_full : c.n_ff_exp;
+        hs.F_at = hs.F != hs.F_full ? g.rank * hs.F : 0;
         hs.limit = c.relu2_limit;
         hs.round = c.relu2_round ? 1 : 0;
         std::vector<rad::ktq::HephMoeBank::Run> runs;
