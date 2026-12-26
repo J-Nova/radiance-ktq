@@ -758,12 +758,17 @@ struct NemoChonkMoe {
             RAD_ARCH_TRY(decl_exp_act(w->lat, "mistrallarge5_moe.latent", s.latent, 0));
 
         MoeQKTQ::Wire& m = w->moe;
+        const int64_t route_pitch = m.ecnt_pitch;    /* above 0: the caller's routing table */
+        const rad_buf route_table = route_pitch > 0 ? m.ecnt : 0;
         m = MoeQKTQ::Wire{};
         m.logits = decl_b(b, nm.f("mistrallarge5_moe.logits"), RAD_F32, { T, s.experts });
         m.ids = decl_b(b, nm.f("mistrallarge5_moe.ids"), RAD_I32, { T, s.top_k });
         m.ew = decl_b(b, nm.f("mistrallarge5_moe.ew"), RAD_F32, { T, s.top_k });
         m.eoff = decl_b(b, nm.f("mistrallarge5_moe.eoff"), RAD_I32, { ne + 1 });
-        m.ecnt = decl_b(b, nm.f("mistrallarge5_moe.ecnt"), RAD_I32, { ne }, RAD_BUF_PERSIST);
+        m.ecnt = route_table ? route_table
+                             : decl_b(b, nm.f("mistrallarge5_moe.ecnt"), RAD_I32, { ne },
+                                      RAD_BUF_PERSIST);
+        m.ecnt_pitch = route_pitch;
         m.sorted = decl_b(b, nm.f("mistrallarge5_moe.sorted"), RAD_I32, { slots });
         m.edn = decl_b(b, nm.f("mistrallarge5_moe.edn"), RAD_BF16, { slots, s.latent });
         if (!m.logits || !m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.edn)

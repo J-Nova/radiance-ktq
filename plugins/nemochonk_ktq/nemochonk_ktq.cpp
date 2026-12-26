@@ -1057,6 +1057,19 @@ static int buffers(RadBuilder* b, Model& m) {
             (m.mtp_moe_is_probed && m.mtp_moe_probed.cfg.n_expert > 0)
                 ? m.mtp_moe_probed.cfg.n_expert
                 : NemoChonkMoe::local_experts(m.mtp_moe_shape, m.mtp_moe_cfg);
+        /* The model's routing table, a row a sublayer and one for the draft layer: every router
+         * writes its own row, so a report is no copy launch between the experts and their
+         * all-reduce (rad_route_table). Where a rank holds every expert (or a slice of each): its
+         * counts are then the model's. */
+        if (NemoChonkMoe::local_experts(m.moe_shape, m.moe_cfg) == s.moe.experts &&
+            (!m.want_mtp || (m.mtp_moe_shape.experts == s.moe.experts && mtp_ne == s.moe.experts))) {
+            const rad_buf rt = decl_b(b, nm.f("mistrallarge5_moe.route_table"), RAD_I32,
+                                      { s.n_sub + kMtpLayers, s.moe.experts }, RAD_BUF_PERSIST);
+            if (!rt) return RAD_E_INVAL;
+            RAD_ARCH_TRY(rad_route_table(b, rt));
+            m.moe_wire.moe.ecnt = m.mtp_moe_wire.moe.ecnt = rt;
+            m.moe_wire.moe.ecnt_pitch = m.mtp_moe_wire.moe.ecnt_pitch = s.moe.experts;
+        }
         m.mtp_same_wire =
             m.want_mtp && s.n_moe > 0 && m.ffn_in_g8 == m.trunk_g8 &&
             trunk_sff == mtp_sff &&
