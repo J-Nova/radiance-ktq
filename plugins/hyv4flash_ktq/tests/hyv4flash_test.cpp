@@ -2887,7 +2887,7 @@ void test_hy4_rework_ktq_features() {
             rc.b = &b;
             rc.rank = rank;
             rc.world = 2;
-            rc.slot_base = rad_build_slot(&ctx);
+            rc.slot_base = ctx.slot_base;
             assert((hyv4flash::pass_key(&rc, &dec_all->b, nullptr) & 16u) != 0);
         }
     }
