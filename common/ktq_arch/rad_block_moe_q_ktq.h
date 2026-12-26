@@ -1319,7 +1319,6 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const bool ep_probe = c.n_expert != c.n_expert_all;
             if (!ep_probe && g.world > 1 && c.n_ff_exp > INT64_MAX / g.world) return RAD_E_INVAL;
             const int64_t F_full = c.n_ff_exp_full > 0 ? c.n_ff_exp_full : (ep_probe ? c.n_ff_exp : c.n_ff_exp * g.world);
-            const char* layer_cb = nullptr;
             bool any_ktq = false;
             for (int64_t e = 0; e < ne; ++e) {
                 RadEncoding enc[2]{};
@@ -1343,24 +1342,19 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 RAD_ARCH_TRY(ktq_bank.read_expert_enc(
                     b, nm, l, e, g.n_embd, F_full, c.ungated != 0,
                     [this](int64_t idx) { return gid(idx); }, "ktq", em, ecb, kname));
-                if (!ecb[0] || !ecb[1] || std::strcmp(ecb[0], ecb[1]) != 0) {
+                if (!ecb[0] || !ecb[1]) {
                     fprintf(stderr, "radiance: ktq: layer %d's experts: gate_up is %s and down %s; "
-                                    "the two ops take one codebook\n",
+                                    "unknown codebook\n",
                             l, ecb[0] ? ecb[0] : "(none)", ecb[1] ? ecb[1] : "(none)");
                     return RAD_E_DTYPE;
                 }
-                if (!layer_cb) layer_cb = ecb[0];
-                if (std::strcmp(ecb[0], layer_cb) != 0) {
-                    fprintf(stderr, "radiance: ktq: '%s' is %s and layer %d's first expert %s; "
-                                    "one MoE layer takes one codebook\n",
-                            kname[0].c_str(), ecb[0], l, layer_cb);
-                    return RAD_E_DTYPE;
-                }
-                int dm = 0, cbid = 0, dst = 0, dr16 = 0;
+                int dm0 = 0, cbid0 = 0, dst0 = 0, dr160 = 0;
+                int dm1 = 0, cbid1 = 0, dst1 = 0, dr161 = 0;
                 int64_t dr = 0, dc = 0;
-                (void)ktqi_encoding_read_r16(&enc[0], &dm, &cbid, &dst, &dr, &dc, &dr16);
-                srv_gu[(size_t)e] = { 15, efmt_of(15, enc[0]), em[0], cbid, enc[0] };
-                srv_dn[(size_t)e] = { 15, efmt_of(15, enc[1]), em[1], cbid, enc[1] };
+                (void)ktqi_encoding_read_r16(&enc[0], &dm0, &cbid0, &dst0, &dr, &dc, &dr160);
+                (void)ktqi_encoding_read_r16(&enc[1], &dm1, &cbid1, &dst1, &dr, &dc, &dr161);
+                srv_gu[(size_t)e] = { 15, efmt_of(15, enc[0]), em[0], cbid0, enc[0] };
+                srv_dn[(size_t)e] = { 15, efmt_of(15, enc[1]), em[1], cbid1, enc[1] };
                 any_ktq = true;
             }
             if (!any_ktq) {
@@ -3279,7 +3273,7 @@ inline int MoeQKTQ::declare_ktqi_up_mod4(RadBuilder* b, Names& nm, int l,
     std::vector<rad_weight> tab;
     auto tables_u4 = [&](const KtqiMoeBank::Cohort& co, bool first_proj) {
         tab.clear();
-        const int n_t = first_proj ? 4 : 3;
+        const int n_t = first_proj ? (co.h_rot ? 4 : 3) : 3;
         int64_t off_q = 0;
         for (int q = 0; q < 4; ++q) {
             const int64_t nq = ktqi_moe_class_entries(co.len, 4, q);
@@ -3297,11 +3291,11 @@ inline int MoeQKTQ::declare_ktqi_up_mod4(RadBuilder* b, Names& nm, int l,
         std::vector<RadParam> gp = {
             RAD_RANGE("M", 1, c.rows), RAD_INT("N", wq[0]), RAD_INT("K", D),
             RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
-            RAD_STR("dtype", co.rate[0]), RAD_STR("codebook", co.cb),
+            RAD_STR("dtype", co.rate[0]), RAD_STR("codebook", co.cb[0]),
             RAD_INT("N_1", wq[1]), RAD_INT("K_1", D),
             RAD_INT("N_2", wq[2]), RAD_INT("K_2", D),
             RAD_INT("N_3", wq[3]), RAD_INT("K_3", D),
-            RAD_INT("h_rot", 1), RAD_STR("act", "relu2")
+            RAD_INT("h_rot", co.h_rot), RAD_STR("act", "relu2")
         };
         if (c.relu2_limit > 0.0) gp.push_back(RAD_F64("limit", c.relu2_limit));
         const rad_op hu = rad_decl_op_optional(b, "moe_ktq_up_mod4", gp.data(), (int)gp.size(),
@@ -3315,11 +3309,11 @@ inline int MoeQKTQ::declare_ktqi_up_mod4(RadBuilder* b, Names& nm, int l,
         std::vector<RadParam> dp = {
             RAD_RANGE("M", 1, c.rows), RAD_INT("N", D), RAD_INT("K", wq[0]),
             RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
-            RAD_STR("dtype", co.rate[1]), RAD_STR("codebook", co.cb),
+            RAD_STR("dtype", co.rate[1]), RAD_STR("codebook", co.cb[1]),
             RAD_INT("N_1", D), RAD_INT("K_1", wq[1]),
             RAD_INT("N_2", D), RAD_INT("K_2", wq[2]),
             RAD_INT("N_3", D), RAD_INT("K_3", wq[3]),
-            RAD_INT("h_rot", 1)
+            RAD_INT("h_rot", co.h_rot)
         };
         co.op_dn = rw(b, rad_decl_op(b, KTQI_OP_MOE_DN4, dp.data(), (int)dp.size(),
                                      tab.data(), (int)tab.size()),
@@ -3334,7 +3328,7 @@ inline int MoeQKTQ::declare_ktqi_up_mod4(RadBuilder* b, Names& nm, int l,
 
 inline void MoeQKTQ::issue_ktqi_up_mod4(RadCtx* c_, rad_op op_h, int64_t rows, RadOperand in,
                                         RadOperand out) const {
-    auto emit_one = [&](rad_op oh, int64_t base, int64_t len, const RadOperand& off_opd) {
+    auto emit_one = [&](rad_op oh, int64_t base, int64_t len, int h_rot, const RadOperand& off_opd) {
         RadOperand opd[20];
         for (RadOperand& o : opd) o = RAD_NONE;
         opd[0] = in;
@@ -3342,10 +3336,11 @@ inline void MoeQKTQ::issue_ktqi_up_mod4(RadCtx* c_, rad_op op_h, int64_t rows, R
         opd[6] = off_opd;
         opd[19] = out;
         static const int cls_base[4] = { 1, 7, 11, 15 };
+        const int n_t = h_rot ? 4 : 3;
         int64_t off_q = 0;
         for (int q = 0; q < 4; ++q) {
             const int64_t nq = ktqi_moe_class_entries(len, 4, q);
-            for (int t = 0; t < 4; ++t) {
+            for (int t = 0; t < n_t; ++t) {
                 const std::vector<rad_weight>& run =
                     t < 3 ? ktq_bank.gu[t] : ktq_bank.dn[1];
                 opd[cls_base[q] + t] = RAD_WTAB(run[(size_t)(base + off_q)], nq);
@@ -3355,11 +3350,12 @@ inline void MoeQKTQ::issue_ktqi_up_mod4(RadCtx* c_, rad_op op_h, int64_t rows, R
         rad_issue(c_, oh, opd, 20, rows);
     };
     if (ktq_bank.cohorts.size() <= 1) {
-        emit_one(op_h, 0, n_reg, brows(w.eoff, n_reg + 1));
+        const int h_rot = !ktq_bank.cohorts.empty() ? ktq_bank.cohorts[0].h_rot : 1;
+        emit_one(op_h, 0, n_reg, h_rot, brows(w.eoff, n_reg + 1));
         return;
     }
     for (const KtqiMoeBank::Cohort& co : ktq_bank.cohorts)
-        emit_one(co.op_gu, co.base, co.len, brow_slice(w.eoff, co.base, co.len + 1, 1));
+        emit_one(co.op_gu, co.base, co.len, co.h_rot, brow_slice(w.eoff, co.base, co.len + 1, 1));
 }
 
 /* One KTQ op over this rank's tables, each operand where ktqi_moe_positions() puts it. */

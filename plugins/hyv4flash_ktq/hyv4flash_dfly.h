@@ -532,7 +532,7 @@ struct Dfly {
          * whatever is declared after them); empty = the rank's shared pair. */
         rad_buf q8 = 0, s8 = 0;
         int64_t g8 = 0;
-        bool ok() const { return q || op; }
+        bool ok() const { return q ? (lin.is_ktq() ? lin.op_ktq != 0 : lin.op != 0) : op != 0; }
     };
     struct Layer {
         int kvl = 0, ixl = 0;
@@ -542,6 +542,8 @@ struct Dfly {
                    down = 0;
         rad_buf tab = 0, len = 0, cnt = 0;
         Proj p_qa, p_qb, p_kva, p_gate, p_out, p_gu, p_down;
+        rad::ktq::KtqAq aq_in{}, aq_gu{}, aq_down{};
+        rad::ktq::KtqNtPrep prep_in{}, prep_gu{};
         rad_op op_tab = 0, op_attn_norm = 0, op_qa_norm = 0, op_qn = 0,
                op_qr = 0, op_q_rope = 0, op_kv_norm = 0, op_k_rope = 0, op_store = 0,
                op_store_stream = 0, op_resolve = 0, op_absorb = 0, op_attn = 0,
@@ -572,11 +574,15 @@ struct Dfly {
         /* --draft-coupling: the sampled proposal (and, sabotaged, the shortlist's ids replaced
          * first) */
         rad_op op_couple = 0, op_csab = 0;
+        rad_op op_rerank = 0;   /* ktqi_rerank over trunk ktqi output.weight */
+        rad_weight rr_w[3] = {};
         rad_op op_gather = 0, op_merge = 0;   /* TP: the vocabulary shards' merge; 0 at one rank */
         Tap t_corr{}, t_logits{}, t_idx{}, t_val{};
     };
     Shape s{};
     Geom g{};
+    Codes df_codes{};
+    rad::ktq::KtqDenseWeight ktq_head{};
     int64_t Md = 0, M_chain = 0, W = 0, R = 8, E = 0, Cw = 0, H = 0, L = 0, RO = 0, N = 0, VD = 0, Q = 0, F = 0;
     rad_kvgroup kvg = 0;
     rad_weight token = 0, head = 0, fusion = 0, f_enorm = 0, f_hnorm = 0, f_gate = 0,
@@ -625,9 +631,10 @@ struct Dfly {
         RadEncoding e{};
         return b && weight_enc(b, name, &e) && e.n_planes > 1;
     }
-    /* The encodings a draft linear is read in: the trunk's (Lin). */
+    /* The encodings a draft linear is read in: the trunk's (Lin), including ktqi (cub / mad). */
     static bool lin_reads(const RadEncoding& e) {
-        return linear_is_w8(e) || (linear_is_w8h(e) && linear_w8h_form(e) == W8hForm::I8);
+        return linear_is_w8(e) || (linear_is_w8h(e) && linear_w8h_form(e) == W8hForm::I8) ||
+               linear_is_wnh(e) || ktqi_encoding_is(&e);
     }
     rad_weight wt(const char* name) const {
         auto it = w.find(name);
@@ -638,7 +645,8 @@ struct Dfly {
      * every handle first and declares nothing when one is missing (a quantised linear), so a
      * declined drafter leaves no op behind. */
     int declare(RadBuilder* b, Names& nm, const Shape& shape, const Geom& geom, rad_weight tok_w,
-                rad_weight head_w, rad_buf fh, rad_kvgroup sparse_group, const IndexWire& iw) {
+                rad_weight head_w, rad_buf fh, rad_kvgroup sparse_group, const IndexWire& iw,
+                const rad::ktq::KtqDenseWeight* head_ktq = nullptr) {
         if (!served) return RAD_OK;
         s = shape;
         g = geom;
@@ -655,11 +663,16 @@ struct Dfly {
         kvg = sparse_group;
         final_hidden = fh;
         head = head_w;
+        ktq_head = (head_ktq && head_ktq->is_ktqi) ? *head_ktq : rad::ktq::KtqDenseWeight{};
         W = s.ix_group_topk + std::max<int64_t>(2, (block + s.ix_pool - 1) / s.ix_pool);
         const int64_t S = g.max_seqs;
         Md = std::min<int64_t>(g.max_tok, S * block);
         M_chain = enable_lc ? std::max<int64_t>(S, std::min<int64_t>(Md, depth * S))
                             : (depth * S);
+        if (!head && !ktq_head.is_ktqi && why.empty())
+            why = "the trunk lm_head has no draft-readable handle";
+        if (ktq_head.is_ktqi && (ktq_head.replicated || ktq_head.rows != g.n_vocab) && why.empty())
+            why = "DFly requires a sharded natural-order ktqi output.weight with 128-aligned per-rank vocabulary rows";
         /* The handles, all or nothing. */
         /* A linear stored quantised has no manifest handle: its Lin declares it (proj_declare);
          * drafter() already declined the encodings none can read. */
@@ -724,6 +737,20 @@ struct Dfly {
             served = false;
             return RAD_OK;
         }
+        df_codes = Codes{};
+        df_codes.b = b;
+        df_codes.nm = &nm;
+        df_codes.rows = std::max<int64_t>(Md, M_chain);
+        df_codes.init_ktq("dfly", {
+            { 2 * E, 2 },
+            { E, 4 },
+            { s.q_lora, 1 },
+            { H * VD, 1 },
+            { F, 1 },
+            { Cw > 0 ? Cw : 128, 1 },
+            { lc_rank > 0 ? lc_rank : 128, 1 },
+        });
+        const CodesScope df_codes_scope(&df_codes);
 
         auto bf = [&](const char* n, std::initializer_list<int64_t> sh) {
             return decl_b(b, nm.f("dfly.%s", n), RAD_BF16, sh);
@@ -856,10 +883,10 @@ struct Dfly {
             if (s.world <= 1) shard = RAD_SHARD_NONE;
             ActFP8 a{};
             a.x = in;
-            if (persist) {
-                RadEncoding e{};
-                weight_enc(b, wnc, &e);
-                const int64_t g8 = linear_w8h_group(e);
+            RadEncoding we{};
+            const bool have_we = weight_enc(b, wnc, &we);
+            if (persist && !(have_we && ktqi_encoding_is(&we))) {
+                const int64_t g8 = linear_w8h_group(we);
                 bool have = false;
                 for (const auto& c : chain_codes)
                     if (c.k == n_in && c.g8 == g8) {
@@ -1023,6 +1050,49 @@ struct Dfly {
                 }
                 d.ra = true;
             }
+            /* Shared input rotation across ktqi sibling projections on xn. */
+            auto predecl_dfly = [&](Proj& p, const std::string& base, int64_t n_out, int64_t n_in,
+                                    int shard, std::initializer_list<int64_t> parts = {}) -> int {
+                const std::string wn = base + ".weight";
+                const char* wnc = nm.f("%s", wn.c_str());
+                if (!quantised(b, wnc)) return RAD_OK;
+                p.lin.mapped = true;
+                return p.lin.declare_weight(
+                    b, nm, g, nm.f("%s", base.c_str()), n_out, n_in,
+                    s.world <= 1 ? RAD_SHARD_NONE : shard, grp_layer(gi), { wnc },
+                    s.world <= 1 ? std::initializer_list<int64_t>{} : parts);
+            };
+            RAD_ARCH_TRY(predecl_dfly(d.p_qa, ln + ".attn_q_a", s.q_lora, E, RAD_SHARD_NONE));
+            RAD_ARCH_TRY(predecl_dfly(d.p_kva, ln + ".attn_kv_a", L + RO, E, RAD_SHARD_NONE));
+            RAD_ARCH_TRY(predecl_dfly(d.p_gate, ln + ".attn_gate", H * VD, E, RAD_SHARD_ROW));
+            {
+                const rad::ktq::KtqDenseWeight* kw[3] = {};
+                int nkw = 0;
+                if (d.p_qa.lin.is_ktq())   kw[nkw++] = &d.p_qa.lin.ktq;
+                if (d.p_kva.lin.is_ktq())  kw[nkw++] = &d.p_kva.lin.ktq;
+                if (d.p_gate.lin.is_ktq()) kw[nkw++] = &d.p_gate.lin.ktq;
+                if (nkw >= 2) {
+                    auto decl_in_grp = [&](std::initializer_list<const rad::ktq::KtqDenseWeight*> ws) -> int {
+                        RAD_ARCH_TRY(d.aq_in.declare(b, Md, E, "none", 0.0, 0.0, RAD_BF16, ws,
+                                                     &df_codes.ktq_aq, xn, 0, 0, 0));
+                        RAD_ARCH_TRY(d.prep_in.declare(b, Md, E, RAD_BF16, ws, &df_codes.ktq_prep,
+                                                       xn, &d.aq_in));
+                        const rad::ktq::KtqAq* aqp = d.aq_in.any() ? &d.aq_in : nullptr;
+                        const rad::ktq::KtqNtPrep* prepp = d.prep_in.op ? &d.prep_in : nullptr;
+                        for (Proj* pr : { &d.p_qa, &d.p_kva, &d.p_gate }) {
+                            if (!pr->lin.is_ktq()) continue;
+                            const int ap_i = aqp ? rad::ktq::KtqAq::plane_of(ws, &pr->lin.ktq) : -1;
+                            const int pp_i = prepp ? d.prep_in.plane_of(&pr->lin.ktq) : -1;
+                            pr->lin.ktq_aq = ap_i >= 0 ? aqp : nullptr;
+                            pr->lin.ktq_aq_plane = ap_i >= 0 ? ap_i : 0;
+                            pr->lin.ktq_prep = pp_i >= 0 ? prepp : nullptr;
+                        }
+                        return RAD_OK;
+                    };
+                    if (nkw == 3) RAD_ARCH_TRY(decl_in_grp({ kw[0], kw[1], kw[2] }));
+                    else          RAD_ARCH_TRY(decl_in_grp({ kw[0], kw[1] }));
+                }
+            }
             RAD_ARCH_TRY(linear(d.p_qa, ln + ".attn_q_a", gi, Md, s.q_lora, E, d.q_a, xn,
                                 d.ra ? qa_raw : qa, RAD_SHARD_NONE, {}));
             /* the norm of the attention's input writes q_a's codes -- and the fed ones' of kv_a and
@@ -1053,12 +1123,14 @@ struct Dfly {
             d.op_kv_norm = decl_rmsnorm(b, Md, L, dfly_eps, d.kv_norm, row, row);
             d.op_k_rope = decl_rope_gptj(b, Md, 1, RO, s.theta_sparse, row, sec);
             RAD_ARCH_TRY(d.t_row.declare(b, nm, Md, "dfly.attn_kv_row", li, RAD_BF16, L + RO, row));
-            /* X-07: draft rows go into the trunk's sparse group, so they follow its row form. */
-            d.op_store = s.kv_i8
+            /* X-07 / FP8: draft rows go into the trunk's sparse group, so they follow its row form. */
+            const bool kq8 = s.kv_i8 || s.kv_fp8;
+            const char* kv_dt = s.kv_fp8 ? s.kv_fp8_str : "i8";
+            d.op_store = kq8
                 ? mk(b, "hy4_kv_store",
                      { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
                        RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
-                       RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", RO) },
+                       RAD_STR("kv_dtype", kv_dt), RAD_INT("rope_dim", RO) },
                      {}, { row }, {})
                 : mk(b, "kv_store",
                      { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
@@ -1087,13 +1159,13 @@ struct Dfly {
                          { d.kv_norm }, { row }, { row });
                 if (const rad_op hr = optional_op(b, h)) d.op_row_q = hr;
             }
-            const char* dfly_stream_op = s.kv_i8 ? "hy4_kv_store_streamed" : "kv_store_streamed";
+            const char* dfly_stream_op = kq8 ? "hy4_kv_store_streamed" : "kv_store_streamed";
             if (rad_op_declared(b, dfly_stream_op))
-                d.op_store_stream = s.kv_i8
+                d.op_store_stream = kq8
                     ? mk(b, "hy4_kv_store_streamed",
                          { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
                            RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
-                           RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", RO) },
+                           RAD_STR("kv_dtype", kv_dt), RAD_INT("rope_dim", RO) },
                          {}, { row }, {})
                     : mk(b, "kv_store_streamed",
                          { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
@@ -1109,7 +1181,7 @@ struct Dfly {
                             RAD_STR("dtype", "bf16") },
                           { d.kv_b }, { in_ }, { out_ });
             };
-            d.op_absorb = s.kv_i8
+            d.op_absorb = kq8
                 ? mk(b, "mla_project_kv",
                      { RAD_RANGE("M", 1, Md), RAD_INT("heads", H), RAD_INT("k_dim", N),
                        RAD_INT("v_dim", VD), RAD_INT("latent_dim", L), RAD_STR("mode", "absorb"),
@@ -1122,8 +1194,8 @@ struct Dfly {
                              RAD_INT("rope_dim", RO), RAD_INT("blocks", W),
                              RAD_INT("block_size", s.ix_pool), RAD_F64("scale", scale),
                              RAD_STR("dtype", "bf16"),
-                             RAD_STR("kv_dtype", s.kv_i8 ? "i8" : "bf16"),
-                             RAD_STR("kv_rot", s.kv_i8 ? "wht128" : "none") },
+                             RAD_STR("kv_dtype", kq8 ? kv_dt : "bf16"),
+                             RAD_STR("kv_rot", kq8 ? "wht128" : "none") },
                            { d.sinks }, { q_lat, q_rope, d.tab, d.len }, { lat });
             d.op_expand = proj("expand", lat, ao);
             d.op_gmul = mk(b, "gate_mul",
@@ -1155,6 +1227,16 @@ struct Dfly {
             RAD_ARCH_TRY(d.t_mid.declare(b, nm, Md, "dfly.resid_mid", li, RAD_BF16, E, x));
             d.op_ffn_norm = decl_rmsnorm(b, Md, E, dfly_eps, d.ffn_norm, x, xn);
             RAD_ARCH_TRY(d.t_ffn_in.declare(b, nm, Md, "dfly.ffn_in_norm", li, RAD_BF16, E, xn));
+            RAD_ARCH_TRY(predecl_dfly(d.p_gu, ln + ".ffn_gate_up", 2 * F, E, RAD_SHARD_ROW, { F, F }));
+            if (d.p_gu.lin.is_ktq()) {
+                RAD_ARCH_TRY(d.aq_gu.declare(b, Md, E, "none", 0.0, 0.0, RAD_BF16,
+                                             { &d.p_gu.lin.ktq }, &df_codes.ktq_aq, xn, 0, 0, 0));
+                RAD_ARCH_TRY(d.prep_gu.declare(b, Md, E, RAD_BF16, { &d.p_gu.lin.ktq },
+                                               &df_codes.ktq_prep, xn, &d.aq_gu));
+                d.p_gu.lin.ktq_aq = d.aq_gu.any() ? &d.aq_gu : nullptr;
+                d.p_gu.lin.ktq_aq_plane = 0;
+                d.p_gu.lin.ktq_prep = d.prep_gu.op ? &d.prep_gu : nullptr;
+            }
             RAD_ARCH_TRY(linear(d.p_gu, ln + ".ffn_gate_up", gi, Md, 2 * F, E, d.gu, xn, ffgu, RAD_SHARD_ROW, { F, F }));
             /* the feed-forward's norm writes gate_up's codes: its quantiser then issues none */
             if (fused_quant_on() && qplans(d.p_gu) && d.p_gu.lin.form.rot &&
@@ -1163,6 +1245,13 @@ struct Dfly {
                                                   d.p_gu.lin.q8, d.p_gu.lin.s8, d.p_gu.lin.g8);
             d.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, Md), RAD_INT("n", F), RAD_STR("dtype", "bf16") },
                            {}, { ffgu }, { ffo });
+            RAD_ARCH_TRY(predecl_dfly(d.p_down, ln + ".ffn_down", E, F, RAD_SHARD_COL));
+            if (d.p_down.lin.is_ktq()) {
+                RAD_ARCH_TRY(d.aq_down.declare(b, Md, F, "silu_mul", 0.0, 0.0, RAD_BF16,
+                                               { &d.p_down.lin.ktq }, &df_codes.ktq_aq, ffgu, 0, 0, 0));
+                d.p_down.lin.ktq_aq = d.aq_down.any() ? &d.aq_down : nullptr;
+                d.p_down.lin.ktq_aq_plane = 0;
+            }
             RAD_ARCH_TRY(linear(d.p_down, ln + ".ffn_down", gi, Md, E, F, d.down, ffo, y, RAD_SHARD_COL, {}));
             /* the activation with down's quantiser in one launch (gated_had_quant_i8g, byte-identical
              * to the two): down then reads the codes and issues none */
@@ -1256,11 +1345,13 @@ struct Dfly {
             /* DFly2.1: project lm_head once over all rounds into f32 base logits, then add the
              * per-round bf16 low-rank logit correction delta in place (f32 + bf16 -> f32) and
              * rank with cast_row_topk (or cast + row_topk). */
-            op_head_all = mk(b, "logits_gemm",
-                             { RAD_RANGE("M", 1, M_chain), RAD_INT("n_vocab", Vr),
-                               RAD_INT("n_embd", E), RAD_STR("dtype", "bf16") },
-                             { head }, { zk }, { logits });
-            HY4_NEED(op_head_all, "logits_gemm");
+            op_head_all = ktq_head.is_ktqi
+                ? rad::ktq::decl_ktq_proj(b, M_chain, Vr, E, "bf16", ktq_head, zk, logits)
+                : mk(b, "logits_gemm",
+                     { RAD_RANGE("M", 1, M_chain), RAD_INT("n_vocab", Vr),
+                       RAD_INT("n_embd", E), RAD_STR("dtype", "bf16") },
+                     { head }, { zk }, { logits });
+            HY4_NEED(op_head_all, ktq_head.is_ktqi ? "ktqi_dense (lm_head)" : "logits_gemm");
         }
         /* The correction's linears once, their ops issued by every step: gate and up by rows, down
          * by columns, so each rank reads 1/world of each and down's partial sum is reduced
@@ -1329,10 +1420,13 @@ struct Dfly {
                     st.op_add = add(S, zk, cd, zc);
                     RAD_ARCH_TRY(st.t_corr.declare(b, nm, S, "dfly.corrected", ki, RAD_BF16, E, zc));
                 }
-                st.op_head = mk(b, "logits_gemm",
-                                { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr), RAD_INT("n_embd", E),
-                                  RAD_STR("dtype", "bf16") },
-                                { head }, { enable_hc ? zc : zk }, { logits });
+                st.op_head = ktq_head.is_ktqi
+                    ? rad::ktq::decl_ktq_proj(b, S, Vr, E, "bf16", ktq_head, enable_hc ? zc : zk,
+                                              logits)
+                    : mk(b, "logits_gemm",
+                         { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr), RAD_INT("n_embd", E),
+                           RAD_STR("dtype", "bf16") },
+                         { head }, { enable_hc ? zc : zk }, { logits });
             }
             RAD_ARCH_TRY(st.t_logits.declare(b, nm, S, "dfly.logits", ki, RAD_F32, Vr, logits));
             /* Sharded, row_topk ranks this rank's columns, reports global ids and writes the pair
@@ -1372,6 +1466,18 @@ struct Dfly {
                                       RAD_STR("dtype", "bf16") },
                                     {}, { lbf }, { cidx, cval });
             }
+            if (ktq_head.is_ktqi) {
+                const bool dh_shard = s.world > 1;
+                const rad_op ro = rad::ktq::decl_ktqi_rerank(b, ktq_head, g, S, R, dh_shard, st.rr_w);
+                if (ro) {
+                    const rad_buf r_in = enable_hc ? zc : zk;
+                    const rad_buf rd[2] = { r_in, cidx };
+                    const rad_buf wr[3] = { cidx, cval, pairs };
+                    rad_op_reads(b, ro, rd, 2);
+                    rad_op_writes(b, ro, wr, dh_shard ? 3 : 2);
+                    st.op_rerank = ro;
+                }
+            }
             if (s.world > 1) {
                 /* Row-interleaved, so a row's pairs from every rank are adjacent, as
                  * row_topk_merge reads them. A pair of ops a step (each step's buffers live
@@ -1382,7 +1488,8 @@ struct Dfly {
                                   {}, { pairs }, { gath });
                 st.op_merge = mk(b, "row_topk_merge",
                                  { RAD_RANGE("M", 1, S), RAD_INT("R", R),
-                                   RAD_INT("world_size", s.world), RAD_STR("dtype", "bf16") },
+                                   RAD_INT("world_size", s.world),
+                                   RAD_STR("dtype", (!enable_lc && st.op_rerank) ? "f32" : "bf16") },
                                  {}, { gath }, { cidx, cval });
                 HY4_NEED(st.op_gather, "all_gather (f32 pairs)");
                 HY4_NEED(st.op_merge, "row_topk_merge");
@@ -1592,7 +1699,10 @@ struct Dfly {
             d.t_in.step(c, brows(xn, M), M);
             const rad_buf qa_in = d.ra ? qa_raw : qa;
             const bool ac = d.op_attn_norm_q != 0;
-            run(c, d.p_qa, xn, qa_in, M, ac);
+            const rad::ktq::KtqAq* aqi = d.aq_in.issue(c, M);
+            const rad::ktq::KtqNtPrep* prepi = aqi ? nullptr : d.prep_in.issue(c, M);
+            if (d.p_qa.lin.is_ktq()) d.p_qa.lin.step_ktq(c, xn, qa_in, M, 0, M, -1, aqi, prepi);
+            else                     run(c, d.p_qa, xn, qa_in, M, ac);
             if (d.op_qa_norm_q)
                 RAD_ISSUE_N(c, d.op_qa_norm_q, M, brows(qa_in, M), RAD_NONE, RAD_W(d.qa_norm),
                             brows(d.p_qb.lin.q8, M), brows(d.p_qb.lin.s8, M), brows(qa, M));
@@ -1607,7 +1717,8 @@ struct Dfly {
             RAD_ISSUE_N(c, d.op_qn, M, qn, brows(q_nope, M));
             RAD_ISSUE_N(c, d.op_qr, M, qr, brows(q_rope, M));
             RAD_ISSUE_N(c, d.op_q_rope, M, brows(q_rope, M), rpos);
-            run(c, d.p_kva, xn, row, M, ac && d.p_kva.lin.q8 == d.p_qa.lin.q8);
+            if (d.p_kva.lin.is_ktq()) d.p_kva.lin.step_ktq(c, xn, row, M, 0, M, -1, aqi, prepi);
+            else                      run(c, d.p_kva, xn, row, M, ac && d.p_kva.lin.q8 == d.p_qa.lin.q8);
             /* Every row of the block into trunk layer Lkv's cache before any row attends. The
              * row's norm, rotary and store are one launch where it is declared (and the cache
              * streams nothing: that store is kv_store_streamed). */
@@ -1644,7 +1755,8 @@ struct Dfly {
                                     slots, kv_cache(kvg, d.kvl));
                 }
             }
-            run(c, d.p_gate, xn, gt, M, ac && d.p_gate.lin.q8 == d.p_qa.lin.q8);
+            if (d.p_gate.lin.is_ktq()) d.p_gate.lin.step_ktq(c, xn, gt, M, 0, M, -1, aqi, prepi);
+            else                       run(c, d.p_gate, xn, gt, M, ac && d.p_gate.lin.q8 == d.p_qa.lin.q8);
             d.t_gate.step(c, brows(gt, M), M);
             RAD_ISSUE_N(c, d.op_absorb, M, brows(q_nope, M), RAD_W(d.kv_b), brows(q_lat, M));
             if (kb->stream && !kv_stage_layer(c, kvg, kb, d.kvl)) {
@@ -1687,13 +1799,25 @@ struct Dfly {
             else
                 RAD_ISSUE_N(c, d.op_ffn_norm, M, brows(x, M), RAD_W(d.ffn_norm), brows(xn, M));
             d.t_ffn_in.step(c, brows(xn, M), M);
-            run(c, d.p_gu, xn, ffgu, M, d.op_ffn_norm_q != 0);
-            if (d.op_gated)
-                RAD_ISSUE_N(c, d.op_gated, M, brows(ffgu, M), brows(d.p_down.lin.q8, M),
-                            brows(d.p_down.lin.s8, M));
-            else
-                RAD_ISSUE_N(c, d.op_silu, M, brows(ffgu, M), brows(ffo, M));
-            run(c, d.p_down, ffo, y, M, d.op_gated != 0);
+            if (d.p_gu.lin.is_ktq()) {
+                const rad::ktq::KtqAq* aqgu = d.aq_gu.issue(c, M);
+                const rad::ktq::KtqNtPrep* prepgu = aqgu ? nullptr : d.prep_gu.issue(c, M);
+                d.p_gu.lin.step_ktq(c, xn, ffgu, M, 0, M, -1, aqgu, prepgu);
+            } else {
+                run(c, d.p_gu, xn, ffgu, M, d.op_ffn_norm_q != 0);
+            }
+            if (d.p_down.lin.is_ktq()) {
+                const rad::ktq::KtqAq* aqd = d.aq_down.issue(c, M);
+                if (!aqd) RAD_ISSUE_N(c, d.op_silu, M, brows(ffgu, M), brows(ffo, M));
+                d.p_down.lin.step_ktq(c, ffo, y, M, 0, M, -1, aqd, nullptr);
+            } else {
+                if (d.op_gated)
+                    RAD_ISSUE_N(c, d.op_gated, M, brows(ffgu, M), brows(d.p_down.lin.q8, M),
+                                brows(d.p_down.lin.s8, M));
+                else
+                    RAD_ISSUE_N(c, d.op_silu, M, brows(ffgu, M), brows(ffo, M));
+                run(c, d.p_down, ffo, y, M, d.op_gated != 0);
+            }
             issue_all_reduce(c, op_ar_y, y, M, E);
             d.t_mlp.step(c, brows(y, M), M);
             if (d.op_add2)   /* 0 where the last layer's add moved into the final norm (D-01) */
@@ -1717,8 +1841,12 @@ struct Dfly {
         RAD_ISSUE_N(c, op_zk, RN, brows(z, M), brows(rowk, RN), brows(zk, RN));
         if (enable_hc || enable_lc)
             RAD_ISSUE_N(c, op_hn, RN, brows(zk, RN), RAD_W(c_hnorm), bcol(ccat, 0, E, RN));
-        if (enable_lc)
-            RAD_ISSUE_N(c, op_head_all, RN, brows(zk, RN), RAD_W(head), brows(logits, RN));
+        if (enable_lc) {
+            if (ktq_head.is_ktqi)
+                rad::ktq::issue_ktq_proj(c, op_head_all, RN, ktq_head, zk, logits);
+            else
+                RAD_ISSUE_N(c, op_head_all, RN, brows(zk, RN), RAD_W(head), brows(logits, RN));
+        }
         /* gate and up read one input: where both are int8 linears of one code form they share the
          * chain's code pair, so up reads the codes gate's quantiser has just written (the same op
          * over the same rows) instead of writing them again. */
@@ -1767,9 +1895,16 @@ struct Dfly {
                     issue_all_reduce(c, op_ar_c, cd, n, E);
                     RAD_ISSUE_N(c, st.op_add, n, brow_slice(zk, r0, n, E), brows(cd, n), brows(zc, n));
                     st.t_corr.step(c, brows(zc, n), n);
-                    RAD_ISSUE_N(c, st.op_head, n, brows(zc, n), RAD_W(head), lrow);
+                    if (ktq_head.is_ktqi)
+                        rad::ktq::issue_ktq_proj(c, st.op_head, n, ktq_head, zc, logits);
+                    else
+                        RAD_ISSUE_N(c, st.op_head, n, brows(zc, n), RAD_W(head), lrow);
                 } else {
-                    RAD_ISSUE_N(c, st.op_head, n, brow_slice(zk, r0, n, E), RAD_W(head), lrow);
+                    if (ktq_head.is_ktqi)
+                        rad::ktq::issue_ktq_proj_rows(c, st.op_head, n, r0, ktq_head, zk, E,
+                                                      logits, Vr, nullptr, 0);
+                    else
+                        RAD_ISSUE_N(c, st.op_head, n, brow_slice(zk, r0, n, E), RAD_W(head), lrow);
                 }
             }
             st.t_logits.step(c, lrow, n);
@@ -1777,12 +1912,21 @@ struct Dfly {
             /* cast_row_topk reads the f32 logits where row_topk reads their bf16 copy */
             const rad_op topk = st.op_ctopk ? st.op_ctopk : st.op_topk;
             const RadOperand tin = st.op_ctopk ? lrow : brows(lbf, n);
+            const RadOperand rr_in = enable_hc ? brows(zc, n) : brow_slice(zk, r0, n, E);
             if (st.op_merge) {
                 RAD_ISSUE_N(c, topk, n, tin, brows(cidx, n), brows(cval, n), brows(pairs, n));
+                if (!enable_lc && st.op_rerank)
+                    RAD_ISSUE_N(c, st.op_rerank, n, rr_in, RAD_W(st.rr_w[0]), RAD_W(st.rr_w[1]),
+                                RAD_W(st.rr_w[2]), brows(cidx, n), brows(cidx, n), brows(cval, n),
+                                brows(pairs, n));
                 RAD_ISSUE(c, st.op_gather, RAD_B(pairs), RAD_B(gath));
                 RAD_ISSUE_N(c, st.op_merge, n, brows(gath, n), brows(cidx, n), brows(cval, n));
             } else {
                 RAD_ISSUE_N(c, topk, n, tin, brows(cidx, n), brows(cval, n), RAD_NONE);
+                if (!enable_lc && st.op_rerank)
+                    RAD_ISSUE_N(c, st.op_rerank, n, rr_in, RAD_W(st.rr_w[0]), RAD_W(st.rr_w[1]),
+                                RAD_W(st.rr_w[2]), brows(cidx, n), brows(cidx, n), brows(cval, n),
+                                RAD_NONE);
             }
             st.t_idx.step(c, brows(cidx, n), n);
             st.t_val.step(c, brows(cval, n), n);

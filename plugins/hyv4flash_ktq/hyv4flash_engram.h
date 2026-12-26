@@ -86,10 +86,12 @@ struct EngramWire {
      * four WTAB runs (maps, mults, vszs, offs) in contiguous loops makes each a valid
      * RAD_OPD_WTAB run; placing mults in grp_model() keeps op_ids_multi in RAD_DOMAIN_DEVICE. */
     bool multi = false;
+    bool eblock_dev = false;
     int64_t K = 0, map_size = 0;
     std::vector<int64_t> map_sizes;
     std::vector<rad_weight> maps, mults, vszs, offs;
     std::vector<bool> hashless_const;
+    std::vector<bool> table_mapped;
     std::vector<Engram*>* all = nullptr;
     int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g) {
         if (s.engram_pad < 0)
@@ -152,16 +154,29 @@ struct EngramWire {
                                      grp_layer(l), 1);
             if (!offs[(size_t)k]) return RAD_E_INVAL;
         }
+        table_mapped.assign((size_t)K, false);
+        bool all_eblock_dev = (K > 0) &&
+                              std::strcmp(rad::ktq::eblock_placement_env(), "disk") != 0;
+        for (int64_t k = 0; k < K; ++k) {
+            const int l = s.engram_layers[(size_t)k];
+            const char* ep = nm.ckpt("model.layers.%d.engram_layer", l);
+            const char* tn = nm.f("blk.%d.engram_table.weight", l);
+            RAD_ARCH_TRY(map_copy(b, tn, nm.ckpt("%s.multi_head_embedding.embedding.weight", ep)));
+            table_mapped[(size_t)k] = true;
+            RadEncoding te{};
+            if (!weight_enc(b, tn, &te) || !ktq_eblock_encoding_is(&te)) all_eblock_dev = false;
+        }
+        eblock_dev = all_eblock_dev;
+        const int buf_dom = eblock_dev ? RAD_DOMAIN_DEVICE : RAD_DOMAIN_HOST;
         multi = (K >= 2) && maps_same && fuse_on("RADIANCE_HY4_FUSE_ENGRAM_MULTI") &&
                 rad_op_declared(b, "engram_ids_multi");
         const int64_t id_rows = (multi ? K : 1) * T;
         const int64_t ah_rows = (multi ? K : 1) * kAheadChunks * T;
-        ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { id_rows, H }, RAD_BUF_TRANSIENT,
-                     RAD_DOMAIN_HOST);
+        ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { id_rows, H }, RAD_BUF_TRANSIENT, buf_dom);
         ahead = decl_b(b, nm.f("eg.ids_ahead"), RAD_I32, { ah_rows, H }, RAD_BUF_TRANSIENT,
-                       RAD_DOMAIN_HOST);
+                       buf_dom);
         mask = decl_b(b, nm.f("eg.mask"), RAD_I32, { T });
-        raw = decl_b(b, nm.f("eg.rows"), RAD_BF16, { T, W }, RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+        raw = decl_b(b, nm.f("eg.rows"), RAD_BF16, { T, W }, RAD_BUF_TRANSIENT, buf_dom);
         /* The round trip's three planes are declared by Engram::declare, where the table's own
          * encoding says whether the rows go through an E4M3 round trip at all (P-11b): a model whose
          * table is already E4M3 -- hy4-flash-bf16-f32, the served u3 -- declares none, and the wire
@@ -270,7 +285,8 @@ struct Engram {
          * (grp_model), as rad_block_ple.h declares its tables: the planner takes an embed_lookup_q table
          * off the cards (--ngram-placement) only when it is a model-level weight. */
         const char* tn = nm.f("blk.%d.engram_table.weight", l);
-        RAD_ARCH_TRY(map_copy(b, tn, nm.ckpt("%s.multi_head_embedding.embedding.weight", ep)));
+        if ((size_t)idx >= w.table_mapped.size() || !w.table_mapped[(size_t)idx])
+            RAD_ARCH_TRY(map_copy(b, tn, nm.ckpt("%s.multi_head_embedding.embedding.weight", ep)));
         RadEncoding te{};
         const bool known = weight_enc(b, tn, &te);
         table_bf16 = !known || (rad_enc_is(&te, "plain") && te.n_planes == 1 &&
@@ -557,7 +573,7 @@ struct Engram {
         const RadOperand tok = praw(batch->token_ids, RAD_I32, T);
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
         const int64_t A =
-            P > 0 && ahead_on()
+            P > 0 && ahead_on() && !w.eblock_dev
                 ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
                 : 0;
         if (w.multi) {

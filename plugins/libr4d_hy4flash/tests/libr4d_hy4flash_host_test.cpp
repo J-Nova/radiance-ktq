@@ -202,19 +202,12 @@ TEST(zero_stock_band_overlap) {
 }
 
 TEST(chaining_collective_and_concurrency_flags) {
-    static const std::set<std::string> kUnchained = {
-        "dsa_score_fp8_h16",
-        "dsa_score_i8",
-        "dsa_score_i8_h16",
-        "dsa_query_i8",
-    };
     int n_chained = 0;
     int n_coll = 0;
     for (int i = 0; i < rad_kernel_count(); ++i) {
         const RadKernelInfo* k = rad_kernel_at(i);
-        const bool expect_chain = (kUnchained.count(k->name) == 0);
-        CHECK_EQ(rad_kernel_chain(i), expect_chain ? 2 : 0);
-        if (expect_chain) ++n_chained;
+        CHECK_EQ(rad_kernel_chain(i), 2);
+        ++n_chained;
 
         const bool is_ar = (std::strncmp(k->name, "ar_", 3) == 0);
         CHECK_EQ(rad_kernel_collective(i), is_ar ? 1 : 0);
@@ -228,7 +221,7 @@ TEST(chaining_collective_and_concurrency_flags) {
             CHECK_EQ(p2p->ival, is_host ? 0 : 1);
         }
     }
-    CHECK_EQ(n_chained, 11);
+    CHECK_EQ(n_chained, 15);
     CHECK_EQ(n_coll, 2);
 }
 

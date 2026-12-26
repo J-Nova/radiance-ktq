@@ -343,7 +343,7 @@ void test_placement() {
     EB_CHECK(map != MAP_FAILED);
     ::madvise(map, len, MADV_RANDOM);
 
-    for (const char* mode : { "disk", "ram" }) {
+    for (const char* mode : { "disk", "ram", "vram" }) {
         const RadParam o[] = { RAD_STR("option.engram-placement", mode) };
         void* inst = nullptr;
         EB_CHECK(embed_eblock_init(o, 1, 0, 1, &inst) == RAD_OK && inst);
@@ -359,7 +359,7 @@ void test_placement() {
         }
         embed_eblock_fini(inst);
     }
-    const RadParam bad[] = { RAD_STR("option.engram-placement", "vram") };
+    const RadParam bad[] = { RAD_STR("option.engram-placement", "bogus") };
     void* inst = nullptr;
     EB_CHECK(embed_eblock_init(bad, 1, 0, 1, &inst) == RAD_E_INVAL && !inst);
     ::munmap(map, len);

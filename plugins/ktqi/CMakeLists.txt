@@ -195,6 +195,7 @@ if(KTQ_OOT_HIP)
       ktqi_nt_cub.hip
       ktqi_moe_mad_int.hip
       ktqi_moe_mad_frac.hip
+      ktqi_moe_cub.hip
       ktqi_a8_prep.hip
       ktqi_a8_gemm.hip
       ktqi_fp8_prep.hip
@@ -202,6 +203,7 @@ if(KTQ_OOT_HIP)
       ktqi_rerank.hip
       embed_ktqi.hip
       embed_tq.hip
+      embed_eblock.hip
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     LIBS ktq_import_headers Threads::Threads
     GPU_TARGETS ${KTQI_TARGETS}
@@ -272,12 +274,16 @@ if(KTQ_OOT_HIP AND KTQ_BUILD_TESTS)
 
   add_executable(embed_ktqi_gpu_test
     tests/embed_ktqi_gpu_test.hip
-    embed_ktqi.hip embed_tq.hip
+    embed_ktqi.hip embed_tq.hip embed_eblock.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/../ktquant/ktq_eblock_quant.cpp
     $<TARGET_OBJECTS:ktq_embed_host>
     $<TARGET_OBJECTS:ktq_import_c>
   )
   set_source_files_properties(tests/embed_ktqi_gpu_test.hip PROPERTIES LANGUAGE HIP)
-  target_include_directories(embed_ktqi_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(embed_ktqi_gpu_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../ktquant
+  )
 
   foreach(t ktqi_gpu_test test_twopass test_ks test_r16 test_aq test_rerank test_moe bench_twopass embed_ktqi_gpu_test)
     target_link_libraries(${t} PRIVATE ktq_import_headers)

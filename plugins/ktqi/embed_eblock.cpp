@@ -36,6 +36,8 @@ const RadParamSpec kParams[] = {
     { "n_vocab",      RAD_P_INT, RAD_REQUIRED, 0 },
     { "dtype",        RAD_P_STR, RAD_OPTIONAL, 0 },
     { "vocab_offset", RAD_P_INT, RAD_OPTIONAL, 0 },
+    { "site",         RAD_P_STR, RAD_OPTIONAL, 0 },
+    { "chain",        RAD_P_INT, RAD_OPTIONAL, 0 },
 };
 
 const RadOperandSpec kOperands[] = {
@@ -48,10 +50,10 @@ const RadOperandSpec kOperands[] = {
 };
 
 const RadOpSchema kSchema = {
-    EMBED_EBLOCK_OP, kParams, 5, kOperands, EMBED_EBLOCK_N_OPD,
-    "Host gather from a lossless block-packed BF16 table (scheme ktq_eblock), bit-exact, every block "
-    "checked before it is decoded; negative token id writes a zero row, id >= n_vocab fails with "
-    "RAD_E_INVAL. `ahead` names ids of a later call: their blocks are read ahead, no output changes.",
+    EMBED_EBLOCK_OP, kParams, 7, kOperands, EMBED_EBLOCK_N_OPD,
+    "Host or device gather from a lossless block-packed BF16 table (scheme ktq_eblock), bit-exact; "
+    "negative token id writes a zero row, id >= n_vocab fails with RAD_E_INVAL on host. "
+    "`ahead` names ids of a later call on disk placement; `site` selects device/ram/vram vs host.",
 };
 
 struct Shape {
@@ -356,8 +358,9 @@ int embed_eblock_init(const RadParam* p, int n_p, int, int, void** out) {
     if (!v || std::strcmp(v, "auto") == 0) v = std::getenv("RADIANCE_KTQ_EBLOCK_PLACEMENT");
     if (!v || !*v) v = "disk";
     const bool ram = std::strcmp(v, "ram") == 0;
-    if (!ram && std::strcmp(v, "disk") != 0) {
-        std::fprintf(stderr, "radiance: ktqi: engram-placement '%s' is neither ram nor disk\n", v);
+    const bool vram = std::strcmp(v, "vram") == 0;
+    if (!ram && !vram && std::strcmp(v, "disk") != 0) {
+        std::fprintf(stderr, "radiance: ktqi: engram-placement '%s' is none of disk, ram or vram\n", v);
         return RAD_E_INVAL;
     }
     g_ram.store(ram);
