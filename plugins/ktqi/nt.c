@@ -139,7 +139,7 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
 #define KTQI_KS_MT_BLOCKS 5
 #define KTQI_KS_DEC_BLOCKS 6
 #define KTQI_KS_DEC_UNDERFILL_BLOCKS 3
-#define KTQI_KS_DEC_UNDERFILL_WGS 256
+#define KTQI_KS_DEC_UNDERFILL_WGS 128
 #define KTQI_KS_DEC_WIDE 16
 #define KTQI_KS_NARROW_BLOCKS 2
 #define KTQI_KS_NARROW_MAX_CBS 2
@@ -499,10 +499,12 @@ static int ks_slices(int64_t T, int64_t N, int64_t K) {
         min_blocks = KTQI_KS_MT_BLOCKS;
     } else if (cb >= KTQI_KS_DEC_WIDE) {
         min_blocks = __atomic_load_n(&g_ks_dec_min_blocks, __ATOMIC_RELAXED);
-        /* Relax the wide-decode 6-block floor down to 3 blocks whenever 6 blocks/slice would
-         * leave fewer than 256 workgroups (< 4 WGs/CU on 64-CU gfx1201, such as Gemma 4 TP2
-         * SWA q/k/v/o and Muse TP2 q/gate/o), unless KTQI_DEC_MIN_BLOCKS was explicitly pinned. */
-        if (!__atomic_load_n(&g_ks_dec_min_explicit, __ATOMIC_RELAXED) &&
+        /* Relax the wide-decode 6-block floor down to 3 blocks on 1..2-row GEMV launches whenever
+         * 6 blocks/slice would leave fewer than 128 workgroups (< 2 WGs/CU on 64-CU gfx1201, such
+         * as Muse TP2/TP4 o_proj), while keeping 6 blocks on T >= 3 speculative verify and >= 128-WG
+         * shapes so atomic partial-sum reductions are not over-split. */
+        if (T <= 2 &&
+            !__atomic_load_n(&g_ks_dec_min_explicit, __ATOMIC_RELAXED) &&
             min_blocks > KTQI_KS_DEC_UNDERFILL_BLOCKS &&
             cbs * (nkb / min_blocks) < KTQI_KS_DEC_UNDERFILL_WGS) {
             min_blocks = KTQI_KS_DEC_UNDERFILL_BLOCKS;
