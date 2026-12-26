@@ -89,13 +89,13 @@ __device__ __forceinline__ int4 arij_add(const int4 a, const uint16_t* b) {
     return make_int4((int)w.x, (int)w.y, (int)w.z, (int)w.w);
 }
 
-template <int HC, bool POST, bool TAIL>
+template <int HC, bool POST, bool TAIL, bool BATCH = false>
 __device__ __forceinline__ void arij_rows(JuncLds<HC, POST>& L, uint16_t* ybuf, uint16_t* a,
                                           const JuncRow& r, int r0, int r1, uint64_t pp, uint64_t hp,
                                           uint64_t xnp, uint64_t yp, uint64_t xp, int lds_rows = 1) {
     const uint32_t n = r.n, wpr = n / 8u, t = threadIdx.x;
     int row = r0;
-    if constexpr (TAIL) {
+    if constexpr (TAIL && BATCH) {
         constexpr int B = (HC <= 4) ? 4 : 2;
         constexpr int R = POST ? 2 * HC : HC;
         if (lds_rows >= B) {
@@ -292,7 +292,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
                                        parts, jsplit->part[s_slot][row][0],
                                        &jsplit->arrive[s_slot][row], &jsplit->folded[s_slot][row]);
     } else {
-        arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, 1);
+        arij_rows<HC, POST, TAIL, false>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, 1);
     }
     if (CH::on) r4d_chain_done();
 }
@@ -397,7 +397,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     for (int k = k0 + tid; k < k1; k += kThreads)
         a4[k] = arij_foldN<WS>((const int4*)a4, my_base, parity, slot_stride16, rank, (size_t)k);
     __syncthreads();
-    arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
+    arij_rows<HC, POST, TAIL, true>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
     if (CH::on) r4d_chain_done();
 }
 
