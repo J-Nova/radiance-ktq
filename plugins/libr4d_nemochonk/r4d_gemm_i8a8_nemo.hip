@@ -1496,6 +1496,410 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
 #undef NEMO_I8D_EMIT
 }
 
+namespace {
+
+/* Zero-spill 128x128 / 128x64 int8 & IQ8R (SB = 128 or 256) WMMA prefill tile (Apache-2.0,
+ * adapted from StillDeadcode/radiance r4d_gemm_8a8_prefill.h with readfirstlane(bm/bn) 0-spill
+ * promotion, PWA=1 small-grid occupancy for both SB=128 and SB=256, and exact 2-op BF16
+ * bias+scale FMA fold across both SB=128 and SB=256).
+ *
+ * IEEE-754 exactness for SB <= 256:
+ *   - Any 256-wide signed int8 dot product satisfies -4161536 <= sum <= +4194304, so starting
+ *     the int32 WMMA accumulator at kRbBias (0x4B400000 = 12582912.0f = 3 * 2^22) keeps every
+ *     possible slot inside [0x4B008000, 0x4B800000] where raw_f32 == 12582912.0f + (float)sum
+ *     with zero rounding error.
+ *   - Because weight scale wsc is BF16 (8-bit significand, 16 trailing zero mantissa bits) and
+ *     -kRbBiasF = -3 * 2^22 (2-bit significand), bwsc = -kRbBiasF * wsc has at most 10 bits of
+ *     significand and is 100% exact in FP32. Then fmaf(raw, wsc, bwsc) cancels the bias inside
+ *     the hardware FMA's infinite-precision adder and scales by wsc in one VOPD-eligible op,
+ *     followed by fmaf(p, as, out) to accumulate into out. */
+constexpr uint32_t kPfTW    = 2u;
+constexpr uint32_t kPfTA    = 4u;
+constexpr uint32_t kPfWW    = 4u;
+constexpr uint32_t kPfBN    = kPfWW * kPfTW * 16u; /* 128 */
+constexpr uint32_t kPfK     = 64u;
+constexpr uint32_t kPfStepK = 16u;
+constexpr uint32_t kPfGrpM  = 8u;
+
+typedef const __attribute__((address_space(1))) r4d_u32x4* nemo_gu4_ptr;
+
+__device__ __forceinline__ Stage8 nemo_pf_load(const uint8_t* __restrict__ src) {
+    Stage8 r;
+#ifdef __HIP_DEVICE_COMPILE__
+    const nemo_gu4_ptr p = (nemo_gu4_ptr)src;
+    r.v = p[0];
+    r.w = p[1];
+#else
+    (void)src;
+    r.v = r4d_u32x4{0u, 0u, 0u, 0u};
+    r.w = r4d_u32x4{0u, 0u, 0u, 0u};
+#endif
+    return r;
+}
+
+template <uint32_t V>
+struct NemoPfHalf { static constexpr uint32_t value = V; };
+
+template <uint32_t SB, uint32_t PWA>
+__device__ __forceinline__ void nemo_gemm_8a8_prefill_body(
+    const uint8_t*  __restrict__ A,
+    const float*    __restrict__ Sa,
+    const uint8_t*  __restrict__ W,
+    const uint16_t* __restrict__ Sw,
+    uint16_t*       __restrict__ C,
+    uint32_t M, uint32_t K, uint32_t N,
+    uint32_t a_ld, uint32_t sa_ld, uint32_t c_ld)
+{
+    static_assert(SB == 128u || SB == 256u, "SB must be 128 or 256");
+    static_assert(PWA == 1u || PWA == 2u, "PWA must be 1 or 2");
+    constexpr uint32_t kBM    = PWA * kPfTA * 16u;
+    constexpr uint32_t kWaves = kPfWW * PWA;
+    constexpr uint32_t kGrpM  = (PWA == 1u) ? (kPfGrpM * 2u) : kPfGrpM;
+    constexpr uint32_t kTPB   = SB / kPfK;
+    constexpr uint32_t P      = kPfK + 8u;
+    static_assert(kBM * 2u == kWaves * kWave, "two threads stage one activation row");
+
+    __shared__ __attribute__((aligned(16))) uint8_t s_a[2][kBM * P];
+    __shared__ float s_as[2][kBM];
+
+    const uint32_t m_blks = (M + kBM - 1u) / kBM;
+    const uint32_t n_blks = N / kPfBN;
+    const uint32_t total_blks = m_blks * n_blks;
+    const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+    if (lin >= total_blks) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid % kWave;
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+    const uint32_t ww   = wave % kPfWW;
+    const uint32_t wa   = wave / kPfWW;
+
+    uint32_t bm, bn;
+    if (m_blks > kGrpM) {
+        const uint32_t per   = kGrpM * n_blks;
+        const uint32_t first = (lin / per) * kGrpM;
+        const uint32_t r     = lin % per;
+        const uint32_t gm    = min(m_blks - first, kGrpM);
+        bm = first + r % gm;
+        bn = r / gm;
+    } else if (gridDim.y == 1u && n_blks > 1u) {
+        bm = lin % m_blks;
+        bn = lin / m_blks;
+    } else {
+        bm = blockIdx.x;
+        bn = blockIdx.y;
+    }
+    bm = __builtin_amdgcn_readfirstlane(bm);
+    bn = __builtin_amdgcn_readfirstlane(bn);
+    const uint32_t m0 = bm * kBM;
+    const uint32_t n0 = bn * kPfBN;
+    const uint32_t ksuper = K / kSuperK;
+    const uint32_t nkb    = K / SB;
+
+    const uint32_t sr = tid / 2u;
+    const uint32_t sc = (tid % 2u) * 32u;
+    const uint8_t* const a_blk = A + (size_t)m0 * a_ld;
+    const uint32_t a_off = (min(m0 + sr, M - 1u) - m0) * a_ld + sc;
+    const float* const s_blk = Sa + (size_t)m0 * sa_ld;
+    const uint32_t s_off = (min(m0 + (tid % kBM), M - 1u) - m0) * sa_ld * (uint32_t)sizeof(float);
+
+    const uint32_t wt0 = n0 / 16u + ww * kPfTW;
+    const uint8_t*  w_wave[kPfTW];
+    const uint16_t* sw_wave_t[kPfTW];
+#pragma unroll
+    for (uint32_t i = 0u; i < kPfTW; ++i) {
+        w_wave[i]    = W  + (size_t)(wt0 + i) * ksuper * kTileBytes;
+        sw_wave_t[i] = Sw + (size_t)(wt0 + i) * nkb * 16u;
+    }
+    const uint32_t w_lane_off  = lane * kLaneBytes;
+    const uint32_t sw_lane_off = (lane >> 4) * 8u * (uint32_t)sizeof(uint16_t);
+
+    const uint32_t arow   = wa * kPfTA * 16u;
+    const uint32_t st_off = sr * P + sc;
+    const uint32_t b_off  = (arow + frag_c(lane)) * P + (lane >> 4) * 8u;
+
+    auto st_a = [&](uint8_t* __restrict__ lds, const Stage8& r) {
+        uint8_t* const dst = lds + st_off;
+        *(uint2*)(dst +  0u) = make_uint2(r.v[0], r.v[1]);
+        *(uint2*)(dst +  8u) = make_uint2(r.v[2], r.v[3]);
+        *(uint2*)(dst + 16u) = make_uint2(r.w[0], r.w[1]);
+        *(uint2*)(dst + 24u) = make_uint2(r.w[2], r.w[3]);
+    };
+    auto ld_b = [&](const uint8_t* __restrict__ lds, uint32_t j, uint32_t ks) -> i2v {
+        const uint2 v = *(const uint2*)(lds + b_off + j * (16u * P) + ks * kPfStepK);
+        i2v f;
+        f[0] = (int)v.x;
+        f[1] = (int)v.y;
+        return f;
+    };
+
+    f8v raw[kPfTW][kPfTA], out[kPfTW][kPfTA];
+#pragma unroll
+    for (uint32_t i = 0u; i < kPfTW; ++i)
+#pragma unroll
+        for (uint32_t j = 0u; j < kPfTA; ++j)
+            out[i][j] = acc_zero();
+
+    Stage8 pa = nemo_pf_load(a_blk + a_off);
+    Stage8 w0[kPfTW], w1[kPfTW];
+#pragma unroll
+    for (uint32_t i = 0u; i < kPfTW; ++i)
+        w0[i] = nemo_pf_load(w_wave[i] + w_lane_off);
+    s_as[0][tid % kBM] = *(const float*)((const uint8_t*)s_blk + s_off);
+    float scn = *(const float*)((const uint8_t*)(s_blk + min(1u, nkb - 1u)) + s_off);
+    st_a(s_a[0], pa);
+
+    float asv[kPfTA];
+
+    auto tile = [&](uint32_t kb, auto half_c, auto do_pf_c, auto wr_sas_c,
+                    Stage8 (&cur)[kPfTW], Stage8 (&nxt)[kPfTW]) {
+        constexpr uint32_t H = decltype(half_c)::value;
+        constexpr bool kPf = decltype(do_pf_c)::value;
+        constexpr bool kWrSas = decltype(wr_sas_c)::value;
+        constexpr bool kStageNext = (H + 1u < kTPB);
+        lds_barrier();
+        if constexpr (kPf) {
+            const uint32_t c1 = kb * SB + (H + 1u) * kPfK;
+            pa = nemo_pf_load((a_blk + c1) + a_off);
+#pragma unroll
+            for (uint32_t i = 0u; i < kPfTW; ++i)
+                nxt[i] = nemo_pf_load((w_wave[i] + (size_t)(c1 / kSuperK) * kTileBytes) +
+                                      w_lane_off);
+            if constexpr (H == kTPB - 1u)
+                scn = *(const float*)((const uint8_t*)(s_blk + min(kb + 2u, nkb - 1u)) + s_off);
+        }
+#pragma unroll
+        for (uint32_t ks = 0u; ks < kPfK / kPfStepK - 1u; ++ks) {
+            i2v bf[kPfTA];
+#pragma unroll
+            for (uint32_t j = 0u; j < kPfTA; ++j) bf[j] = ld_b(s_a[H % 2u], j, ks);
+#pragma unroll
+            for (uint32_t i = 0u; i < kPfTW; ++i) {
+                const i2v af = frag_of(cur[i], ks);
+#pragma unroll
+                for (uint32_t j = 0u; j < kPfTA; ++j)
+                    raw[i][j] = mma_i8(af, bf[j], (H == 0u && ks == 0u) ? rb_bias_init() : raw[i][j]);
+            }
+        }
+        {
+            constexpr uint32_t ks = kPfK / kPfStepK - 1u;
+            i2v bf[kPfTA];
+#pragma unroll
+            for (uint32_t j = 0u; j < kPfTA; ++j) bf[j] = ld_b(s_a[H % 2u], j, ks);
+            raw[0][0] = mma_i8(frag_of(cur[0], ks), bf[0], raw[0][0]);
+            if constexpr (kStageNext) {
+                st_a(s_a[(H + 1u) % 2u], pa);
+                if constexpr (kWrSas) s_as[(kb + 1u) % 2u][tid % kBM] = scn;
+            }
+#pragma unroll
+            for (uint32_t i = 0u; i < kPfTW; ++i) {
+                const i2v af = frag_of(cur[i], ks);
+#pragma unroll
+                for (uint32_t j = 0u; j < kPfTA; ++j)
+                    if (i != 0u || j != 0u) raw[i][j] = mma_i8(af, bf[j], raw[i][j]);
+            }
+        }
+        if constexpr (H == kTPB - 1u) {
+#pragma unroll
+            for (uint32_t j = 0u; j < kPfTA; ++j)
+                asv[j] = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
+        }
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+        if constexpr (kPf)
+            __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+        if constexpr (kPf)
+            __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+        if constexpr (kPf) {
+            constexpr int kVmemLast = (H == kTPB - 1u) ? 3 : 2;
+            __builtin_amdgcn_sched_group_barrier(0x020, kVmemLast, 0);
+        }
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+        if constexpr (kStageNext) {
+            __builtin_amdgcn_sched_group_barrier(0x008, 1, 0);
+            __builtin_amdgcn_sched_group_barrier(0x200, kWrSas ? 5 : 4, 0);
+            __builtin_amdgcn_sched_group_barrier(0x008, 7, 0);
+        } else {
+            __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+            __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+        }
+        sched_barrier();
+    };
+
+    auto run_block = [&](uint32_t kb, auto has_next_c) {
+        constexpr bool kHasNext = decltype(has_next_c)::value;
+        r4d_u32x4 w8[kPfTW];
+#pragma unroll
+        for (uint32_t i = 0u; i < kPfTW; ++i)
+            w8[i] = *(const r4d_u32x4*)((const uint8_t*)(sw_wave_t[i] + kb * 16u) + sw_lane_off);
+
+        if constexpr (kTPB == 2u) {
+            tile(kb, NemoPfHalf<0u>{}, std::true_type{}, has_next_c, w0, w1);
+            tile(kb, NemoPfHalf<1u>{}, has_next_c, std::false_type{}, w1, w0);
+        } else {
+            tile(kb, NemoPfHalf<0u>{}, std::true_type{}, std::false_type{}, w0, w1);
+            tile(kb, NemoPfHalf<1u>{}, std::true_type{}, std::false_type{}, w1, w0);
+            tile(kb, NemoPfHalf<2u>{}, std::true_type{}, has_next_c, w0, w1);
+            tile(kb, NemoPfHalf<3u>{}, has_next_c, std::false_type{}, w1, w0);
+        }
+
+#pragma unroll
+        for (uint32_t i = 0u; i < kPfTW; ++i) {
+            float wsc[8], bwsc[8];
+#pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                wsc[2u * t]      = __uint_as_float(w8[i][t] << 16);
+                wsc[2u * t + 1u] = __uint_as_float(w8[i][t] & 0xFFFF0000u);
+            }
+#pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) bwsc[t] = -kRbBiasF * wsc[t];
+
+#pragma unroll
+            for (uint32_t j = 0u; j < kPfTA; ++j) {
+                const float as = asv[j];
+                float p[8];
+#pragma unroll
+                for (uint32_t t = 0u; t < 8u; ++t)
+                    p[t] = __builtin_fmaf(raw[i][j][t], wsc[t], bwsc[t]);
+#pragma unroll
+                for (uint32_t t = 0u; t < 8u; ++t)
+                    out[i][j][t] = __builtin_fmaf(p[t], as, out[i][j][t]);
+            }
+            if constexpr (kHasNext) {
+                if (i == 0u) st_a(s_a[0], pa);
+            }
+        }
+    };
+
+    for (uint32_t kb = 0u; kb + 1u < nkb; ++kb) run_block(kb, std::true_type{});
+    run_block(nkb - 1u, std::false_type{});
+
+    const uint32_t nbase = n0 + ww * kPfTW * 16u + acc_row(lane);
+#pragma unroll
+    for (uint32_t j = 0u; j < kPfTA; ++j) {
+        const uint32_t m = m0 + arow + j * 16u + frag_c(lane);
+        if (m < M) {
+            uint16_t* const crow = C + (size_t)m * c_ld + nbase;
+#pragma unroll
+            for (uint32_t i = 0u; i < kPfTW; ++i) {
+                const f8v v = out[i][j];
+                *(r4d_u32x4*)(crow + i * 16u) =
+                    r4d_u32x4{ bf16x2_rne(v[0], v[1]), bf16x2_rne(v[2], v[3]),
+                               bf16x2_rne(v[4], v[5]), bf16x2_rne(v[6], v[7]) };
+            }
+        }
+    }
+}
+
+template <uint32_t SB, uint32_t PWA>
+__global__ __launch_bounds__(kPfWW * PWA * kWave) R4D_WAVES(6)
+void nemo_gemm_8a8_prefill_kernel(
+    const uint8_t*  __restrict__ A,
+    const float*    __restrict__ Sa,
+    const uint8_t*  __restrict__ W,
+    const uint16_t* __restrict__ Sw,
+    uint16_t*       __restrict__ C,
+    uint32_t M, uint32_t K, uint32_t N,
+    uint32_t a_ld, uint32_t sa_ld, uint32_t c_ld)
+{
+    nemo_gemm_8a8_prefill_body<SB, PWA>(A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, c_ld);
+}
+
+}  /* namespace */
+
+extern "C" int r4d_rad_nemo_gemm_i8a8_prefill(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 5) return R4D_NO(RAD_E_INVAL);
+    if (r4d_geti_or(a, "pb1", 0) > 0 || r4d_geti_or(a, "pb2", 0) > 0 ||
+        r4d_geti_or(a, "w_rb", 0) != 0)
+        return R4D_NO(RAD_E_UNSUPPORTED);
+
+    const RadTensor* at = r4d_opt(a, 0);
+    const RadTensor* as = r4d_opt(a, 1);
+    const RadTensor* wt = r4d_opt(a, 2);
+    const RadTensor* ws = r4d_opt(a, 3);
+    const RadTensor* yt = r4d_opt(a, 4);
+    if (!at || !as || !wt || !ws || !yt ||
+        !at->data || !as->data || !wt->data || !ws->data || !yt->data)
+        return R4D_NO(RAD_E_INVAL);
+    if (at->dtype != RAD_I8 || as->dtype != RAD_F32 ||
+        wt->dtype != RAD_I8 || ws->dtype != RAD_BF16 || yt->dtype != RAD_BF16)
+        return R4D_NO(RAD_E_DTYPE);
+
+    const char* dt = r4d_gets(a, "dtype");
+    if (dt && std::strcmp(dt, "i8a8h") != 0) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long long grp = r4d_geti_or(a, "group", 128);
+    if (grp != 128 && grp != 256) return R4D_NO(RAD_E_SHAPE);
+    if (wt->rank != 2 || ws->rank != 2) return R4D_NO(RAD_E_SHAPE);
+
+    const long long N = r4d_geti_or(a, "N", (long long)wt->shape[0]);
+    const long long K = r4d_geti_or(a, "K", (long long)wt->shape[1]);
+    if (N < 128 || (N % 128) != 0 || K < grp || (K % grp) != 0 ||
+        (long long)wt->shape[0] != N || (long long)wt->shape[1] != K)
+        return R4D_NO(RAD_E_SHAPE);
+    const long long nkb = K / grp;
+    if ((long long)ws->shape[0] != N ||
+        ((long long)ws->shape[1] != nkb && (long long)ws->shape[1] != K))
+        return R4D_NO(RAD_E_SHAPE);
+
+    long long ar = 0, asr = 0, yr = 0;
+    const long long ap  = r4d_rows_pitch_ge(at, K, &ar);
+    const long long asp = r4d_rows_pitch_ge(as, nkb, &asr);
+    const long long yp  = r4d_rows_pitch_ge(yt, N, &yr);
+    if (ap < K || asp < nkb || yp < N || ap > 0xffffffffLL || asp > 0xffffffffLL ||
+        yp > 0xffffffffLL || ar < 1 || asr < 1 || yr < 1)
+        return R4D_NO(RAD_E_STRIDE);
+
+    const long long M = std::min<long long>(yr, r4d_geti_or(a, "M", yr));
+    if (M < 65 || ar < M || asr < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_aligned(at->data, 8) || (ap & 7) || !r4d_aligned(wt->data, 16) ||
+        !r4d_aligned(ws->data, 16) || !r4d_aligned(yt->data, 16) || (yp & 7))
+        return R4D_NO(RAD_E_ALIGN);
+
+    const uint32_t m128_blks = ((uint32_t)M + 127u) / 128u;
+    const uint32_t n_blks    = (uint32_t)N / kPfBN;
+    const bool small_grid    = (m128_blks * n_blks < 96u);
+    const hipStream_t st     = (hipStream_t)stream;
+
+    if (small_grid) {
+        const uint32_t m64_blks = ((uint32_t)M + 63u) / 64u;
+        const dim3 grid(r4d_cliff_rows(m64_blks * n_blks, 1u, kPfWW), 1u, 1u);
+        if (grp == 256) {
+            return R4D_EMIT(st, (nemo_gemm_8a8_prefill_kernel<256u, 1u>), grid,
+                            dim3(kPfWW * kWave), 0, (const uint8_t*)at->data,
+                            (const float*)as->data, (const uint8_t*)wt->data,
+                            (const uint16_t*)ws->data, (uint16_t*)yt->data,
+                            (uint32_t)M, (uint32_t)K, (uint32_t)N,
+                            (uint32_t)ap, (uint32_t)asp, (uint32_t)yp);
+        }
+        return R4D_EMIT(st, (nemo_gemm_8a8_prefill_kernel<128u, 1u>), grid,
+                        dim3(kPfWW * kWave), 0, (const uint8_t*)at->data,
+                        (const float*)as->data, (const uint8_t*)wt->data,
+                        (const uint16_t*)ws->data, (uint16_t*)yt->data,
+                        (uint32_t)M, (uint32_t)K, (uint32_t)N,
+                        (uint32_t)ap, (uint32_t)asp, (uint32_t)yp);
+    }
+
+    const dim3 grid(r4d_cliff_rows(m128_blks * n_blks, 1u, kPfWW * 2u), 1u, 1u);
+    if (grp == 256) {
+        return R4D_EMIT(st, (nemo_gemm_8a8_prefill_kernel<256u, 2u>), grid,
+                        dim3(kPfWW * 2u * kWave), 0, (const uint8_t*)at->data,
+                        (const float*)as->data, (const uint8_t*)wt->data,
+                        (const uint16_t*)ws->data, (uint16_t*)yt->data,
+                        (uint32_t)M, (uint32_t)K, (uint32_t)N,
+                        (uint32_t)ap, (uint32_t)asp, (uint32_t)yp);
+    }
+    return R4D_EMIT(st, (nemo_gemm_8a8_prefill_kernel<128u, 2u>), grid,
+                    dim3(kPfWW * 2u * kWave), 0, (const uint8_t*)at->data,
+                    (const float*)as->data, (const uint8_t*)wt->data,
+                    (const uint16_t*)ws->data, (uint16_t*)yt->data,
+                    (uint32_t)M, (uint32_t)K, (uint32_t)N,
+                    (uint32_t)ap, (uint32_t)asp, (uint32_t)yp);
+}
+
 extern "C" int r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_init(const RadParam* /*p*/, int /*n_p*/,
                                                          int /*rank*/, int /*world_size*/,
                                                          void** out_inst) {

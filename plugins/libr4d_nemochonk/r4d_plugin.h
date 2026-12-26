@@ -101,6 +101,8 @@ int  r4d_rad_nemo_sdsa_dense_prep_init(const RadParam* p, int n_p, int rank, int
 void r4d_rad_nemo_sdsa_dense_prep_fini(void* inst);
 int  r4d_rad_nemo_sdsa_dense_prep(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_sdsa_dense_prep(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_sdsa_sparse_prep(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_sdsa_sparse_prep(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* Persistent chained direct-dot MXFP4 MoE decode kernels. */
 int  r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s);
@@ -228,6 +230,8 @@ static inline int r4d_nemo_i8_kpar2_pick(long long N, long long K, int allow_ext
 }
 int     r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream s);
 int     r4d_shape_nemo_gemm_i8a8_kpar2(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     r4d_rad_nemo_gemm_i8a8_prefill(const RadArgs* a, RadStream s);
+int     r4d_shape_nemo_gemm_i8a8_prefill(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_init(const RadParam* p, int n_p, int rank,
                                                   int world_size, void** out_inst);
 void    r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_fini(void* inst);

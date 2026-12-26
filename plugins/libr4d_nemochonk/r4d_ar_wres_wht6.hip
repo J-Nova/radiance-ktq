@@ -35,6 +35,25 @@
 #include "r4d_q8.h"
 #include "r4d_plugin.h"
 
+/* Entry scalar D-cache flush for pre-wait link wake and immutable coefficient preload under GFX12
+ * kernarg-ring reuse. Splits the entry basic block on an opaque uniform SGPR predicate so LLVM
+ * sinks all kernarg s_loads from s[0:1] behind s_dcache_inv + s_wait_kmcnt 0x0 (Rule 1). */
+#if defined(__HIP__) && !defined(R4D_CHAIN_SURVEY_NO_SCALAR)
+#if defined(__GFX12__)
+#define W6_CHAIN_PREWAIT_FLUSH()                                               \
+    do {                                                                       \
+        r4d_chain_flush_scalar();                                              \
+        unsigned r4d_z_ = 0u;                                                  \
+        asm volatile("" : "+s"(r4d_z_));                                       \
+        if (__builtin_expect(r4d_z_ != 0u, 0)) return;                         \
+    } while (0)
+#else
+#define W6_CHAIN_PREWAIT_FLUSH() do { r4d_chain_flush_scalar(); } while (0)
+#endif
+#else
+#define W6_CHAIN_PREWAIT_FLUSH() do {} while (0)
+#endif
+
 namespace {
 
 constexpr int      kMaxStreams = 8;
@@ -90,6 +109,14 @@ bool w6_chain_unbounded() {
 }
 
 inline long w6_align16(long v) { return (v + 15L) & ~15L; }
+
+/* Constant-payload pre-wait link wake: runs behind W6_CHAIN_PREWAIT_FLUSH() before
+ * r4d_chain_wait(), avoiding a divergent blockIdx.x PHI across tid == 0. */
+__device__ __forceinline__ void w6_link_wake(unsigned int* peer_flags, unsigned int nbw) {
+    if (threadIdx.x == 0u)
+        __hip_atomic_store(&peer_flags[3u * nbw], 1u, __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+}
 
 __device__ __forceinline__ long long w6_link_word(const long long* gate, unsigned int tid) {
     return gate && tid == 0u
@@ -469,8 +496,7 @@ void ar_wres_write_read_wht6_i8g_kernel(
     long slot_bytes, long scale_off_bytes, unsigned int nbw, long stage,
     long long* link_gate, unsigned int* gate_ctr)
 {
-    if constexpr (CH::on) r4d_chain_wait();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
+    if constexpr (CH::on) W6_CHAIN_PREWAIT_FLUSH();
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams];
@@ -486,8 +512,8 @@ void ar_wres_write_read_wht6_i8g_kernel(
     const int      lig  = lane & (kWht6Lpg - 1);
     const int      gw   = lane >> 3;
     const uint32_t c0   = tid * 8u;
-    const long long gword = w6_link_word(link_gate, tid);
 
+    if (!stage) w6_link_wake(peer_flags, nbw);
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = w6_rnd_bf16(2.0f * w6_sigm_f32(w6_coef_f32(wl, w_bf16, w_st, (int)tid)));
         const float fg = mf * w6_sigm_f32(-w6_coef_f32(rl, r_bf16, r_st, (int)tid));
@@ -496,6 +522,8 @@ void ar_wres_write_read_wht6_i8g_kernel(
         if constexpr (PORTS == 2)
             s_f2[tid] = w6_rnd_bf16(w6_sigm_f32(w6_coef_f32(r2_l, r2_bf16, r2_st, (int)tid)));
     }
+    if constexpr (CH::on) r4d_chain_wait();
+    const long long gword = w6_link_word(link_gate, tid);
 
     const float4 g1_0 = *(const float4*)(w1_g + c0);
     const float4 g1_1 = *(const float4*)(w1_g + c0 + 4u);
@@ -665,8 +693,7 @@ void ar_wres_write_readout_wht6_rmsnorm_kernel(
     long slot_bytes, long scale_off_bytes, unsigned int nbw, long stage,
     long long* link_gate, unsigned int* gate_ctr)
 {
-    if constexpr (CH::on) r4d_chain_wait();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
+    if constexpr (CH::on) W6_CHAIN_PREWAIT_FLUSH();
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams], s_fo[kMaxStreams];
@@ -680,14 +707,16 @@ void ar_wres_write_readout_wht6_rmsnorm_kernel(
     const int      lig  = lane & (kWht6Lpg - 1);
     const int      gw   = lane >> 3;
     const uint32_t c0   = tid * 8u;
-    const long long gword = w6_link_word(link_gate, tid);
 
+    if (!stage) w6_link_wake(peer_flags, nbw);
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = w6_rnd_bf16(2.0f * w6_sigm_f32(w6_coef_f32(wl, w_bf16, w_st, (int)tid)));
         const float fg = mf * w6_sigm_f32(-w6_coef_f32(rl, r_bf16, r_st, (int)tid));
         s_gamma[tid] = w6_rnd_bf16(1.0f - fg);
         s_fo[tid]    = w6_rnd_bf16(w6_sigm_f32(w6_coef_f32(ro_l, ro_bf16, ro_st, (int)tid)));
     }
+    if constexpr (CH::on) r4d_chain_wait();
+    const long long gword = w6_link_word(link_gate, tid);
 
     const float4 g0 = *(const float4*)(wo_g + c0);
     const float4 g1 = *(const float4*)(wo_g + c0 + 4u);
@@ -883,8 +912,9 @@ void ar_2rank_rmsnorm_had_quant_wht6_kernel(
     long slot_bytes, long scale_off_bytes, unsigned int nbw, long stage,
     long long* link_gate, unsigned int* gate_ctr)
 {
+    if constexpr (CH::on) W6_CHAIN_PREWAIT_FLUSH();
+    if (!stage) w6_link_wake(peer_flags, nbw);
     if constexpr (CH::on) r4d_chain_wait();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss[2][kLatWht6Waves];

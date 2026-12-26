@@ -71,6 +71,7 @@ bool is_unchained_prefill_name(const char* name) {
         return true;
     }
     return std::strcmp(name, "nemo_gemm_nt_f32_bf16_wmma") == 0 ||
+           std::strncmp(name, "nemo_gemm_i8a8_prefill_", 23) == 0 ||
            std::strncmp(name, "nemo_mqa_attn_sparse_", 21) == 0 ||
            std::strcmp(name, "nemo_gdp_chunk_k128_c64_bf16") == 0 ||
            std::strcmp(name, "nemo_dsa_token_score_fp8_h4_fast") == 0 ||
@@ -137,6 +138,7 @@ void unset_toggle_envs() {
     unsetenv("RADIANCE_NEMO_I8KPAR2_IQ8R");
     unsetenv("RADIANCE_NEMO_I8KPAR2");
     unsetenv("RADIANCE_NEMO_I8KPAR2_EXT");
+    unsetenv("RADIANCE_NEMO_I8PREFILL");
     unsetenv("RADIANCE_NEMO_KPAR2_KW");
     unsetenv("RADIANCE_NEMO_RELU2_I8G");
     unsetenv("RADIANCE_NEMO_MQA_PAIR_OQ");
@@ -158,7 +160,7 @@ void test_claims_iq8r_off(const std::string& so) {
         const auto kc2 = reinterpret_cast<int (*)()>(dlsym(h2, "rad_kernel_count"));
         const auto ka2 = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h2, "rad_kernel_at"));
         const auto ch2 = reinterpret_cast<int (*)(int)>(dlsym(h2, "rad_kernel_chain"));
-        if (!kc2 || !ka2 || !ch2 || kc2() != 276) _exit(11);
+        if (!kc2 || !ka2 || !ch2 || kc2() != 279) _exit(11);
         const int nk2 = kc2();
         const int i768 = select_kernel_idx(
             nk2, ka2, "gemm_nt_q",
@@ -178,7 +180,7 @@ void test_claims_iq8r_off(const std::string& so) {
         int st = 0;
         waitpid(pid, &st, 0);
         check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
-              "IQ8R=0 opt-out child check (276 kernels, no iq8r claims)");
+              "IQ8R=0 opt-out child check (279 kernels, no iq8r decode claims)");
     }
 }
 
@@ -210,8 +212,8 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_nemochonk") == 0,
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn && sc_fn() == 48, "rad_kernel_schema_count == 48");
-    check(kc_fn && kc_fn() == 285, "rad_kernel_count == 285 (192 base + 93 host twins)");
+    check(sc_fn && sc_fn() == 49, "rad_kernel_schema_count == 49");
+    check(kc_fn && kc_fn() == 288, "rad_kernel_count == 288 (195 base + 93 host twins)");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -261,8 +263,8 @@ void test_claims(const std::string& so) {
                 check(p2p == nullptr, "non-AR kernel omits RAD_FACT_P2P");
             }
         }
-        check(n_chained == 233, "233 chained kernels (includes default-ON IQ8R and non-ov N-rank WHT6)");
-        check(n_unchained == 52, "52 unchained prefill/overlap kernels");
+        check(n_chained == 234, "234 chained kernels (includes default-ON IQ8R, non-ov N-rank WHT6, sdsa_sparse_prep)");
+        check(n_unchained == 54, "54 unchained prefill/overlap kernels");
         check(n_coll == 186, "186 collective kernels (93 P2P + 93 host twins)");
         check(n_coll_early == 132, "132 early-releasing collective kernels (rad_kernel_collective == 2)");
         check(n_coll_ov == 42, "42 overlap=1 concurrent collective kernels (21 P2P + 21 host)");
@@ -584,6 +586,37 @@ void test_claims(const std::string& so) {
                      "nemo_mqa_attn_sparse_stock_h32_bq2_h256_fp8ds", 0, 1, 0);
         assert_claim("nemo_mqa_attn_sparse", mqa32_p, 1,
                      "nemo_mqa_attn_sparse_h32_bq2_h256_fp8ds", 0, 1, 0);
+
+        /* 7. Round 2 PR-4A claims: sdsa_sparse_prep (Nano & Flash) + MXFP4 down K=1024/K=4096. */
+        for (int idx_k : {3072, 5632}) {
+            const int heads = (idx_k == 5632) ? 8 : 4;
+            const std::vector<RadParam> sp_p = {
+                RAD_INT("M", 4), RAD_INT("head_dim", 256), RAD_INT("idx_n", 128),
+                RAD_INT("idx_k", idx_k), RAD_INT("heads", heads), RAD_INT("block_size", 16),
+                RAD_STR("dtype", "bf16"),
+            };
+            assert_claim("sdsa_sparse_prep", sp_p, 1, "nemo_sdsa_sparse_prep", 0, 1, 2);
+            const int idx = select_kernel_idx(nk, ka_fn, "sdsa_sparse_prep", sp_p, 1);
+            if (idx >= 0 && ka_fn(idx)->opd_shape) {
+                RadOpdDesc d4{}, d9{}, d10{};
+                check(ka_fn(idx)->opd_shape(sp_p.data(), (int)sp_p.size(), 4, &d4) == RAD_OK &&
+                      d4.shape[0] == 128 + heads && d4.shape[1] == idx_k,
+                      "sdsa_sparse_prep opd_shape(4) wkw");
+                check(ka_fn(idx)->opd_shape(sp_p.data(), (int)sp_p.size(), 9, &d9) == RAD_OK &&
+                      d9.shape[0] == 4 && d9.shape[1] == 128 + heads,
+                      "sdsa_sparse_prep opd_shape(9) kw_tmp");
+                check(ka_fn(idx)->opd_shape(sp_p.data(), (int)sp_p.size(), 10, &d10) == RAD_OK &&
+                      d10.shape[0] == 4 && d10.shape[1] == heads,
+                      "sdsa_sparse_prep opd_shape(10) gate");
+            }
+        }
+        for (int K : {1024, 4096}) {
+            assert_claim("moe_mxfp4_down_decode",
+                         { RAD_INT("M", 4), RAD_INT("N", 768), RAD_INT("K", K),
+                           RAD_INT("n_expert", 256), RAD_INT("top_k", 10),
+                           RAD_STR("dtype", "mxfp4a8") },
+                         1, "nemo_moe_mxfp4_down_decode", 0, 1, 2);
+        }
     }
 
     if (kfd_fn) {
@@ -620,7 +653,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (48 schemas, 285 kernels [192+93 host], 276 IQ8R=0, ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (49 schemas, 286 kernels [193+93 host], 277 IQ8R=0, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

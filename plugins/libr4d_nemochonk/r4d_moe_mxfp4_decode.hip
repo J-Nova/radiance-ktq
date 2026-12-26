@@ -707,9 +707,16 @@ void moe_mxfp4_down_decode_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
+template <int GPL, bool PACKED>
+struct MxStreamAct { mx_u32x4 q[GPL * 2]; float s[GPL]; };
+template <int GPL>
+struct MxStreamAct<GPL, false> { uint32_t h[GPL * 16]; float s[GPL]; };
+
 /* The down projection where a wave covers up to 1024 * GPL of K (GPL groups of 32 a lane),
- * for the short expert runs of decode and verify steps. PARTIAL=true guards group g >= 1 with
- * lane + 32 * g < n_grp (for example Flash-422B WS4 K=1792, 56 groups).
+ * for the short expert runs of decode and verify steps. GPL=1 covers K=1024 (Nano TP4),
+ * GPL=2 covers K=2048 (Nano TP2) and partial K=1792 (Flash-422B WS4, PARTIAL=true guards
+ * group g >= 1 with lane + 32 * g < n_grp), and GPL=4 covers K=4096 (Nano TP1) using packed
+ * 32-bit E4M3 activations (v_dot4_f32_fp8_fp8 on GFX12) to stay scratch-free in registers.
  *
  * At these heights the launch is bound by how many weight bytes are in flight, not by arithmetic.
  * So the weights never wait for the activations (moe_mxfp4_down_decode_kernel holds them back to
@@ -719,7 +726,7 @@ void moe_mxfp4_down_decode_kernel(
  * column buffers alternate by name: copying a buffer would wait for its load.
  * Sums run in moe_mxfp4_down_decode_kernel's order, so the output is bit-identical to it. */
 template <int GPL, bool PARTIAL, class CH>
-__global__ __launch_bounds__(128) R4D_WAVES(8)
+__global__ __launch_bounds__(128) R4D_WAVES(GPL >= 4 ? 7 : 8)
 void moe_mxfp4_down_stream_kernel(
     const uint8_t* __restrict__ aq,
     const float*   __restrict__ as,
@@ -751,12 +758,8 @@ void moe_mxfp4_down_stream_kernel(
     const int total = n_act * m.N; /* columns over every active expert */
     const int c_end = (int)(((long)total * (wave + 1)) / waves);
 
+    constexpr bool kPackedAct = (R4D_MX_USE_DOT4_FP8 != 0) || (GPL >= 4);
     struct Col { mx_u32x4 w[GPL]; uint32_t e[GPL]; };
-#if R4D_MX_USE_DOT4_FP8
-    struct Act { mx_u32x4 q[GPL * 2]; float s[GPL]; };
-#else
-    struct Act { uint32_t h[GPL * 16]; float s[GPL]; };
-#endif
 
     for (int c = (int)(((long)total * wave) / waves); c < c_end;) {
         const int act_i = c / m.N;
@@ -791,54 +794,54 @@ void moe_mxfp4_down_stream_kernel(
             Col b0, b1;
             fetch(b0, 0);
             fetch(b1, 1);
-            Act a[2];
-#if R4D_MX_USE_DOT4_FP8
+            MxStreamAct<GPL, kPackedAct> a[2];
+            if constexpr (kPackedAct) {
 #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const uint8_t* const ar = aq + (long)(rs + (two ? r : 0)) * m.qr + lane * 32;
-                const float*   const sr = as + (long)(rs + (two ? r : 0)) * m.sr + lane;
+                for (int r = 0; r < 2; ++r) {
+                    const uint8_t* const ar = aq + (long)(rs + (two ? r : 0)) * m.qr + lane * 32;
+                    const float*   const sr = as + (long)(rs + (two ? r : 0)) * m.sr + lane;
 #pragma unroll
-                for (int g = 0; g < GPL; ++g) {
-                    if (!PARTIAL || g == 0 || (lane + g * 32) < n_grp) {
-                        a[r].q[2 * g]     = *(mx_gv4)(ar + g * 1024);
-                        a[r].q[2 * g + 1] = *(mx_gv4)(ar + g * 1024 + 16);
-                        a[r].s[g]         = ((mx_gf32)sr)[g * 32];
-                    } else {
-                        a[r].q[2 * g]     = mx_u32x4{ 0u, 0u, 0u, 0u };
-                        a[r].q[2 * g + 1] = mx_u32x4{ 0u, 0u, 0u, 0u };
-                        a[r].s[g]         = 0.0f;
+                    for (int g = 0; g < GPL; ++g) {
+                        if (!PARTIAL || g == 0 || (lane + g * 32) < n_grp) {
+                            a[r].q[2 * g]     = *(mx_gv4)(ar + g * 1024);
+                            a[r].q[2 * g + 1] = *(mx_gv4)(ar + g * 1024 + 16);
+                            a[r].s[g]         = ((mx_gf32)sr)[g * 32];
+                        } else {
+                            a[r].q[2 * g]     = mx_u32x4{ 0u, 0u, 0u, 0u };
+                            a[r].q[2 * g + 1] = mx_u32x4{ 0u, 0u, 0u, 0u };
+                            a[r].s[g]         = 0.0f;
+                        }
+                    }
+                }
+            } else {
+                mx_u32x4 raw[2][GPL * 2];
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const uint8_t* const ar = aq + (long)(rs + (two ? r : 0)) * m.qr + lane * 32;
+                    const float*   const sr = as + (long)(rs + (two ? r : 0)) * m.sr + lane;
+#pragma unroll
+                    for (int g = 0; g < GPL; ++g) {
+                        if (!PARTIAL || g == 0 || (lane + g * 32) < n_grp) {
+                            raw[r][2 * g]     = *(mx_gv4)(ar + g * 1024);
+                            raw[r][2 * g + 1] = *(mx_gv4)(ar + g * 1024 + 16);
+                            a[r].s[g]         = ((mx_gf32)sr)[g * 32];
+                        } else {
+                            raw[r][2 * g]     = mx_u32x4{ 0u, 0u, 0u, 0u };
+                            raw[r][2 * g + 1] = mx_u32x4{ 0u, 0u, 0u, 0u };
+                            a[r].s[g]         = 0.0f;
+                        }
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                    for (int i = 0; i < GPL * 8; ++i) {
+                        const uint32_t v = raw[r][i >> 2][i & 3];
+                        a[r].h[2 * i]     = mx_fp8_pair_h2<false>(v);
+                        a[r].h[2 * i + 1] = mx_fp8_pair_h2<true>(v);
                     }
                 }
             }
-#else
-            mx_u32x4 raw[2][GPL * 2];
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const uint8_t* const ar = aq + (long)(rs + (two ? r : 0)) * m.qr + lane * 32;
-                const float*   const sr = as + (long)(rs + (two ? r : 0)) * m.sr + lane;
-#pragma unroll
-                for (int g = 0; g < GPL; ++g) {
-                    if (!PARTIAL || g == 0 || (lane + g * 32) < n_grp) {
-                        raw[r][2 * g]     = *(mx_gv4)(ar + g * 1024);
-                        raw[r][2 * g + 1] = *(mx_gv4)(ar + g * 1024 + 16);
-                        a[r].s[g]         = ((mx_gf32)sr)[g * 32];
-                    } else {
-                        raw[r][2 * g]     = mx_u32x4{ 0u, 0u, 0u, 0u };
-                        raw[r][2 * g + 1] = mx_u32x4{ 0u, 0u, 0u, 0u };
-                        a[r].s[g]         = 0.0f;
-                    }
-                }
-            }
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-#pragma unroll
-                for (int i = 0; i < GPL * 8; ++i) {
-                    const uint32_t v = raw[r][i >> 2][i & 3];
-                    a[r].h[2 * i]     = mx_fp8_pair_h2<false>(v);
-                    a[r].h[2 * i + 1] = mx_fp8_pair_h2<true>(v);
-                }
-            }
-#endif
             auto column = [&](const Col& b, int i) {
                 float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll
@@ -846,31 +849,31 @@ void moe_mxfp4_down_stream_kernel(
                     if (!PARTIAL || g == 0 || (lane + g * 32) < n_grp) {
                         const float ws = mx_e8m0_f32((uint8_t)b.e[g]);
                         float g0 = 0.0f, g1 = 0.0f;
-#if R4D_MX_USE_DOT4_FP8
-                        const mx_u32x4 a0_lo = a[0].q[2 * g];
-                        const mx_u32x4 a0_hi = a[0].q[2 * g + 1];
-                        const mx_u32x4 a1_lo = a[1].q[2 * g];
-                        const mx_u32x4 a1_hi = a[1].q[2 * g + 1];
-                        mx_dot8_e4m3_2(b.w[g][0], a0_lo[0], a0_lo[1], a1_lo[0], a1_lo[1], g0, g1);
-                        mx_dot8_e4m3_2(b.w[g][1], a0_lo[2], a0_lo[3], a1_lo[2], a1_lo[3], g0, g1);
-                        mx_dot8_e4m3_2(b.w[g][2], a0_hi[0], a0_hi[1], a1_hi[0], a1_hi[1], g0, g1);
-                        mx_dot8_e4m3_2(b.w[g][3], a0_hi[2], a0_hi[3], a1_hi[2], a1_hi[3], g0, g1);
-                        acc0 = fmaf(g0 * kMxE4M3Scale, ws * a[0].s[g], acc0);
-                        acc1 = fmaf(g1 * kMxE4M3Scale, ws * a[1].s[g], acc1);
-#else
+                        if constexpr (kPackedAct) {
+                            const mx_u32x4 a0_lo = a[0].q[2 * g];
+                            const mx_u32x4 a0_hi = a[0].q[2 * g + 1];
+                            const mx_u32x4 a1_lo = a[1].q[2 * g];
+                            const mx_u32x4 a1_hi = a[1].q[2 * g + 1];
+                            mx_dot8_e4m3_2(b.w[g][0], a0_lo[0], a0_lo[1], a1_lo[0], a1_lo[1], g0, g1);
+                            mx_dot8_e4m3_2(b.w[g][1], a0_lo[2], a0_lo[3], a1_lo[2], a1_lo[3], g0, g1);
+                            mx_dot8_e4m3_2(b.w[g][2], a0_hi[0], a0_hi[1], a1_hi[0], a1_hi[1], g0, g1);
+                            mx_dot8_e4m3_2(b.w[g][3], a0_hi[2], a0_hi[3], a1_hi[2], a1_hi[3], g0, g1);
+                            acc0 = fmaf(g0 * kMxE4M3Scale, ws * a[0].s[g], acc0);
+                            acc1 = fmaf(g1 * kMxE4M3Scale, ws * a[1].s[g], acc1);
+                        } else {
 #pragma unroll
-                        for (int q = 0; q < 4; ++q) {
-                            uint32_t h[4];
-                            mx_unpack8_f16(b.w[g][q], h[0], h[1], h[2], h[3]);
+                            for (int q = 0; q < 4; ++q) {
+                                uint32_t h[4];
+                                mx_unpack8_f16(b.w[g][q], h[0], h[1], h[2], h[3]);
 #pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                g0 = mx_fdot2(h[j], a[0].h[g * 16 + q * 4 + j], g0);
-                                g1 = mx_fdot2(h[j], a[1].h[g * 16 + q * 4 + j], g1);
+                                for (int j = 0; j < 4; ++j) {
+                                    g0 = mx_fdot2(h[j], a[0].h[g * 16 + q * 4 + j], g0);
+                                    g1 = mx_fdot2(h[j], a[1].h[g * 16 + q * 4 + j], g1);
+                                }
                             }
+                            acc0 = fmaf(g0, ws * a[0].s[g], acc0);
+                            acc1 = fmaf(g1, ws * a[1].s[g], acc1);
                         }
-                        acc0 = fmaf(g0, ws * a[0].s[g], acc0);
-                        acc1 = fmaf(g1, ws * a[1].s[g], acc1);
-#endif
                     }
                 }
                 acc0 = mx_wave_sum_f(acc0);
@@ -1092,12 +1095,18 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs* a, RadStream s)
              (const int32_t*)tsor->data, (const int32_t*)toff->data,                               \
              w[1]->data, sc[1]->data, (uint16_t*)ty->data, m)
     const bool chained = mx_chain_ok(ch, gw);
+    if (K == 1024)
+        return chained ? MX_DN_EMIT(moe_mxfp4_down_stream_kernel<1, false, r4dchain>)
+                       : MX_DN_EMIT(moe_mxfp4_down_stream_kernel<1, false, R4dUnchained>);
     if (K == 2048)
         return chained ? MX_DN_EMIT(moe_mxfp4_down_stream_kernel<2, false, r4dchain>)
                        : MX_DN_EMIT(moe_mxfp4_down_stream_kernel<2, false, R4dUnchained>);
     if (K > 1024 && K < 2048 && (K % 32) == 0)
         return chained ? MX_DN_EMIT(moe_mxfp4_down_stream_kernel<2, true, r4dchain>)
                        : MX_DN_EMIT(moe_mxfp4_down_stream_kernel<2, true, R4dUnchained>);
+    if (K == 4096)
+        return chained ? MX_DN_EMIT(moe_mxfp4_down_stream_kernel<4, false, r4dchain>)
+                       : MX_DN_EMIT(moe_mxfp4_down_stream_kernel<4, false, R4dUnchained>);
     return chained ? MX_DN_EMIT(moe_mxfp4_down_decode_kernel<r4dchain>)
                    : MX_DN_EMIT(moe_mxfp4_down_decode_kernel<R4dUnchained>);
 #undef MX_DN_EMIT
