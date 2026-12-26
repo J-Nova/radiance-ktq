@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* nemotron35_decision_ktq_claim_test.cpp -- verify ABI 52 claim exports for nemotron35_decision_ktq.so. */
+/* nemotron35_decision_ktq_claim_test.cpp -- verify ABI 53 claim exports for nemotron35_decision_ktq.so. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>

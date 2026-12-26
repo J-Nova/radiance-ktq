@@ -1,6 +1,6 @@
 # qwen4-35b-a3b-ktq-df2.recipe -- Qwen/Qwen4-35B-A3B (rev 849378c8) with a DFlash2 drafter
-# (RadixArk/Qwen4-35B-A3B-Dflash2) in place of the native MTP head, served by qwen4moe_ktq
-# over an exllamav3 output level <level>.
+# (RadixArk/Qwen4-35B-A3B-Dflash2) in place of the native MTP head, served by qwen4_ktq
+# over a KTQ output level <level>.
 #
 # Imports KTQ (codebook mad) trellises for all 40 trunk layers (attention, GDN, 256 routed
 # experts, shared experts) and lm_head. Quantizes the 5-layer DFlash2 drafter linears to MXFP4

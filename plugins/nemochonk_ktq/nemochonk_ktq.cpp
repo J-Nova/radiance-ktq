@@ -2,30 +2,31 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for KTQ-v1 + MXFP4 + libr4d_nemochonk.
-/* nemochonk_ktq.cpp: Mistral Large 5 (NemoChonk-Nano-95B-A7B-Preview) KTQ architecture plugin.
+/* nemochonk_ktq.cpp: Mistral Large 5 (NemoChonk-Nano-95B and Flash-422B) KTQ architecture plugin.
  *
  * Schedule:
- *   `hybrid_layer_pattern` has one character per sublayer (72 total): `M` (GDP linear attention),
- *   `*` (sparse attention, SDSA), `-` (dense FFN), and `E` (shortcut MoE). Each block pairs one
- *   mixer with the immediately following FFN symbol, if present (40 blocks: 4 M-, 8 M, 8 *E,
- *   20 ME). Mixer tensors use the mixer sublayer index, dense FFN tensors use the `-` index, and
- *   shortcut MoE tensors use their mixer's index.
+ *   `hybrid_layer_pattern` has one character per sublayer (72 on Nano-95B, 92 on Flash-422B):
+ *   `M` (GDP linear attention), `*` (sparse attention, SDSA), `-` (dense FFN), and `E` (shortcut MoE).
+ *   Each block pairs one mixer with the immediately following FFN symbol, if present (40 blocks on
+ *   Nano-95B: 4 M-, 8 M, 8 *E, 20 ME; 52 blocks on Flash-422B). Mixer tensors use the mixer sublayer
+ *   index, dense FFN tensors use the `-` index, and shortcut MoE tensors use their mixer's index.
  *
  * Wide residual:
- *   Three streams live in one [T, 3 * 3072] buffer (rad_block_wide_resid.h). The embedding enters
- *   every stream. Each block runs:
+ *   Three streams live in one [T, 3 * n_embd] buffer (rad_block_wide_resid.h; n_embd = 3072 on
+ *   Nano-95B, 5632 on Flash-422B). The embedding enters every stream. Each block runs:
  *     M / *   x = norm(read(S)) -> mixer -> write(S)
  *     M-      then x = norm(read(S)) -> dense FFN -> write(S)
  *     ME / *E x_mix = norm(read(S)), x_route = norm(shortcut_read(S)) from block input;
  *             mixer -> write(S); x_ffn = norm(read(S));
  *             U = routed(x_route) + shared(x_ffn) -> write(S)
- *   The final readout, model norm, and untied head emit F32 logits from BF16 operands.
+ *   The final readout, model norm, and untied head (BF16/FP8/int8/ktqi) emit F32 logits.
  *
  * Blocks and towers:
  *   - GDP linear attention: rad_block_gdp.h (GdpQ) with anchor-form speculative decode support.
  *   - Sparse attention: rad_block_sdsa.h (Sdsa) with BF16 or FP8 core KV cache.
  *   - Shortcut latent MoE and dense FFN: rad_block_latent_moe_ktq.h (NemoChonkMoe, NemoChonkDense).
- *   - Serial and coupled MTP draft head: rad_block_ml5_mtp.h (Ml5Mtp) at layer index n_sub (72).
+ *   - Speculation: DFlash-2 external drafter (rad_block_dflash2_ktq.h) or serial/coupled MTP draft
+ *     head (rad_block_ml5_mtp.h, Ml5Mtp) at layer index n_sub.
  *   - Pixtral BF16 vision tower: rad_block_vision.h (PixtralNative, ImageRows).
  *
  * Metadata contract:
@@ -1201,7 +1202,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.moe_cfg.rows = g.max_tok > moe_pass_cap ? moe_pass_cap : g.max_tok;
     m.mtp_moe_cfg.rows = m.moe_cfg.rows;
-    /* The routed and shared updates are summed in the wide write (sec.4.5), not in the MoE. */
+    /* The routed and shared updates are summed in the wide write, not in the MoE. */
     m.moe_cfg.combine = false;
     m.mtp_moe_cfg.combine = false;
     /* Keep GlmRouter collective-free whenever dual-lane prefill overlap can run on lane 1. */

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schema, kernel row, and ABI 52 exports for libr4d_qwen4_prefill.
+/* r4d_rows.cpp -- op schema, kernel row, and ABI 53 exports for libr4d_qwen4_prefill.
  *
  * Pure host C++ (no <hip/hip_runtime.h>), so host unit tests and schema checks build without ROCm.
- * Declares the exact stock ABI 52 schema for attn_paged_gate_had_quant (matching
+ * Declares the exact stock ABI 53 schema for attn_paged_gate_had_quant (matching
  * abi/rad_op_schemas.h for zero rad-schemas disagreements).
  */
 

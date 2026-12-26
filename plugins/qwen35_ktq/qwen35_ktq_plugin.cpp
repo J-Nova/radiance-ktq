@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* qwen35_ktq_plugin.cpp -- multi-claim ABI 52 architecture plugin for Qwen 3.5 / 3.6 / 3.8
+/* qwen35_ktq_plugin.cpp -- multi-claim ABI 53 architecture plugin for Qwen 3.5 / 3.6 / 3.8
  * dense (`qwen35`) and routed MoE (`qwen35moe`, e.g. Ornith-1.5-35B-A3B) KTQ containers.
  *
  * One .so exports both `(arch_id, "ktq")` claims via RAD_ARCH_PLUGIN_CLAIMS_NAMED with

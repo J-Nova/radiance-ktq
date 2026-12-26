@@ -4,7 +4,7 @@
 // Derived from StillDeadcode/radiance arch/bailing_hybrid and kernels/libr4d (v2.9.0), modified for KTQ.
 /* bailing_ktq.cpp -- Ling-3.0 / LingSante (bailing_hybrid) KTQ architecture plugin.
  *
- * Implements Plugin ABI 52 for ("bailinghybrid", "ktq") and legacy ("bailinghybrid", "exl3"):
+ * Implements Plugin ABI 53 for ("bailinghybrid", "ktq") and legacy ("bailinghybrid", "exl3"):
  *   - 42-layer hybrid trunk: 35 Kimi Delta Attention (KDA) layers and 7 dense MLA layers
  *     (groups of 6 by default). Layers 0..dense_layers-1 run dense SwiGLU MLP (MlpKTQ).
  *     Routed layers dense_layers..n_layer-1 run MoeQKTQ (KTQ routed experts with GlmRouter
@@ -24,7 +24,7 @@
  *     (or stock VisionTower when disable_merger_proj is false and out_hidden_size == hidden_size),
  *     and falls back cleanly to text-only serving when vision weights are absent.
  *     MLA RoPE uses 1-D gptj positions (exact for text; Bailing 3-D video_rope uses contiguous
- *     mrope_section [8, 12, 12] with interleaved gptj pairs, whereas stock v2.11.0 imrope_gptj
+ *     mrope_section [8, 12, 12] with interleaved gptj pairs, whereas stock v2.13.0 imrope_gptj
  *     interleaves sections and requires s0 >= s1, s2).
  */
 #include <cmath>

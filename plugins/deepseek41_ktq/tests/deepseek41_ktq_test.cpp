@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Nunze
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* deepseek41_ktq_test.cpp -- synthetic world=8 host unit test for deepseek41_ktq (ABI 52):
+/* deepseek41_ktq_test.cpp -- synthetic world=8 host unit test for deepseek41_ktq (ABI 53):
  * verifies probe(), declare(), and step() with 4-class _mod4 KTQ ETP, native mxfp4a8 DSpark,
  * L.e_gather RAD_RANGE arena-lending declaration, IQR dense GEMM, and RAD_OP_OPT fallback. */
 #define RAD_ARCH_NO_EXPORTS 1
@@ -577,7 +577,7 @@ static void test_tp8_all_fusions_and_dspark_fast() {
     bctx.max_tok = 96;
     bctx.max_seqs = 8;
     bctx.max_ctx = 512;
-    bctx.max_spec = 8; /* max_spec > blk (5): relaxed per upstream PR #1432 */
+    bctx.max_spec = 8; /* max_spec > blk (5): relaxed per upstream Radiance PR #1432 */
     bctx.dspark_walk = 1;
 
     assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
@@ -693,7 +693,7 @@ static void test_tp8_all_fusions_and_dspark_fast() {
         assert(fc.snaps.size() == 2); /* 1 Engram tok group + 1 compressor tail group */
     }
 
-    /* Verify attention-zero rank omits rotary tables (PR #1369) and shape_probe shrinks index_score (PR #1368). */
+    /* Verify attention-zero rank omits rotary tables (upstream Radiance PR #1369). */
     {
         RadBuilder zb{}; zb.kv_block = 2; zb.encs = fb.encs;
         MetaPack zmp = make_meta(true);
@@ -1444,7 +1444,7 @@ static void test_ar_mhc_pcn_row_caps_tp3_tp4_tp8() {
     unsetenv("RADIANCE_DS41_GQ");
     unsetenv("RADIANCE_DS41_K1");
 
-    /* Stock Radiance v2.12.0 kernelcommon/rad_ar_entry.h caps 3/4-rank
+    /* Stock Radiance v2.13.0 kernelcommon/rad_ar_entry.h caps 3/4-rank
      * ar_mhc_post_collapse_rmsnorm at M <= 32, while libr4d_deepseek41 supports M <= 64 at 8 ranks.
      * Verify declared M bounds and step() handoff/fallback across T = 32, 33, 64, 65, 87, 96. */
     auto check_declared_cap = [](const RadBuilder& fb, const char* op_name, int expected_ops,

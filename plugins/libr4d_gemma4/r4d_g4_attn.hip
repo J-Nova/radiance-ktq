@@ -6,11 +6,12 @@
  *      0-spill NS=2 DQ=128 split-KV BF16/F16 WMMA decode/verify (256 threads = 8 waves,
  *      4 row groups x 2 head-dim slices = 64 query rows/WG, ~29 KiB LDS) + chained merge.
  *      Replaces unchained scalar attn_window on Gemma 4 E4B (gqa=4, W=512) & E2B (gqa=8, W=512).
- *   2. g4_attn_h512_scalar (attn_paged_qrow gqa=16 & attn_paged gqa=4/8/16, head_dim=512):
- *      Chained 0-spill scalar split-KV decode/verify (R=16, BK=16, 256 threads) + chained merge.
- *      Eliminates 12B TP1 gqa=16 qrow chain breaks and E4B/E2B global attn_paged drains.
+ *   2. g4_attn_h512_wmma (attn_paged & attn_paged_qrow, head_dim=512, gqa=4/8/16):
+ *      0-spill NS=4 DQ=128 split-KV BF16/F16 WMMA decode/verify (256 threads = 8 waves,
+ *      2 row groups x 4 head-dim slices = 32 query rows/WG) + chained merge.
+ *      Replaces unchained 2-WG scalar attn_window on Gemma 4 31B/12B and E4B/E2B global layers.
  *
- * Uses ext_vector_type staging registers (g4_u32x4) to prevent LLVM 22/24 scratch promotion.
+ * Uses ext_vector_type staging registers (u32x4) to prevent LLVM 22/24 scratch promotion.
  * Must compile with -ffp-contract=off.
  */
 
@@ -40,7 +41,7 @@ constexpr int kH256R         = 64;   /* RG=4 x 16 query rows per WG (NS=2, DQ=12
 constexpr int kH512R         = 32;   /* RG=2 x 16 query rows per WG (NS=4, DQ=128 WMMA) */
 constexpr int kH256PartCap   = 128;  /* unbounded split-KV block budget for h256 WMMA */
 constexpr int kH256PartBound = 32;   /* bounded chain_room() budget (32 * 8 = 256 waves) */
-constexpr int kH512PartCap   = 192;  /* unbounded split-KV block budget for h512 scalar */
+constexpr int kH512PartCap   = 192;  /* unbounded split-KV block budget for h512 WMMA */
 constexpr int kH512PartBound = 48;   /* bounded chain_room() budget (48 * 8 = 384 waves) */
 
 typedef short        v8s   __attribute__((ext_vector_type(8)));

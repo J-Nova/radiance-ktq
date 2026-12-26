@@ -1,5 +1,5 @@
 # ling-32-air-ktq-v-mtp.recipe -- inclusionAI/Ling-3.2-air (bailinghybrid) with native
-# 1-layer MTP (blk.42.*) and complete BF16 vision/video tower (v.*) over an exllamav3
+# 1-layer MTP (blk.42.*) and complete BF16 vision/video tower (v.*) over a
 # KTQ output level <level>.
 #
 #   tools/ktq_level_stamp.py <level>

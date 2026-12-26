@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# plugins/nemotronh_ktq/CMakeLists.txt -- Nemotron-H (nemotron_h_omni/puzzle) KTQ architecture plugin (ABI 52).
+# plugins/nemotronh_ktq/CMakeLists.txt -- Nemotron-H (nemotron_h_omni/puzzle) KTQ architecture plugin (ABI 53).
 
 rad_add_plugin(nemotronh_ktq architectures
   SOURCES nemotronh_ktq.cpp

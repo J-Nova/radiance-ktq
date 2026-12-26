@@ -3,12 +3,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
-// r4d_ihc.h -- the independent hyper-connection's device pieces, shared by ihc_pre
-// (r4d_ihc_bf16.hip), the fused junction rmsnorm_ihc_junction (same unit) and its all-reduce twin
-// ar_rmsnorm_ihc_junction (r4d_ar_ihc_junction.hip). One summation order for all of them, so the
-// fused rows are ihc_pre's bytes.
+// r4d_ihc.h -- the independent hyper-connection's device pieces, shared by stock libr4d.so's
+// ihc_pre and rmsnorm_ihc_junction and this library's all-reduce twin ar_rmsnorm_ihc_junction
+// (r4d_ar_ihc_junction.hip). One summation order for all of them, so the fused rows match ihc_pre.
 //
-// ihc_pre's order (WP16.2; the scalar kernel it replaced strided single columns by 256 threads):
+// ihc_pre's order:
 // a workgroup of kIhcThreads = 512 a token row. The row's W = hc * n values are pieces of eight
 // consecutive values (the last one shorter when W % 8 != 0); thread t owns pieces t, t + 512, ...
 // and keeps rows + 1 f32 sums: for each projection j, fn[j][c] * f[c], and f[c]^2, each product
@@ -21,7 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include "r4d_common.h"
-#include "r4d_q8.h"   // q8_row_had_i8g: the next norm's rotated int8 codes (G-3b)
+#include "r4d_q8.h"   // q8_row_had_i8g: the next norm's rotated int8 codes
 
 namespace r4d_ihc {
 
@@ -370,7 +369,7 @@ __device__ __forceinline__ void junction_row_split(JuncLds<HC, POST>& L, uint16_
     }
 }
 
-// A junction launch's operands, checked (r4d_ihc_junction_args, r4d_ihc_bf16.hip): the plain row
+// A junction launch's operands, checked (r4d_ihc_junction_args in stock libr4d.so): the plain row
 // and the all-reduce twin read the same list.
 struct R4dIhcJunction {
     uint16_t* a = nullptr;

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_gemma4_gpu_test.cpp -- RDNA 4 GPU parity tests and optional microbench for every kernel
  * in libr4d_gemma4.so:
- *   1. g4_rmsnorm_quant_i8: plain, res, res+w_post, res+w_post+scalar (f32/bf16 weights),
+ *   1. g4_rmsnorm_quant_i8 & g4_sandwich_rmsnorm: plain, res, res+w_post, res+w_post+scalar (f32/bf16 weights),
  *      M=1/7/40, chain=0 vs chain=1, 0-ULP bit-exact vs 256-lane CPU reference.
  *   2. g4_logits_gemm_i8: r4d.i8lm.r128 relayout/unrelayout, M=1/2 MVM & M=3/7/16/40/70 WMMA,
  *      V=65536 cliff shape, chain=0 vs chain=1, exact vs FP32 CPU reference.
@@ -11,10 +11,10 @@
  *   4. g4_q_norm_rope: hd=128/256/512, rotary and Gemma-4 proportional head ladder, f32/bf16
  *      weights, wadd=1.0, chain=0 vs chain=1, exact vs CPU reference.
  *   5. g4_attn_h256_wmma (gqa=4/8, W=512, bf16/i8 KV, paged & qrow, split-KV) and
- *      g4_attn_h512_scalar (gqa=4/8/16, bf16/i8 KV, paged & qrow, split-KV), chain=0 vs chain=1,
+ *      g4_attn_h512_wmma (gqa=4/8/16, bf16/i8 KV, paged & qrow, split-KV), chain=0 vs chain=1,
  *      against exact FP64 CPU attention reference.
- *   6. g4_ar_sandwich_rmsnorm (TP2 loopback P2P + _host, real 2-GPU P2P when dev_count >= 2,
- *      TP4 loopback one-shot M=1 & two-shot M=7) and g4_ar_rmsnorm_quant_i8_4rank (TP4 M=1/4),
+ *   6. g4_ar_sandwich_rmsnorm, g4_ar_sandwich_rmsnorm_rot (TP2 loopback P2P + _host, real 2-GPU P2P when dev_count >= 2,
+ *      TP4 loopback one-shot M=1 & two-shot M=7), and g4_ar_rmsnorm_quant_i8_4rank (TP4 M=1/4),
  *      0-ULP bit-exact across ranks, chain modes, and 256-lane CPU reference.
  *   7. Opt-in RADIANCE_G4_BENCH=1 microbench reporting median us/launch.
  */

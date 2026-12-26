@@ -320,7 +320,7 @@ struct WideRead2 {
 /* Write port with retention: S_k = gamma_k S_k + beta_k U, U = u (+ u2).
  * When `fuse_ar` is true at TP2, `branch` is this rank's partial sum and `branch2` (optional) is
  * either replicated (`reduce_u2 = false`) or partial (`reduce_u2 = true`). Standalone `ar_wres_write`
- * adds partial `u2` locally before the all-reduce (stock v2.11.0 semantics), while fused
+ * adds partial `u2` locally before the all-reduce (stock semantics), while fused
  * `ar_wres_write_read*` and `ar_wres_write_readout_rmsnorm` handle both modes via `reduce_u2`. */
 struct WideWrite {
     struct Src {
@@ -510,7 +510,7 @@ struct WideWrite {
                 }
             }
         }
-        /* Stock v2.11.0 exact-wire TP2 prefill AR + wide-residual write + 1/2-port read + FWHT128
+        /* Stock exact-wire TP2 prefill AR + wide-residual write + 1/2-port read + FWHT128
          * + i8g (lossless ARC2 coded P2P + non-temporal S streaming). Sums u + u2 locally before
          * all-reduce, so u2 is eligible only when both branches need reduction (!u2 || red_u2). */
         if (fuse_ar && g.world == 2 && g.wire_exact != 0 && WideResid::n_ok(g.n_embd) &&

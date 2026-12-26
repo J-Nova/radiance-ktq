@@ -3,10 +3,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 rkcth
 // Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
-/* rad_block_dflash2.h -- the DFlash2 block-diffusion drafter, bf16.
+/* rad_block_dflash2_ktq.h -- the DFlash2 block-diffusion drafter, bf16.
  *
  * A small transformer that proposes a whole block of tokens in one forward pass. Compared with
- * the MTP head (rad_block_mtp_q.h):
+ * the MTP head (rad_block_mtp_ktq.h):
  *
  *     MTP        depth d costs d chained forwards; round i+1 embeds round i's token.
  *     DFlash2    depth d costs one forward over d+1 positions: the anchor token plus d mask
@@ -29,7 +29,7 @@
  *     c  = hidden_norm(c)
  *     for each draft layer:  k|v = kv_proj(c);  k = k_norm(k) then rope;  kv_store(k, v)
  *
- * The taps and the `dflash_src` buffer they land in are the trunk's (qwen35_fp8.cpp).
+ * The taps and the `dflash_src` buffer they land in are the trunk's (qwen35_ktq.cpp).
  *
  * Query pass, one row per draft position, `block` = 1 + n_spec rows per sequence:
  *
@@ -57,7 +57,7 @@
  * Config::lili is NVIDIA's LiLiCorr backbone (Nemotron-3.5-Bolt's drafter): the same layers with a
  * learned sink logit a query head in the attention (attn_paged_sink, `attention_sink_bias`), and no
  * selector or draft head here. The query pass ends with the gather into `sel_h`; the plugin then
- * runs rad_block_lilicorr.h's correlator over those rows, which reads the target's own head.
+ * runs rad_block_lilicorr_ktq.h's correlator over those rows, which reads the target's own head.
  *
  * ============================== WHAT IS SHARED WITH THE TARGET ==============================
  *
@@ -65,7 +65,7 @@
  * `mask_token_id` is an ordinary id in the target's vocabulary (248070 here), so there is no
  * separate mask embedding.
  *
- * The head reads the 2-bit copy of the lm_head, as the MTP head does (rad_block_mtp_q.h,
+ * The head reads the 2-bit copy of the lm_head, as the MTP head does (rad_block_mtp_ktq.h,
  * op_dlogits): the target verifies every draft with its own head, so a coarser draft costs only
  * acceptance, never an emitted token. Candidates are rescored against the target's head when it
  * is fp8 or int8 (op_drerank), so coarseness affects only which candidates are proposed. Where the
@@ -229,7 +229,7 @@ struct Dflash2 {
         bool    full_layer[MAX_LAYERS] = {};   /* optional per-layer full-attention group selector */
         int64_t full_window = 0;               /* window for full_layer layers (0 = unbounded) */
         bool    no_rope[MAX_LAYERS] = {};      /* optional per-layer NoPE flag (true skips RoPE) */
-        /* Bitmasks for mixed sliding/full layers and per-layer NoPE (v2.12.0 stock parity). */
+        /* Bitmasks for mixed sliding/full layers and per-layer NoPE. */
         uint32_t full_mask = 0;
         uint32_t no_rope_mask = 0;
         int     causal   = 0;
@@ -313,7 +313,7 @@ struct Dflash2 {
         /* K and V are separate buffers because of the per-head k norm: `rmsnorm` takes one row
          * pitch, and K heads inside a fused [K|V] row are head_dim apart within a token but
          * 2*kv_dim apart between tokens. libr4d refuses such an operand (libr4d/r4d_model.cpp,
-         * rows_pitch). Same reason as in rad_block_attn_gated.h. */
+         * rows_pitch). Same reason as in rad_block_attn_gated_ktq.h. */
         rad_buf ck   = 0;   /* [max_tok, kv_dim]           ONE layer's K, reused across layers */
         rad_buf cv   = 0;   /* [max_tok, kv_dim]           ONE layer's V, reused across layers */
         /* the query pass */
@@ -651,7 +651,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     w_norm  = decl_w(b, nm.f("dflash.norm.weight"), RAD_F32, {g.n_embd},
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
 
-    /* The 2-bit draft head, declared as the MTP head's is (rad_block_mtp_q.h):
+    /* The 2-bit draft head, declared as the MTP head's is (rad_block_mtp_ktq.h):
      * `dflash.draft_head.weight` is the target's lm_head under its own name, quantised by the
      * recipe to u2 codes with an f16 scale and u8 zero per group of 128. One checkpoint tensor,
      * two views: codes, and the scale|zero planes the GEMM's relayout interleaves.
@@ -1378,7 +1378,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             }
         }
     }
-    /* LiLiCorr's head is the plugin's (rad_block_lilicorr.h), over sel_h. */
+    /* LiLiCorr's head is the plugin's (rad_block_lilicorr_ktq.h), over sel_h. */
     if (cfg.lili) return RAD_OK;
     /* The target's head writes f32 logits (logits_gemm); the copies write the activation dtype. */
     const char* const dlt = w_thead ? "f32" : g.dtype;
@@ -1519,7 +1519,7 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
     if (T <= 0) return;
     const int64_t qgr = cfg.act_i8 && cfg.act_g8 > 0 ? cfg.act_g8 : (int64_t)RAD_SCALE_GROUP;
     const bool slice64 = cfg.act_i8 && T > 64 && T <= 128 &&
-                         ktq_fuse_env_on("KTQ_DFLASH_SLICE_IQR64", true);
+                         ktq_fuse_env_on("KTQ_DFLASH_SLICE_IQR64", 0);
     auto issue_i8_gemm = [&](rad_op op, const DenseQ& wt, rad_buf aq, rad_buf as,
                              int64_t K_in, rad_buf y, int64_t N_out) {
         if (slice64) {
@@ -1642,7 +1642,7 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t qd = q_dim(), kvd = kv_dim();
     const int64_t qgr = cfg.act_i8 && cfg.act_g8 > 0 ? cfg.act_g8 : (int64_t)RAD_SCALE_GROUP;
     const bool slice64 = cfg.act_i8 && T > 64 && T <= 256 &&
-                         ktq_fuse_env_on("KTQ_DFLASH_SLICE_IQR64", true);
+                         ktq_fuse_env_on("KTQ_DFLASH_SLICE_IQR64", 0);
     auto issue_i8_gemm = [&](rad_op op, const DenseQ& wt, rad_buf aq, rad_buf as,
                              int64_t K_in, rad_buf y, int64_t N_out) {
         if (slice64) {

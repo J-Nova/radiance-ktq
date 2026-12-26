@@ -8,7 +8,7 @@
  * Shortcut latent MoE (`NemoChonkMoe`):
  *   - Router: BF16/F32 GEMM over `shortcut.x`, normalized sigmoid with score-space bias, top-k
  *     renormalized unbiased weights scaled by `route_scale`.
- *   - Routed arm: `routed_expert_down_proj` (hidden -> latent 768) -> grouped experts (`ktqi`,
+ *   - Routed arm: `routed_expert_down_proj` (hidden -> latent) -> grouped experts (`ktqi`,
  *     OCP MXFP4, or BF16) with ungated clamped ReLU^2 -> latent all-reduce across TP ranks ->
  *     `routed_expert_norm` -> `routed_expert_up_proj` (latent -> hidden).
  *   - Shared arm: `shared_experts.w1` -> clamped ReLU^2 -> `shared_experts.w2` over `in`.
@@ -41,7 +41,7 @@ using rad::ktq::MoeQKTQ;
 using rad::ktq::KtqiMoeBank;
 
 
-/* The released geometry (params.json, sec.1). The arch unit fills it from metadata; check() refuses a
+/* The released geometry (params.json). The arch unit fills it from metadata; check() refuses a
  * geometry these blocks were not written for. */
 struct NemoChonkFfnShape {
     int64_t embd = 3072;          /* dim */
@@ -50,10 +50,10 @@ struct NemoChonkFfnShape {
     int64_t top_k = 10;           /* moe.num_experts_per_tok */
     int64_t expert_ff = 4096;     /* moe.expert_hidden_dim */
     int64_t latent = 768;         /* moe.expert_latent_dim */
-    int64_t shared_ff = 4096;     /* expert_hidden_dim * num_shared_experts (ML5/moe.py:374-381) */
-    double  route_scale = 3.16;   /* moe.routed_scale, applied once by the router (sec.4.2) */
-    double  clamp = 16.0;         /* squared_relu_tanh_clamp_scale (sec.3) */
-    double  eps = 1e-5;           /* norm_eps, routed_expert_norm's (sec.3) */
+    int64_t shared_ff = 4096;     /* expert_hidden_dim * num_shared_experts */
+    double  route_scale = 3.16;   /* moe.routed_scale, applied once by the router */
+    double  clamp = 16.0;         /* squared_relu_tanh_clamp_scale */
+    double  eps = 1e-5;           /* norm_eps, routed_expert_norm's */
     bool    router_bias_logit = false; /* true for moe.router_bias_space == "logit" (Flash) */
 
     int check() const {
@@ -84,7 +84,7 @@ inline Geom mistrallarge5_expert_geom(const Geom& g, int64_t width) {
 }
 
 /* One ungated clamped-relu^2 MLP: up [ff, embd] -> relu2_clamped (f32, one rounding: the
- * dense/shared-expert kernel, ML5/mlp.py:17-35, sec.3) -> down [embd, ff]. Supports TP sharding
+ * dense/shared-expert kernel) -> down [embd, ff]. Supports TP sharding
  * (RAD_SHARD_ROW on up, RAD_SHARD_COL on down + all_reduce) when width divides world * i8_group. */
 struct NemoChonkRelu2Mlp {
     LinearQ   up{}, down{};
@@ -325,7 +325,7 @@ struct NemoChonkDense {
     }
 
     /* `pre`: the checkpoint's "layers.L" for the `-` sublayer itself (dense tensors are filed under
-     * the `-` index, sec.2). */
+     * the `-` index). */
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const NemoChonkFfnShape& s,
                 const Wire& wire, const char* pre) {
         g = geom;
@@ -373,9 +373,9 @@ struct NemoChonkMoe {
         /* Tokens per routed pass (MoeQ::Config::rows); 0 is capped at 2048. */
         int64_t rows = 0;
         /* Add the shared expert into `out` (bf16). Off: `out` is the routed update and `sout` the
-         * shared one, for a wide-residual write that sums them in f32 (sec.4.5). */
+         * shared one, for a wide-residual write that sums them in f32. */
         bool    combine = true;
-        /* Round the routed experts' clamp to bf16 before squaring (the reference, sec.3); off squares
+        /* Round the routed experts' clamp to bf16 before squaring (matching the reference); off squares
          * in f32 like the shared expert. A parity knob. */
         bool    routed_round = true;
         /* Bypass GlmRouter row-split and column-split all_gather collectives during dual-lane
@@ -570,7 +570,7 @@ struct NemoChonkMoe {
         ms->router = nm.ckpt("%s.gate.weight", pre);
         ms->router_bias = nm.ckpt("%s.router_biases", pre);
         ms->experts = nm.ckpt("%s.experts", pre);
-        /* Ungated: w1 is the only up shard and w2 the down projection (ML5/moe.py:366, sec.2). */
+        /* Ungated: w1 is the only up shard and w2 the down projection. */
         ms->expert_up = "w1";
         ms->expert_down = "w2";
         MoeQKTQ::Config& mc = ms->cfg;
@@ -581,8 +581,7 @@ struct NemoChonkMoe {
         mc.n_ff_exp = local_expert_ff(s, c);
         mc.n_ff_exp_full = s.expert_ff;
         /* NORMALIZED_SIGMOID: sigmoid scores, the F32 bias added to the scores for selection only
-         * (router_bias_space "score"), the kept unbiased scores renormalised then x routed_scale
-         * (sec.4.2). */
+         * (router_bias_space "score"), the kept unbiased scores renormalised then x routed_scale. */
         mc.sigmoid_router = 1;
         mc.router_bias_logit = s.router_bias_logit ? 1 : 0;
         mc.router_fuse = 1;
@@ -1146,7 +1145,7 @@ struct NemoChonkMoe {
                                      { fc2_src }, w.ln, w.out));
         }
 
-        /* ---- the shared expert over ffn_in (sec.4.4), and the combine (sec.4.5). */
+        /* ---- the shared expert over ffn_in, and the combine. */
         shared.own_reduce = shared_own_reduce || cfg.combine;
         RAD_ARCH_TRY(shared.declare(b, nm, g, layer, sh_up, sh_dn,
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),

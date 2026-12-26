@@ -1,15 +1,15 @@
 # `nemotron35_decision_ktq`
 
-Out-of-tree **Nemotron-3.5-Decision-8B** (`NemotronForDecision`, `model_type: "ministral3"`, `is_causal: false`) KTQ architecture plugin (`nemotron35_decision_ktq.so`) for unmodified stock Radiance `v2.11.0` (Plugin ABI 52).
+Out-of-tree **Nemotron-3.5-Decision-8B** (`NemotronForDecision`, `model_type: "ministral3"`, `is_causal: false`) KTQ architecture plugin (`nemotron35_decision_ktq.so`) for stock Radiance `v2.13.0` (Plugin ABI 53).
 
 Claims `("ministral3", "ktq")` and `("ministral3", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS`. It shares the 34-layer bidirectional Ministral-3 KTQ backbone ([`rad_block_ministral3_ktq.h`](../../common/ktq_arch/rad_block_ministral3_ktq.h)) with [`nemotron35_embed_ktq`](../nemotron35_embed_ktq/README.md).
 
 ## Highlights
 
-- **Zero KV cache, single-pass bidirectional inference:** Runs the full 34-layer bidirectional Ministral-3 trunk (`ministral_rope` YaRN + `llama_4_scaling_beta` position scaling, exact Ministral BF16 RMSNorm, `embed_attn` `causal=0`) up to 32,768 tokens per read and reads logits at the requested readout rows (`<SPECIAL_100>`, id `100`, or full rows under `--kld`).
-- **KTQ + per-tensor stock rotated INT8 (`i8a8h`):** Supports `ktqi` (codebook `mad`, 1/8-bit steps, optional `a8g128` `KtqAq` prefill acceleration) and per-tensor stock rotated INT8 (`i8a8h`) trunk projections in the same `.rad` container, with BF16 embeddings, norms, and BF16 or `ktqi` `lm_head` (`output.weight`).
+- **Single-pass bidirectional trunk:** Runs 34 Ministral-3 layers without KV cache up to 32,768 tokens per pass (`ministral_rope` YaRN, `llama_4_scaling_beta`, BF16 RMSNorm, `embed_attn` `causal=0`). Returns logits at requested readout rows (`<SPECIAL_100>`, id `100`, or full rows under `--kld`).
+- **KTQ and stock rotated INT8 (`i8a8h`):** Serves `ktqi` (`mad` codebook, 1/8-bit steps, optional `a8g128` `KtqAq` prefill) and per-tensor `i8a8h` trunk weights together. Keeps embeddings and norms in BF16, and serves `output.weight` in BF16 or `ktqi`.
 - **Strict bidirectional guard:** Refuses decode passes (`RAD_PHASE_DECODE`) and chunked-prefill continuations instead of corrupting bidirectional attention.
-- **Engine-neutral `/v1/systemone` and `/v1/decisions` proxy:** Pair with [`tools/decision_proxy.py`](../../tools/decision_proxy.py) to serve NVIDIA's `/v1/systemone` and `/v1/decisions` JSON protocol (`choice`, `noul`, `score`) over any OpenAI `/v1/completions` backend supporting `max_tokens=1` and `logprobs`.
+- **Decision API proxy:** Use [`tools/decision_proxy.py`](../../tools/decision_proxy.py) to serve `/v1/systemone` and `/v1/decisions` (`choice`, `noul`, `score`). The proxy works with any OpenAI `/v1/completions` backend supporting `max_tokens=1` and `logprobs`.
 
 ## Quick Start
 
@@ -49,15 +49,10 @@ curl -s http://127.0.0.1:8090/v1/systemone \
 
 ## Build and Test
 
-Host-only build (`HIP=OFF`):
+See the [Build Guide](../../docs/BUILD.md) for SDK setup and CMake commands.
 
-```bash
-cmake -S . -B build-decision -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> \
-  -DKTQ_BUILD_HIP=OFF
-cmake --build build-decision --target nemotron35_decision_ktq nemotron35_decision_ktq_test nemotron35_decision_ktq_claim_test -j
-ctest --test-dir build-decision -R '^nemotron35_decision_ktq' -L host --output-on-failure
-```
+- Targets: `nemotron35_decision_ktq`, `nemotron35_decision_ktq_test`, `nemotron35_decision_ktq_claim_test`
+- CTest filter: `-R '^nemotron35_decision_ktq' -L host`
 
 ## See Also
 

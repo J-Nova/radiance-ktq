@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 eddie168
-/* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen 4 dense KTQ architecture plugin (ABI 52).
+/* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen 4 dense KTQ architecture plugin (ABI 53).
  *
  * One source builds three architecture claims compiled into qwen4_ktq.so:
  *   - ("qwen4exp", "ktq"): model_type "qwen4_exp" (Qwen3.8-Flash-Next, Qwen4-35B-A3B-1118)
@@ -1065,7 +1065,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     g.wadd    = 1.0f;
     g.wadd_qk = 1.0f;
 
-    /* ---- Opt-in f32 router option (ABI 52 plugin-options: f32-router, env fallback
+    /* ---- Opt-in f32 router option (ABI 53 plugin-options: f32-router, env fallback
      * RADIANCE_Q4_F32_ROUTER; default off). Validated for all variants; applied on MoE builds. */
     const char* f32_router_src = "default";
     const int f32_router_opt = parse_f32_router_opt(meta, &f32_router_src);
@@ -1079,7 +1079,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     (void)f32_router_opt;
 #endif
 
-    /* ---- Opt-in f32 residual stream option (ABI 52 plugin-options: f32-residual, env fallback
+    /* ---- Opt-in f32 residual stream option (ABI 53 plugin-options: f32-residual, env fallback
      * RADIANCE_Q4_F32_RESID; default off). */
     const char* f32_resid_src = "default";
     const int f32_resid_opt = parse_f32_resid_opt(meta, &f32_resid_src);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* nemochonk_ktq_claim_test.cpp: Verify ABI 52 exports, probe, and chat format via dlopen. */
+/* nemochonk_ktq_claim_test.cpp: Verify ABI 53 exports, probe, and chat format via dlopen. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 #include <rad_builder.h>

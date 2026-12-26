@@ -3,13 +3,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
-/* r4d_rows.cpp -- libr4d_hy4flash delta row table and op schemas (Plugin ABI 52).
+/* r4d_rows.cpp -- libr4d_hy4flash delta row table and op schemas (Plugin ABI 53).
  *
- * Stock Radiance v2.11.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock
- * Hy4-flash trunk, MLA, Engram, iHC, DFly2, indexer, vision, 4-rank AR iHC junction, and
+ * Stock Radiance v2.13.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock
+ * Hy4-flash trunk, MLA, Engram, iHC, DFly2/DFly2.1, indexer, vision, 4-rank AR iHC junction, and
  * disk-backed embed_lookup_q ops. This pure OOT delta plugin declares only the 12 ops / 14 base
  * device rows (+ 1 synthesized host-mailbox collective twin = 15 total rows) not served by stock
- * v2.11.0 on gfx1201, with zero band overlap against stock libr4d.so, libgeneric.so, and
+ * v2.13.0 on gfx1201, with zero band overlap against stock libr4d.so, libgeneric.so, and
  * libavx.so.
  */
 
