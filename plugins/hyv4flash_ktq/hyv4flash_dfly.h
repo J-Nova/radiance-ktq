@@ -690,7 +690,7 @@ struct Dfly {
                         head_rows >= g.n_vocab_all && (g.vocab_off % 128) == 0 &&
                         (g.n_vocab % 128) == 0 && std::strcmp(ktq_head.act, "f16") == 0 &&
                         head_max_rows <= KTQI_SPAN_MAX_ROWS &&
-                        rad_op_declared(b, KTQI_OP_DENSE);
+                        rad_op_declared(b, KTQI_OP_NT);
         head_use_pad = ktq_head.is_ktqi && !head_use_span &&
                        (head_rows != g.n_vocab || head_col_off != 0);
         /* The handles, all or nothing. */

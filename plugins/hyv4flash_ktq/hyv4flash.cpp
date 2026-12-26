@@ -2229,21 +2229,22 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
     return 1u | (p.select ? 2u : 0u) | (p.nonabs ? 4u : 0u) |
            (head_reads_all_rows(batch, p) ? 8u : 0u) | (span_head ? 16u : 0u);
 }
-} // namespace hyv4flash
 
-#ifndef RAD_ARCH_NO_EXPORTS
-static const char* const kHy4PlaceVals[] = { "auto", "disk", "ram", "vram" };
-static const RadOptionSpec kHy4Options[] = {
-    { "engram-placement", RAD_OPT_ENUM, "auto", kHy4PlaceVals, 4,
+static const char* const kPluginPlaceVals[] = { "auto", "disk", "ram", "vram" };
+static const RadOptionSpec kPluginOptions[] = {
+    { "engram-placement", RAD_OPT_ENUM, "auto", kPluginPlaceVals, 4,
       "packed n-gram table (ktq_eblock): container mmap (disk), pinned RAM (ram), or VRAM (vram); "
       "auto follows RADIANCE_KTQ_EBLOCK_PLACEMENT, default disk" },
 };
+static constexpr int kPluginOptionsCount = (int)(sizeof kPluginOptions / sizeof kPluginOptions[0]);
+} // namespace hyv4flash
+
+#ifndef RAD_ARCH_NO_EXPORTS
 extern "C" int rad_plugin_option_count(void) {
-    return (int)(sizeof kHy4Options / sizeof kHy4Options[0]);
+    return hyv4flash::kPluginOptionsCount;
 }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    const int n = (int)(sizeof kHy4Options / sizeof kHy4Options[0]);
-    return (i >= 0 && i < n) ? &kHy4Options[i] : nullptr;
+    return (i >= 0 && i < hyv4flash::kPluginOptionsCount) ? &hyv4flash::kPluginOptions[i] : nullptr;
 }
 /* The model's state is indexed by slot (rad_build_slot). */
 RAD_ARCH_PROBE(hyv4flash)
