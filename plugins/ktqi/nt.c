@@ -68,7 +68,11 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
     int64_t row0, rec;
     if (ktqi_span_parse(a->p, a->n_p, g->N, &row0, &rec) != RAD_OK) return RAD_E_SHAPE;
     if (g->act.kind != KTQ_ACT_F16) {
-        if (g->cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
+        if (act_is_fp8(g->act.kind)) {
+            if (g->cb != KTQI_CB_MAD && g->cb != KTQI_CB_CUB) return RAD_E_UNSUPPORTED;
+        } else {
+            if (g->cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
+        }
         const int64_t grp = act_is_fp8(g->act.kind)
                                 ? ktqi_fp8_group(g->act.kind, g->act.group, g->K)
                                 : ktqi_a8_group(g->act.kind, g->act.group, g->K);
@@ -88,9 +92,9 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
      * row's; a mad R16 weight also takes a8g128 or fp8* below the two-pass threshold. */
     const int mad_a8g128 = g->cb == KTQI_CB_MAD && g->act.kind == KTQ_ACT_A8G &&
                            g->act.group == 128;
-    const int mad_fp8 = g->cb == KTQI_CB_MAD && act_is_fp8(g->act.kind);
+    const int cb_fp8 = (g->cb == KTQI_CB_MAD || g->cb == KTQI_CB_CUB) && act_is_fp8(g->act.kind);
     if ((*tr)->dtype == KTQI_DT_TILES_R16 &&
-        ((g->act.kind != KTQ_ACT_F16 && !mad_a8g128 && !mad_fp8) || *ts1 || g->N % 128))
+        ((g->act.kind != KTQ_ACT_F16 && !mad_a8g128 && !cb_fp8) || *ts1 || g->N % 128))
         return RAD_E_UNSUPPORTED;
     if (((*tr)->dtype != KTQI_DT_TILES && (*tr)->dtype != KTQI_DT_TILES_R16) ||
         (*tr)->rank != 2 || (*tr)->shape[0] != rec / 16 ||
@@ -750,6 +754,7 @@ static int fp8_launch(const RadArgs* a, RadStream s) {
     q.x_bf16 = x->dtype == RAD_BF16;
     q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
     q.cb = g.cb;
+    ktqi_wcache_clobber(a->scratch, 0, pl.fp8_bytes);
     rc = ktqi_fp8_actq(&q, s);
     for (int64_t c0 = 0; rc == RAD_OK && c0 < g.N; c0 += pl.chunk) {
         q.c0 = (int32_t)c0;
@@ -845,7 +850,9 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     const int i8v_band = int8_verify_on(a) && act_a8g128(a) && !q.r16 &&
                          q.g.T >= KTQI_AQ_I8V_MIN_ROWS && q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
     const int aq_f16 = aq_on && aq->dtype == RAD_F16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
-                       (kind == KTQ_ACT_F16 || (q.g.T < a8_min_rows() && !i8v_band));
+                       (kind == KTQ_ACT_F16 ||
+                        (act_is_fp8(kind) && q.g.T < fp8_min_rows()) ||
+                        (!act_is_fp8(kind) && q.g.T < a8_min_rows() && !i8v_band));
     /* version 4: a mad a8g128 launch of 1 .. KTQI_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && !aq_f16 && cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
     /* INT8 VERIFY: from KTQI_AQ_I8V_MIN_ROWS rows below the A8 threshold aq is the int8 form, read by nt_pass_i8 */
@@ -919,7 +926,8 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
             const int64_t K = q.g.cls[0].cols, N = q.g.y_cols, total_T = q.g.T;
             const int64_t x_row_bytes = x->stride[0] * 2;
             const int64_t y_row_bytes = rad_dtype_bytes(y->dtype, y->stride[0]);
-            int64_t step = a8_min_rows() > 1 ? a8_min_rows() - 1 : 1;
+            const int64_t r16_lim = act_is_fp8(kind) ? fp8_min_rows() : a8_min_rows();
+            int64_t step = r16_lim > 1 ? r16_lim - 1 : 1;
             while (step > 1 && a->scratch_bytes < region_bytes(step, K)) step /= 2;
             if (!q.g.xr || a->scratch_bytes < region_bytes(step, K)) return RAD_E_SCRATCH;
             ktqi_wcache_clobber(a->scratch, 0, a->scratch_bytes);
@@ -980,14 +988,15 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
         /* the hook sees no operands (rad_builder.cpp: a scratch hook depends only on geometry), so whether suh.1 is
          * there is unknown: a shape that could be stacked (N % 256) is sized for both halves' activation planes */
         const int stacked = g.N % 256 == 0;
-        if (g.cb != KTQI_CB_MAD) return -1;
         if (act_is_fp8(g.act.kind)) {
+            if (g.cb != KTQI_CB_MAD && g.cb != KTQI_CB_CUB) return -1;
             KtqiFp8Plan pl;
             if (ktqi_fp8_plan(g.M, g.N, g.K, stacked, ktqi_fp8_group(g.act.kind, g.act.group, g.K),
                               fp8_chunk_bytes(), fp8_min_rows(), &pl) != 0)
                 return -1;
             return ks_scratch(&g, pl.total);
         }
+        if (g.cb != KTQI_CB_MAD) return -1;
         KtqiA8Plan pl;
         if (ktqi_a8_plan(g.M, g.N, g.K, stacked, ktqi_a8_group(g.act.kind, g.act.group, g.K), a8_chunk_bytes(),
                           a8_min_rows(), &pl) != 0)

@@ -86,8 +86,10 @@ struct KtqDenseWeight {
     }
 };
 
-/* A codebook on the int8 grid (mad): only grid codebooks take a8g128 / producer-quantized rows. */
+/* A codebook on the int8 grid (mad): only grid codebooks take a8g128 / producer-quantized int8 rows. */
 inline bool ktq_grid_cb(int cb) { return cb == KTQI_CB_MAD; }
+inline bool ktq_f16_or_fp8_cb(int cb) { return cb == KTQI_CB_MAD || cb == KTQI_CB_CUB; }
+inline bool ktq_act_is_fp8_str(const char* act) { return act && std::strncmp(act, "fp8", 3) == 0; }
 
 /* The container metadata the weights' activation modes are read from (ktq_act.h keys), set for the length of one
  * declare by KtqActScope: the block helpers declare weights without the model metadata in hand. */
@@ -406,11 +408,11 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         out->bits = m;   /* ktqi: 16 K */
         out->codebook = cb;
         out->cb_name = ktqi_codebook_name(cb);
-        if (!ktq_grid_cb(cb)) {
-            /* Non-grid codebooks (cub) have no int8 grid and run f16 only, even if ktq.act.*=a8g128 is set. */
+        if (ktq_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
+        if (!ktq_grid_cb(cb) && (r16 || !ktq_act_is_fp8_str(out->act))) {
+            /* Non-grid codebooks (cub) have no int8 grid: clamp integer a8* (and R16 heads) to f16,
+             * while preserving explicit fp8t / fp8g<N> two-pass prefill modes. */
             std::snprintf(out->act, sizeof out->act, "f16");
-        } else if (ktq_act_of(name, out->act) != RAD_OK) {
-            return RAD_E_FORMAT;
         }
 
         /* ktqi_dense takes K and N in whole 128-feature blocks (the rank's extents at tp > 1) */
@@ -587,8 +589,9 @@ inline bool ktq_aq_weight(const KtqDenseWeight& w) {
     return w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook) && std::strcmp(w.act, "a8g128") == 0;
 }
 inline bool ktq_aq_f16_weight(const KtqDenseWeight& w) {
-    /* MAD f16 weights accept form="f16" aq_f16 at all T >= 1 (nt.c). */
-    return w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook) && std::strcmp(w.act, "f16") == 0;
+    /* MAD and CUB weights on f16 (at all T >= 1) or fp8* (at T < KTQI_FP8_MIN_ROWS) accept form="f16" aq_f16. */
+    return w.is_ktqi && !w.r16 && ktq_f16_or_fp8_cb(w.codebook) &&
+           (std::strcmp(w.act, "f16") == 0 || ktq_act_is_fp8_str(w.act));
 }
 inline bool ktq_aq_enabled() { return !ktq_test_pins().aq_off; }
 /* The decode band's AQ (form xb, mad consumers). */
@@ -700,10 +703,14 @@ struct KtqAq {
         if (norm) wts.push_back(gain);
         const bool pair_x = std::strcmp(pre, "silu_mul") == 0 || std::strcmp(pre, "gelu_mul") == 0 || clamped;
 
-        /* Opt-in f16-only site: all consumers are MAD act="f16" weights; declare only form="f16" over [1..hi]. */
+        /* Opt-in f16-only site: all consumers are MAD/CUB act="f16" or "fp8*" weights; declare only form="f16" over [1..hi]. */
         if (!all_a8) {
             if (!ab->allow_f16_weights || !ktq_aq_f16_enabled() || !ab->name_f16) return RAD_OK;
-            const int64_t hi = std::min<int64_t>(max_tok, ab->rows_f16);
+            int64_t hi = std::min<int64_t>(max_tok, ab->rows_f16);
+            for (const KtqDenseWeight* w : ws) {
+                if (w && ktq_act_is_fp8_str(w->act))
+                    hi = std::min<int64_t>(hi, (int64_t)KTQI_FP8_MIN_ROWS - 1);
+            }
             if (hi < 1) return RAD_OK;
             if (ab->width_f16 < ktqi_aq_f16_row_elems(K, n) || (ab->width_f16 % 8) != 0)
                 return RAD_E_INVAL;
@@ -1074,7 +1081,7 @@ inline int64_t ktq_aq_f16_row_width(std::initializer_list<std::pair<int64_t, int
  * KTQ_FUSE_NT_PREP=0 disables; KTQ_FUSE_NT_PREP_MIN_T (default 1) sets minimum T to fuse. */
 
 inline bool ktq_nt_prep_weight(const KtqDenseWeight& w) {
-    return w.is_ktqi && !w.r16 && ktq_grid_cb(w.codebook);
+    return w.is_ktqi && !w.r16 && ktq_f16_or_fp8_cb(w.codebook);
 }
 inline bool ktq_nt_prep_enabled() {
     if (ktq_test_pins().nt_prep_off) return false;
@@ -1183,6 +1190,7 @@ struct KtqNtPrep {
         int nf16 = 0, na8 = 0, f16_planes = 0, a8_planes = 0;
         bool any_other = false;
         bool any_a8g128 = false;
+        bool any_fp8 = false;
         for (const KtqDenseWeight* w : ws) {
             if (!w) continue;
             if (!ktq_nt_prep_weight(*w)) {
@@ -1190,9 +1198,10 @@ struct KtqNtPrep {
                 continue;
             }
             const int wp = w->w_suh1 ? 2 : 1;
-            if (std::strcmp(w->act, "f16") == 0) {
+            if (std::strcmp(w->act, "f16") == 0 || ktq_act_is_fp8_str(w->act)) {
                 if (nf16 < KTQI_AQ_MAX_PLANES) f16_ws[nf16++] = w;
                 f16_planes += wp;
+                if (ktq_act_is_fp8_str(w->act)) any_fp8 = true;
             } else {
                 if (na8 < KTQI_AQ_MAX_PLANES) a8_ws[na8++] = w;
                 a8_planes += wp;
@@ -1212,6 +1221,7 @@ struct KtqNtPrep {
         if (f16_planes >= min_p && f16_planes <= KTQI_AQ_MAX_PLANES) {
             use_f16_only = true;
             non_prep = (na8 > 0) || any_other;
+            if (any_fp8) hi = std::min<int64_t>(hi, (int64_t)KTQI_FP8_MIN_ROWS - 1);
             for (int i = 0; i < nf16; ++i) {
                 sel_ws[n_sel++] = f16_ws[i];
                 s[n++] = f16_ws[i]->w_suh;
@@ -1711,6 +1721,30 @@ inline void issue_ktq_proj(RadCtx* c, rad_op op, int64_t T,
         }
     } else {
         RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T), RAD_W(wt.w_bf16), rad::arch::brows(out_act, T));
+    }
+}
+
+/* Issue a ktqi projection directly into a 2D column subview (e.g. bcol(qkv, off, N, T)) without
+ * an extra pack/cast copy. Caller ensures wt.is_ktqi and 16-byte alignment of column offset/stride. */
+inline void issue_ktq_proj_out_opd(RadCtx* c, rad_op op, int64_t T,
+                                   const KtqDenseWeight& wt, rad_buf in_act, const RadOperand& out_opd,
+                                   const KtqAq* aq = nullptr, const KtqNtPrep* prep = nullptr) {
+    if (wt.is_ktq && aq) {
+        RAD_ISSUE_N(c, op, T, rad::arch::brows(aq->x, T),
+                    RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
+                    wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
+                    out_opd, rad::arch::brows(aq->buf_at(T), T));
+    } else if (wt.is_ktq && prep && prep->serves(&wt)) {
+        RAD_ISSUE_N(c, op, T, rad::arch::brows(prep->x, T),
+                    RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
+                    wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
+                    out_opd, rad::arch::brows(prep->buf, T));
+    } else if (wt.w_suh1) {
+        RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T),
+                    RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_W(wt.w_suh1), out_opd);
+    } else {
+        RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T),
+                    RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_NONE, out_opd);
     }
 }
 

@@ -1066,6 +1066,7 @@ static KtqiFp8Plan fp8_plan_of(int64_t T, const Weight& w, int64_t group) {
 
 struct Fp8Case {
     int m = 48, N = 256, K = 256, Md = 2048;
+    int cb = KTQI_CB_MAD;
     bool stacked = false;
     const char* act = "fp8g128";
     int64_t group = 128;
@@ -1075,8 +1076,8 @@ struct Fp8Case {
 };
 
 static bool fp8_case(const Fp8Case& c, const std::string& tag, double* worst_rel_x = nullptr, double* worst_cos = nullptr) {
-    Weight w = make_weight(c.m, KTQI_CB_MAD, c.N, c.K, c.stacked);
-    Params pa(c.Md, c.N, c.K, rate_s(c.m).c_str(), "mad", c.act);
+    Weight w = make_weight(c.m, c.cb, c.N, c.K, c.stacked);
+    Params pa(c.Md, c.N, c.K, rate_s(c.m).c_str(), ktqi_codebook_name(c.cb), c.act);
     Dev d;
     if (!expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + ": hooks")) return false;
     Xin x;
@@ -1204,6 +1205,34 @@ static void test_fp8() {
         test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
         go(c, "F rate K" + rate_s(m) + " unfused");
         test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+    }
+    // CUB + FP8 (K4.5 .. K8.0, exact f16 fallback below 129 rows + fused/unfused FP8 two-pass prefill)
+    {
+        Weight wc = make_weight(84, KTQI_CB_CUB, 256, 512, true);
+        Params p8(2048, 256, 512, "5.25", "cub", "fp8g128"), pf(2048, 256, 512, "5.25", "cub", "f16");
+        Dev d8, df;
+        store_weight(RF, wc, p8, &d8);
+        store_weight(RF, wc, pf, &df);
+        for (int M : { 1, 17, KTQI_FP8_MIN_ROWS - 1 }) {
+            const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+            Xin x;
+            make_x(r, 512, &x);
+            test_pin(KTQI_PIN_T2_OFF, 1);
+            Out o8 = launch(RF, p8, wc, d8, r, x, false), of = launch(RF, pf, wc, df, r, x, false);
+            test_pin(KTQI_PIN_T2_OFF, 0);
+            ++n;
+            bad += !expect(o8.rc == RAD_OK && of.rc == RAD_OK && o8.y == of.y,
+                           "F cub fp8g128 M " + std::to_string(M) + ": exact f16 fallback parity");
+        }
+        for (int m : { 72, 80, 84, 96, 108, 128 }) {
+            Fp8Case c;
+            c.m = m; c.cb = KTQI_CB_CUB; c.N = 512; c.K = 512; c.stacked = true;
+            c.r = Run{256, RAD_BF16, RAD_BF16, 0, false}; c.planes = true; c.exact = true;
+            go(c, "F cub rate K" + rate_s(m) + " fused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
+            go(c, "F cub rate K" + rate_s(m) + " unfused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+        }
     }
     // Multi-chunk with 1 MiB chunk pin
     test_pin(KTQI_PIN_A8_CHUNK_MB, 1);

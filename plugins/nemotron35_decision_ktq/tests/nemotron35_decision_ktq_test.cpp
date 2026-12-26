@@ -299,6 +299,45 @@ void test_decision_bf16_and_ktq_head_and_aq() {
         assert(rc.step_fail.empty() && report_lint(lint_step(b, {&rc})) == 0);
         assert(count_issued(b, &rc, "ktqi_actq") == 4);
     }
+
+    /* 4. CUB + fp8g128 trunk + CUB readout head: KtqNtPrep & KtqAq(f16) at T<=128, FP8 prefill at T>=129. */
+    {
+        g_v3.clear();
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            g_v3[p + "attn_q.weight"]      = {96, KTQI_CB_CUB, 0, 256, 256, 0};
+            g_v3[p + "attn_k.weight"]      = {96, KTQI_CB_CUB, 0, 128, 256, 0};
+            g_v3[p + "attn_v.weight"]      = {96, KTQI_CB_CUB, 0, 128, 256, 0};
+            g_v3[p + "attn_o.weight"]      = {96, KTQI_CB_CUB, 0, 256, 256, 0};
+            g_v3[p + "ffn_gate_up.weight"] = {88, KTQI_CB_CUB, 1, 1024, 256, 0};
+            g_v3[p + "ffn_down.weight"]    = {88, KTQI_CB_CUB, 0, 256, 512, 0};
+        }
+        g_v3["output.weight"] = {112, KTQI_CB_CUB, 0, 512, 256, 0};
+        MetaBuild mb;
+        mb.kv("ktq.act.*", "fp8g128");
+        RadModelMeta* meta = mb.finish(2);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(256, 4096, 4, 4);
+        assert(nemotron35_decision_ktq::declare(&b, meta, &ctx) == RAD_OK);
+        const auto& m = nemotron35_decision_ktq::g_model[0];
+        assert(m.wt_head.codebook == KTQI_CB_CUB && std::strcmp(m.wt_head.act, "fp8g128") == 0);
+        assert(m.layers[0].op_pack_q == 0 && m.layers[0].op_pack_k == 0);
+
+        for (int T : {64, 200}) {
+            std::vector<int32_t> tok((size_t)T, 1), pos((size_t)T), cu = {0, T}, oids = {T - 1};
+            tok[(size_t)(T - 1)] = 100;
+            for (int i = 0; i < T; ++i) pos[(size_t)i] = i;
+            RadBatch bt{};
+            bt.phase = RAD_PHASE_PREFILL; bt.n_tok = T; bt.n_seq = 1; bt.n_out = 1; bt.max_q_len = T;
+            bt.token_ids = tok.data(); bt.positions = pos.data(); bt.cu_seqlens = cu.data(); bt.out_ids = oids.data();
+            RadCtx rc{}; rc.b = &b; rc.world = 1; rc.batch = &bt;
+            nemotron35_decision_ktq::step(&rc, &bt);
+            assert(rc.step_fail.empty() && report_lint(lint_step(b, {&rc})) == 0);
+            assert(count_issued(b, &rc, "ktqi_nt_prep") == (T <= 128 ? 4 : 0));
+            assert(count_issued(b, &rc, "ktqi_actq") == (T <= 128 ? 2 : 0));
+            assert(count_issued(b, &rc, "ktqi_dense") == 13);
+        }
+    }
 }
 
 void test_per_tensor_int8_and_refusals() {

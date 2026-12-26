@@ -3173,8 +3173,8 @@ void test_issue_202_draft_head_off_zero_tok_and_head_junctions() {
             };
             add_h("attn_q", 0, qd, 1024);
             add_h("attn_o", 0, 1024, qd);
-            add_h("ffn_gate_up", 1, 2 * 16384, 1024);
-            add_h("ffn_down", 0, 1024, 16384);
+            add_h("ffn_gate_up", 1, 2 * 4096, 1024);
+            add_h("ffn_down", 0, 1024, 4096);
         }
         g_v3.push_back({ "mtp.pre_proj.weight", 96, KTQI_CB_MAD, 0, 1024, 2 * 5376 });
         g_v3.push_back({ "mtp.post_proj.weight", 96, KTQI_CB_MAD, 0, 5376, 1024 });
@@ -4221,6 +4221,105 @@ int main() {
         }
         g_v3.clear();
         printf("  -> OK\n");
+    }
+    {
+        printf("[TEST] CUB + fp8g128 trunk + sharded natural cub heads + quantized cub mtp.blk.0..1 + #502 declare_rot...\n");
+        fill_container(0, 12, 88);
+        for (auto& w : g_v3) w.cb = KTQI_CB_CUB;
+        /* Natural-order sharded cub output.weight and mtp.output.weight (262144 % 256 == 0). */
+        g_v3.push_back({ "output.weight",     112, KTQI_CB_CUB, 0, 262144, kEmbd, 0, 0 });
+        g_v3.push_back({ "mtp.output.weight", 112, KTQI_CB_CUB, 0, 262144, 256,   0, 0 });
+        g_v3.push_back({ "mtp.pre_proj.weight",  96, KTQI_CB_CUB, 0, 256, 2 * kEmbd, 0, 0 });
+        g_v3.push_back({ "mtp.post_proj.weight", 96, KTQI_CB_CUB, 0, kEmbd, 256,     0, 0 });
+        for (int ml = 0; ml < 2; ++ml) {
+            const std::string p = "mtp.blk." + std::to_string(ml) + ".";
+            const int64_t qd = (ml == 1) ? 4 * 512 : 4 * 256;
+            g_v3.push_back({ p + "attn_q.weight",      88, KTQI_CB_CUB, 0, qd,   256, 0, 0 });
+            g_v3.push_back({ p + "attn_o.weight",      88, KTQI_CB_CUB, 0, 256,  qd,  0, 0 });
+            g_v3.push_back({ p + "ffn_gate_up.weight", 88, KTQI_CB_CUB, 1, 2048, 256, 0, 0 });
+            g_v3.push_back({ p + "ffn_down.weight",    88, KTQI_CB_CUB, 0, 256, 1024, 0, 0 });
+        }
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        keys.push_back("ktq.act.*");                         vals.push_back("fp8g128");
+        keys.push_back("draft.architectures");               vals.push_back("Gemma4AssistantForCausalLM");
+        keys.push_back("draft.backbone_hidden_size");        vals.push_back("512");
+        keys.push_back("draft.text_config.hidden_size");     vals.push_back("256");
+        keys.push_back("draft.text_config.num_hidden_layers"); vals.push_back("2");
+        keys.push_back("draft.text_config.num_attention_heads"); vals.push_back("4");
+        keys.push_back("draft.text_config.num_key_value_heads"); vals.push_back("4");
+        keys.push_back("draft.text_config.num_global_key_value_heads"); vals.push_back("2");
+        keys.push_back("draft.text_config.head_dim");        vals.push_back("256");
+        keys.push_back("draft.text_config.global_head_dim"); vals.push_back("512");
+        keys.push_back("draft.text_config.intermediate_size"); vals.push_back("1024");
+        keys.push_back("draft.text_config.sliding_window");  vals.push_back("1024");
+        keys.push_back("draft.text_config.vocab_size");      vals.push_back("262144");
+        keys.push_back("draft.text_config.rms_norm_eps");    vals.push_back("1e-6");
+        keys.push_back("draft.text_config.final_logit_softcapping"); vals.push_back("30.0");
+        keys.push_back("draft.text_config.layer_types");
+        vals.push_back("[\"sliding_attention\",\"full_attention\"]");
+        keys.push_back("draft.text_config.rope_parameters.sliding_attention.rope_theta");
+        vals.push_back("10000.0");
+        keys.push_back("draft.text_config.rope_parameters.full_attention.rope_theta");
+        vals.push_back("1000000.0");
+        keys.push_back("draft.text_config.rope_parameters.full_attention.partial_rotary_factor");
+        vals.push_back("0.25");
+        RadModelMeta meta = make_meta(keys, vals);
+        for (int world : { 1, 2 }) {
+            for (int rk = 0; rk < world; ++rk) {
+                RadBuilder b;
+                RadBuildCtx ctx = build_ctx(rk, world);
+                ctx.max_spec = 3;
+                assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+                for (const auto& op : b.ops) {
+                    if (op.op != "ktqi_dense" || op.w.empty()) continue;
+                    assert(param_s(op, "codebook") == "cub");
+                    assert(param_s(op, "act") == "fp8g128");
+                }
+                if (world == 2) {
+                    assert(count_op(b, "g4_ar_sandwich_rmsnorm_rot") > 0);
+                }
+                RadBatch bd = decode_batch();
+                RadCtx cd; cd.b = &b; cd.rank = rk; cd.world = world; cd.batch = &bd;
+                gemma4_ktq::step(&cd, &bd);
+                assert(cd.step_fail.empty() && report_lint(lint_step(b, { &cd })) == 0);
+                if (world == 2) {
+                    int n_rot = 0;
+                    for (const auto& is : cd.issues) {
+                        const auto* d = b.op_of(is.op);
+                        if (d && d->op == "g4_ar_sandwich_rmsnorm_rot") ++n_rot;
+                    }
+                    assert(n_rot == 23);  /* 12 j_am + 11 j_ma on CUB trunk layers! */
+                }
+                /* Also step Assistant MTP draft passes (-1 history + +1 draft) on CUB + #502 rot. */
+                int32_t dtok = 7, dpos = 5, dcu[2] = { 0, 1 }, dout = 0, dslot = 5, dtab = 0, dused = 6;
+                RadKVGroupBatch dkv[2]{};
+                for (int k = 0; k < 2; ++k) {
+                    dkv[k].slot_mapping = &dslot; dkv[k].block_table = &dtab;
+                    dkv[k].block_table_pitch = 1; dkv[k].seqused = &dused;
+                }
+                for (int dp : { -1, 1 }) {
+                    RadBatch bm{};
+                    bm.phase = RAD_PHASE_DECODE; bm.n_tok = 1; bm.n_seq = 1; bm.n_out = 1;
+                    bm.n_draft_out = 1; bm.max_q_len = 1; bm.draft_pass = dp;
+                    bm.token_ids = &dtok; bm.positions = &dpos; bm.cu_seqlens = dcu;
+                    bm.out_ids = &dout; bm.kv_groups = dkv; bm.n_kv_groups = 2;
+                    RadCtx cm; cm.b = &b; cm.rank = rk; cm.world = world; cm.batch = &bm;
+                    gemma4_ktq::step(&cm, &bm);
+                    assert(cm.step_fail.empty() && report_lint(lint_step(b, { &cm })) == 0);
+                    if (world == 2) {
+                        int n_mrot = 0;
+                        for (const auto& is : cm.issues) {
+                            const auto* d = b.op_of(is.op);
+                            if (d && d->op == "g4_ar_sandwich_rmsnorm_rot") ++n_mrot;
+                        }
+                        assert(n_mrot == 4);  /* j_pre + L0.j_am + L0.j_ma + L1.j_am! */
+                    }
+                }
+            }
+        }
+        g_v3.clear();
+        printf("  -> OK (Gemma 4 CUB + fp8g128 + KTQ MTP + #502 declare_rot TP1/TP2)\n");
     }
     printf("ALL TESTS PASSED.\n");
     return 0;

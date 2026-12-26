@@ -160,6 +160,17 @@ KTQ_STEMS_MUSEGLIMMER = {
     "ffn_down":    ["mlp.down_proj"],
 }
 
+MINISTRAL3_PRES = ("language_model.layers", "language_model.model.layers", "model.layers")
+KTQ_STEMS_MINISTRAL3 = {
+    "attn_q":      ["self_attn.q_proj"],
+    "attn_k":      ["self_attn.k_proj"],
+    "attn_v":      ["self_attn.v_proj"],
+    "attn_o":      ["self_attn.o_proj"],
+    "attn_output": ["self_attn.o_proj"],
+    "ffn_gate_up": ["mlp.gate_proj", "mlp.up_proj"],
+    "ffn_down":    ["mlp.down_proj"],
+}
+
 KTQ_EXPERTS = {
     "ffn_gate_up_exps": ["mlp.experts.*.gate_proj", "mlp.experts.*.up_proj"],
     "ffn_down_exps":    ["mlp.experts.*.down_proj"],
@@ -376,6 +387,63 @@ CKPT_MAP_GEMMA4 = {
     "ple_gate.weight":        [PRE + ".*.per_layer_input_gate.weight"],
     "ple_proj.weight":        [PRE + ".*.per_layer_projection.weight"],
     "ple_post_norm.weight":   [PRE + ".*.post_per_layer_input_norm.weight"],
+}
+
+_G4_MTP_PRE = "draft.model.layers.*."
+CKPT_MAP_G4_MTP = {
+    "mtp.pre_proj.weight":    ["draft.pre_projection.weight"],
+    "mtp.post_proj.weight":   ["draft.post_projection.weight"],
+    "mtp.output_norm.weight": ["draft.model.norm.weight"],
+    "mtp.output.weight":      ["draft.lm_head.weight", "lm_head.weight",
+                               "draft.model.embed_tokens.weight",
+                               "model.language_model.embed_tokens.weight"],
+}
+CKPT_MAP_G4_MTP_BLK = {
+    "attn_norm.weight":      [_G4_MTP_PRE + "input_layernorm.weight"],
+    "attn_q_norm.weight":    [_G4_MTP_PRE + "self_attn.q_norm.weight"],
+    "attn_post_norm.weight": [_G4_MTP_PRE + "post_attention_layernorm.weight"],
+    "ffn_norm.weight":       [_G4_MTP_PRE + "pre_feedforward_layernorm.weight"],
+    "ffn_post_norm.weight":  [_G4_MTP_PRE + "post_feedforward_layernorm.weight"],
+    "layer_scalar":          [_G4_MTP_PRE + "layer_scalar"],
+    "attn_q.weight":         [_G4_MTP_PRE + "self_attn.q_proj.weight"],
+    "attn_o.weight":         [_G4_MTP_PRE + "self_attn.o_proj.weight"],
+    "attn_output.weight":    [_G4_MTP_PRE + "self_attn.o_proj.weight"],
+    "ffn_gate_up.weight":    [_G4_MTP_PRE + "mlp.gate_proj.weight",
+                              _G4_MTP_PRE + "mlp.up_proj.weight"],
+    "ffn_down.weight":       [_G4_MTP_PRE + "mlp.down_proj.weight"],
+}
+
+CKPT_MAP_MINISTRAL3 = {
+    "token_embd.weight":  ["language_model.embed_tokens.weight",
+                           "language_model.model.embed_tokens.weight",
+                           "model.embed_tokens.weight"],
+    "output_norm.weight": ["language_model.norm.weight",
+                           "language_model.model.norm.weight",
+                           "model.norm.weight"],
+    "output.weight":      ["lm_head.weight", "language_model.lm_head.weight"],
+    "score.weight":       ["language_model.score.weight", "score.weight"],
+    "attn_norm.weight":   [p + ".*.input_layernorm.weight" for p in MINISTRAL3_PRES],
+    "ffn_norm.weight":    [p + ".*.post_attention_layernorm.weight" for p in MINISTRAL3_PRES],
+}
+CKPT_MAP_PIXTRAL = {
+    "v.patch.weight":   ["vision_tower.patch_conv.weight"],
+    "v.pre.weight":     ["vision_tower.ln_pre.weight"],
+    "v.post.weight":    ["multi_modal_projector.norm.weight"],
+    "v.merger.weight":  ["multi_modal_projector.patch_merger.merging_layer.weight"],
+    "v.linear1.weight": ["multi_modal_projector.linear_1.weight"],
+    "v.linear2.weight": ["multi_modal_projector.linear_2.weight"],
+}
+_PIXTRAL_BLK_PRE = "vision_tower.transformer.layers.*."
+CKPT_MAP_PIXTRAL_BLK = {
+    "n1.weight":      [_PIXTRAL_BLK_PRE + "attention_norm.weight"],
+    "n2.weight":      [_PIXTRAL_BLK_PRE + "ffn_norm.weight"],
+    "qkv.weight":     [_PIXTRAL_BLK_PRE + "attention.q_proj.weight",
+                       _PIXTRAL_BLK_PRE + "attention.k_proj.weight",
+                       _PIXTRAL_BLK_PRE + "attention.v_proj.weight"],
+    "out.weight":     [_PIXTRAL_BLK_PRE + "attention.o_proj.weight"],
+    "gate_up.weight": [_PIXTRAL_BLK_PRE + "feed_forward.gate_proj.weight",
+                       _PIXTRAL_BLK_PRE + "feed_forward.up_proj.weight"],
+    "down.weight":    [_PIXTRAL_BLK_PRE + "feed_forward.down_proj.weight"],
 }
 
 CKPT_MAP_G4_VIS = {
@@ -630,12 +698,20 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
     all_names = list(ckpt_names) + list(level_names)
     if arch in ("qwen4", "qwen4moe", "qwen4exp"):
         layout = "qwen35"
+    elif arch in ("mistral3", "ministral3"):
+        layout = "ministral3"
     elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer"):
         layout = arch
     else:
         has_nh = any(
             n.startswith(p + ".") for n in all_names for p in NH_BASE_PRES
         ) or any(n.startswith("language_model.lm_head.") for n in all_names)
+        has_ministral3 = any(
+            n.startswith(("language_model.layers.", "language_model.model.layers.",
+                          "vision_tower.patch_conv.", "multi_modal_projector.patch_merger."))
+            or n in ("language_model.score.weight", "language_model.embed_tokens.weight")
+            for n in all_names
+        )
         has_lm_layers = any(n.startswith(PRE + ".") for n in all_names)
         has_museglimmer = any(
             n.startswith(("model.vision_adapter.", "model.vision_projection."))
@@ -680,6 +756,8 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
         has_ling_attn = any(".attention." in n for n in all_names)
         if has_nh:
             layout = "nemotronh"
+        elif has_ministral3:
+            layout = "ministral3"
         elif has_museglimmer:
             layout = "museglimmer"
         elif has_gemma4:
@@ -799,6 +877,9 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
     elif layout == "museglimmer":
         pres = (PRE,)
         stems = KTQ_STEMS_MUSEGLIMMER
+    elif layout == "ministral3":
+        pres = MINISTRAL3_PRES
+        stems = KTQ_STEMS_MINISTRAL3
     elif layout == "hy4":
         pres = (HY4_PRE,)
         stems = KTQ_STEMS_HY4
@@ -845,15 +926,34 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
         return roles("model.language_model.embed_tokens_per_layer")
     if pattern == "ple_model_proj.weight" and layout == "gemma4":
         return roles("model.language_model.per_layer_model_projection")
+    if layout == "gemma4":
+        if pattern == "mtp.output.weight":
+            return (roles("draft.lm_head") + roles("lm_head") +
+                    roles("draft.model.embed_tokens") + roles("model.language_model.embed_tokens"))
+        if pattern == "mtp.pre_proj.weight":
+            return roles("draft.pre_projection")
+        if pattern == "mtp.post_proj.weight":
+            return roles("draft.post_projection")
+        m_g4 = re.fullmatch(r"mtp\.blk\.(\*|\d+)\.([a-z_0-9]+)\.weight", pattern)
+        if m_g4 and m_g4.group(2) in KTQ_STEMS_GEMMA4:
+            sel, stem = m_g4.group(1), m_g4.group(2)
+            pre_g4 = "draft.model.layers.*" if sel == "*" else ("draft.model.layers.%s" % sel)
+            return [g for p in KTQ_STEMS_GEMMA4[stem] for g in roles(pre_g4 + "." + p)]
     if pattern == "token_embd.weight":
         if layout == "nemotronh":
             return [g for base in NH_BASE_PRES for g in roles(base + ".embeddings")]
+        if layout == "ministral3":
+            return (roles("language_model.embed_tokens") +
+                    roles("language_model.model.embed_tokens") +
+                    roles("model.embed_tokens"))
         if layout in ("ricursive", "hy4"):
             return roles("model.embed_tokens")
         return roles("model.word_embeddings" if layout == "ling" else "model.language_model.embed_tokens")
     if pattern == "output.weight":
-        if layout == "nemotronh":
+        if layout in ("nemotronh", "ministral3"):
             return [g for h in NH_HEADS for g in roles(h)]
+        if layout in ("gemma4", "museglimmer"):
+            return roles("lm_head") + roles("model.language_model.embed_tokens")
         return roles("lm_head")
     sys.exit("the ktqi pattern %r is not one the mapping knows" % pattern)
 
@@ -877,6 +977,15 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
         return list(CKPT_MAP_DFLASH_BLK[m.group(1)])
 
     if layout == "gemma4":
+        if pattern in CKPT_MAP_G4_MTP:
+            return list(CKPT_MAP_G4_MTP[pattern])
+        m = re.fullmatch(r"mtp\.blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+        if m and m.group(2) in CKPT_MAP_G4_MTP_BLK:
+            sel, stem = m.group(1), m.group(2)
+            if sel == "*":
+                return list(CKPT_MAP_G4_MTP_BLK[stem])
+            return [g.replace(_G4_MTP_PRE, "draft.model.layers.%s." % sel)
+                    for g in CKPT_MAP_G4_MTP_BLK[stem]]
         if pattern in CKPT_MAP_G4_VIS:
             return list(CKPT_MAP_G4_VIS[pattern])
         m = re.fullmatch(r"v\.blk\.\*\.([a-z_0-9.]+)", pattern)
@@ -884,10 +993,46 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
             return list(CKPT_MAP_G4_VIS_BLK[m.group(1)])
         if pattern in CKPT_MAP_GEMMA4:
             return list(CKPT_MAP_GEMMA4[pattern])
-        m = re.fullmatch(r"blk\.\*\.([a-z_0-9.]+)", pattern)
-        if m and m.group(1) in CKPT_MAP_GEMMA4:
-            return list(CKPT_MAP_GEMMA4[m.group(1)])
+        m = re.fullmatch(r"blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+        if m:
+            sel, stem = m.group(1), m.group(2)
+            if stem in CKPT_MAP_GEMMA4:
+                if sel == "*":
+                    return list(CKPT_MAP_GEMMA4[stem])
+                return [g.replace(PRE + ".*.", "%s.%s." % (PRE, sel))
+                        for g in CKPT_MAP_GEMMA4[stem]]
+            if stem.endswith(".weight") and stem[:-7] in KTQ_STEMS_GEMMA4:
+                projs = KTQ_STEMS_GEMMA4[stem[:-7]]
+                if sel == "*":
+                    return [PRE + ".*." + p + ".weight" for p in projs]
+                return ["%s.%s.%s.weight" % (PRE, sel, p) for p in projs]
         sys.exit("the pattern %r is not one the Gemma 4 mapping knows (rtn / cast read the checkpoint)" % pattern)
+
+    if layout == "ministral3":
+        if pattern in CKPT_MAP_PIXTRAL:
+            return list(CKPT_MAP_PIXTRAL[pattern])
+        m = re.fullmatch(r"v\.blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+        if m and m.group(2) in CKPT_MAP_PIXTRAL_BLK:
+            sel, stem = m.group(1), m.group(2)
+            if sel == "*":
+                return list(CKPT_MAP_PIXTRAL_BLK[stem])
+            return [g.replace(_PIXTRAL_BLK_PRE, "vision_tower.transformer.layers.%s." % sel)
+                    for g in CKPT_MAP_PIXTRAL_BLK[stem]]
+        if pattern in CKPT_MAP_MINISTRAL3:
+            return list(CKPT_MAP_MINISTRAL3[pattern])
+        m = re.fullmatch(r"blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+        if m:
+            sel, stem = m.group(1), m.group(2)
+            if stem in CKPT_MAP_MINISTRAL3:
+                if sel == "*":
+                    return list(CKPT_MAP_MINISTRAL3[stem])
+                return [g.replace(".*.", ".%s." % sel) for g in CKPT_MAP_MINISTRAL3[stem]]
+            if stem.endswith(".weight") and stem[:-7] in KTQ_STEMS_MINISTRAL3:
+                projs = KTQ_STEMS_MINISTRAL3[stem[:-7]]
+                if sel == "*":
+                    return [pr + ".*." + p + ".weight" for pr in MINISTRAL3_PRES for p in projs]
+                return ["%s.%s.%s.weight" % (pr, sel, p) for pr in MINISTRAL3_PRES for p in projs]
+        sys.exit("the pattern %r is not one the Ministral-3 mapping knows (rtn / cast read the checkpoint)" % pattern)
 
     if layout == "museglimmer":
         if pattern in CKPT_MAP_MUSE_VIS:
@@ -1042,22 +1187,25 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     sys.exit("the pattern %r is not one the mapping knows (rtn / cast read the checkpoint)" % pattern)
 
 
-VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "qwen4", "qwen4moe", "qwen4exp")
+VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "mistral3", "ministral3", "qwen4", "qwen4moe", "qwen4exp")
 KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
 KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "ktq_eblock", "rtn", "cast", "gptq", "awq", "copy")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
+VALID_KTQI_CODEBOOKS = ("mad", "cub")
 VALID_KTQ_HPACK_OPTS = {"payload", "scale", "group", "ratio"}
 VALID_KTQ_HPACK_PAYLOADS = ("i8", "fp8_e4m3", "fp8", "bf16")
 VALID_KTQ_HPACK_SCALES = ("bf16", "f32")
 # Exact canonical spellings accepted by ktqi_rate_parse() in ktqi_decode.h:
 # m even in [2, 128], formatted with "%g" (0.125 .. 8 in 1/8 steps; "4" ok, "4.0" refused).
 VALID_KTQI_RATES = frozenset("%g" % (m / 16.0) for m in range(2, 129, 2))
+VALID_CUB_RATES = frozenset("%g" % (m / 16.0) for m in range(72, 129, 2))
 ACT_KEY_PREFIX = "ktq.act."
 ACT_LEGACY_KEY_PREFIX = "exl3.act."
 LAYOUT_KTQ_STEMS = {
     "qwen35":      KTQ_STEMS,
     "gemma4":      KTQ_STEMS_GEMMA4,
     "museglimmer": KTQ_STEMS_MUSEGLIMMER,
+    "ministral3":  KTQ_STEMS_MINISTRAL3,
     "ling":        KTQ_STEMS_LING,
     "nemotronh":   KTQ_STEMS_NEMOTRONH,
     "ricursive":   KTQ_STEMS_RICURSIVE,
@@ -1069,6 +1217,9 @@ SHARED_ACT_GROUPS = {
     ),
     "gemma4": (
         ("attn", ("attn_q", "attn_k", "attn_v")),
+    ),
+    "ministral3": (
+        ("attn_qkv", ("attn_q", "attn_k", "attn_v")),
     ),
     "ricursive": (
         ("attn", ("attn_q", "attn_k", "attn_v", "attn_gate")),
@@ -1112,7 +1263,11 @@ def validate_act_overrides(act_sets, layout="auto", level_names=None):
     """Validate --act-set ktq.act.<name>=<mode> overrides for syntax, stems, and shared-input groups."""
     if not act_sets:
         return None
-    eff_layout = "qwen35" if layout in ("qwen4", "qwen4moe", "qwen4exp") else layout
+    eff_layout = (
+        "qwen35" if layout in ("qwen4", "qwen4moe", "qwen4exp")
+        else "ministral3" if layout == "mistral3"
+        else layout
+    )
     act_map = {}
     override_layers = set()
     stems_for_layout = LAYOUT_KTQ_STEMS.get(eff_layout)
@@ -1142,9 +1297,10 @@ def validate_act_overrides(act_sets, layout="auto", level_names=None):
                 "invalid activation mode %r for %r (expected f16, a8t, a8g<N>, fp8t, or fp8g<N> with N multiple of 128)"
                 % (val, key)
             )
-        m = re.fullmatch(r"blk\.(\d+)\.([a-z_0-9]+)\.weight", target)
+        m = re.fullmatch(r"(?:mtp\.)?blk\.(\d+)\.([a-z_0-9]+)\.weight", target)
         if m:
-            override_layers.add(int(m.group(1)))
+            if not target.startswith("mtp."):
+                override_layers.add(int(m.group(1)))
             stem = m.group(2)
             if stems_for_layout is not None and stem not in stems_for_layout:
                 sys.exit(
@@ -1198,8 +1354,9 @@ def validate_act_overrides(act_sets, layout="auto", level_names=None):
 def validate_ktqi_opts(recipe, no, opts):
     if not opts.get("src"):
         sys.exit("%s:%d: a ktqi rule needs src=" % (recipe, no))
-    if opts.get("codebook") != "mad":
-        sys.exit("%s:%d: a ktqi rule needs codebook=mad" % (recipe, no))
+    cb = opts.get("codebook")
+    if cb not in VALID_KTQI_CODEBOOKS:
+        sys.exit("%s:%d: a ktqi rule needs codebook=mad or codebook=cub" % (recipe, no))
     unknown = set(opts) - VALID_KTQI_OPTS
     if unknown:
         sys.exit("%s:%d: unknown ktqi option(s): %s" % (recipe, no, ", ".join(sorted(unknown))))
@@ -1208,6 +1365,11 @@ def validate_ktqi_opts(recipe, no, opts):
         if raw_rate not in VALID_KTQI_RATES:
             sys.exit(
                 "%s:%d: invalid ktqi rate=%r (expected canonical 1/8-step value in 0.125..8, e.g. 0.5, 4, 4.25)"
+                % (recipe, no, raw_rate)
+            )
+        if cb == "cub" and raw_rate not in VALID_CUB_RATES:
+            sys.exit(
+                "%s:%d: invalid cub rate=%r (codebook=cub supports 4.5..8 in 1/8 steps)"
                 % (recipe, no, raw_rate)
             )
     if "rows" in opts and opts["rows"] not in ("natural", "r16"):

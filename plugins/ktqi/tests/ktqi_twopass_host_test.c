@@ -5033,6 +5033,18 @@ static void test_fp8_host(void) {
               fp8_gemm_log[0].c0 == 0 && fp8_gemm_log[1].nc == 896 && fp8_gemm_log[2].c0 == 1792,
               "FP8: multi-chunk launch splits columns by 1 MiB chunk");
         free_ops(&o);
+
+        /* cub + fp8g128: M=128 takes exact f16 nt_cub, M=129 takes fused FP8 two-pass prefill. */
+        rc = run(rf, 2048, 128, 512, 512, "5.25", 84, "cub", "fp8g128", 1, RAD_BF16, -1, &o);
+        check(rc == RAD_OK && n_nt_cub == 1 && n_fp8_actq == 0 && last_nt.cb == KTQI_CB_CUB && last_nt.g.raw == 0,
+              "FP8: cub M=128 routes to exact f16 nt_cub");
+        free_ops(&o);
+
+        rc = run(rf, 2048, 129, 512, 512, "5.25", 84, "cub", "fp8g128", 1, RAD_BF16, -1, &o);
+        check(rc == RAD_OK && n_nt_cub == 0 && n_fp8_actq == 1 && n_fp8_gemmd == 1 && n_fp8_wdec == 1 &&
+              n_fp8_gemm == 1 && last_fp8_actq.cb == KTQI_CB_CUB && last_fp8_actq.mats == 2,
+              "FP8: cub M=129 routes to fused FP8 two-pass prefill");
+        free_ops(&o);
     }
 
     /* Reference math check: E4M3 encode/decode + ktqi_ref_fp8_gemm vs double x . W^T. */

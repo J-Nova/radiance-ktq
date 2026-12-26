@@ -193,18 +193,27 @@ static int fp8_wdec_go(const KtqiFp8Args* a, void* stream) {
 template <int CB>
 static int fp8_wdec_cb(const KtqiFp8Args* a, void* stream) {
   const int m = a->m;
+template <int CB>
+static int fp8_wdec_cb(const KtqiFp8Args* a, void* stream) {
+  const int m = a->m;
+  if (!ktqi_cb_rate_ok(CB == KTQI_DEV_CB_CUB ? KTQI_CB_CUB : KTQI_CB_MAD, m)) return RAD_E_DTYPE;
+  if constexpr (CB == KTQI_DEV_CB_MAD) {
+    if (m % 16 == 0) switch (m / 16) {
+      case 1: return fp8_wdec_go<RateInt<1, CB>>(a, stream);
+      case 2: return fp8_wdec_go<RateInt<2, CB>>(a, stream);
+      case 3: return fp8_wdec_go<RateInt<3, CB>>(a, stream);
+      case 4: return fp8_wdec_go<RateInt<4, CB>>(a, stream);
+      default: break;
+    }
+    if (m < 16) return fp8_wdec_go<RateFrac<CB, 1>>(a, stream);
+    if (m < 64 && m % 16 != 0) return fp8_wdec_go<RateFrac<CB, 0, true>>(a, stream);
+  }
   if (m % 16 == 0) switch (m / 16) {
-    case 1: return fp8_wdec_go<RateInt<1, CB>>(a, stream);
-    case 2: return fp8_wdec_go<RateInt<2, CB>>(a, stream);
-    case 3: return fp8_wdec_go<RateInt<3, CB>>(a, stream);
-    case 4: return fp8_wdec_go<RateInt<4, CB>>(a, stream);
     case 5: return fp8_wdec_go<RateInt<5, CB>>(a, stream);
     case 6: return fp8_wdec_go<RateInt<6, CB>>(a, stream);
     case 7: return fp8_wdec_go<RateInt<7, CB>>(a, stream);
     default: return fp8_wdec_go<RateInt<8, CB>>(a, stream);
   }
-  if (m < 16) return fp8_wdec_go<RateFrac<CB, 1>>(a, stream);
-  if (m < 64) return fp8_wdec_go<RateFrac<CB, 0, true>>(a, stream);
   if (m < 86) return fp8_wdec_go<RateFrac<CB, 0, false>>(a, stream);
   return fp8_wdec_go<RateFrac<CB, 2, true>>(a, stream);
 }
@@ -215,8 +224,9 @@ extern "C" int ktqi_fp8_wdec(const KtqiFp8Args* a, void* stream) {
   const int m = a->m;
   if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
   if ((size_t)(a->nc / 16) * (a->K / 128) / 8 + 1 > 0x7FFFFFFFu) return RAD_E_SHAPE;
-  if (a->cb != KTQI_DEV_CB_MAD) return RAD_E_UNSUPPORTED;
-  return fp8_wdec_cb<KTQI_DEV_CB_MAD>(a, stream);
+  if (a->cb == KTQI_DEV_CB_MAD) return fp8_wdec_cb<KTQI_DEV_CB_MAD>(a, stream);
+  if (a->cb == KTQI_DEV_CB_CUB) return fp8_wdec_cb<KTQI_DEV_CB_CUB>(a, stream);
+  return RAD_E_UNSUPPORTED;
 }
 
 // ============================================================================= fused FP8 GEMM (gemmd)
@@ -339,25 +349,32 @@ static int fp8_gemmd_go(const KtqiFp8Args* a, unsigned* ctl, void* stream) {
 template <int CB>
 static int fp8_gemmd_cb(const KtqiFp8Args* a, unsigned* ctl, void* stream) {
   const int m = a->m;
-  if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
+  if (!ktqi_cb_rate_ok(CB == KTQI_DEV_CB_CUB ? KTQI_CB_CUB : KTQI_CB_MAD, m)) return RAD_E_DTYPE;
+  if constexpr (CB == KTQI_DEV_CB_MAD) {
+    if (m % 16 == 0) switch (m / 16) {
+      case 1: return fp8_gemmd_go<RateInt<1, CB>>(a, ctl, stream);
+      case 2: return fp8_gemmd_go<RateInt<2, CB>>(a, ctl, stream);
+      case 3: return fp8_gemmd_go<RateInt<3, CB>>(a, ctl, stream);
+      case 4: return fp8_gemmd_go<RateInt<4, CB>>(a, ctl, stream);
+      default: break;
+    }
+    if (m < 16) return fp8_gemmd_go<RateFrac<CB, 1>>(a, ctl, stream);
+    if (m < 64 && m % 16 != 0) return fp8_gemmd_go<RateFrac<CB, 0, true>>(a, ctl, stream);
+  }
   if (m % 16 == 0) switch (m / 16) {
-    case 1: return fp8_gemmd_go<RateInt<1, CB>>(a, ctl, stream);
-    case 2: return fp8_gemmd_go<RateInt<2, CB>>(a, ctl, stream);
-    case 3: return fp8_gemmd_go<RateInt<3, CB>>(a, ctl, stream);
-    case 4: return fp8_gemmd_go<RateInt<4, CB>>(a, ctl, stream);
     case 5: return fp8_gemmd_go<RateInt<5, CB>>(a, ctl, stream);
     case 6: return fp8_gemmd_go<RateInt<6, CB>>(a, ctl, stream);
     case 7: return fp8_gemmd_go<RateInt<7, CB>>(a, ctl, stream);
     default: return fp8_gemmd_go<RateInt<8, CB>>(a, ctl, stream);
   }
-  if (m < 16) return fp8_gemmd_go<RateFrac<CB, 1>>(a, ctl, stream);
-  if (m < 64) return fp8_gemmd_go<RateFrac<CB, 0, true>>(a, ctl, stream);
   if (m < 86) return fp8_gemmd_go<RateFrac<CB, 0, false>>(a, ctl, stream);
   return fp8_gemmd_go<RateFrac<CB, 2, true>>(a, ctl, stream);
 }
 
 extern "C" int ktqi_fp8_gemmd(const KtqiFp8Args* a, void* stream) {
-  if (ktqi_pins[KTQI_PIN_A8_FUSE_OFF] || !a || a->cb != KTQI_DEV_CB_MAD) return RAD_E_UNSUPPORTED;
+  if (ktqi_pins[KTQI_PIN_A8_FUSE_OFF] || !a || (a->cb != KTQI_DEV_CB_MAD && a->cb != KTQI_DEV_CB_CUB))
+    return RAD_E_UNSUPPORTED;
+  if (!ktqi_cb_rate_ok(a->cb == KTQI_DEV_CB_CUB ? KTQI_CB_CUB : KTQI_CB_MAD, a->m)) return RAD_E_DTYPE;
   if (a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N ||
       (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2)
     return RAD_E_SHAPE;
@@ -365,5 +382,6 @@ extern "C" int ktqi_fp8_gemmd(const KtqiFp8Args* a, void* stream) {
   if (a->K > 8192 && a->M <= 4 * (int)ktqi_fp8_tile::kPBM) return RAD_E_UNSUPPORTED;
   unsigned* const ctl = ktqi_fp8d_ctl_for(stream, a->y);
   if (!ctl) return RAD_E_UNSUPPORTED;
+  if (a->cb == KTQI_DEV_CB_CUB) return fp8_gemmd_cb<KTQI_DEV_CB_CUB>(a, ctl, stream);
   return fp8_gemmd_cb<KTQI_DEV_CB_MAD>(a, ctl, stream);
 }
