@@ -47,6 +47,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern int ktqi_ks_slices_cb_for_test(int64_t T, int64_t N, int64_t K, int m, int cb);
+extern int ktqi_plain_dec_mode(void);
+
 static int FAILS = 0, CHECKS = 0;
 static void check(int ok, const char* what) {
     ++CHECKS;
