@@ -1089,7 +1089,8 @@ struct KtqAq {
     const KtqAq* issue_rows(RadCtx* c, int64_t r0, int64_t n) const {
         using rad::arch::brows;
         using rad::arch::brow_slice;
-        const bool f16 = !op && f16_at(n);
+        if (n <= 0) return nullptr;
+        const bool f16 = f16_at(n);
         if (!f16 && (!op || n < min_rows)) return nullptr;
         const rad_op o = f16 ? op_f16 : op;
         const rad_buf out = f16 ? aq_f16 : aq;

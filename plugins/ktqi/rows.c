@@ -638,6 +638,22 @@ static const RadKernelInfo k_rows[] = {
         .init = embed_eblock_init, .fini = embed_eblock_fini,
         .launch = embed_eblock_device_launch, .layout = embed_eblock_layout, .opd_shape = embed_eblock_shape,
     },
+    {
+        .name = "ref_moe_ktqi_down_gather", .op = KTQI_OP_MOE_DNG, .family = "moe",
+        .computes = "the host reference (moe_ref.c): fused down + gather + optional shared/HyperConn",
+        .shape = "as the device row", .dtypes = "the container's planes (record u32, scales f16); y bf16",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_dng, .n_constraints = N_MOE_DNG,
+        .launch = ktqi_moe_ref_dng, .opd_shape = ktqi_moe_dng_shape,
+    },
+    {
+        .name = "ref_moe_ktqi_down_ragged_gather", .op = KTQI_OP_MOE_DN_RKG, .family = "moe",
+        .computes = "the host reference (moe_ref.c): ragged down + gather + optional shared/HyperConn",
+        .shape = "as the device row", .dtypes = "ragged U8/U32 chunk blobs (ktqi_ragged_abi.h); y bf16",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_dn_rkg, .n_constraints = N_MOE_DN_RKG,
+        .launch = ktqi_moe_ref_dnrkg, .opd_shape = ktqi_moe_dnrkg_shape,
+    },
 };
 
 #ifndef KTQI_BUILD_TARGET
@@ -773,10 +789,11 @@ int rad_kernel_chain(int i) {
     return k_rows[i].domain == RAD_DOMAIN_DEVICE ? 2 : 0;
 }
 
-/* the host rows of the two embedding gathers (rows 6 and 8) and of the routed-expert ops (19 .. 26) are their
- * references; every other row serves */
+/* the host rows of the two embedding gathers (rows 6 and 8) and of the routed-expert ops (19 .. 26,
+ * plus 30 .. 31 for down_gather and down_ragged_gather) are their references; every other row serves */
 int rad_kernel_reference(int i) {
     const int ref0 = KTQI_N_DENSE_ROWS + 14;
+    const int ref_g0 = KTQI_N_DENSE_ROWS + 25;
     return i == KTQI_N_DENSE_ROWS + 1 || i == KTQI_N_DENSE_ROWS + 3 ||
-           (i >= ref0 && i <= ref0 + 7);
+           (i >= ref0 && i <= ref0 + 7) || (i >= ref_g0 && i <= ref_g0 + 1);
 }

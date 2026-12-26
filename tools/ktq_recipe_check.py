@@ -8,7 +8,7 @@ Reads the level and checkpoint model.safetensors.index.json files. Expands each 
 the source tensor names, prints matched tensor counts, and lists unmatched tensors.
 CPU only, standard library only. Run with `python3 -B -I`.
 
-Supports all seven layouts:
+Supports all eight layouts:
 - qwen35 (Ornith / Qwen3.5 / Qwen4): model.language_model.layers.<L>, mtp.layers.0, draft.*, and
   model.visual.* (including deepstack_merger_list.*), both dense MLP and routed MoE.
 - gemma4 (Gemma 4 26B-A4B / 31B / 12B / E4B / E2B): model.language_model.layers.<L>.*
@@ -25,6 +25,8 @@ Supports all seven layouts:
   model.norm.weight, lm_head.weight, and optional draft.*.
 - hy4 (Tencent Hy4-flash): model.layers.<L> (MLA, iHC, Engram, latent MoE) and
   model.dfly_layers.* (Dragonfly-2 drafter).
+- deepseek41 (DeepSeek-V4.1): release layers.<L>.* / mtp.<S>.* / vision.* / aligner.* /
+  engram.* / embed.weight / head.weight and GGUF blk.<L>.* / v.* / dspark.* names.
 """
 import json
 import os
@@ -691,6 +693,129 @@ CKPT_MAP_LILICORR_BLK = {
     "mlp_down.bias":    ["draft.lilicorr.layers.*.mlp.down_proj.bias"],
 }
 
+# DeepSeek-V4.1 quantizes routed experts (ffn_gate_up_exps / ffn_down_exps) via ktqi;
+# trunk dense projections stay on checkpoint quantizers (rtn / cast).
+KTQ_STEMS_DEEPSEEK41 = {}
+
+CKPT_MAP_DEEPSEEK41 = {
+    "token_embd.weight":           ["embed.weight", "token_embd.weight"],
+    "output.weight":               ["head.weight", "output.weight"],
+    "output_norm.weight":          ["norm.weight", "output_norm.weight"],
+    "per_layer_token_embd.weight": ["per_layer_token_embd.weight",
+                                    "layers.*.engram.embed.weight"],
+    "dspark.enc.output_norm.weight": ["mtp.0.main_norm.weight",
+                                      "dspark.enc.output_norm.weight"],
+    "dspark.output_norm.weight":   ["mtp.*.norm.weight", "dspark.output_norm.weight"],
+    "dspark.fc.weight":            ["mtp.0.main_proj.weight", "dspark.fc.weight"],
+    "dspark.markov_w1.weight":     ["mtp.*.markov_head.embed.weight",
+                                    "dspark.markov_w1.weight"],
+    "dspark.markov_w2.weight":     ["mtp.*.markov_head.head.weight",
+                                    "dspark.markov_w2.weight"],
+    "v.patch.weight":              ["vision.patch_embed.proj.weight", "v.patch.weight"],
+    "v.patch.bias":                ["vision.patch_embed.proj.bias", "v.patch.bias"],
+    "v.post.weight":               ["vision.norm.weight", "v.post.weight"],
+    "v.merger1.weight":            ["aligner.w1.weight", "v.merger1.weight"],
+    "v.merger1.bias":              ["aligner.w1.bias", "v.merger1.bias"],
+    "v.merger2.weight":            ["aligner.w2.weight", "v.merger2.weight"],
+    "v.merger2.bias":              ["aligner.w2.bias", "v.merger2.bias"],
+    "v.image_start":               ["image_start", "v.image_start"],
+    "v.image_end":                 ["image_end", "v.image_end"],
+    "v.image_newline":             ["image_newline", "v.image_newline"],
+}
+
+CKPT_MAP_DEEPSEEK41_VIS_BLK = {
+    "n1.weight":       ["vision.blocks.*.norm1.weight", "v.blk.*.n1.weight"],
+    "n2.weight":       ["vision.blocks.*.norm2.weight", "v.blk.*.n2.weight"],
+    "qkv.weight":      ["vision.blocks.*.attn.wqkv.weight", "v.blk.*.qkv.weight"],
+    "qkv.bias":        ["vision.blocks.*.attn.wqkv.bias", "v.blk.*.qkv.bias"],
+    "out.weight":      ["vision.blocks.*.attn.wo.weight", "v.blk.*.out.weight"],
+    "out.bias":        ["vision.blocks.*.attn.wo.bias", "v.blk.*.out.bias"],
+    "gate_up.weight":  ["vision.blocks.*.mlp.w1.weight", "v.blk.*.gate_up.weight"],
+    "down.weight":     ["vision.blocks.*.mlp.w2.weight", "v.blk.*.down.weight"],
+}
+
+CKPT_MAP_DEEPSEEK41_BLK = {
+    "attn_norm.weight":            ["layers.*.attn_norm.weight", "mtp.*.attn_norm.weight",
+                                    "blk.*.attn_norm.weight"],
+    "ffn_norm.weight":             ["layers.*.ffn_norm.weight", "mtp.*.ffn_norm.weight",
+                                    "blk.*.ffn_norm.weight"],
+    "hc_attn_base.weight":         ["layers.*.hc_attn_base", "mtp.*.hc_attn_base",
+                                    "blk.*.hc_attn_base.weight"],
+    "hc_attn_fn.weight":           ["layers.*.hc_attn_fn", "mtp.*.hc_attn_fn",
+                                    "blk.*.hc_attn_fn.weight"],
+    "hc_attn_scale.weight":        ["layers.*.hc_attn_scale", "mtp.*.hc_attn_scale",
+                                    "blk.*.hc_attn_scale.weight"],
+    "hc_ffn_base.weight":          ["layers.*.hc_ffn_base", "mtp.*.hc_ffn_base",
+                                    "blk.*.hc_ffn_base.weight"],
+    "hc_ffn_fn.weight":            ["layers.*.hc_ffn_fn", "mtp.*.hc_ffn_fn",
+                                    "blk.*.hc_ffn_fn.weight"],
+    "hc_ffn_scale.weight":         ["layers.*.hc_ffn_scale", "mtp.*.hc_ffn_scale",
+                                    "blk.*.hc_ffn_scale.weight"],
+    "attn_sinks.weight":           ["layers.*.attn.attn_sink", "mtp.*.attn.attn_sink",
+                                    "blk.*.attn_sinks.weight"],
+    "attn_q_a.weight":             ["layers.*.attn.wq_a.weight", "mtp.*.attn.wq_a.weight",
+                                    "blk.*.attn_q_a.weight"],
+    "attn_q_a_norm.weight":        ["layers.*.attn.q_norm.weight", "mtp.*.attn.q_norm.weight",
+                                    "blk.*.attn_q_a_norm.weight"],
+    "attn_q_b.weight":             ["layers.*.attn.wq_b.weight", "mtp.*.attn.wq_b.weight",
+                                    "blk.*.attn_q_b.weight"],
+    "attn_kv.weight":              ["layers.*.attn.wkv.weight", "mtp.*.attn.wkv.weight",
+                                    "blk.*.attn_kv.weight"],
+    "attn_kv_a_norm.weight":       ["layers.*.attn.kv_norm.weight", "mtp.*.attn.kv_norm.weight",
+                                    "blk.*.attn_kv_a_norm.weight"],
+    "attn_output_a.*.weight":      ["layers.*.attn.wo_a.weight", "mtp.*.attn.wo_a.weight",
+                                    "blk.*.attn_output_a.weight", "blk.*.attn_output_a.*.weight"],
+    "attn_output_a.weight":        ["layers.*.attn.wo_a.weight", "mtp.*.attn.wo_a.weight",
+                                    "blk.*.attn_output_a.weight"],
+    "attn_output_b.weight":        ["layers.*.attn.wo_b.weight", "mtp.*.attn.wo_b.weight",
+                                    "blk.*.attn_output_b.weight"],
+    "attn_compressor_kvg.weight":  ["layers.*.attn.compressor.wkv.weight",
+                                    "layers.*.attn.compressor.wgate.weight",
+                                    "blk.*.attn_compressor_kv.weight",
+                                    "blk.*.attn_compressor_gate.weight",
+                                    "blk.*.attn_compressor_kvg.weight"],
+    "attn_compressor_kv.weight":   ["layers.*.attn.compressor.wkv.weight",
+                                    "blk.*.attn_compressor_kv.weight"],
+    "attn_compressor_gate.weight": ["layers.*.attn.compressor.wgate.weight",
+                                    "blk.*.attn_compressor_gate.weight"],
+    "attn_compressor_norm.weight": ["layers.*.attn.compressor.norm.weight",
+                                    "blk.*.attn_compressor_norm.weight"],
+    "indexer.attn_k.weight":       ["layers.*.attn.indexer.wk.weight",
+                                    "blk.*.indexer.attn_k.weight"],
+    "indexer.attn_q_b.weight":     ["layers.*.attn.indexer.wq_b.weight",
+                                    "blk.*.indexer.attn_q_b.weight"],
+    "indexer.proj.weight":         ["layers.*.attn.indexer.weights_proj.weight",
+                                    "blk.*.indexer.proj.weight"],
+    "indexer.k_norm.weight":       ["layers.*.attn.indexer.k_norm.weight",
+                                    "blk.*.indexer.k_norm.weight"],
+    "engram_gate.weight":          ["layers.*.engram.q_weight", "layers.*.engram.k_weight",
+                                    "blk.*.engram_gate.weight"],
+    "engram_kv.weight":            ["layers.*.engram.wkv.weight", "blk.*.engram_kv.weight"],
+    "glm_router.weight":           ["layers.*.ffn.gate.weight", "mtp.*.ffn.gate.weight",
+                                    "blk.*.ffn_gate_inp.weight", "blk.*.glm_router.weight"],
+    "glm_router.correction":       ["layers.*.ffn.gate.bias", "mtp.*.ffn.gate.bias",
+                                    "blk.*.exp_probs_b.bias", "blk.*.glm_router.correction"],
+    "glm_router.correction_vl":    ["layers.*.ffn.gate.bias_vl", "mtp.*.ffn.gate.bias_vl",
+                                    "blk.*.exp_probs_b_vl.bias",
+                                    "blk.*.glm_router.correction_vl"],
+    "ffn_gate_up_shexp.weight":    ["layers.*.ffn.shared_experts.w1.weight",
+                                    "layers.*.ffn.shared_experts.w3.weight",
+                                    "mtp.*.ffn.shared_experts.w1.weight",
+                                    "mtp.*.ffn.shared_experts.w3.weight",
+                                    "blk.*.ffn_gate_shexp.weight",
+                                    "blk.*.ffn_up_shexp.weight",
+                                    "blk.*.ffn_gate_up_shexp.weight"],
+    "ffn_gate_shexp.weight":       ["layers.*.ffn.shared_experts.w1.weight",
+                                    "mtp.*.ffn.shared_experts.w1.weight",
+                                    "blk.*.ffn_gate_shexp.weight"],
+    "ffn_up_shexp.weight":         ["layers.*.ffn.shared_experts.w3.weight",
+                                    "mtp.*.ffn.shared_experts.w3.weight",
+                                    "blk.*.ffn_up_shexp.weight"],
+    "ffn_down_shexp.weight":       ["layers.*.ffn.shared_experts.w2.weight",
+                                    "mtp.*.ffn.shared_experts.w2.weight",
+                                    "blk.*.ffn_down_shexp.weight"],
+}
+
 ROLES = (".trellis", ".suh", ".svh")
 
 
@@ -700,7 +825,7 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
         layout = "qwen35"
     elif arch in ("mistral3", "ministral3"):
         layout = "ministral3"
-    elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer"):
+    elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "deepseek41"):
         layout = arch
     else:
         has_nh = any(
@@ -747,6 +872,16 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
             or ".linear_gate." in n
             for n in all_names
         )
+        has_deepseek41 = any(
+            ".hc_attn_fn" in n
+            or ".hc_attn_base." in n
+            or ".attn_compressor_" in n
+            or ".attn.compressor." in n
+            or ".attn.wo_a." in n
+            or n.startswith(("dspark.", "engram.", "deepseek41."))
+            or n in ("mtp.0.main_proj.weight", "per_layer_token_embd.weight")
+            for n in all_names
+        )
         has_model_layers = any(n.startswith(RICURSIVE_PRE + ".") for n in all_names)
         has_ricursive_marker = (
             any(".self_attn." in n for n in all_names)
@@ -766,6 +901,8 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
             layout = "qwen35"
         elif has_hy4:
             layout = "hy4"
+        elif has_deepseek41:
+            layout = "deepseek41"
         elif has_model_layers and has_ricursive_marker and not has_ling_attn:
             layout = "ricursive"
         elif has_model_layers:
@@ -789,6 +926,16 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
         max_l = -1
         for n in all_names:
             m = re.match(r"model\.language_model\.layers\.(\d+)\.", n)
+            if m:
+                li = int(m.group(1))
+                if li > max_l:
+                    max_l = li
+        if max_l >= 0:
+            mtp_layer = max_l + 1
+    elif layout == "deepseek41" and any(n.startswith("mtp.") for n in all_names):
+        max_l = -1
+        for n in all_names:
+            m = re.match(r"layers\.(\d+)\.", n)
             if m:
                 li = int(m.group(1))
                 if li > max_l:
@@ -889,11 +1036,42 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
     elif layout == "ling":
         pres = (LING_PRE,)
         stems = KTQ_STEMS_LING
+    elif layout == "deepseek41":
+        pres = ("layers",)
+        stems = KTQ_STEMS_DEEPSEEK41
     else:
         pres = (PRE,)
         stems = KTQ_STEMS
 
     m = re.fullmatch(r"blk\.(\*|\d+)\.ffn_(gate_up|up|down)_exps\.\*\.weight", pattern)
+    if m and layout == "deepseek41":
+        sel, proj_kind = m.group(1), m.group(2)
+        if proj_kind == "gate_up":
+            if sel == "*":
+                projs = ("layers.*.ffn.experts.*.w1", "layers.*.ffn.experts.*.w3",
+                         "mtp.*.ffn.experts.*.w1", "mtp.*.ffn.experts.*.w3",
+                         "blk.*.ffn_gate_exps.*", "blk.*.ffn_up_exps.*",
+                         "blk.*.ffn_gate_up_exps.*")
+            elif mtp_layer is not None and int(sel) >= mtp_layer:
+                st = int(sel) - mtp_layer
+                projs = ("mtp.%d.ffn.experts.*.w1" % st, "mtp.%d.ffn.experts.*.w3" % st,
+                         "blk.%s.ffn_gate_exps.*" % sel, "blk.%s.ffn_up_exps.*" % sel,
+                         "blk.%s.ffn_gate_up_exps.*" % sel)
+            else:
+                projs = ("layers.%s.ffn.experts.*.w1" % sel, "layers.%s.ffn.experts.*.w3" % sel,
+                         "blk.%s.ffn_gate_exps.*" % sel, "blk.%s.ffn_up_exps.*" % sel,
+                         "blk.%s.ffn_gate_up_exps.*" % sel)
+            return [g for p in projs for g in roles(p)]
+        if proj_kind == "down":
+            if sel == "*":
+                projs = ("layers.*.ffn.experts.*.w2", "mtp.*.ffn.experts.*.w2",
+                         "blk.*.ffn_down_exps.*")
+            elif mtp_layer is not None and int(sel) >= mtp_layer:
+                st = int(sel) - mtp_layer
+                projs = ("mtp.%d.ffn.experts.*.w2" % st, "blk.%s.ffn_down_exps.*" % sel)
+            else:
+                projs = ("layers.%s.ffn.experts.*.w2" % sel, "blk.%s.ffn_down_exps.*" % sel)
+            return [g for p in projs for g in roles(p)]
     if m and ("ffn_%s_exps" % m.group(2)) in experts_map:
         sel, proj_kind = m.group(1), m.group(2)
         projs = experts_map["ffn_%s_exps" % proj_kind]
@@ -948,12 +1126,16 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
                     roles("model.embed_tokens"))
         if layout in ("ricursive", "hy4"):
             return roles("model.embed_tokens")
+        if layout == "deepseek41":
+            return roles("embed") + roles("token_embd")
         return roles("model.word_embeddings" if layout == "ling" else "model.language_model.embed_tokens")
     if pattern == "output.weight":
         if layout in ("nemotronh", "ministral3"):
             return [g for h in NH_HEADS for g in roles(h)]
         if layout in ("gemma4", "museglimmer"):
             return roles("lm_head") + roles("model.language_model.embed_tokens")
+        if layout == "deepseek41":
+            return roles("head") + roles("output")
         return roles("lm_head")
     sys.exit("the ktqi pattern %r is not one the mapping knows" % pattern)
 
@@ -1141,6 +1323,41 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
             return list(CKPT_MAP_LING[m.group(1)])
         sys.exit("the pattern %r is not one the Ling mapping knows (rtn / cast read the checkpoint)" % pattern)
 
+    if layout == "deepseek41":
+        if pattern in CKPT_MAP_DEEPSEEK41:
+            return list(CKPT_MAP_DEEPSEEK41[pattern])
+        m = re.fullmatch(r"v\.blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+        if m and m.group(2) in CKPT_MAP_DEEPSEEK41_VIS_BLK:
+            sel, stem = m.group(1), m.group(2)
+            if sel == "*":
+                return list(CKPT_MAP_DEEPSEEK41_VIS_BLK[stem])
+            return [
+                g.replace("vision.blocks.*.", "vision.blocks.%s." % sel)
+                 .replace("v.blk.*.", "v.blk.%s." % sel)
+                for g in CKPT_MAP_DEEPSEEK41_VIS_BLK[stem]
+            ]
+        m = re.fullmatch(r"blk\.(\*|\d+)\.([a-z_0-9.*]+)", pattern)
+        if m and m.group(2) in CKPT_MAP_DEEPSEEK41_BLK:
+            sel, stem = m.group(1), m.group(2)
+            if sel == "*":
+                return list(CKPT_MAP_DEEPSEEK41_BLK[stem])
+            out = []
+            if mtp_layer is not None and int(sel) >= mtp_layer:
+                st = int(sel) - mtp_layer
+                for g in CKPT_MAP_DEEPSEEK41_BLK[stem]:
+                    if g.startswith("mtp.*."):
+                        out.append(g.replace("mtp.*.", "mtp.%d." % st, 1))
+                    elif g.startswith("blk.*."):
+                        out.append(g.replace("blk.*.", "blk.%s." % sel, 1))
+            else:
+                for g in CKPT_MAP_DEEPSEEK41_BLK[stem]:
+                    if g.startswith("layers.*."):
+                        out.append(g.replace("layers.*.", "layers.%s." % sel, 1))
+                    elif g.startswith("blk.*."):
+                        out.append(g.replace("blk.*.", "blk.%s." % sel, 1))
+            return out
+        sys.exit("the pattern %r is not one the DeepSeek-V4.1 mapping knows (rtn / cast read the checkpoint)" % pattern)
+
     def both(stem):
         globs = list(CKPT_MAP[stem])
         if stem in CKPT_MAP_MTP:
@@ -1187,7 +1404,7 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     sys.exit("the pattern %r is not one the mapping knows (rtn / cast read the checkpoint)" % pattern)
 
 
-VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "mistral3", "ministral3", "qwen4", "qwen4moe", "qwen4exp")
+VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "mistral3", "ministral3", "deepseek41", "qwen4", "qwen4moe", "qwen4exp")
 KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
 KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "ktq_eblock", "rtn", "cast", "gptq", "awq", "copy")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
@@ -1210,6 +1427,7 @@ LAYOUT_KTQ_STEMS = {
     "nemotronh":   KTQ_STEMS_NEMOTRONH,
     "ricursive":   KTQ_STEMS_RICURSIVE,
     "hy4":         KTQ_STEMS_HY4,
+    "deepseek41":  KTQ_STEMS_DEEPSEEK41,
 }
 SHARED_ACT_GROUPS = {
     "museglimmer": (
