@@ -973,7 +973,7 @@ static int buffers(RadBuilder* b, Model& m, const RadModelMeta* meta) {
 }
 
 static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
-                       const RadControlVector* cvec) {
+                       const RadControlVector* cvec, const RadModelMeta* meta) {
     Names& nm = m.nm;
     const Shape& s = m.s;
     const Geom& g = m.g;
@@ -988,7 +988,8 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
         if (s.engram_layers[i] == l) {
             lay.engram = (int)i;
             Engram& eg = m.engrams[i];
-            RAD_ARCH_TRY(eg.declare(b, nm, s, g, l, s.engram_rows[i], m.ew, m.tr.h, m.kv_engram));
+            RAD_ARCH_TRY(eg.declare(b, nm, s, g, l, s.engram_rows[i], m.ew, m.tr.h, m.kv_engram,
+                                    meta));
         }
     RAD_ARCH_TRY(lay.t_stream_in.declare(b, nm, T, "stream_in", l, RAD_BF16, s.hc * E, m.tr.h));
 
@@ -1553,7 +1554,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * step adds its own half, and a library that serves no narrow reduction clears this below. */
     m.pipe_on = pipe_env_on() && g.world > 1 && !taps_on();
     for (int l = 0; l < (int)s.n_layer; ++l)
-        RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], ctx->cvec));
+        RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], ctx->cvec, meta));
     /* Each routed layer predicts the next routed layer's experts at its router input (xp_next). */
     for (int l = 0; l + 1 < (int)s.n_layer; ++l)
         if (m.layers[(size_t)l].ffn.moe_layer && m.layers[(size_t)(l + 1)].ffn.moe_layer)
