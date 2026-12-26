@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_g4_rmsnorm_quant_i8.hip -- chained RDNA 4 Wave32 sandwich RMSNorm + per-row w4a8
- * fragment-order int8 activation quantiser (op "rmsnorm_quant_i8").
+/* r4d_g4_rmsnorm_quant_i8.hip -- chained RDNA 4 Wave32 sandwich RMSNorm and int8 quantiser:
+ *   1. g4_sandwich_rmsnorm (op "g4_sandwich_rmsnorm", M >= 1, chained M <= 128):
+ *      Single-read pure-BF16 sandwich RMSNorm into bf16 y with zero dead q8/s8 writes.
+ *   2. g4_rmsnorm_quant_i8 (op "rmsnorm_quant_i8", M >= 1, chained M <= 64):
+ *      Sandwich RMSNorm + per-row w4a8 fragment-order int8 activation quantiser.
  *
  * Bit-identical to stock libgeneric/gen_rmsnorm_quant_i8.hip across every block width:
  *   - every bf16 intermediate is rounded to bf16 before the next stage reads it;

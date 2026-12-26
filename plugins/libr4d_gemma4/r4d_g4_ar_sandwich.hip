@@ -7,7 +7,9 @@
  *      Exact BF16 AR (updating x in place) + optional [post-norm + residual add + scalar] +
  *      next pre-RMSNorm -> bf16 y. Zero dead q8/s8 writes. Chained across M=1..64 at both
  *      THR=256 and THR=512; chunks M > 128 in bounded scratch.
- *   2. g4_ar_rmsnorm_quant_i8_4rank (op "ar_rmsnorm_quant_i8", world_size=4, M=1..4):
+ *   2. g4_ar_sandwich_rmsnorm_rot (op "g4_ar_sandwich_rmsnorm_rot", world_size=2 and world_size=4):
+ *      Exact BF16 AR + sandwich RMSNorm + 1..4 plane suh + FWHT128 FP16 rotation in one launch.
+ *   3. g4_ar_rmsnorm_quant_i8_4rank (op "ar_rmsnorm_quant_i8", world_size=4, M=1..4):
  *      Chained one-shot 4-rank exact AR + sandwich norm + per-row w4a8 fragment-order int8 quant
  *      (eliminates TP4 M=1..4 wide chain breaks).
  *

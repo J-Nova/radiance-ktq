@@ -273,7 +273,7 @@ void test_tp_two_and_four_declare_each_rank_s_share() {
 /* A KV head shared by some ranks (two global KV heads at four ranks) gives each rank pair
  * the replicated row span of one KV head via decl_ktq_weight_span, and an even share at
  * two ranks declares cleanly too. */
-void test_a_kv_head_shared_by_some_ranks_is_refused() {
+void test_a_kv_head_shared_by_some_ranks_replicates_span() {
     printf("[TEST] a KV head shared by some ranks over ktqi weights replicates its head span at tp 4...\n");
     fill_container(0, 12, 40, 2);
     std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
@@ -871,7 +871,7 @@ void test_the_e4b_s_shared_layers_hold_no_k_or_v_and_its_per_layer_branch_stays_
 /* Gemma 4 E4B above one rank: at two ranks each rank holds one KV head of each class, an even share, and every
  * ktqi weight declares this rank's share. At four ranks each KV head is shared by a pair of ranks and declares
  * via decl_ktq_weight_span (each rank takes one head's row span). */
-void test_the_e4b_declares_at_two_ranks_and_is_refused_at_four() {
+void test_the_e4b_declares_at_two_and_four_ranks() {
     printf("[TEST] Gemma 4 E4B: tp 2 declares each rank's share, tp 4 replicates shared KV head spans...\n");
     fill_e4b(40);
     const int want = kE4bOwn * 6 + (kE4bLayers - kE4bOwn) * 4;
@@ -3942,10 +3942,10 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
 int main() {
     test_container_declares_ktqi_ops();
     test_tp_two_and_four_declare_each_rank_s_share();
-    test_a_kv_head_shared_by_some_ranks_is_refused();
+    test_a_kv_head_shared_by_some_ranks_replicates_span();
     test_the_12b_s_one_global_kv_head_serves_whole_on_every_rank();
     test_the_e4b_s_shared_layers_hold_no_k_or_v_and_its_per_layer_branch_stays_bf16();
-    test_the_e4b_declares_at_two_ranks_and_is_refused_at_four();
+    test_the_e4b_declares_at_two_and_four_ranks();
     test_overlap_slices_write_the_bf16_row();
     test_act_modes_reach_the_op();
     test_step_issues_the_ktq_ops();
