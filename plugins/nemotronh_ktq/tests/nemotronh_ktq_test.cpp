@@ -2332,6 +2332,10 @@ void test_nt_prep_aq_f16_and_act_same() {
             RadBuilder b{};
             RadBuildCtx ctx = make_ctx(0, world, 256, 0, 0);
             ctx.max_seqs = 8;
+            if (world == 2) {
+                ctx.tp_wire_lossy = 1;
+                ctx.tp_wire_min_bytes = 0;
+            }
             assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
 
             /* 40 Mamba + 8 Attn + 40 LatentMoE = 88 ktqi_nt_prep sites (plus res=1 + plain). */
