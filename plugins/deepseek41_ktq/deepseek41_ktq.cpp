@@ -38,6 +38,10 @@
 #include "ds41_walk_geom.h"
 #include "ds41_vision.h"
 #include <arch/rad_block_vit.h>
+#include <arch/rad_block_hc.h>
+#include <rad_spechub.h>
+#include "ktq_dense_op.h"
+#include "ktq_host_table.h"
 
 #include <algorithm>
 #include <cmath>
@@ -300,6 +304,8 @@ struct Layer {
     std::vector<rad_weight> wo_a;
     rad_weight comp_w = 0, comp_norm = 0, ik_w = 0, ik_norm = 0, iq_w = 0, iproj = 0;
     rad_weight e_mult = 0, e_vsz = 0, e_off = 0, e_kv = 0, e_kv_rows = 0, e_gate = 0;
+    std::vector<int32_t> expert_order;
+    bool reuse_qa = false, reuse_kv = false, reuse_qb = false, reuse_context = false;
     /* ops, in issue order */
     rad_op e_ids = 0, e_emb = 0, e_copy = 0, e_copy_s = 0, e_gather = 0, e_gemm = 0, e_gemm1 = 0, e_gate_op = 0, e_back = 0;
     /* Under RADIANCE_DS41_E2 (or 1-token row-sharding fallback m.e_cols) the all_gather joining
@@ -309,7 +315,9 @@ struct Layer {
      * layer's ids before the first block runs (see there). */
     rad_buf ids = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
-    rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0;
+    KtqAq xn_aq{}, qb_aq{};
+    KtqNtPrep xn_prep{}, qb_prep{};
+    rad_op q_a = 0, q_an = 0, qb_f = 0, q_b = 0, q_rope = 0;
     rad_op kv_g = 0, kv_n = 0, kv_rope = 0, kv_q = 0, kv_st = 0;
     /* q_a and kv_g as one op (linear_pair), 0 unless RADIANCE_DS41_GQ; a step takes it up to kGqRows rows. */
     rad_op q_kv = 0;
@@ -345,6 +353,12 @@ struct Layer {
     rad_op ar_pcn_f = 0;
     rad_weight ffn_norm = 0;
     rad_op mix_f = 0, col_f = 0, norm_f = 0, norm_fq = 0, post_f = 0;
+    /* GLP fold-site control vector steers: cv_fold projects the mean of the streams post_f leaves
+     * (direction l), cv_attn the summed attention output (direction l + 1, GLP's companion writer),
+     * and cv_cn collapses and norms them again when a later layer activates after a fold. */
+    rad_op cv_fold = 0, cv_cn = 0;
+    const float* cv_dir = nullptr;
+    HcProject cv_attn{};
     MoeQ moe{};
     /* A DSpark target layer: the hc mean of its input streams (after its Engram) into column slice
      * `tap_col` of the drafter's source rows. */
@@ -379,11 +393,18 @@ struct Layer {
  *   not applied   the confidence head (adaptive block length; it changes no proposal), and, by default,
  *                 the bias from outside the head's top `cand` (the walk's only approximation, acceptance
  *                 only); dspark-walk walks the whole vocabulary instead (below). */
+struct HeadState {
+    rad_op  qa = 0, op = 0, cast = 0, span_op = 0, gather_op = 0, slice_op = 0;
+    rad_buf bf = 0, pad_buf = 0, span_buf = 0;
+    int64_t span_rows = 0, slice_off = 0, slice_cols = 0;
+};
+
 struct Dsp {
     bool on = false;
     int base = 0, n_stage = 0;            /* stages at absolute layers base .. base + n_stage - 1 */
     int64_t block = 0, noise = -1, rank = 0, n_expert = 0, top_k = 0, cand = 0, Q = 0;
     int64_t ne_rank = 0, ne_base = 0;     /* this rank's routed experts [ne_base, ne_base + ne_rank) */
+    double q_temp = 0.6;
     std::vector<int64_t> taps;            /* target layers, ascending (main_hiddens' order) */
     rad_kvgroup kv = 0;
     int64_t kv_bs = 0;
@@ -393,15 +414,19 @@ struct Dsp {
     rad_buf x = 0, xn = 0, h0 = 0, h1 = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv_ = 0, kvn = 0, o = 0, oa = 0, oa_group = 0, attn_out = 0, poff = 0, apos = 0;
     rad_buf fin = 0, rows = 0, head_bf = 0, logits = 0, cand_ = 0, unary = 0, pairs = 0, gath = 0, tokens = 0;
-    rad_buf iqr_q8 = 0, iqr_s8 = 0, sh_iqr_q8 = 0, sh_iqr_s8 = 0;
+    rad_buf draws = 0, state = 0;
+    rad_buf sh_in_q8 = 0, sh_in_s8 = 0, sh_iqr_q8 = 0, sh_iqr_s8 = 0;
     ActQ act{};
     MoeQ::Wire mw{};
     rad_weight fc = 0, main_norm = 0, norm = 0, mk1 = 0, mk2 = 0;
+    KtqAq ctx_aq{};
+    KtqNtPrep ctx_prep{};
     rad_op c_tab = 0, c_fc = 0, c_norm = 0, sizing = 0;
     rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, q_tab = 0, poff_op = 0, apos_op = 0;
     rad_op shared_one = 0;
     rad_op contract = 0, fnorm = 0, cn_fin = 0, pcn_fin = 0, ar_pcn_fin = 0, ar_gpcn_fin = 0;
-    rad_op gather = 0, head_qa = 0, head = 0, head_cast = 0, topk = 0, pgather = 0, merge = 0, select = 0;
+    rad_op gather = 0, head_qa = 0, head = 0, head_cast = 0, topk = 0, pgather = 0, merge = 0, select = 0, propose = 0;
+    HeadState head_st{};
     /* The full-vocabulary walk (dspark-walk; dsp_walk_form). world > 1: a
      * dspark_walk_step a step (wstep[0 .. block - 1], at `wform`) + the last merge (wstep[block]); the
      * keys a step [block * wseqs, 4] f32 (a u64 in a 16-byte slot, ds41_walk_geom.h) zeroed by wfill and
@@ -416,11 +441,12 @@ struct Dsp {
 };
 
 /* A dense linear's int8 activation pair, keyed by the GEMM op a linear() declared: the quantiser
- * writes the pair and the GEMM reads it. Pairs are shared by (K, group) across the model. */
+ * writes the pair and the GEMM reads it. Pairs are shared by (K, group, rotated) across the model. */
 struct IqrQOp {
     rad_op  op = 0;
     int64_t K  = 0;
     int64_t group = RAD_SCALE_GROUP;
+    bool    rotated = false;
     rad_buf q8 = 0;
     rad_buf s8 = 0;
 };
@@ -467,7 +493,11 @@ struct Model {
     bool e2 = false;
     int64_t e2_lo = 0, e2_hi = 0;
     int64_t e_cols = 0, e_n = 0;
-    /* buffers */
+    bool custom_split = false;
+    std::vector<int32_t> trunk_order;
+    bool fuse_qb = true, dedup_q = true;
+    /* The all-reduce wire is exact unless --tp-wire wht6 asks for the lossy one;
+     * buffers: */
     rad_buf h0 = 0, h1 = 0, xcol = 0, xn = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv = 0, kvn = 0, o = 0, oa = 0, oa_group = 0, attn_out = 0;
     rad_buf kvs = 0, stage = 0, page = 0, bpos = 0, nc = 0, pooled = 0, lat = 0, latn = 0,
@@ -495,31 +525,49 @@ struct Model {
     std::map<rad_weight, rad_weight>   wsc;
     std::map<rad_weight, const char*>  wdt;
     std::map<rad_weight, int64_t>      wrb, wgroup;
-    std::map<std::pair<int64_t, int64_t>, std::pair<rad_buf, rad_buf>> dense_pairs;
+    std::map<rad_weight, KtqDenseWeight> wktq;
+    std::map<std::tuple<int64_t, int64_t, bool>, std::pair<rad_buf, rad_buf>> dense_pairs;
     int64_t head_group = RAD_SCALE_GROUP;
+    KtqDenseWeight head_ktq{};
+    int64_t head_rows = 0, head_vocab = 0, head_col_off = 0;
+    bool head_padded = false;
+    KtqAqBuf aq_buf{};
+    KtqNtPrepBuf prep_buf{};
     /* The vision tower (config's vision_config): its encoder pass writes `vis.out` rows, which the
      * processor stages into the image-span token rows. Declared at TP1, replicated, like every
      * 0.9 GiB tower. */
     Ds41Vision vis;
     /* The quantiser each dense GEMM waits for (linear()): the op and the K its pair was declared at. */
     std::map<rad_op, IqrQOp>           qops;
-    rad_buf iqr_q8 = 0, iqr_s8 = 0;   /* [max_tok, widest K] i8; [max_tok, widest K / 128] f32 */
-    rad_buf sh_iqr_q8 = 0, sh_iqr_s8 = 0;   /* [max_tok, g.n_ff] i8 / f32 for IQR shared down */
+    struct KtqOpInfo {
+        rad_weight w = 0;
+        const KtqAq* aq = nullptr;
+        const KtqNtPrep* prep = nullptr;
+    };
+    std::map<rad_op, KtqOpInfo>        ktq_ops;
+    rad_buf sh_in_q8 = 0, sh_in_s8 = 0;    /* lazy [max_tok, D] i8 / f32 for IQR/i8 shared gate_up */
+    rad_buf sh_iqr_q8 = 0, sh_iqr_s8 = 0;  /* lazy [max_tok, g.n_ff] i8 / f32 for IQR/i8 shared down */
     int64_t win_bs = 0;
     /* model-wide weights and ops */
     rad_weight token = 0, head = 0, final_gain = 0, tmap = 0, ple_table = 0;
-    /* The Engram table stored as affine planes (a GGUF's IQ4_NL): views gathered in place by
-     * embed_lookup_planes, `ple_group` values a scale; 0 for a plain bf16 table. */
+    /* The Engram table stored as affine planes (a GGUF's IQ4_NL) or KtqHostTable (ktq_eblock /
+     * ktq_hpack / affine planes). */
+    KtqHostTable ple_host{};
+    RadEncoding ple_te{};
+    bool ple_te_known = false;
     rad_weight ple_codes = 0, ple_scale = 0, ple_tab = 0;
     int64_t ple_group = 0;
     rad_op embed = 0, expand = 0, pre0 = 0, pre1 = 0, rope_a = 0, rope_b_step = 0, tok_map = 0;
     /* The encoder rows overwrite the token lookup before its reduction (MediaRows). */
     MediaRows mrows{};
     rad_op contract = 0, fnorm = 0, gather = 0, head_qa = 0, head_op = 0, head_cast = 0, embed_ar = 0;
+    HeadState head_st{};
     rad_op cn_fin = 0;   /* contract + fnorm fused (fused()), or 0 */
     rad_op pcn_fin = 0;  /* the last post_f + contract + fnorm fused, or 0 */
     rad_op ar_pcn_fin = 0;  /* the last MoE AR + post_f + contract + fnorm fused, or 0 */
     rad_op ar_gpcn_fin = 0; /* the last MoE gather + AR + post_f + contract + fnorm fused, or 0 */
+    const RadControlVector* cvec = nullptr;
+    rad_buf cv_on = 0;
     Dsp dsp{};
     /* The checkpoint is DeepSeek's release (is_release): the name map reads its tensors by
      * inference/model.py's names (ckpt_name), `n_stage` DSpark stages (mtp.*) after the trunk. */
@@ -655,7 +703,7 @@ static rad_weight wts(RadBuilder* b, const Geom& g, const char* name, uint32_t d
 static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64_t k,
                      RadWeightGroup grp, int shard = RAD_SHARD_NONE, int64_t lo = 0, int64_t hi = 0,
                      bool mapped = false, int access = RAD_ACCESS_PER_TOKEN,
-                     const char* src = nullptr) {
+                     const char* src = nullptr, int64_t span_total = 0) {
     if (!mapped && !src && map_copy(b, name, ckpt_name(name)) != RAD_OK) return 0;
     RadEncoding e{};
     int64_t blk = 0;
@@ -668,6 +716,23 @@ static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64
     }
     const char* ty = known ? ggml_type_of(e, &blk) : nullptr;
     const bool split = m.g.world > 1 && shard != RAD_SHARD_NONE;
+    if (known && ktqi_encoding_is(&e)) {
+        const int sp_world = (span_total > 0) ? m.g.world
+                           : (split && m.aw != m.g.world) ? m.aw : m.g.world;
+        const int64_t stot = span_total > 0 ? span_total
+                           : (split && m.aw != m.g.world && sp_world > 1 && shard == RAD_SHARD_ROW)
+                                 ? (int64_t)m.aw * n
+                           : (split && m.aw != m.g.world && sp_world > 1 && shard == RAD_SHARD_COL)
+                                 ? (int64_t)m.aw * k
+                                 : 0;
+        const int sp_shard = sp_world > 1 ? shard : RAD_SHARD_NONE;
+        KtqDenseWeight kw{};
+        if (decl_ktq_weight_span(b, name, n, k, sp_shard, grp, 0, nullptr, &kw,
+                                 sp_world, lo, hi, stot) != RAD_OK)
+            return 0;
+        m.wktq[kw.w_codes] = kw;
+        return kw.w_codes;
+    }
     const W8hForm form = known ? linear_w8h_form(e) : W8hForm::None;
     const bool w8 = known && linear_is_w8(e);
     const bool wnh = known && linear_is_wnh(e);
@@ -736,7 +801,7 @@ static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64
         char en[256];
         rad_enc_format(&e, en, sizeof en);
         fprintf(stderr, "radiance: deepseek41: %s has unsupported encoding %s; dense weights "
-                        "require bf16, GGUF blocks, or IQR/IQ8R int8\n", name, en);
+                        "require bf16, GGUF blocks, ktqi, or IQR/IQ8R int8\n", name, en);
         return 0;
     }
     const bool split_ggml = split;
@@ -760,22 +825,36 @@ static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64
     if (ty) m.wty[w] = ty;
     return w;
 }
-/* y = x . w^T over lw()'s weight: for a GGUF block it is gemm_nt_ggml, for an IQR view gemm_nt_q
- * at the weight's code dtype over a rotated int8 activation pair, otherwise gemm_nt at bf16. */
+/* y = x . w^T over lw()'s weight: ktqi_dense for ktqi, gemm_nt_ggml for GGUF, gemm_nt_q for IQR/int8,
+ * otherwise gemm_nt at bf16. */
 static rad_op linear(RadBuilder* b, Model& m, int64_t rows, rad_weight w, int64_t n,
-                     int64_t k, rad_buf x, rad_buf y) {
-    if (!w) return 0;
+                     int64_t k, rad_buf x, rad_buf y,
+                     const KtqAq* aq = nullptr, int aq_plane = 0,
+                     const KtqNtPrep* prep = nullptr) {
+    if (!w || !x || !y) return 0;
+    const auto kw = m.wktq.find(w);
+    if (kw != m.wktq.end()) {
+        const KtqAq* use_aq = (aq && aq->any()) ? aq : nullptr;
+        const KtqNtPrep* use_prep = (prep && prep->serves(&kw->second)) ? prep : nullptr;
+        const rad_op h = decl_ktq_proj(b, rows, n, k, m.g.dtype, kw->second, x, y,
+                                       use_aq, use_aq ? aq_plane : 0, use_prep);
+        if (h) m.ktq_ops[h] = { w, use_aq, use_prep };
+        return h;
+    }
     const auto s = m.wsc.find(w);
     if (s != m.wsc.end()) {
         const char* qdt = m.wdt.at(w);
         const int64_t group = m.wgroup.at(w);
         const bool rot = std::strcmp(qdt, "i8a8") != 0;
-        auto& pair = m.dense_pairs[{ k, group }];
+        auto& pair = m.dense_pairs[{ k, group, rot }];
         if (!pair.first) {
-            const int64_t height = std::max<int64_t>({ m.g.max_tok, m.work, m.dsp.on ? m.dsp.Q : 0 });
-            pair.first = decl_b(b, m.nm.f("dense_i8_%lld_%lld", (long long)k, (long long)group),
+            const int64_t height = std::max<int64_t>(
+                { m.g.max_tok + m.g.max_seqs, m.work, m.g.max_logit_rows, m.dsp.on ? m.dsp.Q : 0, 1 });
+            pair.first = decl_b(b, m.nm.f("dense_i8_%lld_%lld_%d", (long long)k,
+                                          (long long)group, rot ? 1 : 0),
                                 RAD_I8, { height, k });
-            pair.second = decl_b(b, m.nm.f("dense_scale_%lld_%lld", (long long)k, (long long)group),
+            pair.second = decl_b(b, m.nm.f("dense_scale_%lld_%lld_%d", (long long)k,
+                                           (long long)group, rot ? 1 : 0),
                                  RAD_F32, { height, k / group });
         }
         if (!pair.first || !pair.second) return 0;
@@ -789,7 +868,7 @@ static rad_op linear(RadBuilder* b, Model& m, int64_t rows, rad_weight w, int64_
         if (wrb > 1) ps.push_back(RAD_INT("w_rb", wrb));
         std::vector<rad_weight> wts = { w, s->second };
         const rad_op h = op(b, "gemm_nt_q", ps, wts, { pair.first, pair.second }, { y });
-        if (qop && h) m.qops[h] = IqrQOp{ qop, k, group, pair.first, pair.second };
+        if (qop && h) m.qops[h] = IqrQOp{ qop, k, group, rot, pair.first, pair.second };
         return h;
     }
     const auto t = m.wty.find(w);
@@ -802,29 +881,93 @@ static rad_op linear(RadBuilder* b, Model& m, int64_t rows, rad_weight w, int64_
               { RAD_RANGE("M", 1, rows), RAD_INT("N", n), RAD_INT("K", k), RAD_STR("dtype", m.g.dtype) },
               { w }, { x }, { y });
 }
-/* Issue a dense linear: run the activation quantizer first for an IQR/IQ8R weight, then gemm_nt_q. */
+/* Issue a dense linear: ktqi_dense (with AQ/NtPrep when active), else quantizer + gemm_nt_q, else gemm_nt*. */
 static void lin_issue(RadCtx* x, Model& m, rad_op h, int64_t rows, RadOperand a, rad_weight w,
-                      RadOperand y) {
+                      RadOperand y, bool reuse = false) {
+    const auto ko = m.ktq_ops.find(h);
+    if (ko != m.ktq_ops.end()) {
+        const auto& wt = m.wktq.at(w);
+        const KtqAq* use_aq = (ko->second.aq && ko->second.aq->takes(rows)) ? ko->second.aq : nullptr;
+        const KtqNtPrep* use_prep = (!use_aq && ko->second.prep && ko->second.prep->takes(rows))
+                                        ? ko->second.prep : nullptr;
+        if (use_aq) {
+            RAD_ISSUE_N(x, h, rows, a,
+                        RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
+                        wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
+                        y, brows(use_aq->buf_at(rows), rows));
+        } else if (use_prep) {
+            RAD_ISSUE_N(x, h, rows, a,
+                        RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
+                        wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
+                        y, brows(use_prep->buf, rows));
+        } else {
+            RAD_ISSUE_N(x, h, rows, a,
+                        RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
+                        wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE, y);
+        }
+        return;
+    }
     const auto q = m.qops.find(h);
     if (q != m.qops.end()) {
         const int64_t K = q->second.K;
         const RadOperand q8 = bcol(q->second.q8, 0, K, rows);
         const RadOperand s8 = bcol(q->second.s8, 0, K / q->second.group, rows);
-        RAD_ISSUE_N(x, q->second.op, rows, a, q8, s8);
+        if (!reuse) RAD_ISSUE_N(x, q->second.op, rows, a, q8, s8);
         RAD_ISSUE_N(x, h, rows, q8, s8, RAD_W(w), RAD_W(m.wsc.at(w)), y, RAD_NONE, RAD_NONE);
         return;
     }
     RAD_ISSUE_N(x, h, rows, a, RAD_W(w), y);
 }
 
-/* Quantized LM head (IQR/IQ8R/i8a8/wnh) sliced in chunks of at most kHeadSliceRows rows so
- * non-128-multiple vocab shards (TP4 32320, TP8 16160) stay in the narrow m16/m64 kernel band
- * even in KLD mode, and BF16 head scratch stays bounded to 64 rows. Kept outside m.qops so a
- * quantized head alone does not disable trunk prefill overlap. */
+/* Quantized LM head: ktqi (natural sharded/padded or R16 span + all_gather) or IQR/IQ8R/i8a8/wnh
+ * sliced in chunks of at most kHeadSliceRows rows, else logits_gemm / logits_gemm_ggml. */
 static constexpr int64_t kHeadSliceRows = 64;
 static int declare_head(RadBuilder* b, Model& m, int64_t rows, rad_buf in, rad_buf out,
-                        const char* bf_name, rad_op* qa, rad_op* head, rad_op* cast, rad_buf* bf) {
-    const int64_t D = m.c.n_embd, V = m.g.n_vocab;
+                        const char* bf_name, const char* pad_name, const char* span_name,
+                        int64_t out_vocab, bool is_dsp, HeadState* st) {
+    const int64_t D = m.c.n_embd;
+    *st = HeadState{};
+    if (m.head_ktq.is_ktqi) {
+        if (!is_dsp && m.head_ktq.replicated && m.head_ktq.r16 && m.g.world > 1 &&
+            m.head_rows == m.g.n_vocab_all) {
+            const int64_t V = m.g.n_vocab_all, Vr = V / m.g.world;
+            if (V % (128 * m.g.world) == 0 && (Vr / 8) % 4 == 0) {
+                const int64_t srows = std::min<int64_t>(rows, KTQI_SPAN_MAX_ROWS);
+                st->span_buf = decl_b(b, m.nm.f("%s", span_name), RAD_F32, { srows, Vr });
+                if (!st->span_buf) return RAD_E_INVAL;
+                st->span_op = decl_ktq_proj_span(b, srows, Vr, D, m.head_ktq, m.g.rank * Vr, V,
+                                                 in, st->span_buf);
+                st->gather_op = op(b, "all_gather",
+                                   { RAD_INT("world_size", m.g.world),
+                                     RAD_RANGE("numel", Vr, srows * Vr),
+                                     RAD_STR("dtype", "f32"), RAD_INT("row", Vr / 8) },
+                                   {}, { st->span_buf }, { out });
+                if (st->span_op && st->gather_op && rad_op_resolved(b, st->span_op) &&
+                    rad_op_resolved(b, st->gather_op)) {
+                    st->span_rows = srows;
+                    st->slice_cols = Vr;
+                } else {
+                    st->span_op = st->gather_op = 0;
+                }
+            }
+        }
+        const bool need_pad = m.head_rows != out_vocab;
+        if (need_pad) {
+            st->slice_off = m.head_ktq.replicated ? m.g.vocab_off : m.head_col_off;
+            st->slice_cols = out_vocab;
+            st->pad_buf = decl_b(b, m.nm.f("%s", pad_name), RAD_F32, { rows, m.head_rows });
+            if (!st->pad_buf) return RAD_E_INVAL;
+            st->slice_op = op(b, "cast",
+                              { RAD_RANGE("M", 1, rows), RAD_INT("n", out_vocab),
+                                RAD_STR("from", "f32"), RAD_STR("to", "f32") },
+                              {}, { st->pad_buf }, { out });
+            if (!st->slice_op) return RAD_E_INVAL;
+        }
+        st->op = decl_ktq_proj(b, rows, m.head_rows, D, "bf16", m.head_ktq, in,
+                               need_pad ? st->pad_buf : out);
+        return st->op ? RAD_OK : RAD_E_INVAL;
+    }
+    const int64_t V = m.g.n_vocab;
     const auto ws = m.wsc.find(m.head);
     if (ws != m.wsc.end()) {
         const int64_t R = std::min<int64_t>(rows, kHeadSliceRows);
@@ -838,52 +981,69 @@ static int declare_head(RadBuilder* b, Model& m, int64_t rows, rad_buf in, rad_b
             m.head_q8 = decl_b(b, m.nm.f("head_q8"), RAD_I8, { H, D });
             m.head_s8 = decl_b(b, m.nm.f("head_s8"), RAD_F32, { H, D / group });
         }
-        *bf = decl_b(b, m.nm.f("%s", bf_name), RAD_BF16, { R, V });
-        if (!m.head_q8 || !m.head_s8 || !*bf) return RAD_E_INVAL;
-        *qa = op(b, rot ? "had_quant_act_i8g" : "quant_act_i8g",
-                 { RAD_RANGE("M", 1, R), RAD_INT("n", D), RAD_INT("group", group),
-                   RAD_STR("dtype", "bf16") },
-                 {}, { in }, { m.head_q8, m.head_s8 });
+        st->bf = decl_b(b, m.nm.f("%s", bf_name), RAD_BF16, { R, V });
+        if (!m.head_q8 || !m.head_s8 || !st->bf) return RAD_E_INVAL;
+        st->qa = op(b, rot ? "had_quant_act_i8g" : "quant_act_i8g",
+                    { RAD_RANGE("M", 1, R), RAD_INT("n", D), RAD_INT("group", group),
+                      RAD_STR("dtype", "bf16") },
+                    {}, { in }, { m.head_q8, m.head_s8 });
         std::vector<RadParam> ps = { RAD_RANGE("M", 1, R), RAD_INT("N", V), RAD_INT("K", D),
                                      RAD_INT("group", group), RAD_STR("dtype", qdt) };
         const int64_t wrb = m.wrb.at(m.head);
         if (wrb > 1) ps.push_back(RAD_INT("w_rb", wrb));
-        *head = op(b, "gemm_nt_q", ps, { m.head, ws->second }, { m.head_q8, m.head_s8 }, { *bf });
-        *cast = op(b, "cast",
-                   { RAD_RANGE("M", 1, R), RAD_INT("n", V), RAD_STR("from", "bf16"),
-                     RAD_STR("to", "f32") },
-                   {}, { *bf }, { out });
-        return *qa && *head && *cast ? RAD_OK : RAD_E_INVAL;
+        st->op = op(b, "gemm_nt_q", ps, { m.head, ws->second }, { m.head_q8, m.head_s8 }, { st->bf });
+        st->cast = op(b, "cast",
+                      { RAD_RANGE("M", 1, R), RAD_INT("n", V), RAD_STR("from", "bf16"),
+                        RAD_STR("to", "f32") },
+                      {}, { st->bf }, { out });
+        return st->qa && st->op && st->cast ? RAD_OK : RAD_E_INVAL;
     }
     const auto ht = m.wty.find(m.head);
     if (ht != m.wty.end())
-        *head = op(b, "logits_gemm_ggml",
-                   { RAD_RANGE("M", 1, rows), RAD_INT("n_vocab", V), RAD_INT("n_embd", D),
-                     RAD_STR("type", ht->second), RAD_STR("dtype", "bf16") },
-                   { m.head }, { in }, { out });
+        st->op = op(b, "logits_gemm_ggml",
+                    { RAD_RANGE("M", 1, rows), RAD_INT("n_vocab", V), RAD_INT("n_embd", D),
+                      RAD_STR("type", ht->second), RAD_STR("dtype", "bf16") },
+                    { m.head }, { in }, { out });
     else
-        *head = op(b, "logits_gemm",
-                   { RAD_RANGE("M", 1, rows), RAD_INT("n_vocab", V), RAD_INT("n_embd", D),
-                     RAD_STR("dtype", "bf16") },
-                   { m.head }, { in }, { out });
-    return *head ? RAD_OK : RAD_E_INVAL;
+        st->op = op(b, "logits_gemm",
+                    { RAD_RANGE("M", 1, rows), RAD_INT("n_vocab", V), RAD_INT("n_embd", D),
+                      RAD_STR("dtype", "bf16") },
+                    { m.head }, { in }, { out });
+    return st->op ? RAD_OK : RAD_E_INVAL;
 }
-static void issue_head(RadCtx* x, const Model& m, rad_op qa, rad_op head, rad_op cast, rad_buf bf,
+static void issue_head(RadCtx* x, const Model& m, const HeadState& st,
                        int64_t N, rad_buf in, rad_buf out) {
-    if (qa) {
+    if (st.span_op && N <= st.span_rows) {
+        const int64_t Vr = st.slice_cols;
+        RAD_ISSUE_N(x, st.span_op, N, brows(in, N),
+                    RAD_W(m.head_ktq.w_codes), RAD_W(m.head_ktq.w_suh), RAD_W(m.head_ktq.w_svh),
+                    m.head_ktq.w_suh1 ? RAD_W(m.head_ktq.w_suh1) : RAD_NONE,
+                    brows(st.span_buf, N));
+        RAD_ISSUE_N(x, st.gather_op, N * Vr, brows(st.span_buf, N), brows(out, N));
+        return;
+    }
+    if (m.head_ktq.is_ktqi) {
+        const rad_buf dst = st.slice_op ? st.pad_buf : out;
+        issue_ktq_proj(x, st.op, N, m.head_ktq, in, dst);
+        if (st.slice_op)
+            RAD_ISSUE_N(x, st.slice_op, N, bcol(st.pad_buf, st.slice_off, st.slice_cols, N),
+                        brows(out, N));
+        return;
+    }
+    if (st.qa) {
         const int64_t D = m.c.n_embd, V = m.g.n_vocab;
         for (int64_t first = 0; first < N; first += kHeadSliceRows) {
             const int64_t n = std::min<int64_t>(kHeadSliceRows, N - first);
             const RadOperand aq = brows(m.head_q8, n), as = brows(m.head_s8, n),
-                             obf = brows(bf, n);
-            RAD_ISSUE_N(x, qa, n, brow_slice(in, first, n, D), aq, as);
-            RAD_ISSUE_N(x, head, n, aq, as, RAD_W(m.head), RAD_W(m.wsc.at(m.head)), obf,
+                             obf = brows(st.bf, n);
+            RAD_ISSUE_N(x, st.qa, n, brow_slice(in, first, n, D), aq, as);
+            RAD_ISSUE_N(x, st.op, n, aq, as, RAD_W(m.head), RAD_W(m.wsc.at(m.head)), obf,
                         RAD_NONE, RAD_NONE);
-            RAD_ISSUE_N(x, cast, n, obf, brow_slice(out, first, n, V));
+            RAD_ISSUE_N(x, st.cast, n, obf, brow_slice(out, first, n, V));
         }
         return;
     }
-    RAD_ISSUE_N(x, head, N, brows(in, N), RAD_W(m.head), brows(out, N));
+    RAD_ISSUE_N(x, st.op, N, brows(in, N), RAD_W(m.head), brows(out, N));
 }
 
 static rad_op rmsnorm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w, int64_t n,
@@ -935,6 +1095,104 @@ static rad_op fused(RadBuilder* b, const char* name, std::vector<RadParam> ps,
     const rad_op r = rw(b, h, rd, wr);
     if (r && pos) rad_op_reads(b, r, &pos, 1);
     return r;
+}
+
+static int ktq_plane_of(const std::vector<const KtqDenseWeight*>& ws, const KtqDenseWeight* w) {
+    int p = 0;
+    for (const KtqDenseWeight* v : ws) {
+        if (v == w) return p;
+        p += v->w_suh1 ? 2 : 1;
+    }
+    return -1;
+}
+
+static int decl_ktq_aq_vec(KtqAq& aq, RadBuilder* b, int64_t max_tok, int64_t K, const char* pre,
+                           double eps, double wadd, uint32_t act_dtype,
+                           const std::vector<const KtqDenseWeight*>& ws, KtqAqBuf* ab,
+                           rad_buf x_buf, rad_weight gain, rad_buf h_buf, bool allow_xb) {
+    switch (ws.size()) {
+    case 1: return aq.declare(b, max_tok, K, pre, eps, wadd, act_dtype, { ws[0] }, ab, x_buf, 0, gain, h_buf, allow_xb);
+    case 2: return aq.declare(b, max_tok, K, pre, eps, wadd, act_dtype, { ws[0], ws[1] }, ab, x_buf, 0, gain, h_buf, allow_xb);
+    case 3: return aq.declare(b, max_tok, K, pre, eps, wadd, act_dtype, { ws[0], ws[1], ws[2] }, ab, x_buf, 0, gain, h_buf, allow_xb);
+    case 4: return aq.declare(b, max_tok, K, pre, eps, wadd, act_dtype, { ws[0], ws[1], ws[2], ws[3] }, ab, x_buf, 0, gain, h_buf, allow_xb);
+    case 5: return aq.declare(b, max_tok, K, pre, eps, wadd, act_dtype, { ws[0], ws[1], ws[2], ws[3], ws[4] }, ab, x_buf, 0, gain, h_buf, allow_xb);
+    case 6: return aq.declare(b, max_tok, K, pre, eps, wadd, act_dtype, { ws[0], ws[1], ws[2], ws[3], ws[4], ws[5] }, ab, x_buf, 0, gain, h_buf, allow_xb);
+    default: return RAD_OK;
+    }
+}
+
+static int decl_ktq_prep_vec(KtqNtPrep& prep, RadBuilder* b, int64_t max_tok, int64_t K,
+                             uint32_t act_dtype, const std::vector<const KtqDenseWeight*>& ws,
+                             KtqNtPrepBuf* pb, rad_buf x_buf, const KtqAq* aq_site,
+                             const char* pre_in, double eps_in, double wadd_in,
+                             rad_weight g_wt, rad_buf h_buf, bool allow_single) {
+    switch (ws.size()) {
+    case 1: return prep.declare(b, max_tok, K, act_dtype, { ws[0] }, pb, x_buf, aq_site, pre_in, eps_in, wadd_in, 0, g_wt, h_buf, allow_single);
+    case 2: return prep.declare(b, max_tok, K, act_dtype, { ws[0], ws[1] }, pb, x_buf, aq_site, pre_in, eps_in, wadd_in, 0, g_wt, h_buf, allow_single);
+    case 3: return prep.declare(b, max_tok, K, act_dtype, { ws[0], ws[1], ws[2] }, pb, x_buf, aq_site, pre_in, eps_in, wadd_in, 0, g_wt, h_buf, allow_single);
+    case 4: return prep.declare(b, max_tok, K, act_dtype, { ws[0], ws[1], ws[2], ws[3] }, pb, x_buf, aq_site, pre_in, eps_in, wadd_in, 0, g_wt, h_buf, allow_single);
+    case 5: return prep.declare(b, max_tok, K, act_dtype, { ws[0], ws[1], ws[2], ws[3], ws[4] }, pb, x_buf, aq_site, pre_in, eps_in, wadd_in, 0, g_wt, h_buf, allow_single);
+    case 6: return prep.declare(b, max_tok, K, act_dtype, { ws[0], ws[1], ws[2], ws[3], ws[4], ws[5] }, pb, x_buf, aq_site, pre_in, eps_in, wadd_in, 0, g_wt, h_buf, allow_single);
+    default: return RAD_OK;
+    }
+}
+
+/* The fused norm writes both outputs of the unfused chain. The indexer can
+ * still read the unrotated, rounded BF16 query while Q-B reads the codes. */
+static rad_op query_norm_pair(RadBuilder* b, const Model& m, const Layer& L, int64_t rows,
+                              rad_buf input, rad_buf output) {
+    const auto q = m.qops.find(L.q_b);
+    if (!m.fuse_qb || q == m.qops.end() || !q->second.rotated) return 0;
+    const auto& p = q->second;
+    return fused(b, "rmsnorm_had_quant_i8g",
+                 { RAD_RANGE("M", 1, rows), RAD_INT("n", m.c.q_lora), RAD_F64("eps", m.c.eps),
+                   RAD_INT("group", m.wgroup.at(L.wq_b)), RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0) },
+                 { L.q_norm }, { input }, { p.q8, p.s8, output });
+}
+
+static void issue_query_norm(RadCtx* x, const Model& m, const Layer& L, int64_t rows,
+                             rad_buf input, rad_buf output) {
+    if (L.qb_aq.issue(x, rows)) return;
+    if (L.qb_prep.issue(x, rows)) return;
+    if (L.qb_f) {
+        const auto& p = m.qops.at(L.q_b);
+        RAD_ISSUE_N(x, L.qb_f, rows, brows(input, rows), RAD_NONE, RAD_W(L.q_norm),
+                    bcol(p.q8, 0, p.K, rows), bcol(p.s8, 0, p.K / p.group, rows), brows(output, rows));
+    } else {
+        RAD_ISSUE_N(x, L.q_an, rows, brows(input, rows), RAD_W(L.q_norm), brows(output, rows));
+    }
+}
+
+static void plan_query_pairs(Model& m) {
+    if (!m.fuse_qb && !m.dedup_q) return;
+    /* Only consecutive consumers of the same input share a pair. Pair identity
+     * checks K, scale group, and rotation. */
+    const auto share = [&](rad_op a, rad_op b) {
+        if (!m.dedup_q || !a || !b) return false;
+        const auto x = m.qops.find(a), y = m.qops.find(b);
+        return x != m.qops.end() && y != m.qops.end() && x->second.q8 == y->second.q8 &&
+               x->second.s8 == y->second.s8 && x->second.rotated == y->second.rotated;
+    };
+    for (auto& L : m.layers) {
+        /* The compressor, Q-A and KV consume xn. The index projection issues
+         * between query norm and Q-B, so its quantiser may overwrite the pair. */
+        L.reuse_qa = L.src && L.r == 1 && share(L.c_gemm, L.q_a);
+        L.reuse_kv = share(L.q_a, L.kv_g);
+        if (L.i_score && m.qops.count(L.i_q)) {
+            L.qb_f = 0;
+            L.reuse_qb = share(L.i_q, L.q_b);
+        }
+    }
+    rad_op previous = 0;
+    for (auto& L : m.dsp.st) {
+        /* Unlike the trunk, DSpark issues Q-B between Q-A and KV. All context
+         * projections read a single, unchanged set of normalized tap rows. */
+        const auto qb = m.qops.find(L.q_b);
+        L.reuse_kv = share(L.q_a, L.kv_g) &&
+                     (qb == m.qops.end() || m.qops.at(L.q_a).q8 != qb->second.q8);
+        L.reuse_context = share(previous, L.d_kv);
+        previous = L.d_kv;
+    }
 }
 /* rmsnorm (x, w -> y) then rope_rows and roundtrip over y, as one op: one head of n columns. */
 static rad_op norm_rope_rt(RadBuilder* b, const Model& m, int64_t rows, rad_weight w, int64_t n,
@@ -1337,6 +1595,29 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
                 (long long)c.n_ff, world);
         return RAD_E_UNSUPPORTED;
     }
+    m.custom_split = split_given;
+    const char* rates = std::getenv("RADIANCE_DS41_EXPERT_RATES");
+    const char* order = std::getenv("RADIANCE_DS41_EXPERT_ORDER");
+    if ((!rates || !std::strcmp(rates, "1")) && order && *order) {
+        /* 1214 cook matrix: one int32 permutation per trunk layer, validated before declare. */
+        if (c.n_layer != 40 || c.n_expert != 384 || split_given || m.etp)
+            return RAD_E_UNSUPPORTED;
+        std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(order, "rb"), std::fclose);
+        if (!file) return RAD_E_IO;
+        uint8_t row[384 * 4];
+        for (int l = 0; l < 40; ++l) {
+            if (std::fread(row, 1, sizeof row, file.get()) != sizeof row) return RAD_E_IO;
+            bool seen[384]{};
+            for (int i = 0; i < 384; ++i) {
+                const uint8_t* q = row + 4 * i;
+                const int id = q[0] + 256 * q[1];
+                if (q[2] || q[3] || id >= 384 || seen[id]) return RAD_E_FORMAT;
+                seen[id] = true;
+                m.trunk_order.push_back(id);
+            }
+        }
+        if (std::fgetc(file.get()) != EOF || std::ferror(file.get())) return RAD_E_FORMAT;
+    }
     g.n_ff_all = c.n_ff;
     /* This rank's width of the shared expert (its buffers and the MoE block's n_ff_shared). */
     g.n_ff = sh_hi ? sh_hi - sh_lo : c.n_ff / world;
@@ -1494,8 +1775,9 @@ static int buffers(RadBuilder* b, Model& m) {
          * that touched the host arena, where a device-domain operand drains the stream
          * (core/runtime/issue.cpp). A cast copies them onto the card for the GEMM, which reads
          * each row band once per column block. */
+        const int ple_dom = m.ple_host.eblock_device() ? RAD_DOMAIN_DEVICE : RAD_DOMAIN_HOST;
         m.emb = decl_b(b, nm.f("engram_rows"), RAD_BF16, { T, ew },
-                       RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+                       RAD_BUF_TRANSIENT, ple_dom);
         m.embd = bf("engram_rows_dev", { m.e_rows_pad, ew });
         if (m.e_split) m.embd_s = bf("engram_rows_dev_rank", { m.e_slice_max, ew });
         const int64_t E = (c.hc + 1) * D, R = g.world;
@@ -1520,17 +1802,6 @@ static int buffers(RadBuilder* b, Model& m) {
     m.act.group = RAD_SCALE_GROUP;
     m.act.q = decl_b(b, nm.f("ffn_normed_q"), RAD_F8E4M3, { T, D });
     m.act.s = decl_b(b, nm.f("ffn_normed_s"), RAD_F32, { T, D / RAD_SCALE_GROUP });
-    /* A quantised dense trunk reads this pair, one f32 scale a 128 columns, shared by every dense
-     * IQR GEMM. The activation quantiser (had_quant_act_i8g) checks the code and scale planes
-     * against the linear's own K, and a row slice does not narrow the column, so the pair is the
-     * hidden width -- the width every dense linear but the Engram gather reads. An Engram linear
-     * wider than that declares its own pair. */
-    const int64_t QK = D;
-    m.iqr_q8 = decl_b(b, nm.f("iqr_q8"), RAD_I8, { T, QK });
-    m.iqr_s8 = decl_b(b, nm.f("iqr_s8"), RAD_F32, { T, scale_groups(QK) });
-    /* The shared expert's input is the same normed activation; its own quantiser writes the pair. */
-    m.act.q8 = m.iqr_q8;
-    m.act.s8 = m.iqr_s8;
     auto& mw = m.mw;
     mw.x = m.xcol;
     mw.h = m.act;
@@ -1576,10 +1847,6 @@ static int buffers(RadBuilder* b, Model& m) {
     if (g.n_ff > 0) {
         mw.sgu = bf("shared_gate_up", { T, 2 * g.n_ff });
         mw.sff.x = bf("shared_ff", { T, g.n_ff });
-        m.sh_iqr_q8 = decl_b(b, nm.f("shared_ff_q8"), RAD_I8, { T, g.n_ff });
-        m.sh_iqr_s8 = decl_b(b, nm.f("shared_ff_s8"), RAD_F32, { T, scale_groups(g.n_ff) });
-        mw.sff.q8 = m.sh_iqr_q8;
-        mw.sff.s8 = m.sh_iqr_s8;
     }
     mw.sout = bf("shared_out", { T, D });
     mw.sgate = bf("shared_one", { T, 1 });
@@ -1592,7 +1859,8 @@ static int buffers(RadBuilder* b, Model& m) {
     }
     m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, D }, RAD_BUF_PERSIST);
     m.logit_input = bf("logit_input", { g.max_logit_rows, D });
-    m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
+    const int64_t lcols = m.head_vocab > 0 ? m.head_vocab : g.n_vocab;
+    m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, lcols });
     return rad_declare_logits(b, m.logits);
 }
 
@@ -1676,6 +1944,164 @@ static int64_t shared_w8h_group(RadBuilder* b, const char* stacked, const char* 
     return RAD_SCALE_GROUP;
 }
 
+static bool shared_is_i8(RadBuilder* b, const char* stacked, const char* s0, bool q_active) {
+    RadEncoding enc{};
+    if (!weight_enc(b, stacked, &enc) && (!s0 || !weight_enc(b, s0, &enc))) return false;
+    if (ktqi_encoding_is(&enc)) return false;
+    if (!q_active && rad::ktq::ktq_i8_encoding(enc)) return false;
+    return linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_wnh(enc);
+}
+
+static int expert_labels(RadBuilder* b, Names& nm, int l, Layer& L, MoeQ::Config& cfg,
+                         int world, bool draft) {
+    std::vector<int> rate;
+    const int64_t n = cfg.n_expert_all;
+    DS_TRY(MoeQ::rate_groups(b, nm, l, n, &rate));
+    if (*std::max_element(rate.begin(), rate.end()) == 0) return RAD_OK;
+    auto& ids = L.expert_order;
+    ids.resize((size_t)n);
+    for (int64_t i = 0; i < n; ++i) ids[(size_t)i] = (int32_t)i;
+    std::map<int, std::vector<int32_t>> groups;
+    for (auto id : ids) groups[rate[(size_t)id]].push_back(id);
+    bool deal = !draft && n % world == 0;
+    for (const auto& group : groups)
+        if (group.second.size() % (size_t)(2 * world)) deal = false;
+    if (deal) {
+        auto dst = ids.begin();
+        for (int rank = 0; rank < world; ++rank)
+            for (const auto& group : groups) {
+                const size_t len = group.second.size() / (size_t)world;
+                const auto first = group.second.begin() + (size_t)rank * len;
+                dst = std::copy_n(first, len, dst);
+            }
+    } else {
+        const int64_t per = (n / world) & ~int64_t(1);
+        int64_t start = 0;
+        for (int rank = 0; rank < world; ++rank) {
+            const int64_t len = draft ? per + (rank * 2 < n - per * world ? 2 : 0) : n / world;
+            std::stable_sort(ids.begin() + start, ids.begin() + start + len,
+                             [&](int32_t i, int32_t j) { return rate[(size_t)i] < rate[(size_t)j]; });
+            start += len;
+        }
+    }
+    cfg.expert_ids = ids.data() + cfg.expert_base;
+    cfg.probed_expert = cfg.expert_ids[0];
+    return RAD_OK;
+}
+
+static int moe_iqr_pairs(RadBuilder* b, Model& m, MoeQ::Wire& w, const char* prefix,
+                         int64_t rows, int64_t top_k) {
+    auto& nm = m.nm;
+    const auto& c = m.c;
+    const int64_t D = c.n_embd;
+    const bool dsp = prefix && prefix[0] != '\0';
+    rad_buf& in_q8 = dsp ? m.dsp.moe_in_q8 : m.moe_in_q8;
+    rad_buf& in_s8 = dsp ? m.dsp.moe_in_s8 : m.moe_in_s8;
+    rad_buf& ff_q8 = dsp ? m.dsp.moe_ff_q8 : m.moe_ff_q8;
+    rad_buf& ff_s8 = dsp ? m.dsp.moe_ff_s8 : m.moe_ff_s8;
+    if (!in_q8) {
+        in_q8 = decl_b(b, nm.f("%smoe_in_q8", prefix), RAD_I8, { rows, D });
+        in_s8 = decl_b(b, nm.f("%smoe_in_s8", prefix), RAD_F32, { rows, scale_groups(D) });
+        ff_q8 = decl_b(b, nm.f("%smoe_ff_q8", prefix), RAD_I8, { rows * top_k, c.n_ff });
+        ff_s8 = decl_b(b, nm.f("%smoe_ff_s8", prefix), RAD_F32, { rows * top_k, scale_groups(c.n_ff) });
+    }
+    if (!in_q8 || !in_s8 || !ff_q8 || !ff_s8) return RAD_E_INVAL;
+    w.hr.g8 = RAD_SCALE_GROUP;
+    w.hr.q8 = in_q8;
+    w.hr.s8 = in_s8;
+    w.hr.q8_fed = w.hr.q8_rot = true;
+    w.eff.g8 = RAD_SCALE_GROUP;
+    w.eff.q8 = ff_q8;
+    w.eff.s8 = ff_s8;
+    w.eff.q8_fed = w.eff.q8_rot = true;
+    return RAD_OK;
+}
+
+static int declare_experts(RadBuilder* b, Model& m, Layer& L, int l, MoeQ::Src& src,
+                           MoeQ::Wire& w, bool draft) {
+    auto& cfg = src.cfg;
+    auto& nm = m.nm;
+    const auto& g = m.g;
+    const int64_t rows = cfg.rows;
+    const char* opt = std::getenv("RADIANCE_DS41_EXPERT_RATES");
+    bool enabled = opt && !std::strcmp(opt, "1");
+    if (!opt && !cfg.calib && (draft || (!m.custom_split && !m.etp))) {
+        RadEncoding enc{};
+        if (weight_enc(b, nm.f("blk.%d.ffn_gate_up_exps.0.weight", l), &enc)) {
+            const auto* codes = rad_enc_plane(&enc, "codes");
+            enabled = ktqi_encoding_is(&enc) || rad_enc_is(&enc, "trellis") ||
+                      (rad_enc_is(&enc, "affine") && codes &&
+                       (codes->dtype == RAD_FP4E2M1 || codes->dtype == RAD_I8));
+        }
+        if (!draft && !m.trunk_order.empty()) enabled = true;
+    }
+    cfg.allow_mxfp4 = 1;
+    if (enabled) {
+        if (!draft && (m.custom_split || m.etp)) return RAD_E_UNSUPPORTED;
+        if (cfg.calib) return RAD_E_UNSUPPORTED;
+        if (!draft && !m.trunk_order.empty()) {
+            const auto first = m.trunk_order.begin() + (ptrdiff_t)l * cfg.n_expert_all;
+            L.expert_order.assign(first, first + cfg.n_expert_all);
+            cfg.expert_ids = L.expert_order.data() + cfg.expert_base;
+            cfg.probed_expert = cfg.expert_ids[0];
+        } else {
+            DS_TRY(expert_labels(b, nm, l, L, cfg, g.world, draft));
+        }
+    }
+    DS_TRY(MoeQ::probe(b, nm, l, src, &cfg));
+    w.h.g8 = shared_w8h_group(b, nm.f("blk.%d.ffn_gate_up_shexp.weight", l), src.shared_mlp_gate);
+    w.sff.g8 = shared_w8h_group(b, nm.f("blk.%d.ffn_down_shexp.weight", l), src.shared_mlp_down);
+    if (cfg.expert_mx) {
+        L.norm_fq = decl_quant_act(b, "quant_act_fp8", rows, g.n_embd, (int)RAD_SCALE_GROUP, w.h.x,
+                                   w.h.q, w.h.s);
+        if (!L.norm_fq) return RAD_E_UNSUPPORTED;
+    } else {
+        /* Non-MXFP4 layers read BF16 activations; clearing FP8 handles lets MoeQKTQ route
+         * IQ8R/IQR shared gate_up projections through KtqI8In at the weight's own group size. */
+        w.h.q = 0;
+        w.h.s = 0;
+    }
+    const char* prefix = draft ? "dspark_" : "";
+    if ((cfg.expert_iqr || cfg.expert_i8) && !w.eff.q8)
+        DS_TRY(moe_iqr_pairs(b, m, w, prefix, rows, cfg.top_k));
+    if (g.n_ff > 0) {
+        rad_buf& sh_in_q8 = draft ? m.dsp.sh_in_q8 : m.sh_in_q8;
+        rad_buf& sh_in_s8 = draft ? m.dsp.sh_in_s8 : m.sh_in_s8;
+        rad_buf& sh_ff_q8 = draft ? m.dsp.sh_iqr_q8 : m.sh_iqr_q8;
+        rad_buf& sh_ff_s8 = draft ? m.dsp.sh_iqr_s8 : m.sh_iqr_s8;
+        if (shared_is_i8(b, nm.f("blk.%d.ffn_gate_up_shexp.weight", l), src.shared_mlp_gate,
+                         cfg.expert_mx != 0)) {
+            if (!sh_in_q8) {
+                sh_in_q8 = decl_b(b, nm.f("%sshared_in_q8", prefix), RAD_I8, { rows, g.n_embd });
+                sh_in_s8 = decl_b(b, nm.f("%sshared_in_s8", prefix), RAD_F32,
+                                  { rows, scale_groups(g.n_embd) });
+            }
+            if (!sh_in_q8 || !sh_in_s8) return RAD_E_INVAL;
+            w.h.q8 = sh_in_q8;
+            w.h.s8 = sh_in_s8;
+        }
+        if (shared_is_i8(b, nm.f("blk.%d.ffn_down_shexp.weight", l), src.shared_mlp_down, false)) {
+            if (!sh_ff_q8) {
+                sh_ff_q8 = decl_b(b, nm.f("%sshared_ff_q8", prefix), RAD_I8, { rows, g.n_ff });
+                sh_ff_s8 = decl_b(b, nm.f("%sshared_ff_s8", prefix), RAD_F32,
+                                  { rows, scale_groups(g.n_ff) });
+            }
+            if (!sh_ff_q8 || !sh_ff_s8) return RAD_E_INVAL;
+            w.sff.q8 = sh_ff_q8;
+            w.sff.s8 = sh_ff_s8;
+        }
+    }
+    if (!draft) etp_layer(b, m, l, &cfg);
+    if (!draft && m.overlap && g.world > 1) L.moe.ar_overlap = 1;
+    DS_TRY(L.moe.declare(b, nm, g, l, w, src, false, false));
+    if (!L.expert_order.empty()) {
+        const auto& r = L.moe.glm_router;
+        for (rad_weight weight : { r.projection, r.correction, r.correction_vl_w })
+            if (weight) DS_TRY(rad_weight_row_order(b, weight, L.expert_order.data(), cfg.n_expert_all));
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ one layer */
 static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     auto& g = m.g;
@@ -1734,10 +2160,16 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             L.e_kv = lw(b, m, nm.f("blk.%d.engram_kv.weight", l), (c.hc + 1) * D, H * c.ple_dim, grp);
             if (m.e_cols) {
                 const int64_t lo = g.rank * m.e_cols;
-                L.e_kv_rows = lw(b, m, nm.f("blk.%d.engram_kv_rows.weight", l), m.e_n, H * c.ple_dim,
-                                 grp, RAD_SHARD_ROW, lo, lo + m.e_n, false, RAD_ACCESS_PER_TOKEN,
-                                 nm.f("blk.%d.engram_kv.weight", l));
-                if (!L.e_kv_rows) return RAD_E_INVAL;
+                RadEncoding ekv_e{};
+                const char* ekn = nm.f("blk.%d.engram_kv.weight", l);
+                const bool ekv_ktqi = weight_enc(b, ekn, &ekv_e) && ktqi_encoding_is(&ekv_e);
+                if (!ekv_ktqi || ((lo % 128) == 0 && (m.e_n % 128) == 0 && (((c.hc + 1) * D) % 128) == 0)) {
+                    L.e_kv_rows = lw(b, m, nm.f("blk.%d.engram_kv_rows.weight", l), m.e_n,
+                                     H * c.ple_dim, grp, RAD_SHARD_ROW, lo, lo + m.e_n, false,
+                                     RAD_ACCESS_PER_TOKEN, ekn,
+                                     ekv_ktqi ? (c.hc + 1) * D : 0);
+                    if (!L.e_kv_rows) return RAD_E_INVAL;
+                }
             }
         }
         if (m.release) {
@@ -1761,16 +2193,16 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             if (!m.tok) return RAD_E_INVAL;
         }
         DS_TRY(rad_bind_layer_kv(b, l, m.tok));
-        /* Host domain, like the rows (see m.emb), and persistent rather than liveness-shared:
-         * liveness runs over the declared op order, and step() writes these ids before the first
-         * block, far ahead of this layer's gather. */
+        const int ple_dom = m.ple_host.eblock_device() ? RAD_DOMAIN_DEVICE : RAD_DOMAIN_HOST;
         L.ids = decl_b(b, nm.f("blk.%d.engram_ids", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
-                       RAD_DOMAIN_HOST);
+                       ple_dom);
         L.e_ids = op(b, "ngram_ids",
                      { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("ngram", c.ngram),
                        RAD_INT("eos", c.pad) },
                      { L.e_mult, L.e_vsz, L.e_off }, { m.ctok }, { L.ids });
-        if (m.ple_group > 0 && m.ple_tab)
+        if (m.ple_host.active())
+            L.e_emb = m.ple_host.declare_op(b, T * H, "bf16", 1.0, L.ids, m.emb);
+        else if (m.ple_group > 0 && m.ple_tab)
             L.e_emb = op(b, "embed_lookup_planes",
                          { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
                            RAD_INT("n_vocab", c.ple_rows), RAD_INT("group", m.ple_group),
@@ -1787,6 +2219,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                          { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
                            RAD_INT("n_vocab", c.ple_rows), RAD_STR("dtype", "bf16") },
                          { m.ple_table }, { L.ids }, { m.emb });
+        if (!L.e_emb) return RAD_E_INVAL;
         L.e_copy = op(b, "cast",
                       { RAD_RANGE("M", 1, T), RAD_INT("n", H * c.ple_dim), RAD_STR("from", "bf16"),
                         RAD_STR("to", "bf16") },
@@ -1815,9 +2248,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                             RAD_STR("dtype", "bf16"), RAD_INT("row", rows) },
                           {}, { m.ekvp }, { m.ekv });
             if (!L.e_gath) return RAD_E_INVAL;
-        } else {
+        else {
             L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, m.ekv);
-            if (m.e_cols) {
+            if (L.e_kv_rows) {
                 L.e_gemm1 = linear(b, m, 1, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
                 L.e_gath = op(b, "all_gather",
                               { RAD_INT("world_size", g.world), RAD_RANGE("numel", m.e_cols, m.e_cols),
@@ -1875,6 +2308,12 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             L.ar_gpcn_a = ar_gather_post_collapse_norm(b, m, m.layers[(size_t)l - 1].moe, T, L.attn_norm,
                                                        m.h1, m.post, m.comb, m.h0, m.pre_f, m.xcol, m.xn);
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
+        if ((L.pcn_a || L.ar_pcn_a) && m.cv_on && HcProject::layer_active(m.cvec, l - 1) &&
+            !(L.cv_cn = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn))) {
+            fprintf(stderr, "radiance: deepseek41: no mhc_collapse_rmsnorm beside the fused "
+                            "post -- this rank cannot serve the control vector\n");
+            return RAD_E_UNSUPPORTED;
+        }
     } else if (l > 0 && !L.e_ids && ar_pcn_world(m)) {
         /* The fused form is a collective: every rank launches that kernel or none does. So an
          * attention-zero rank declares it too (at any ar_pcn_world: TP3, TP4 with o_groups < 4,
@@ -1931,18 +2370,77 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (!L.cn_a && !L.pcn_a) L.norm_a = rmsnorm(b, m, T, L.attn_norm, D, m.xcol, m.xn);
 
         /* ---- attention: the query, the window key */
+        auto ktq_ptr = [&](rad_weight wh) -> const KtqDenseWeight* {
+            const auto it = m.wktq.find(wh);
+            return it != m.wktq.end() ? &it->second : nullptr;
+        };
+        auto check_ktq_group = [&](const char* gname, const std::vector<const KtqDenseWeight*>& ws) -> int {
+            const KtqDenseWeight* first = nullptr;
+            for (const KtqDenseWeight* kw : ws) {
+                if (kw->is_ktqi && !rad::ktq::ktq_grid_cb(kw->codebook)) continue;
+                if (!first) { first = kw; continue; }
+                if (std::strcmp(first->act, kw->act) != 0) {
+                    fprintf(stderr, "radiance: deepseek41_ktq: blk.%d %s: one activation mode a "
+                                    "shared-input group, got '%s' and '%s'\n",
+                            l, gname, first->act, kw->act);
+                    return RAD_E_FORMAT;
+                }
+            }
+            return RAD_OK;
+        };
+        const int64_t r = L.r;
         L.wq_a = lw(b, m, nm.f("blk.%d.attn_q_a.weight", l), c.q_lora, D, grp);
         L.q_norm = w("blk.%d.attn_q_a_norm.weight", RAD_F32, { c.q_lora });
         L.wq_b = lw(b, m, nm.f("blk.%d.attn_q_b.weight", l), HD, c.q_lora, grp, RAD_SHARD_ROW,
                     m.ar * HD, (m.ar + 1) * HD);
-        L.q_a = linear(b, m, T, L.wq_a, c.q_lora, D, m.xn, m.qr);
-        L.q_an = rmsnorm(b, m, T, L.q_norm, c.q_lora, m.qr, m.qrn);
-        L.q_b = linear(b, m, T, L.wq_b, HD, c.q_lora, m.qrn, m.q);
-        const rad_buf cs = L.r > 0 ? m.cs_b : m.cs_a;
-        L.q_rope = rope_rows(b, m, T, g.n_head, hd, 0, m.q, cs);
         L.wkv = lw(b, m, nm.f("blk.%d.attn_kv.weight", l), hd, D, grp);
         L.kv_norm = w("blk.%d.attn_kv_a_norm.weight", RAD_F32, { hd });
-        L.kv_g = linear(b, m, T, L.wkv, hd, D, m.xn, m.kv);
+        if (L.src && r == 1)
+            L.comp_w = lw(b, m, nm.f("blk.%d.attn_compressor_kv.weight", l), hd, D, grp);
+        if (L.idx && r > 0) {
+            L.iq_w = lw(b, m, nm.f("blk.%d.indexer.attn_q_b.weight", l), c.ih * c.idim, c.q_lora, grp);
+            L.iproj = lw(b, m, nm.f("blk.%d.indexer.proj.weight", l), c.ih, D, grp);
+        }
+        std::vector<const KtqDenseWeight*> xn_ws;
+        if (const auto* kw = ktq_ptr(L.comp_w)) xn_ws.push_back(kw);
+        if (const auto* kw = ktq_ptr(L.wq_a)) xn_ws.push_back(kw);
+        if (const auto* kw = ktq_ptr(L.wkv)) xn_ws.push_back(kw);
+        if (const auto* kw = ktq_ptr(L.iproj)) xn_ws.push_back(kw);
+        if (!xn_ws.empty()) {
+            DS_TRY(check_ktq_group("attn_xn", xn_ws));
+            DS_TRY(decl_ktq_aq_vec(L.xn_aq, b, T, D, "none", 0.0, 0.0, g.act_dtype, xn_ws,
+                                   &m.aq_buf, m.xn, 0, 0, false));
+            DS_TRY(decl_ktq_prep_vec(L.xn_prep, b, T, D, g.act_dtype, xn_ws, &m.prep_buf, m.xn,
+                                     L.xn_aq.any() ? &L.xn_aq : nullptr, "none", 0.0, 0.0, 0, 0,
+                                     false));
+        }
+        std::vector<const KtqDenseWeight*> qb_ws;
+        if (const auto* kw = ktq_ptr(L.wq_b)) qb_ws.push_back(kw);
+        if (const auto* kw = ktq_ptr(L.iq_w)) qb_ws.push_back(kw);
+        if (!qb_ws.empty()) {
+            DS_TRY(check_ktq_group("attn_qb", qb_ws));
+            const bool prev_f16 = m.aq_buf.allow_f16_weights;
+            m.aq_buf.allow_f16_weights = true;
+            const int aq_rc = decl_ktq_aq_vec(L.qb_aq, b, T, c.q_lora, "rmsnorm", c.eps, 0.0,
+                                              g.act_dtype, qb_ws, &m.aq_buf, m.qr, L.q_norm, m.qrn,
+                                              true);
+            m.aq_buf.allow_f16_weights = prev_f16;
+            if (aq_rc != RAD_OK) return aq_rc;
+            DS_TRY(decl_ktq_prep_vec(L.qb_prep, b, T, c.q_lora, g.act_dtype, qb_ws, &m.prep_buf,
+                                     m.qr, L.qb_aq.any() ? &L.qb_aq : nullptr, "rmsnorm", c.eps, 0.0,
+                                     L.q_norm, m.qrn, true));
+        }
+        L.q_a = linear(b, m, T, L.wq_a, c.q_lora, D, m.xn, m.qr, &L.xn_aq,
+                       ktq_plane_of(xn_ws, ktq_ptr(L.wq_a)), &L.xn_prep);
+        L.q_an = rmsnorm(b, m, T, L.q_norm, c.q_lora, m.qr, m.qrn);
+        L.q_b = linear(b, m, T, L.wq_b, HD, c.q_lora, m.qrn, m.q, &L.qb_aq,
+                       ktq_plane_of(qb_ws, ktq_ptr(L.wq_b)), &L.qb_prep);
+        if (!L.qb_aq.any() && !L.qb_prep.op)
+            L.qb_f = query_norm_pair(b, m, L, T, m.qr, m.qrn);
+        const rad_buf cs = L.r > 0 ? m.cs_b : m.cs_a;
+        L.q_rope = rope_rows(b, m, T, g.n_head, hd, 0, m.q, cs);
+        L.kv_g = linear(b, m, T, L.wkv, hd, D, m.xn, m.kv, &L.xn_aq,
+                        ktq_plane_of(xn_ws, ktq_ptr(L.wkv)), &L.xn_prep);
         if (!L.q_a || !L.q_b || !L.kv_g) return RAD_E_INVAL;
         L.q_kv = linear_pair(b, m, T, L.wq_a, L.wkv, c.q_lora, hd, D, m.xn, m.qr, m.kv);
         L.kv_f = norm_rope_rt(b, m, T, L.kv_norm, hd, 32, "fp8_e4m3", "ue8m0", m.kv, m.kvn, cs);
@@ -1966,7 +2464,6 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         DS_TRY(rad_bind_layer_kv(b, l, m.win));
 
         /* ---- the compressor and the index keys, at a kv source */
-        const int64_t r = L.r;
         if (L.src) {
             const int64_t rows = r > 1 ? W : T;
             PinRows pin(r > 1);
@@ -1995,8 +2492,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                               {}, { m.stage, m.page }, { m.pooled });
                 L.c_norm = rmsnorm(b, m, W, L.comp_norm, hd, m.pooled, m.lat);
             } else {
-                L.comp_w = lw(b, m, nm.f("blk.%d.attn_compressor_kv.weight", l), hd, D, grp);
-                L.c_gemm = linear(b, m, T, L.comp_w, hd, D, m.xn, m.pooled);
+                L.c_gemm = linear(b, m, T, L.comp_w, hd, D, m.xn, m.pooled, &L.xn_aq,
+                                  ktq_plane_of(xn_ws, ktq_ptr(L.comp_w)), &L.xn_prep);
                 if (!L.c_gemm) return RAD_E_INVAL;
                 L.c_norm = rmsnorm(b, m, T, L.comp_norm, hd, m.pooled, m.lat);
             }
@@ -2046,15 +2543,15 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
 
         /* ---- the indexer, at an index source */
         if (L.idx && r > 0) {
-            L.iq_w = lw(b, m, nm.f("blk.%d.indexer.attn_q_b.weight", l), c.ih * c.idim, c.q_lora, grp);
-            L.iproj = lw(b, m, nm.f("blk.%d.indexer.proj.weight", l), c.ih, D, grp);
-            L.i_q = linear(b, m, T, L.iq_w, c.ih * c.idim, c.q_lora, m.qrn, m.iq);
+            L.i_q = linear(b, m, T, L.iq_w, c.ih * c.idim, c.q_lora, m.qrn, m.iq, &L.qb_aq,
+                           ktq_plane_of(qb_ws, ktq_ptr(L.iq_w)), &L.qb_prep);
             L.i_f = rope_rt(b, m, T, c.ih, c.idim, 0, 32, "fp4_e2m1", "ue8m0", m.iq, m.cs_b);
             if (!L.i_f) {
                 L.i_rope = rope_rows(b, m, T, c.ih, c.idim, 0, m.iq, m.cs_b);
                 L.i_qq = roundtrip(b, T, c.ih * c.idim, 32, "fp4_e2m1", "ue8m0", m.iq);
             }
-            L.i_w = linear(b, m, T, L.iproj, c.ih, D, m.xn, m.iw);
+            L.i_w = linear(b, m, T, L.iproj, c.ih, D, m.xn, m.iw, &L.xn_aq,
+                           ktq_plane_of(xn_ws, ktq_ptr(L.iproj)), &L.xn_prep);
             if (!L.i_q || !L.i_w) return RAD_E_INVAL;
             const int64_t width = g.max_ctx / r + 1, IR = m.irows;
             /* One index_score a run of rows (index_runs()): run p scores step rows [p R, p R + R)
@@ -2198,6 +2695,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             if (!L.ar_attn_ov) return RAD_E_INVAL;
         }
     }
+    if (m.cv_on)
+        DS_TRY(L.cv_attn.declare(b, nm.f("blk.%d.cv_attn", l), g, l + 1, m.cvec, m.cv_on,
+                                 m.attn_out, 1));
     L.post_a = op(b, "mhc_post", hcp, {}, { m.attn_out, m.h0, m.post, m.comb }, { m.h1 });
 
     /* ---- the ffn connection and the MoE */
@@ -2245,23 +2745,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.router_fuse = ds41_opt_on("RADIANCE_DS41_ROUTER1") ? 1 : 0;
     s.cfg.router_fuse_rows = kRouter1Rows;
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
-    s.cfg.allow_mxfp4 = 1;
-    DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
     MoeQ::Wire lmw = m.mw;
-    lmw.h.g8 = shared_w8h_group(b, nm.f("blk.%d.ffn_gate_up_shexp.weight", l), s.shared_mlp_gate);
-    lmw.sff.g8 = shared_w8h_group(b, nm.f("blk.%d.ffn_down_shexp.weight", l), s.shared_mlp_down);
-    if (s.cfg.expert_mx) {
-        L.norm_fq = decl_quant_act(b, "quant_act_fp8", T, D, (int)RAD_SCALE_GROUP, m.act.x, m.act.q, m.act.s);
-        if (!L.norm_fq) return RAD_E_UNSUPPORTED;
-    } else {
-        /* Non-MXFP4 layers read BF16 activations; clearing FP8 handles lets MoeQKTQ route
-         * IQ8R/IQR shared gate_up projections through KtqI8In at the weight's own group size. */
-        lmw.h.q = 0;
-        lmw.h.s = 0;
-    }
-    etp_layer(b, m, l, &s.cfg);
-    if (m.overlap && g.world > 1) L.moe.ar_overlap = 1;
-    DS_TRY(L.moe.declare(b, nm, g, l, lmw, s, false, false));
+    DS_TRY(declare_experts(b, m, L, l, s, lmw, false));
     /* The coded routed gate_up fills the card on its own at decode, so the shared gate_up and
      * mix_f go under the router's projection instead (MoeQ::sh_router_rows). The fused collapse's
      * row cap is the decode bound here too. */
@@ -2270,6 +2755,20 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         L.moe.sh_down_first_hi = 64;
     }
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
+    /* GLP fold site: the streams post_f leaves, before the next layer's Engram and collapse
+     * read them. direction.l steers the fold that takes layer l's FFN write. */
+    if (m.cv_on && HcProject::layer_active(m.cvec, l)) {
+        L.cv_dir = m.cvec->dir + (size_t)l * (size_t)D;
+        L.cv_fold = op(b, "hc_project_mean",
+                       { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("hc", c.hc),
+                         RAD_F64("scale", (double)m.cvec->scales[(size_t)l]), RAD_STR("dtype", "bf16") },
+                       {}, { m.h0, m.cv_on }, { m.h0 });
+        if (!L.cv_fold) {
+            fprintf(stderr, "radiance: deepseek41: hc_project_mean resolves to no kernel -- this "
+                            "rank cannot serve the control vector\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     return RAD_OK;
 }
 
@@ -2305,6 +2804,30 @@ static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const R
     d.rank = gi(meta, "dspark.markov_rank", 0);
     d.noise = gi(meta, "dspark.noise_token_id", -1);
     d.cand = gi(meta, "dspark.markov_top_k", 16);
+    if (const char* value = std::getenv("RADIANCE_DS41_DSPARK_CAND")) {
+        char* end = nullptr;
+        const long n = std::strtol(value, &end, 10);
+        if (end == value || *end || n < 1 || n > 32 || (g.world > 1 && n % 2)) {
+            rad_note(b, "RADIANCE_DS41_DSPARK_CAND must be 1..32, even on multiple ranks");
+            return RAD_E_INVAL;
+        }
+        d.cand = n;
+    }
+    if (ctx->draft_coupling) {
+        if (ctx->dspark_walk) {
+            rad_note(b, "DSpark coupling requires the candidate walk. Disable dspark-walk.");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (const char* value = std::getenv("RADIANCE_DS41_COUPLE_QTEMP")) {
+            char* end = nullptr;
+            const double temp = std::strtod(value, &end);
+            if (end == value || *end || !(temp >= 1e-6 && temp <= 1e6)) {
+                rad_note(b, "RADIANCE_DS41_COUPLE_QTEMP must be a finite value in [1e-6, 1e6]");
+                return RAD_E_INVAL;
+            }
+            d.q_temp = temp;
+        }
+    }
     d.taps = gl(meta, "dspark.target_layers");
     std::sort(d.taps.begin(), d.taps.end());
     bool ok = !d.taps.empty() && d.noise >= 0 && d.noise < c.n_vocab && d.rank > 0 && d.rank % 32 == 0 &&
@@ -2444,11 +2967,59 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int s_idx) {
                          {}, {}, { d.attn_out });
     } else {
         if (!L.cn_a && !L.pcn_a) L.norm_a = rmsnorm(b, m, Q, L.attn_norm, D, d.x, d.xn);
-        L.q_a = linear(b, m, Q, L.wq_a, c.q_lora, D, d.xn, d.qr);
+        auto ktq_ptr = [&](rad_weight wh) -> const KtqDenseWeight* {
+            const auto it = m.wktq.find(wh);
+            return it != m.wktq.end() ? &it->second : nullptr;
+        };
+        auto check_ktq_group = [&](const char* gname, const std::vector<const KtqDenseWeight*>& ws) -> int {
+            const KtqDenseWeight* first = nullptr;
+            for (const KtqDenseWeight* kw : ws) {
+                if (kw->is_ktqi && !rad::ktq::ktq_grid_cb(kw->codebook)) continue;
+                if (!first) { first = kw; continue; }
+                if (std::strcmp(first->act, kw->act) != 0) {
+                    fprintf(stderr, "radiance: deepseek41_ktq: blk.%d %s: one activation mode a "
+                                    "shared-input group, got '%s' and '%s'\n",
+                            l, gname, first->act, kw->act);
+                    return RAD_E_FORMAT;
+                }
+            }
+            return RAD_OK;
+        };
+        std::vector<const KtqDenseWeight*> xn_ws;
+        if (const auto* kw = ktq_ptr(L.wq_a)) xn_ws.push_back(kw);
+        if (const auto* kw = ktq_ptr(L.wkv)) xn_ws.push_back(kw);
+        if (!xn_ws.empty()) {
+            DS_TRY(check_ktq_group("dspark_xn", xn_ws));
+            DS_TRY(decl_ktq_aq_vec(L.xn_aq, b, Q, D, "none", 0.0, 0.0, g.act_dtype, xn_ws,
+                                   &m.aq_buf, d.xn, 0, 0, false));
+            DS_TRY(decl_ktq_prep_vec(L.xn_prep, b, Q, D, g.act_dtype, xn_ws, &m.prep_buf, d.xn,
+                                     L.xn_aq.any() ? &L.xn_aq : nullptr, "none", 0.0, 0.0, 0, 0,
+                                     false));
+        }
+        std::vector<const KtqDenseWeight*> qb_ws;
+        if (const auto* kw = ktq_ptr(L.wq_b)) qb_ws.push_back(kw);
+        if (!qb_ws.empty()) {
+            const bool prev_f16 = m.aq_buf.allow_f16_weights;
+            m.aq_buf.allow_f16_weights = true;
+            const int aq_rc = decl_ktq_aq_vec(L.qb_aq, b, Q, c.q_lora, "rmsnorm", c.eps, 0.0,
+                                              g.act_dtype, qb_ws, &m.aq_buf, d.qr, L.q_norm, d.qrn,
+                                              true);
+            m.aq_buf.allow_f16_weights = prev_f16;
+            if (aq_rc != RAD_OK) return aq_rc;
+            DS_TRY(decl_ktq_prep_vec(L.qb_prep, b, Q, c.q_lora, g.act_dtype, qb_ws, &m.prep_buf,
+                                     d.qr, L.qb_aq.any() ? &L.qb_aq : nullptr, "rmsnorm", c.eps, 0.0,
+                                     L.q_norm, d.qrn, true));
+        }
+        L.q_a = linear(b, m, Q, L.wq_a, c.q_lora, D, d.xn, d.qr, &L.xn_aq,
+                       ktq_plane_of(xn_ws, ktq_ptr(L.wq_a)), &L.xn_prep);
         L.q_an = rmsnorm(b, m, Q, L.q_norm, c.q_lora, d.qr, d.qrn);
-        L.q_b = linear(b, m, Q, L.wq_b, HD, c.q_lora, d.qrn, d.q);
+        L.q_b = linear(b, m, Q, L.wq_b, HD, c.q_lora, d.qrn, d.q, &L.qb_aq,
+                       ktq_plane_of(qb_ws, ktq_ptr(L.wq_b)), &L.qb_prep);
+        if (!L.qb_aq.any() && !L.qb_prep.op)
+            L.qb_f = query_norm_pair(b, m, L, Q, d.qr, d.qrn);
         L.q_rope = rope_rows(b, m, Q, g.n_head, hd, 0, d.q, m.cs_a);
-        L.kv_g = linear(b, m, Q, L.wkv, hd, D, d.xn, d.kv_);
+        L.kv_g = linear(b, m, Q, L.wkv, hd, D, d.xn, d.kv_, &L.xn_aq,
+                        ktq_plane_of(xn_ws, ktq_ptr(L.wkv)), &L.xn_prep);
         L.q_kv = linear_pair(b, m, Q, L.wq_a, L.wkv, c.q_lora, hd, D, d.xn, d.qr, d.kv_);
         L.kv_f = norm_rope_rt(b, m, Q, L.kv_norm, hd, 32, "fp8_e4m3", "ue8m0", d.kv_, d.kvn, m.cs_a);
         if (!L.kv_f) {
@@ -2537,19 +3108,8 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int s_idx) {
     s.cfg.shared_one_external = d.shared_one != 0;
     s.cfg.router_fuse = ds41_opt_on("RADIANCE_DS41_ROUTER1") ? 1 : 0;
     s.cfg.router_fuse_rows = kRouter1Rows;
-    s.cfg.allow_mxfp4 = 1;
-    DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
     MoeQ::Wire dlw = d.mw;
-    dlw.h.g8 = shared_w8h_group(b, nm.f("blk.%d.ffn_gate_up_shexp.weight", l), s.shared_mlp_gate);
-    dlw.sff.g8 = shared_w8h_group(b, nm.f("blk.%d.ffn_down_shexp.weight", l), s.shared_mlp_down);
-    if (s.cfg.expert_mx) {
-        L.norm_fq = decl_quant_act(b, "quant_act_fp8", Q, D, (int)RAD_SCALE_GROUP, d.act.x, d.act.q, d.act.s);
-        if (!L.norm_fq) return RAD_E_UNSUPPORTED;
-    } else {
-        dlw.h.q = 0;
-        dlw.h.s = 0;
-    }
-    DS_TRY(L.moe.declare(b, nm, g, l, dlw, s, false, false));
+    DS_TRY(declare_experts(b, m, L, l, s, dlw, true));
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });
     return L.mix_a && (L.cn_a || L.pcn_a || L.col_a) && L.post_a && L.mix_f &&
            (L.pcn_f || L.cn_f || (L.col_f && L.norm_f)) && L.post_f ? RAD_OK : RAD_E_INVAL;
@@ -2557,7 +3117,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int s_idx) {
 
 /* Everything of the drafter past the trunk's head (declaration order is the buffer planner's
  * liveness: the drafter's passes run after the whole trunk step, as arch/llama_fp8 declares its own). */
-/* The DSpark Markov walk over the whole vocabulary (libr4d dspark_walk_step, r4d_ds41_walk.hip):
+/* The DSpark Markov walk over the whole vocabulary (stock libr4d dspark_walk_step):
  * form 0 reads each succ row per thread, form 1 stages 128-byte coalesced lines through LDS
  * (bit-identical, faster on gfx1201 for rank <= 256). Default to form 1 when rank <= 256;
  * RADIANCE_DS41_DSPARK_WALK_FORM=0|1 overrides. Returns -1 when dspark_walk is off. */
@@ -2607,10 +3167,6 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.act.group = RAD_SCALE_GROUP;
     d.act.q = decl_b(b, nm.f("dspark_ffn_normed_q"), RAD_F8E4M3, { Q, D });
     d.act.s = decl_b(b, nm.f("dspark_ffn_normed_s"), RAD_F32, { Q, D / RAD_SCALE_GROUP });
-    d.iqr_q8 = decl_b(b, nm.f("dspark_iqr_q8"), RAD_I8, { Q, D });
-    d.iqr_s8 = decl_b(b, nm.f("dspark_iqr_s8"), RAD_F32, { Q, scale_groups(D) });
-    d.act.q8 = d.iqr_q8;
-    d.act.s8 = d.iqr_s8;
     auto& mw = d.mw;
     mw.x = d.x;
     mw.h = d.act;
@@ -2635,10 +3191,6 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     if (g.n_ff > 0) {
         mw.sgu = bf("dspark_shared_gate_up", { Q, 2 * g.n_ff });
         mw.sff.x = bf("dspark_shared_ff", { Q, g.n_ff });
-        d.sh_iqr_q8 = decl_b(b, nm.f("dspark_shared_ff_q8"), RAD_I8, { Q, g.n_ff });
-        d.sh_iqr_s8 = decl_b(b, nm.f("dspark_shared_ff_s8"), RAD_F32, { Q, scale_groups(g.n_ff) });
-        mw.sff.q8 = d.sh_iqr_q8;
-        mw.sff.s8 = d.sh_iqr_s8;
     }
     mw.sout = bf("dspark_shared_out", { Q, D });
     mw.sgate = bf("dspark_shared_one", { Q, 1 });
@@ -2701,8 +3253,42 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                      {}, {}, { m.cs_a });
         d.c_fc = linear(b, m, T, d.fc, D, nt * D, d.src, d.c);
         d.c_norm = rmsnorm(b, m, T, d.main_norm, D, d.c, d.cn);
-        for (auto& L : d.st) {
-            L.d_kv = linear(b, m, T, L.wkv, hd, D, d.cn, d.ckv);
+        std::vector<const KtqDenseWeight*> ctx_ws;
+        for (const auto& L : d.st) {
+            const auto it = m.wktq.find(L.wkv);
+            if (it != m.wktq.end()) ctx_ws.push_back(&it->second);
+        }
+        if (ctx_ws.size() == d.st.size() && !ctx_ws.empty() && ctx_ws.size() <= KTQI_AQ_MAX_PLANES) {
+            const KtqDenseWeight* first = nullptr;
+            for (const KtqDenseWeight* kw : ctx_ws) {
+                if (kw->is_ktqi && !rad::ktq::ktq_grid_cb(kw->codebook)) continue;
+                if (!first) { first = kw; continue; }
+                if (std::strcmp(first->act, kw->act) != 0) {
+                    fprintf(stderr, "radiance: deepseek41_ktq: dspark.enc.output_norm: one "
+                                    "activation mode a shared-input group, got '%s' and '%s'\n",
+                            first->act, kw->act);
+                    return RAD_E_FORMAT;
+                }
+            }
+            const bool prev_f16 = m.aq_buf.allow_f16_weights;
+            m.aq_buf.allow_f16_weights = true;
+            const int aq_rc = decl_ktq_aq_vec(d.ctx_aq, b, T, D, "rmsnorm", c.eps, 0.0,
+                                              g.act_dtype, ctx_ws, &m.aq_buf, d.c, d.main_norm,
+                                              d.cn, true);
+            m.aq_buf.allow_f16_weights = prev_f16;
+            if (aq_rc != RAD_OK) return aq_rc;
+            DS_TRY(decl_ktq_prep_vec(d.ctx_prep, b, T, D, g.act_dtype, ctx_ws, &m.prep_buf, d.c,
+                                     d.ctx_aq.any() ? &d.ctx_aq : nullptr, "rmsnorm", c.eps, 0.0,
+                                     d.main_norm, d.cn, true));
+        }
+        const bool use_ctx_ktq = ctx_ws.size() == d.st.size() && ctx_ws.size() <= KTQI_AQ_MAX_PLANES;
+        for (size_t s_i = 0; s_i < d.st.size(); ++s_i) {
+            auto& L = d.st[s_i];
+            const KtqDenseWeight* kw = use_ctx_ktq ? ctx_ws[s_i] : nullptr;
+            L.d_kv = linear(b, m, T, L.wkv, hd, D, d.cn, d.ckv,
+                            use_ctx_ktq ? &d.ctx_aq : nullptr,
+                            use_ctx_ktq ? ktq_plane_of(ctx_ws, kw) : 0,
+                            use_ctx_ktq ? &d.ctx_prep : nullptr);
             L.d_kv_f = norm_rope_rt(b, m, T, L.kv_norm, hd, 32, "fp8_e4m3", "ue8m0", d.ckv, d.ckvn, m.cs_a);
             if (!L.d_kv_f) {
                 L.d_kvn = rmsnorm(b, m, T, L.kv_norm, hd, d.ckv, d.ckvn);
@@ -2763,6 +3349,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     if (!d.embed || !d.expand || !d.pre0 || !d.pre1 || (!m.zero && !d.q_tab) || !d.poff_op || !d.apos_op)
         return RAD_E_INVAL;
     for (int s = 0; s < d.n_stage; ++s) DS_TRY(dsp_stage_ops(b, m, d.st[(size_t)s], s));
+    for (size_t i = 0; i + 1 < d.st.size(); ++i) d.st[i].moe.xp_next = &d.st[i + 1].moe;
     for (size_t i = 0; i + 1 < d.st.size(); ++i) {
         if (!d.st[i + 1].ar_pcn_a) continue;
         d.st[i].moe.ar_out = true;
@@ -2795,8 +3382,12 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     }
     d.gather = op(b, "gather_rows", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_STR("dtype", "bf16") }, {},
                   { d.fin }, { d.rows });
-    DS_TRY(declare_head(b, m, Q, d.rows, d.logits, "dspark_head_bf16", &d.head_qa, &d.head,
-                        &d.head_cast, &d.head_bf));
+    DS_TRY(declare_head(b, m, Q, d.rows, d.logits, "dspark_head_bf16", "dspark_head_pad",
+                        "dspark_head_span", g.n_vocab, true, &d.head_st));
+    d.head_qa = d.head_st.qa;
+    d.head = d.head_st.op;
+    d.head_cast = d.head_st.cast;
+    d.head_bf = d.head_st.bf;
     /* The candidates: this rank's top-R of its vocabulary shard, merged to the global top-R across
      * ranks (ties to the lower id, as an unsharded top-R). */
     if (g.world > 1) {
@@ -2823,6 +3414,26 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                   { d.mk1, d.mk2 }, { d.cand_, d.unary }, { d.tokens });
     if ((!d.pcn_fin && !d.cn_fin && (!d.contract || !d.fnorm)) || !d.gather || !d.head || !d.topk || !d.select)
         return RAD_E_INVAL;
+    if (ctx->draft_coupling) {
+        if (d.block > RAD_MTP_COUPLE_MAX_ROUNDS || R > RAD_DFLASH_COUPLE_MAX_K ||
+            d.rank > RAD_DFLASH_COUPLE_MAX_R || d.rank % RAD_DFLASH_EDGE_PARTS ||
+            !rad_op_declared(b, "dflash_couple_propose"))
+            return RAD_E_UNSUPPORTED;
+        d.draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                         { g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
+        d.state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                         { d.block, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS }, RAD_BUF_PERSIST);
+        if (!d.draws || !d.state) return RAD_E_INVAL;
+        d.propose = op(b, "dflash_couple_propose",
+                       { RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", d.block), RAD_INT("top_k", R),
+                         RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("anchor_stride", d.block),
+                         RAD_INT("max_rounds", d.block), RAD_F64("q_temp", d.q_temp) },
+                       { d.mk1, d.mk2 }, { d.cand_, d.unary, d.draws, d.tokens }, { d.tokens, d.state });
+        if (!d.propose || !rad_op_resolved(b, d.propose)) return RAD_E_UNSUPPORTED;
+        rad_note(b, "DSpark coupled walk over %lld candidates, draft temperature %g. "
+                    "Sampling preserves the target distribution but can change fixed-seed tokens.",
+                 (long long)R, d.q_temp);
+    }
     /* The full-vocabulary walk beside it, under dspark-walk (dsp_walk_form). Every
      * rank scores its own vocabulary shard (the head's logits are vocab-sharded) and the ranks agree on each
      * step's token through one all_gather of a u64 key (in a 16-byte slot) a sequence: the score's ordered bits
@@ -2949,6 +3560,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
+    KtqActScope ktq_scope(meta, "deepseek41_ktq");
     DS_TRY(read_cfg(m.c, meta));
     m.trim = step_trims;
     m.release = is_release(meta);
@@ -2984,7 +3596,97 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.cmax = g.max_ctx / std::max<int64_t>(rmin, 1) + 1;
     index_runs(m, real);
     m.overlap = real ? real->overlap : overlap_on(g, m.aw, m.zero);
+    const int64_t T = g.max_tok, D = c.n_embd;
+    const int64_t v0 = g.vocab_off, v1 = g.vocab_off + g.n_vocab;
+    bool head_is_ktqi = false;
+    int head_r16 = 0;
+    m.head_vocab = g.n_vocab;
+    m.head_rows = g.n_vocab;
+    m.head_col_off = 0;
+    m.head_padded = false;
+    {
+        const char* hn = nm.f("output.weight");
+        DS_TRY(map_copy(b, hn, ckpt_name(hn)));
+        RadEncoding he{};
+        if (weight_enc(b, hn, &he) && ktqi_encoding_is(&he)) {
+            int em = 0, ecb = 0, st = 0;
+            int64_t er = 0, ec = 0;
+            if (ktqi_encoding_read_r16(&he, &em, &ecb, &st, &er, &ec, &head_r16) != RAD_OK)
+                return RAD_E_FORMAT;
+            head_is_ktqi = true;
+            if (head_r16 && g.world > 1) {
+                m.head_vocab = g.n_vocab_all;
+                m.head_rows = g.n_vocab_all;
+            } else if (g.world > 1 && (v0 % 128 || v1 % 128)) {
+                const int64_t span_lo = (v0 / 128) * 128;
+                const int64_t span_hi = ((v1 + 127) / 128) * 128;
+                if (span_hi <= g.n_vocab_all) {
+                    m.head_rows = span_hi - span_lo;
+                    m.head_col_off = v0 - span_lo;
+                    m.head_padded = true;
+                }
+            }
+        }
+    }
+    const char* ple_opt = (meta && meta->options && meta->n_options > 0)
+                              ? rad_param_gets(meta->options, meta->n_options, "engram-placement", "auto")
+                              : "auto";
+    if (!ple_opt || std::strcmp(ple_opt, "auto") == 0) ple_opt = rad::ktq::eblock_placement_env();
+    if (std::strcmp(ple_opt, "disk") != 0 && std::strcmp(ple_opt, "ram") != 0 &&
+        std::strcmp(ple_opt, "vram") != 0) {
+        fprintf(stderr, "radiance: deepseek41: engram-placement '%s' is none of auto, disk, ram, or vram\n",
+                ple_opt);
+        return RAD_E_INVAL;
+    }
+    const char* ple_site = std::strcmp(ple_opt, "ram") == 0 ? "ram"
+                         : std::strcmp(ple_opt, "vram") == 0 ? "vram"
+                                                             : "disk";
+    m.ple_te = RadEncoding{};
+    m.ple_te_known = false;
+    m.ple_host = KtqHostTable{};
+    if (!c.ple.empty()) {
+        const char* tn = nm.f("per_layer_token_embd.weight");
+        if (m.release) {
+            for (size_t i = 0; i < c.ple.size(); i += 8) {
+                std::vector<const char*> parts;
+                for (size_t k = i; k < c.ple.size() && k < i + 8; ++k)
+                    parts.push_back(nm.ckpt("layers.%lld.engram.embed.weight", (long long)c.ple[k]));
+                RadNameMap mp = map_base(tn, RAD_MAP_CONCAT);
+                for (const char* p : parts) mp.src[mp.n_src++] = p;
+                DS_TRY(rad_decl_name_map(b, &mp));
+            }
+        } else {
+            DS_TRY(map_copy(b, tn, tn));
+        }
+        m.ple_te_known = weight_enc(b, tn, &m.ple_te);
+        if (m.ple_te_known && KtqHostTable::probe(m.ple_te, c.ple_rows, c.ple_dim, &m.ple_host)) {
+            if (m.ple_host.is_eblock()) m.ple_host.eblock_site = ple_site;
+        }
+    }
     DS_TRY(buffers(b, m));
+    m.cvec = ctx->cvec;
+    m.cv_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec);
+    if (m.cv_on && m.dsp.on) {
+        fprintf(stderr, "radiance: deepseek41: a GLP control vector is not served beside the DSpark "
+                        "drafter, whose stages it does not fold; set num-speculative-tokens: 0\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    {
+        const int64_t aq_rows = std::max<int64_t>(T, m.dsp.on ? m.dsp.Q : 0);
+        const int64_t f16_rows = std::min<int64_t>(aq_rows, std::max<int64_t>(1, ktq_aq_f16_max_rows()));
+        const int ctx_planes = (m.dsp.on && m.dsp.n_stage <= KTQI_AQ_MAX_PLANES) ? m.dsp.n_stage : 0;
+        const std::initializer_list<std::pair<int64_t, int>> aq_sites = {
+            { D, std::max(4, ctx_planes) }, { c.q_lora, 2 }
+        };
+        m.aq_buf = KtqAqBuf{
+            nm.f("ktq_aq"), aq_rows, ktq_aq_row_width(aq_sites), 0,
+            nm.f("ktq_aq_xb"), KTQI_AQ_XB_ISSUE_ROWS, ktq_aq_xb_row_width(aq_sites), 0,
+            nm.f("ktq_aq_f16"), f16_rows, ktq_aq_f16_row_width(aq_sites), 0
+        };
+        m.prep_buf = KtqNtPrepBuf{
+            nm.f("ktq_nt_prep"), aq_rows, ktq_nt_prep_row_width(aq_sites), 0, 0
+        };
+    }
     if (m.overlap) {
         DS_TRY(rad_buf_concurrent(b, m.attn_out));
         DS_TRY(rad_buf_concurrent(b, m.act.x));
@@ -2994,17 +3696,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         !(m.dsp.src = decl_b(b, nm.f("dspark_src"), RAD_BF16, { g.max_tok, (int64_t)m.dsp.taps.size() * c.n_embd })))
         return RAD_E_INVAL;
 
-    const int64_t T = g.max_tok, D = c.n_embd;
     /* The vocabulary is split over the ranks (shard_extent): the lookup gives zeros outside this
      * rank's rows and an all-reduce completes it; the head's logits stay sharded for the sampler. */
-    const int64_t v0 = g.vocab_off, v1 = g.vocab_off + g.n_vocab;
     m.token = lw(b, m, nm.f("token_embd.weight"), g.n_vocab, D, grp_model(), RAD_SHARD_ROW, v0, v1,
                  false, RAD_ACCESS_VOCAB);
-    m.head = lw(b, m, nm.f("output.weight"), g.n_vocab, D, grp_model(), RAD_SHARD_ROW, v0, v1, false,
-                RAD_ACCESS_VOCAB);
+    if (head_is_ktqi && head_r16 && g.world > 1) {
+        m.head = lw(b, m, nm.f("output.weight"), g.n_vocab_all, D, grp_model(), RAD_SHARD_NONE, 0, 0,
+                    true, RAD_ACCESS_VOCAB);
+    } else if (m.head_padded) {
+        const int64_t span_lo = v0 - m.head_col_off;
+        m.head = lw(b, m, nm.f("output.weight"), m.head_rows, D, grp_model(), RAD_SHARD_ROW, span_lo,
+                    span_lo + m.head_rows, true, RAD_ACCESS_VOCAB, nullptr, g.n_vocab_all);
+    } else {
+        m.head = lw(b, m, nm.f("output.weight"), g.n_vocab, D, grp_model(), RAD_SHARD_ROW, v0, v1,
+                    true, RAD_ACCESS_VOCAB);
+    }
     if (!m.token || !m.head) return RAD_E_INVAL;
-    if (m.wsc.count(m.token)) {
-        fprintf(stderr, "radiance: deepseek41: token_embd.weight uses an IQR/int8 encoding; "
+    if (const auto hk = m.wktq.find(m.head); hk != m.wktq.end()) m.head_ktq = hk->second;
+    if (m.wsc.count(m.token) || m.wktq.count(m.token)) {
+        fprintf(stderr, "radiance: deepseek41: token_embd.weight uses an IQR/int8/ktqi encoding; "
                         "embeddings require bf16 or GGUF blocks\n");
         return RAD_E_DTYPE;
     }
@@ -3056,40 +3766,43 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     if (!c.ple.empty()) {
         m.tmap = wt(b, "deepseek41.engram.token_map", RAD_I32, { c.n_vocab }, grp_model());
-        /* Bf16, or a single-level affine encoding (codes, a scale per group, an optional
-         * codebook: a GGUF's IQ4_NL, Q8_0, Q4_0) read in place from its stored planes, since the
-         * table (103 GiB in DeepSeek-V4.1-Flash-1017) is too large to relayout or copy; it stays on
-         * whatever tier holds the container's bytes. */
         const char* tn = nm.f("per_layer_token_embd.weight");
-        if (m.release) {
-            /* Every Engram layer's table, joined in layer order (the GGUF's one table). */
-            for (size_t i = 0; i < c.ple.size(); i += 8) {
-                std::vector<const char*> parts;
-                for (size_t k = i; k < c.ple.size() && k < i + 8; ++k)
-                    parts.push_back(nm.ckpt("layers.%lld.engram.embed.weight", (long long)c.ple[k]));
-                RadNameMap mp = map_base(tn, RAD_MAP_CONCAT);
-                for (const char* p : parts) mp.src[mp.n_src++] = p;
-                DS_TRY(rad_decl_name_map(b, &mp));
+        if (m.ple_host.active()) {
+            if (m.ple_host.is_eblock() &&
+                std::strcmp(m.ple_host.eblock_site, rad::ktq::eblock_placement_env()) != 0) {
+                const bool ram_pin = std::strcmp(m.ple_host.eblock_site, "ram") == 0;
+                const int acc_bulk = ram_pin ? RAD_ACCESS_PER_REQUEST : RAD_ACCESS_VOCAB;
+                const int acc_hdr = ram_pin ? RAD_ACCESS_PER_REQUEST : RAD_ACCESS_PER_TOKEN;
+                m.ple_host.w0 = decl_view(b, tn, nullptr, "codes", m.ple_host.codes_dtype,
+                                          { m.ple_host.rows, m.ple_host.width }, acc_bulk,
+                                          RAD_SHARD_NONE, grp_model());
+                m.ple_host.w1 = decl_view(b, nm.f("per_layer_token_embd.header"), tn, "header", RAD_U8,
+                                          { 1, KTQ_EBLOCK_HEADER_BYTES }, acc_hdr, RAD_SHARD_NONE,
+                                          grp_model());
+                m.ple_host.w2 = decl_view(b, nm.f("per_layer_token_embd.exc"), tn, "exc", RAD_U8,
+                                          { m.ple_host.exc_cap, m.ple_host.width + 4 }, acc_bulk,
+                                          RAD_SHARD_NONE, grp_model());
+                if (!m.ple_host.w0 || !m.ple_host.w1 || !m.ple_host.w2) return RAD_E_INVAL;
+            } else {
+                const char* want_site = m.ple_host.eblock_site;
+                DS_TRY(m.ple_host.declare_weights(b, nm, tn, "per_layer_token_embd",
+                                                  c.ple_rows, c.ple_dim, m.ple_te, true));
+                if (m.ple_host.is_eblock()) m.ple_host.eblock_site = want_site;
             }
-        } else {
-            DS_TRY(map_copy(b, tn, tn));
-        }
-        RadEncoding te{};
-        const bool known = weight_enc(b, tn, &te);
-        if (!known || (rad_enc_is(&te, "plain") && te.n_planes == 1)) {
+        } else if (!m.ple_te_known || (rad_enc_is(&m.ple_te, "plain") && m.ple_te.n_planes == 1)) {
             m.ple_table = decl_w(b, tn, RAD_BF16, { c.ple_rows, c.ple_dim }, RAD_ACCESS_VOCAB,
                                  RAD_SHARD_NONE, grp_model());
             if (!m.ple_table) return RAD_E_INVAL;
         } else {
-            const RadEncPlane* cp = rad_enc_plane(&te, "codes");
-            const RadEncPlane* sp = rad_enc_plane(&te, "scale");
-            const RadEncPlane* tp = rad_enc_plane(&te, "table");
+            const RadEncPlane* cp = rad_enc_plane(&m.ple_te, "codes");
+            const RadEncPlane* sp = rad_enc_plane(&m.ple_te, "scale");
+            const RadEncPlane* tp = rad_enc_plane(&m.ple_te, "table");
             const int64_t G = sp ? sp->block[1] : 0;
-            if (!rad_enc_is(&te, "affine") || te.transform[0] || !cp || !sp || cp->block[0] != 1 ||
-                cp->block[1] != 1 || sp->block[0] != 1 || G <= 0 || c.ple_dim % G ||
-                te.n_planes != 2 + (tp ? 1 : 0)) {
+            if (!rad_enc_is(&m.ple_te, "affine") || m.ple_te.transform[0] || !cp || !sp ||
+                cp->block[0] != 1 || cp->block[1] != 1 || sp->block[0] != 1 || G <= 0 ||
+                c.ple_dim % G || m.ple_te.n_planes != 2 + (tp ? 1 : 0)) {
                 char en[256];
-                rad_enc_format(&te, en, sizeof en);
+                rad_enc_format(&m.ple_te, en, sizeof en);
                 fprintf(stderr, "radiance: deepseek41: the Engram table is %s; it is read as bf16 or "
                                 "as codes with one scale per group of a row and an optional "
                                 "codebook\n", en);
@@ -3121,6 +3834,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.calib_hi = env_hi ? std::atoi(env_hi) : (int)c.n_layer;
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+    for (size_t i = 0; i + 1 < m.layers.size(); ++i)
+        m.layers[i].moe.xp_next = &m.layers[i + 1].moe;
     /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
      * skips its own all-reduce exactly where the issue takes the fused form (ar_wide_norm_takes),
      * so a prefill still reduces on its own and the plain post_collapse_norm runs. */
@@ -3147,9 +3862,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     std::min<int64_t>(T, ar_wide_norm_max_rows_ktq(m.g));
         }
     }
-    if (!m.pcn_fin)
+    const bool fin_redo = m.cv_on && HcProject::layer_active(m.cvec, c.n_layer - 1);
+    if (!m.pcn_fin || fin_redo)
         m.cn_fin = collapse_norm(b, m, T, m.final_gain, m.h0, m.pre_f, m.xcol, m.final_hidden);
-    if (!m.pcn_fin && !m.cn_fin) {
+    if ((!m.pcn_fin || fin_redo) && !m.cn_fin) {
         m.contract = op(b, "mhc_collapse",
                         { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("hc", c.hc), RAD_STR("dtype", "bf16") },
                         {}, { m.h0, m.pre_f }, { m.xcol });
@@ -3158,11 +3874,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.gather = op(b, "gather_rows",
                   { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", D), RAD_STR("dtype", "bf16") },
                   {}, { m.final_hidden }, { m.logit_input });
-    DS_TRY(declare_head(b, m, g.max_logit_rows, m.logit_input, m.logits, "head_bf16",
-                        &m.head_qa, &m.head_op, &m.head_cast, &m.head_bf));
+    DS_TRY(declare_head(b, m, g.max_logit_rows, m.logit_input, m.logits, "head_bf16", "head_pad",
+                        "head_span", m.head_vocab, false, &m.head_st));
+    m.head_qa = m.head_st.qa;
+    m.head_op = m.head_st.op;
+    m.head_cast = m.head_st.cast;
+    m.head_bf = m.head_st.bf;
     /* The drafter after everything the trunk step issues (llama_fp8's rule: declaration order is
      * liveness, and its passes run behind the step). */
     if (m.dsp.on) DS_TRY(dsp_declare(b, m, ctx));
+    plan_query_pairs(m);
     /* The vision tower last: its blocks are separate movement units after trunk and DSpark stages. */
     DS_TRY(m.vis.declare(b, meta, ctx, nm, c.n_embd,
                          (int)c.n_layer + (m.dsp.on ? m.dsp.n_stage : 0)));
@@ -3207,9 +3928,10 @@ static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
     RAD_ISSUE_N(x, d.c_tab, T, pos, brows(m.cs_a, g.max_ctx));
     lin_issue(x, m, d.c_fc, T, brows(d.src, T), d.fc, brows(d.c, T));
-    RAD_ISSUE_N(x, d.c_norm, T, brows(d.c, T), RAD_W(d.main_norm), brows(d.cn, T));
+    if (!d.ctx_aq.issue(x, T) && !d.ctx_prep.issue(x, T))
+        RAD_ISSUE_N(x, d.c_norm, T, brows(d.c, T), RAD_W(d.main_norm), brows(d.cn, T));
     for (const auto& L : d.st) {
-        lin_issue(x, m, L.d_kv, T, brows(d.cn, T), L.wkv, brows(d.ckv, T));
+        lin_issue(x, m, L.d_kv, T, brows(d.cn, T), L.wkv, brows(d.ckv, T), L.reuse_context);
         if (L.d_kv_fs && T <= kK1Rows) {
             RAD_ISSUE_N(x, L.d_kv_fs, T, brows(d.ckv, T), RAD_W(L.kv_norm), brows(m.cs_a, g.max_ctx),
                         pos, praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l));
@@ -3254,6 +3976,10 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         rad_step_fail(x, "deepseek41: a DSpark query pass staged at a block this drafter has no ops for");
         return;
     }
+    if (d.propose && (batch->n_out != T || !batch->seq_ids)) {
+        rad_step_fail(x, "deepseek41: coupled DSpark needs a whole block and a sequence ID per drafting row");
+        return;
+    }
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
     const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, S + 1);
     const auto* kb = kv_batch(batch, d.kv);
@@ -3292,17 +4018,18 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.attn_fill, T, brows(d.attn_out, T));
         } else {
             if (L.norm_a) RAD_ISSUE_N(x, L.norm_a, T, brows(d.x, T), RAD_W(L.attn_norm), brows(d.xn, T));
+            if (!L.xn_aq.issue(x, T)) L.xn_prep.issue(x, T);
             if (L.q_kv && T <= kGqRows) {
                 RAD_ISSUE_N(x, L.q_kv, T, brows(d.xn, T), RAD_W(L.wq_a), RAD_W(L.wkv),
                             brows(d.qr, T), brows(d.kv_, T));
             } else {
                 lin_issue(x, m, L.q_a, T, brows(d.xn, T), L.wq_a, brows(d.qr, T));
-                lin_issue(x, m, L.kv_g, T, brows(d.xn, T), L.wkv, brows(d.kv_, T));
+                lin_issue(x, m, L.kv_g, T, brows(d.xn, T), L.wkv, brows(d.kv_, T), L.reuse_kv);
             }
             const bool kv_fs = L.kv_fs && T <= kK1Rows;
-            RAD_ISSUE_N(x, L.q_an, T, brows(d.qr, T), RAD_W(L.q_norm), brows(d.qrn, T));
+            issue_query_norm(x, m, L, T, d.qr, d.qrn);
             if (!kv_fs && !L.kv_f) RAD_ISSUE_N(x, L.kv_n, T, brows(d.kv_, T), RAD_W(L.kv_norm), brows(d.kvn, T));
-            lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
+            lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T), L.qb_f != 0);
             if (kv_fs) {
                 RAD_ISSUE_N(x, L.kv_fs, T, brows(d.kv_, T), RAD_W(L.kv_norm), brows(m.cs_a, g.max_ctx),
                             pos, praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l));
@@ -3416,7 +4143,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     const int64_t N = batch->n_out;
     if (N <= 0) return;
     RAD_ISSUE_N(x, d.gather, N, brows(d.fin, T), praw(batch->out_ids, RAD_I32, N), brows(d.rows, N));
-    issue_head(x, m, d.head_qa, d.head, d.head_cast, d.head_bf, N, d.rows, d.logits);
+    issue_head(x, m, d.head_st, N, d.rows, d.logits);
     /* The full-vocabulary walk when declared (dspark-walk) and the pass is whole blocks
      * of at most wseqs sequences; otherwise the top-K walk below. */
     if ((!d.wstep.empty() || d.wmarkov) && N == S * d.block && S <= d.wseqs) {
@@ -3450,6 +4177,10 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     }
     RAD_ISSUE_N(x, d.select, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE, praw(batch->token_ids, RAD_I32, T),
                 RAD_W(d.mk1), RAD_W(d.mk2), brows(d.tokens, S));
+    if (d.propose)
+        RAD_ISSUE_N(x, d.propose, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE,
+                    praw(batch->token_ids, RAD_I32, T), RAD_W(d.mk1), RAD_W(d.mk2),
+                    praw(batch->seq_ids, RAD_I32, S), brows(d.draws, S), brows(d.tokens, S), RAD_B(d.state));
 }
 
 /* The ffn connection's mix, issued by the MoE block behind its routed gate_up (MoeQ::Beside). */
@@ -3520,6 +4251,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
     /* The window group's table is rebased at the sequence's first held block; its seqused counts
      * from there, and attn_sparse_sink recovers the base from it (docs/OPS.md). */
     const RadOperand wused = praw(wb->seqused, RAD_I32, S);
+    const bool steer = m.cv_on && (batch->control_vector & 1);
+    bool fin_redo = false;
 
     RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.xcol, T));
     m.mrows.step(x, batch, m.xcol, T);
@@ -3586,7 +4319,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }))
         RAD_ISSUE_N(x, m.shared_one, T, brows(m.mw.sgate, T));
 
-    const bool ov = m.overlap && !m.zero && T >= 1024 && !batch->vl_mask && m.qops.empty();
+    const bool ov = m.overlap && !m.zero && T >= 1024 && !batch->vl_mask &&
+                    !batch->control_vector && m.qops.empty() && m.wktq.empty();
     const int64_t a0 = 0, an = ov ? ((T / 2) / 256) * 256 : 0, b0 = an, bn = T - an;
     const int64_t HN = c.hc * D;
     bool lanes_ok = true;
@@ -3704,7 +4438,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 const int64_t r0 = (int64_t)g.rank * slice;
                 const int64_t rows = r0 < T ? std::min(slice, T - r0) : 0;
                 if (rows > 0) {
-                    if (m.ple_group > 0)
+                    if (m.ple_host.active())
+                        m.ple_host.issue(x, L.e_emb, rows * H, brow_slice(L.ids, r0, rows, H),
+                                         brows(m.emb, rows));
+                    else if (m.ple_group > 0)
                         RAD_ISSUE_N(x, L.e_emb, rows * H, brow_slice(L.ids, r0, rows, H),
                                     RAD_W(m.ple_codes), RAD_W(m.ple_scale),
                                     m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(m.emb, rows));
@@ -3717,7 +4454,9 @@ static void step(RadCtx* x, const RadBatch* batch) {
             } else {
                 /* T rows of operands; the gather's band is T * H, one table row per head per token,
                  * read through the ids and rows as flat (rad_block_ple.h does the same). */
-                if (m.ple_group > 0)
+                if (m.ple_host.active())
+                    m.ple_host.issue(x, L.e_emb, T * H, brows(L.ids, T), brows(m.emb, T));
+                else if (m.ple_group > 0)
                     RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes),
                                 RAD_W(m.ple_scale), m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE,
                                 brows(m.emb, T));
@@ -3779,6 +4518,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         } else {
             if (L.norm_a)
                 RAD_ISSUE_N(x, L.norm_a, T, brows(m.xcol, T), RAD_W(L.attn_norm), brows(m.xn, T));
+            if (!prep_done && !L.xn_aq.issue(x, T)) L.xn_prep.issue(x, T);
             const rad_buf cs = r > 0 ? m.cs_b : m.cs_a;
             /* The compressor (at a kv source) and the indexer (at an index source) read xn and qrn
              * as the query and key chains do, and their only order with them is the compressed
@@ -3814,11 +4554,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * is in the other chain, so a recorded pass can leave it unordered behind it (the
              * tape's hazard check) and the two chains' dispatches overlap; one after the other,
              * every op but kv_g waits for the one before. Same kernels on the same operands. */
-            const auto q_a = [&] { lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T)); };
-            const auto q_an = [&] { RAD_ISSUE_N(x, L.q_an, T, brows(m.qr, T), RAD_W(L.q_norm), brows(m.qrn, T)); };
-            const auto q_b = [&] { lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T)); };
+            const auto q_a = [&] { lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T), L.reuse_qa); };
+            const auto q_an = [&] { issue_query_norm(x, m, L, T, m.qr, m.qrn); };
+            const auto q_b = [&] { lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T), L.qb_f || L.reuse_qb); };
             const auto q_rope = [&] { RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos); };
-            const auto kv_g = [&] { lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T)); };
+            const auto kv_g = [&] { lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T), L.reuse_kv); };
             const auto q_kv = [&] {
                 if (L.q_kv && T <= kGqRows) {
                     RAD_ISSUE_N(x, L.q_kv, T, brows(m.xn, T), RAD_W(L.wq_a), RAD_W(L.wkv), brows(m.qr, T),
@@ -3854,9 +4594,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                 praw(wb->slot_mapping, RAD_I32, T), kv_cache(m.win, l));
             };
             const auto c_gemm = [&] {
-                if (L.src)
-                    RAD_ISSUE_N(x, L.c_gemm, T, brows(m.xn, T), RAD_W(L.comp_w),
-                                brows(ctail ? m.kvs : m.pooled, T));
+                if (!L.src) return;
+                if (ctail)
+                    RAD_ISSUE_N(x, L.c_gemm, T, brows(m.xn, T), RAD_W(L.comp_w), brows(m.kvs, T));
+                else
+                    lin_issue(x, m, L.c_gemm, T, brows(m.xn, T), L.comp_w, brows(m.pooled, T));
             };
             const auto c_work = [&] {
                 if (ctail)
@@ -3958,7 +4700,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 /* Query-shard prefill scoring across ranks when each sub-run stays above the WMMA
                  * row threshold (48, r4d_ds41_sparse_fast.hip kWmRows), keeping every row's scores,
                  * candidate mask and top-k selection bit-identical to the unsharded run. */
-                if (L.i_sel_g && T >= g.world * 64) {
+                if (L.i_sel_g && T >= g.world * 64 && !batch->control_vector) {
                     const int64_t per_rank = (T + g.world - 1) / g.world;
                     const int64_t k = (per_rank + m.irows - 1) / m.irows;
                     const int64_t np = g.world * k;
@@ -4189,12 +4931,14 @@ static void step(RadCtx* x, const RadBatch* batch) {
             prev_L = &L;
             continue;
         }
-        if (L.ar_pcn_f && ar_wide_norm_takes_ktq(m.g, T)) {   /* ar_attn, post_a, col_f and norm_f in one */
+        const bool cv_w = steer && L.cv_attn.op;
+        if (L.ar_pcn_f && ar_wide_norm_takes_ktq(m.g, T) && !cv_w) {   /* ar_attn, post_a, col_f and norm_f in one */
             RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
                         RAD_W(L.ffn_norm), brows(m.act.x, T));
         } else {
             if (L.ar_attn) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
+            if (cv_w) L.cv_attn.step(x, batch, 0, T);
             if (L.pcn_f)   /* post_a, col_f and norm_f in one */
                 RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                             brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T),
@@ -4264,6 +5008,22 @@ static void step(RadCtx* x, const RadBatch* batch) {
         else
             RAD_ISSUE_N(x, L.post_f, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T));
+        /* GLP fold site, then collapse + norm again where a fused post already read the streams. */
+        if (steer && L.cv_fold) {
+            RAD_ISSUE_N(x, L.cv_fold, T, brows(m.h0, T), praw(L.cv_dir, RAD_F32, D),
+                        praw((const int32_t*)rad_buf_ptr(x, m.cv_on), RAD_I32, T));
+            if (!nx) {
+                fin_redo = (m.pcn_fin != 0) ||
+                           (m.ar_gpcn_fin && L.moe.gather_norm_takes(T)) ||
+                           (m.ar_pcn_fin && ar_wide_norm_takes_ktq(m.g, T));
+            } else if (nx->cv_cn) {
+                RAD_ISSUE_N(x, nx->cv_cn, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                            RAD_W(nx->attn_norm), brows(m.xn, T));
+            } else if (m.zero && ((nx->ar_gpcn_a && L.moe.gather_norm_takes(T)) ||
+                                  (nx->ar_pcn_a && ar_wide_norm_takes_ktq(m.g, T)))) {
+                RAD_ISSUE_N(x, nx->col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
+            }
+        }
     }
     if (ar_pending) {
         close_slice(*prev_L, nullptr, a0, an);
@@ -4272,7 +5032,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
     }
     if (!lanes_ok)
         rad_step_fail(x, "deepseek41: prefill overlap could not order lane 1 against lane 0");
-    if (m.pcn_fin) {
+    if (m.pcn_fin && !fin_redo) {
     } else if (m.cn_fin) {
         RAD_ISSUE_N(x, m.cn_fin, T, brows(m.h0, T), brows(m.pre_f, T),
                     brows(m.xcol, T), RAD_W(m.final_gain), brows(m.final_hidden, T));
@@ -4283,8 +5043,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
     if (batch->n_out > 0) {
         RAD_ISSUE_N(x, m.gather, batch->n_out, brows(m.final_hidden, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.logit_input, batch->n_out));
-        issue_head(x, m, m.head_qa, m.head_op, m.head_cast, m.head_bf, batch->n_out,
-                   m.logit_input, m.logits);
+        issue_head(x, m, m.head_st, batch->n_out, m.logit_input, m.logits);
     }
 }
 
@@ -4312,6 +5071,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* Chat history checkpoints split Engram token history and compressor tail rings around
      * RadBatch::ckpt_cut using rad_ckpt_snap(). */
     out->ckpt_snap_ok = 1;
+    /* A control vector in GLP's form for this model, at its fold site with the companion writer:
+     * the fold and the writer read RadBuildCtx::cvec (declare). */
+    out->control_vector_ok = 1;
+    out->control_vector_glp = "dsv41";
     return RAD_OK;
 }
 
@@ -4320,6 +5083,23 @@ static const RadChatFormat* chat_format(const RadModelMeta*) { return rad::arch:
 }  // namespace deepseek41
 
 #ifndef RAD_ARCH_NO_EXPORTS
+static const char* const kDeepseek41OptPlaceVals[] = { "auto", "disk", "ram", "vram" };
+
+static const RadOptionSpec kDeepseek41Options[] = {
+    { "engram-placement", RAD_OPT_ENUM, "auto", kDeepseek41OptPlaceVals, 4,
+      "packed Engram table (ktq_eblock): container mmap (disk), pinned RAM (ram), or VRAM (vram); "
+      "auto follows RADIANCE_KTQ_EBLOCK_PLACEMENT, default disk" },
+};
+
+extern "C" int rad_plugin_option_count(void) {
+    return (int)(sizeof kDeepseek41Options / sizeof kDeepseek41Options[0]);
+}
+
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    const int n = (int)(sizeof kDeepseek41Options / sizeof kDeepseek41Options[0]);
+    return (i >= 0 && i < n) ? &kDeepseek41Options[i] : nullptr;
+}
+
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     deepseek41,
     "deepseek41_ktq",

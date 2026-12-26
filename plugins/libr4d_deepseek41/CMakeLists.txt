@@ -72,9 +72,7 @@ if(R4D_BUILD_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_pair.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_kv_fused.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_sparse_fast.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_walk.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_mxfp4.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_prefill.hip
   )
 
   rad_add_plugin(libr4d_deepseek41 kernels

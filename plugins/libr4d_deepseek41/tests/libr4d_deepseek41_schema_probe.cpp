@@ -17,8 +17,5 @@ int  r4d_rad_ds41_rmsnorm_rope_rt_kv_store(const RadArgs*, RadStream) { return R
 int  r4d_rad_ds41_index_score_fp8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int  r4d_rad_ds41_index_topk_512(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs*) { return -1; }
-int  r4d_rad_ds41_dspark_walk_step(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int  r4d_rad_ds41_moe_mxfp4_decode(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
-int  r4d_rad_ds41_swiglu_clamped_quant_fp8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
-int  r4d_rad_ds41_rope_rt_prefill(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 }
