@@ -21,6 +21,7 @@
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_q8.h"
+#include "r4d_gdp_scratch.h"
 #include "r4d_gfx12_occupancy.h"
 #include "r4d_flash_compute_decl.h"
 #include "r4d_plugin.h"
@@ -73,10 +74,8 @@ struct GdpSyncInst {
     int head_cap = 0;
     std::mutex head_mu;
     std::vector<unsigned int*> old_head_ctrs;
-    float* vs_u = nullptr;
+    float* vs_u = nullptr;      /* final size and address from init on (r4d_gdp_scratch.h) */
     long long vs_u_cap = 0;
-    std::mutex vs_u_mu;
-    std::vector<float*> old_vs_u;
     int safe_max_wgs = 0;
     int safe_max_wgs_64 = 0;
     int safe_max_wgs_128 = 0;
@@ -2733,29 +2732,7 @@ struct alignas(16) NemoAnchorVsSmem {
     } u;
 };
 
-/* Cooperative split-V scratch layout packed behind vs_u (all offsets 16 B aligned):
- *   [0 .. TH*64)                           float    vs_u[T][H][64]
- *   [off_ab .. off_ab + TH*40)             float    ab_part[T][H][5][8]
- *   [off_kq .. off_kq + TH*320)            uint16_t kq_g[T][H][5][128]
- *   [off_r .. off_r + align4(TH*5))        float    r_g[T][H][5]
- *   [off_hist .. off_hist + NH*960)        uint16_t qk_hist_g[N*H][3][5][128] */
-constexpr int kVsCoopMaxV = kMaxN + 1;
-
-__host__ __device__ __forceinline__ long long gdp_vs_coop_off_ab(long long th) {
-    return th * 64LL;
-}
-__host__ __device__ __forceinline__ long long gdp_vs_coop_off_kq(long long th) {
-    return th * (64LL + (long long)kVsCoopMaxV * 8LL);
-}
-__host__ __device__ __forceinline__ long long gdp_vs_coop_off_r(long long th) {
-    return th * (64LL + (long long)kVsCoopMaxV * (8LL + 64LL));
-}
-__host__ __device__ __forceinline__ long long gdp_vs_coop_off_hist(long long th) {
-    return gdp_vs_coop_off_r(th) + ((th * (long long)kVsCoopMaxV + 3LL) & ~3LL);
-}
-__host__ __device__ __forceinline__ long long gdp_vs_coop_total_floats(long long th, long long nh) {
-    return gdp_vs_coop_off_hist(th) + nh * (3LL * (long long)kVsCoopMaxV * 64LL);
-}
+static_assert(kVsCoopMaxV == kMaxN + 1, "r4d_gdp_scratch.h");
 
 /* Split-V (VS in {4, 8}) fused-22 GDP decode/verify kernel (THR = 128, 4 waves/WG):
  *   - Grid = (VS, H, N): 80 WGs (VS=8) on Flash TP4 (H=10, N=1), 96 WGs on Nano TP2 (H=12, N=1).
@@ -4093,22 +4070,9 @@ unsigned int* nemo_gdp_head_ctr(GdpSyncInst* inst, int nheads, hipStream_t strea
     return np;
 }
 
-float* nemo_gdp_vs_u(GdpSyncInst* inst, long long nfloats, hipStream_t stream) {
+/* The scratch of a launch without an instance (tests, tools): nothing is recorded there, so it may grow. */
+float* nemo_gdp_vs_u_loose(long long nfloats, hipStream_t stream) {
     if (nfloats < 64) nfloats = 64;
-    if (inst) {
-        if (inst->vs_u && nfloats <= inst->vs_u_cap) return inst->vs_u;
-        std::lock_guard<std::mutex> lk(inst->vs_u_mu);
-        if (inst->vs_u && nfloats <= inst->vs_u_cap) return inst->vs_u;
-        long long new_cap = inst->vs_u_cap > 0 ? inst->vs_u_cap : (16LL * 40LL * 64LL);
-        while (new_cap < nfloats) new_cap *= 2;
-        float* np = nullptr;
-        const size_t bytes = (size_t)new_cap * sizeof(float);
-        if (hipMalloc(&np, bytes) != hipSuccess) return nullptr;
-        if (inst->vs_u) inst->old_vs_u.push_back(inst->vs_u);
-        inst->vs_u = np;
-        inst->vs_u_cap = new_cap;
-        return np;
-    }
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return nullptr;
     std::lock_guard<std::mutex> lk(g_fb_vsu_mu);
@@ -4213,7 +4177,7 @@ int seqs_of(const RadTensor* cu, int* out_n) {
 
 }  /* namespace */
 
-extern "C" int r4d_rad_nemo_gdp_update_init(const RadParam* /*p*/, int /*n_p*/,
+extern "C" int r4d_rad_nemo_gdp_update_init(const RadParam* p, int n_p,
                                             int /*rank*/, int /*world_size*/, void** out_inst) {
     if (!out_inst) return RAD_E_INVAL;
     auto* inst = new (std::nothrow) GdpSyncInst();
@@ -4287,7 +4251,7 @@ extern "C" int r4d_rad_nemo_gdp_update_init(const RadParam* /*p*/, int /*n_p*/,
         delete inst;
         return RAD_E_NOMEM;
     }
-    inst->vs_u_cap = 16LL * 40LL * 64LL;
+    inst->vs_u_cap = gdp_vs_scratch_floats(rad_param_geti(p, n_p, "heads", 0));
     const size_t vsu_bytes = (size_t)inst->vs_u_cap * sizeof(float);
     if (hipMalloc(&inst->vs_u, vsu_bytes) != hipSuccess) {
         (void)hipFree(inst->head_ctr);
@@ -4324,9 +4288,6 @@ extern "C" void r4d_rad_nemo_gdp_update_fini(void* inst) {
         if (old_h) (void)hipFree(old_h);
     }
     if (p->vs_u) (void)hipFree(p->vs_u);
-    for (float* old_u : p->old_vs_u) {
-        if (old_u) (void)hipFree(old_u);
-    }
     delete p;
 }
 
@@ -4558,27 +4519,27 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
             const int vsp = gdp_fused22_vsplit_pref();
             if (vsp == 4 || vsp == 8) {
                 if (T <= 48) vs = vsp;
-            } else if (vsp == 1 && T <= 48) {
-                if (nh_tot <= 16 && (nh_tot * 8 <= 128)) {
-                    /* Flash TP4 (H=10, N=1 -> 80 WGs, 0 idle CUs), Nano TP2 (H=12, N=1 -> 96 WGs),
-                     * Nano TP4 (H=6, N=1..2 -> 48..96 WGs), and Flash TP8 (H=5, N=1..3 -> 40..120 WGs). */
-                    vs = 8;
-                } else if (nh_tot <= 32 && (nh_tot * 4 <= 128)) {
-                    vs = 4;
-                }
+            } else if (vsp == 1) {
+                /* Flash TP4 (H=10, N=1 -> 80 WGs, 0 idle CUs), Nano TP2 (H=12, N=1 -> 96 WGs),
+                 * Nano TP4 (H=6, N=1..2 -> 48..96 WGs), and Flash TP8 (H=5, N=1..3 -> 40..120 WGs). */
+                vs = gdp_vs_auto(T, nh_tot);
             }
         }
         (void)M_eff;
+        bool coop = false;
+        if (vs > 1) {
+            const int safe_vs_wgs = nemo_gdp_safe_max_wgs_vs(inst);
+            coop = gdp_vs_coop_enabled() && safe_vs_wgs > 0 && (long long)vs * nh_tot <= safe_vs_wgs;
+            if (inst) gdp_vs_form(T, N, H, inst->vs_u_cap, &vs, &coop);
+        }
         if (vs > 1) {
             if (3LL * nh_tot >= (1LL << 31)) return R4D_NO(RAD_E_SHAPE);
             const long long vs_wgs = (long long)vs * nh_tot;
-            const int safe_vs_wgs = nemo_gdp_safe_max_wgs_vs(inst);
-            fg.vs_coop = (gdp_vs_coop_enabled() && safe_vs_wgs > 0 && vs_wgs <= safe_vs_wgs) ? 1 : 0;
+            fg.vs_coop = coop ? 1 : 0;
             fg.vs_T    = (int)T;
-            const long long vsu_floats =
-                fg.vs_coop ? gdp_vs_coop_total_floats(T * H, nh_tot) : (T * H * 64LL);
             fg.head_ctr = nemo_gdp_head_ctr(inst, (int)(3LL * nh_tot), stream);
-            fg.vs_u     = nemo_gdp_vs_u(inst, vsu_floats, stream);
+            fg.vs_u     = inst ? inst->vs_u
+                               : nemo_gdp_vs_u_loose(coop ? gdp_vs_coop_total_floats(T * H, nh_tot) : gdp_vs_plain_floats(T * H), stream);
             if (!fg.head_ctr || !fg.vs_u) return R4D_NO(RAD_E_DEVICE);
             const bool use_ch = ch_req && (ch_unb || vs_wgs * 4 <= 384);
             const dim3 vgrid((unsigned)vs, (unsigned)H, (unsigned)N);
