@@ -983,7 +983,8 @@ static void test_gather_refs() {
     RadParam prkg[] = {
         RAD_INT("n_expert", ne), RAD_INT("n_chunks", 1), RAD_INT("chunk_exp", ne),
         RAD_INT("top_k", k), RAD_INT("K", W), RAD_INT("N", D), RAD_INT("m", 48),
-        RAD_INT("h_rot", 1), RAD_INT("hc_n", 2), RAD_INT("gated", 1), RAD_INT("M", M)
+        RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_INT("hc_n", 2),
+        RAD_INT("gated", 1), RAD_INT("M", M)
     };
     RadTensor trkg[KTQI_DNRKG_N_OPD] = {};
     trkg[KTQI_DNRKG_X] = mat_t(h.data(), RAD_F16, T, W);
@@ -996,9 +997,11 @@ static void test_gather_refs() {
     trkg[KTQI_DNRKG_HC_INJ] = mat_t(inj.data(), RAD_BF16, M, 2);
     trkg[KTQI_DNRKG_Y] = mat_t(y_rkg.data(), RAD_BF16, M, D);
     trkg[KTQI_DNRKG_HC_H] = mat_t(hc_rkg.data(), RAD_BF16, M, 2 * D);
-    RadArgs arkg{}; arkg.p = prkg; arkg.n_p = 11; arkg.t = trkg; arkg.n_t = KTQI_DNRKG_N_OPD;
+    RadArgs arkg{}; arkg.p = prkg; arkg.n_p = 12; arkg.t = trkg; arkg.n_t = KTQI_DNRKG_N_OPD;
     if (ktqi_moe_ref_dnrkg(&arkg, nullptr) != RAD_OK) { fail("L: ref_dnrkg failed"); return; }
     if (y_rkg != y_dng || hc_rkg != hc_dng) { fail("L: ref_dnrkg != ref_dng bit-for-bit"); return; }
+    prkg[7] = RAD_STR("codebook", "cub");
+    if (ktqi_moe_ref_dnrkg(&arkg, nullptr) != RAD_E_DTYPE) { fail("L: ref_dnrkg codebook cub -> DTYPE"); return; }
     std::printf("L gather refs: ref_dng and ref_dnrkg match ref_down + shared + HyperConn bit-for-bit\n");
 }
 

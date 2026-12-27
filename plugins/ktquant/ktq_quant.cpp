@@ -23,6 +23,7 @@
 #include "ktq_decode.h"
 #include "ktq_eblock_quant.h"
 #include "ktq_hpack.h"
+#include "heph_quant.h"
 #include "ktq_src.h"
 #include "ktqi_encoding.h"
 
@@ -1515,6 +1516,12 @@ const RadQuantizerInfo kQuant[] = {
         hpack_encoding, hpack_row_block, hpack_quantize, hpack_decode,
     },
     kEblockQuant,
+    {
+        "heph",
+        "imports a HEPH encode of routed MXFP4 experts from src=DIR (heph_quant.h) into the heph record; "
+        "every weight is decoded and compared with the source",
+        ktq::kHephOptions, 1, ktq::heph_encoding, ktq::heph_row_block, ktq::heph_quantize, ktq::heph_decode_rows,
+    },
 };
 
 const RadPluginInfo kInfo = {

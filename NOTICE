@@ -51,7 +51,9 @@ rad_block_moe_q, rad_block_dflash2), with upstream and community contributions b
 - Hero422: EXL3-V3 mad quantization stack (rad-exl3-mix), foundational RDNA 4
   dense kernels and performance optimizations, initial exl3i/mad MoE port,
   ktqquant importer base, Qwen 3.5 dense plugin, and per-tensor rotated INT8
-  (i8a8h) records
+  (i8a8h) records, and the HEPH record and expert kernels (common/heph/,
+  plugins/ktqi_heph/; the prefill kernel derives from Radiance's
+  libr4d/r4d_moe_mxfp4.hip)
 - Code000: External Hy4-flash plugin and HIP kernel foundation
   (RadianceHy4Flash, adapted to OOT and KTQ by keptn42), initial qwen35_exl3
   skeleton, upstream draft-coupling and GPU kernel-chaining foundations,

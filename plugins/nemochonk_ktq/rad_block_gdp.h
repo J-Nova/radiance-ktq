@@ -79,6 +79,7 @@ struct GdpQ {
         rad_buf core = 0;   /* [max_tok, z_dim]      the recurrence's output o */
         ActQ    o{};        /* [max_tok, z_dim]      the gated norm's output, wo's input */
         rad_buf out  = 0;   /* [max_tok, n_embd]     wo's output (this rank's partial sum) */
+        rad::ktq::KtqAqBuf*     aq = nullptr;
         rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
     };
 
@@ -144,8 +145,11 @@ struct GdpQ {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    /* `beside(c, arg)`: other work the caller issues right before the prefill rows' gdp_chunk,
-     * whose serial scan leaves most of the card idle. Not called on a step without prefill rows. */
+    /* `beside(c, arg)`: other work the caller issues next to the recurrence, which leaves most of
+     * the card idle: right before the prefill rows' gdp_chunk, or right behind the fused decode
+     * update. That work reads nothing of this block, so a recorded pass runs it beside the update
+     * on the same lane (the core's overlap analysis); behind gdp_out it could not. Called at most
+     * once, and not on a mixed step without prefill rows. */
     void step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*, void*) = nullptr,
               void* arg = nullptr) const;
     /* Pure-prefill single-sequence row slice [r0, r0 + rn) over device cu_piece = {0, rn}.
@@ -213,6 +217,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         RAD_ARCH_TRY(in.probe(b, nm, g, in_base, { s.wq, s.wk, s.wv, s.wo_gate }));
     RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", in_base), cfg.in_dim(), g.n_embd,
                                      { qd, kd, vd, zd }));
+    in.aq_buf = w.aq;
     in.nt_prep_buf = w.nt_prep;
     RAD_ARCH_TRY(in.declare(b, nm, g, in_base, cfg.in_dim(), g.n_embd,
                             RAD_SHARD_ROW, grp, { s.wq, s.wk, s.wv, s.wo_gate }, w.h, w.in, 0,
@@ -463,6 +468,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
             if (!op_update_fused22) return RAD_E_INVAL;
         }
     }
+    out.aq_buf = w.aq;
     out.nt_prep_buf = w.nt_prep;
     RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));
@@ -515,6 +521,7 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*,
                         brows(w.h.x, rows), RAD_W(w_ab), z, RAD_W(w_gain),
                         f22_bf16_out ? RAD_NONE : brows(w.o.q8, rows),
                         f22_bf16_out ? RAD_NONE : brows(w.o.s8, rows));
+            if (beside && D == S) beside(c, arg);
         } else {
             RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
                         kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, accepted,

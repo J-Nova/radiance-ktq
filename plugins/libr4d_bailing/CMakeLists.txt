@@ -53,7 +53,8 @@ if(KTQ_BUILD_TESTS)
   )
   target_include_directories(libr4d_bailing_host_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
   if(TARGET ktq_test_headers)
     target_link_libraries(libr4d_bailing_host_test PRIVATE ktq_test_headers)
   else()
@@ -75,7 +76,8 @@ if(KTQ_BUILD_TESTS)
   set_target_properties(libr4d_bailing_schema_probe PROPERTIES PREFIX "")
   target_include_directories(libr4d_bailing_schema_probe PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
   target_link_libraries(libr4d_bailing_schema_probe PRIVATE radiance::abi)
   if(R4D_BAILING_LIBM)
     target_link_libraries(libr4d_bailing_schema_probe PRIVATE ${R4D_BAILING_LIBM})
@@ -100,7 +102,9 @@ if(R4D_BUILD_HIP)
     SOURCES     r4d_rows.cpp r4d_shapes.cpp
     HIP_SOURCES ${R4D_SRC}
     GPU_TARGETS ${R4D_GPU_TARGETS}
-    INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+    INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../common
   )
   set_target_properties(libr4d_bailing PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
   if(NOT COMMAND ktq_add_binary_ident AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
@@ -117,7 +121,8 @@ if(R4D_BUILD_HIP)
     add_executable(libr4d_bailing_claim_test tests/libr4d_bailing_claim_test.cpp)
     target_include_directories(libr4d_bailing_claim_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}
-      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_bailing_claim_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()
@@ -133,7 +138,8 @@ if(R4D_BUILD_HIP)
     set_source_files_properties(tests/libr4d_bailing_gpu_test.hip PROPERTIES LANGUAGE HIP)
     target_include_directories(libr4d_bailing_gpu_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}
-      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_bailing_gpu_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()

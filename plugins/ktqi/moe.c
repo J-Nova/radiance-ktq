@@ -466,6 +466,9 @@ static int dnrkg_geom_parse(const RadParam* p, int n_p, KtqiMoeGeom* g) {
     for (int i = 0; i < (int)(sizeof req / sizeof req[0]); ++i)
         if (!rad_param_find(p, n_p, req[i])) return RAD_E_SCHEMA;
     g->op = KTQI_MOE_DN_RKG;
+    const RadParam* pcb = rad_param_find(p, n_p, "codebook");
+    if (pcb && (pcb->kind != RAD_P_STR || !pcb->sval || strcmp(pcb->sval, "mad") != 0))
+        return RAD_E_DTYPE;
     const int64_t mv = rad_param_geti(p, n_p, "m", 0);
     if (mv < 2 || mv > 128 || (mv % 2) != 0) return RAD_E_DTYPE;
     g->m = (int)mv;
