@@ -765,10 +765,11 @@ void test_sparse(const Plugin& pl, hipStream_t stream) {
         std::fflush(stdout);
     }
 
-    /* 4b: index_topk 512 across C=1024 (small), C=8191 (register-held), C=24577 (split-chunk) */
-    const int widths[3] = { 1024, 8191, 24577 };
-    for (int wi = 0; wi < 3; ++wi) {
-        const int M = 3, W = widths[wi], topk = 512, ratio = 1, blk = 64;
+    /* 4b: index_topk 512 across C=1024 (small), C=8191 (register-held), C=24577 (split-chunk),
+     * and C=262145 (> 256K 2-level split: register-held STAGE 1 + cacheless <32 KiB LDS STAGE 2). */
+    const int widths[4] = { 1024, 8191, 24577, 262145 };
+    for (int wi = 0; wi < 4; ++wi) {
+        const int M = (wi == 3) ? 2 : 3, W = widths[wi], topk = 512, ratio = 1, blk = 64;
         const int nwords = ((W + blk - 1) / blk + 31) / 32;
         uint32_t seed = 4100u + (uint32_t)wi * 31u;
         std::vector<float> hsc((size_t)M * W);
@@ -835,7 +836,7 @@ void test_sparse(const Plugin& pl, hipStream_t stream) {
             check(got == ref_sel, "index_topk_512 bit-exact with CPU stable_sort");
         }
     }
-    std::printf("  [PASS] index_topk top-512 (C=1024/8191/24577, ties + keep + -inf, chain 0/1)\n");
+    std::printf("  [PASS] index_topk top-512 (C=1024/8191/24577/262145, ties + keep + -inf, chain 0/1)\n");
 
     /* 4c: 33K long-context regression (C=33267, M=6, ratio=1, cbs=16, nblk=2100, chain=1).
      * Exercises index_score_fp8_fast -> index_topk_512_fast back-to-back at 33K DSpark verify
