@@ -29,7 +29,7 @@
     unsigned*      ctr;      /* single launch (gate_up): this launch's counter block -- [0] tickets, [1] done,
                               * [2 + slot] slot ready -- zero at entry, reset to zero by the last workgroup; null:
                               * the prep kernel and the GEMM as two dispatches */
-    int32_t        pad_tpw_; /* reserved padding keeping y_dt offset and alignment */
+    float          softcap;  /* dense f32 epilogue (ktqi_abi.h v11): cap * tanh(x / cap) when > 0; 0 = none (was pad_tpw_: same size/alignment) */
     int32_t        y_dt;     /* the output's dtype: 0 bf16, 1 f32, 2 f16 (in pad_tpw_'s padding, so the block's size is unchanged) */
     float*         raw;      /* T2 two-pass prefill decoded weight chunk pointer (dense op); null otherwise */
     int64_t        pad_raw_pitch_; /* reserved padding keeping KtqiMoe.ew_pitch at byte 504 and sizeof(KtqiMoe) == 512 */

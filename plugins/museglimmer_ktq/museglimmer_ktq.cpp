@@ -358,6 +358,7 @@ struct Model {
     rad_op         op_logits_slice = 0, op_cap = 0;
     int64_t        head_span_rows = 0, head_rows = 0, head_vocab = 0, head_col_off = 0;
     bool           cap_from_pad = false;
+    bool           head_softcap_fused = false;  /* ktqi head carries softcap in its f32 epilogue: no separate logit_softcap */
 
     /* Vision tower (complete BF16) */
     bool         media = false;
@@ -1673,8 +1674,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             logits_dst = m.b_logits_pad;
         }
         m.op_logits = decl_ktq_proj(b, g.max_logit_rows, logits_n, g.n_embd, g.dtype,
-                                    m.wt_head, m.b_hout, logits_dst);
+                                    m.wt_head, m.b_hout, logits_dst, nullptr, 0, nullptr,
+                                    m.softcap > 0.0f ? (double)m.softcap : 0.0);
         if (!m.op_logits) return RAD_E_INVAL;
+        /* The head writes f32 logits, so ktqi_dense's epilogue can cap them in-register (v11). */
+        m.head_softcap_fused = m.softcap > 0.0f && rad_op_resolved(b, m.op_logits);
         if (m.wt_head.replicated && m.wt_head.r16 && g.world > 1) {
             const int64_t V = head_padded ? m.head_rows : g.n_vocab_all;
             const int64_t span_n = V / g.world;
@@ -1683,7 +1687,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 rad_buf bspan = decl_b(b, nm.f("logits_span"), RAD_F32, {span_rows, span_n});
                 const rad_op os = bspan
                     ? decl_ktq_proj_span(b, span_rows, span_n, g.n_embd, m.wt_head,
-                                         (int64_t)g.rank * span_n, V, m.b_hout, bspan, 1, 1)
+                                         (int64_t)g.rank * span_n, V, m.b_hout, bspan, 1, 1,
+                                         m.softcap > 0.0f ? (double)m.softcap : 0.0)
                     : 0;
                 if (os && rad_op_resolved(b, os)) {
                     const rad_op og = rw(b, RAD_OP(b, "all_gather",
@@ -1732,8 +1737,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* When softcap is active on a padded ktqi head, fuse the [head_col_off, head_col_off + head_vocab)
      * column slice directly into chained logit_softcap (both libr4d_museglimmer and libgeneric support
-     * pitched x -> contiguous y in one vectorized pass), avoiding a separate cast_f32_f32 copy. */
-    if (m.softcap > 0.0f) {
+     * pitched x -> contiguous y in one vectorized pass), avoiding a separate cast_f32_f32 copy.
+     * A fused ktqi head (head_softcap_fused) already caps in-register, so no separate pass is declared. */
+    if (m.softcap > 0.0f && !m.head_softcap_fused) {
         const rad_buf cap_in = m.b_logits_pad ? m.b_logits_pad : m.b_logits;
         m.op_cap = rw(b, RAD_OP(b, "logit_softcap",
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
@@ -2783,6 +2789,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
                         brows(m.b_logits, batch->n_out));
         }
+        if (m.head_softcap_fused) cap_done = true;
         if (m.op_cap && !cap_done) {
             if (m.cap_from_pad)
                 RAD_ISSUE_N(c, m.op_cap, batch->n_out,

@@ -636,6 +636,7 @@ static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
     d->y_cols = (int32_t)g.N;
     d->x_bf16 = x->dtype == RAD_BF16;
     d->y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
+    d->softcap = (float)ktqi_softcap(a->p, a->n_p);   /* version 11: fused into the f32 epilogue; gated below */
     d->sk = 1;
     d->chunk = 16;
     d->nslot = 1;
@@ -703,6 +704,7 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     q.mats = pl.mats;
     q.x_bf16 = x->dtype == RAD_BF16;
     q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
+    q.softcap = (float)ktqi_softcap(a->p, a->n_p);   /* version 11 */
     q.cb = g.cb;
     /* AQ (version 3): the producer quantised the rows (ktqi_actq), this weight's planes at aq_plane of aq_planes */
     const RadTensor* aq = a->n_t > KTQI_OPD_AQ ? rad_arg_in(a, KTQI_OPD_AQ) : 0;
@@ -798,6 +800,7 @@ static int fp8_launch(const RadArgs* a, RadStream s) {
     q.mats = pl.mats;
     q.x_bf16 = x->dtype == RAD_BF16;
     q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
+    q.softcap = (float)ktqi_softcap(a->p, a->n_p);   /* version 11 */
     q.cb = g.cb;
     q.i8 = act_is_i8p(g.act.kind);
     q.chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0 && T <= KTQI_CHAIN_MAX_M;
@@ -928,6 +931,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     int cb = 0;
     const int rc = fill(a, &q, &cb);
     if (rc != RAD_OK) return rc;
+    if (q.g.softcap > 0.f && q.g.y_dt != 1) return RAD_E_DTYPE;   /* softcap caps f32 logits only (v11) */
     const int kind = act_kind(a);
     if (q.cnt) {   /* a row span (version 9): the decode band's forms only (nt_pass decode / MT 2 slab, the byte-sum GEMV) */
         if (q.g.T > KTQI_SPAN_MAX_ROWS) return RAD_E_SHAPE;

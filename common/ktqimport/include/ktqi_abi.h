@@ -64,7 +64,11 @@
  * Version 10: ktqi_actq sandwich norm (pre = "rmsnorm", res = 1): optional post = 1 (weight w_post [K], bf16|f32:
  * post-norm of branch `res` before adding to `x`), optional post_eps (f64: override epsilon for w_post when it
  * differs from `eps`), and scale = 1 (weight scalar [1], bf16|f32: layer scalar applied to the residual sum before
- * storing `xo` and computing the second rmsnorm). */
+ * storing `xo` and computing the second rmsnorm).
+ * Version 11: ktqi_dense optional `softcap` (f64, default 0): when > 0 the f32 (y_dt == 1) epilogue writes
+ * cap * tanh(x / cap) in-register -- nt_pass / nt_pass_i8 / the byte-sum GEMV (including the KS reduction, which
+ * sums raw partials before the epilogue) and the A8 / FP8 prefill stores -- so a caller can skip its separate
+ * logit_softcap pass. Refused (RAD_E_DTYPE) for a non-f32 y; 0 / absent is byte-identical to before. */
 #ifndef KTQI_ABI_H
 #define KTQI_ABI_H
 
@@ -81,7 +85,7 @@ extern "C" {
 #endif
 
 #ifndef KTQI_IFACE_VERSION
-#define KTQI_IFACE_VERSION 10
+#define KTQI_IFACE_VERSION 11
 #endif
 
 #define KTQI_OP_NT "ktqi_dense"
@@ -149,6 +153,7 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
         { "rec_rows", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "wcache",   RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* 1: immutable model weight eligible for scratch plane cache */
         { "chain",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* 1: r4dchain forms (decl_ktq_proj_span) */
+        { "softcap",  RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 11: absent / 0 = none; > 0 fuses cap * tanh(x / cap) into the f32 epilogue */
     };
     static const RadOperandSpec nt_opd[KTQI_N_OPD] = {
         { "a",      RAD_OPD_IN,     0 },
@@ -204,6 +209,12 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
           "add x = x + res too. include/ktqi_abi.h." },
     };
     return i >= 0 && i < 2 ? &s[i] : 0;
+}
+
+/* ktqi_dense fused softcap (version 11): the cap, or 0 when absent / <= 0 */
+static inline double ktqi_softcap(const RadParam* p, int n_p) {
+    const double v = rad_param_getf(p, n_p, "softcap", 0.0);
+    return v > 0.0 ? v : 0.0;
 }
 
 /* ktqi_actq's producer stage: KTQI_AQ_PRE_*, -1 for a name not known */

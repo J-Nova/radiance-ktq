@@ -404,6 +404,7 @@ static int fp8_gemmd_go(const KtqiFp8Args* a, unsigned* ctl, void* stream) {
   p.mats = (uint32_t)a->mats;
   p.y_pitch = (uint32_t)a->y_pitch;
   p.y_dt = (uint32_t)a->y_dt;
+  p.softcap = a->softcap;
   /* Cap gemmd raster group_m to the 8 decoded strips per weight tile so excess WGs do not spin-wait. */
   const uint32_t gm_raw = fp8_group_m(p.K, p.mats);
   p.group_m = gm_raw > 8u ? 8u : gm_raw;

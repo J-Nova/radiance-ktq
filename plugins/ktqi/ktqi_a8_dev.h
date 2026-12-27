@@ -40,6 +40,7 @@ typedef struct KtqiA8Args {
      * of 16 -- the tile reads the rows 16 bytes at a time (stage8_load); other pitches are refused. */
     int64_t      a_ld, a_ms, sa_ld, sa_ms;
     int32_t      chain;     /* 1: emit r4dchain forms at M <= KTQI_CHAIN_MAX_M */
+    float        softcap;   /* > 0: f32 stores write cap * tanh(x / cap) (ktqi_abi.h v11); 0 = none */
 } KtqiA8Args;
 
 /* ktqi_actq (AQ): x [M, K] for up to six consumers' input scales s[i] -> out, packed per row as [planes][K] int8 then

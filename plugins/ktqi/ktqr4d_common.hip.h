@@ -822,6 +822,10 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
           for (int e = 0; e < 4; e++) {
             o0[e] = live ? (r[e] * RS) * sv[e] : 0.f;
             o1[e] = live ? (r[4 + e] * RS) * sv[4 + e] : 0.f;
+            if (p.softcap > 0.f) {  // fused logit_softcap (ktqi_abi.h v11): KS partials are summed into r above, so this caps the reduced value once
+              o0[e] = p.softcap * tanhf(o0[e] / p.softcap);
+              o1[e] = p.softcap * tanhf(o1[e] / p.softcap);
+            }
           }
           float* yf = (float*)p.y + (size_t)row * p.y_pitch + ny;
           *(v4f*)yf = o0;

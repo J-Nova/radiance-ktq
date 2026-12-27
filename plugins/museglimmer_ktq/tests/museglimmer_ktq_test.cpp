@@ -2524,11 +2524,15 @@ void test_padded_ktqi_lm_head_and_rerank() {
             assert(b.logits >= 1 && (size_t)b.logits <= b.bufs.size() &&
                    b.bufs[(size_t)b.logits - 1].name == "logits");
 
-            /* Verify ktqi_dense head runs at N=202112, logit_softcap fuses slice (no cast_f32_f32),
+            /* Verify ktqi_dense head runs at N=202112 with fused softcap (v11: no separate
+             * logit_softcap op; the cast_f32_f32 slice still copies [0, 202048) from logits_pad),
              * and DFlash-2 ktqi_rerank receives N=202112 (vocab_off=0). */
             bool saw_head_ktqi = false, saw_slice = false, saw_cap = false, saw_rerank = false;
             for (const auto& op : b.ops) {
-                if (op.op == "ktqi_dense" && param_i(op, "N", 0) == kPad128V) saw_head_ktqi = true;
+                if (op.op == "ktqi_dense" && param_i(op, "N", 0) == kPad128V) {
+                    saw_head_ktqi = true;
+                    assert(std::fabs(param_d(op, "softcap", 0.0) - 20.0) < 1e-9);
+                }
                 if (op.op == "cast" && param_s(op, "from") == "f32" && param_s(op, "to") == "f32" &&
                     param_i(op, "n", 0) == kUnpaddedV)
                     saw_slice = true;
@@ -2537,9 +2541,10 @@ void test_padded_ktqi_lm_head_and_rerank() {
                     param_i(op, "vocab_off", 0) == 0)
                     saw_rerank = true;
             }
-            assert(saw_head_ktqi && !saw_slice && saw_cap && saw_rerank);
-            assert(museglimmer_ktq::g_model[0].cap_from_pad);
-            assert(museglimmer_ktq::g_model[0].op_logits_slice == 0);
+            assert(saw_head_ktqi && saw_slice && !saw_cap && saw_rerank);
+            assert(!museglimmer_ktq::g_model[0].cap_from_pad);
+            assert(museglimmer_ktq::g_model[0].head_softcap_fused);
+            assert(museglimmer_ktq::g_model[0].op_logits_slice != 0);
 
             /* 202112 is odd in 128-row blocks, so TP2 R16 uses whole-head ktqi_dense + fused softcap. */
             assert(museglimmer_ktq::g_model[0].op_logits_span == 0);
@@ -2548,7 +2553,7 @@ void test_padded_ktqi_lm_head_and_rerank() {
             auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
             assert(steps_ok(passes));
             assert(report_lint(lint_step(b, view(passes))) == 0);
-            assert(count_issued(b, *passes[0], "logit_softcap") == 1);
+            assert(count_issued(b, *passes[0], "logit_softcap") == 0);
         }
     }
 
@@ -2565,14 +2570,15 @@ void test_padded_ktqi_lm_head_and_rerank() {
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         assert(museglimmer_ktq::g_model[0].op_logits_span != 0);
         assert(museglimmer_ktq::g_model[0].op_logits_gather != 0);
-        assert(museglimmer_ktq::g_model[0].cap_from_pad);
-        assert(museglimmer_ktq::g_model[0].op_logits_slice == 0);
+        assert(museglimmer_ktq::g_model[0].head_softcap_fused);
+        assert(!museglimmer_ktq::g_model[0].cap_from_pad);
+        assert(museglimmer_ktq::g_model[0].op_logits_slice != 0);
         auto pk = kit(b, { 1 }, {});
         auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 2);
         assert(steps_ok(passes));
         assert(report_lint(lint_step(b, view(passes))) == 0);
         assert(count_issued(b, *passes[0], "all_gather") == 1);
-        assert(count_issued(b, *passes[0], "logit_softcap") == 1);
+        assert(count_issued(b, *passes[0], "logit_softcap") == 0);
     }
 
     /* 2b. Zero-all_gather sharded rows=natural padded ktqi head on TP2 (202048 -> 202112 & 202240)
@@ -2602,7 +2608,7 @@ void test_padded_ktqi_lm_head_and_rerank() {
             assert(mr.head_col_off == exp_off[rank]);
             assert(mr.wt_head.span_lo == exp_lo[rank]);
             assert(mr.op_logits_span == 0 && mr.op_logits_gather == 0);
-            assert(mr.cap_from_pad && mr.op_logits_slice == 0);
+            assert(mr.head_softcap_fused && !mr.cap_from_pad && mr.op_logits_slice != 0);
 
             const RecBuf* blog = find_b(b, "logits");
             const RecBuf* bpad = find_b(b, "logits_pad");
@@ -2632,7 +2638,7 @@ void test_padded_ktqi_lm_head_and_rerank() {
                 assert(steps_ok(passes));
                 assert(report_lint(lint_step(b, view(passes))) == 0);
                 assert(count_issued(b, *passes[0], "all_gather") == 0);
-                assert(count_issued(b, *passes[0], "logit_softcap") == 1);
+                assert(count_issued(b, *passes[0], "logit_softcap") == 0);
             }
         }
     }

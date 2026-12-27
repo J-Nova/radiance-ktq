@@ -35,6 +35,7 @@ typedef struct KtqiFp8Args {
     int32_t      i8;        /* 0: fp8_e4m3 (fp8_fp8 WMMA), 1: signed int8 [-127..127] (iu8 WMMA) */
     int64_t      a_ld, a_ms, sa_ld, sa_ms; /* optional producer-packed AQ strides (0: contiguous [mats][M][K]) */
     int32_t      chain;     /* 1: emit r4dchain forms at M <= KTQI_CHAIN_MAX_M */
+    float        softcap;   /* > 0: f32 stores write cap * tanh(x / cap) (ktqi_abi.h v11); 0 = none */
 } KtqiFp8Args;
 
 int ktqi_fp8_actq(const KtqiFp8Args* a, void* stream);

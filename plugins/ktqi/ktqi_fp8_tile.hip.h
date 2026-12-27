@@ -8,6 +8,7 @@
 // v_wmma_f32_16x16x16_fp8_fp8 and folding per-(token, 128-K) activation scale * per-(row, 128-K) weight
 // scale once per 128-K block.
 #pragma once
+#include <cmath>
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -163,6 +164,7 @@ struct Tile {
     uint32_t y_dt;       // 0 bf16, 1 f32, 2 f16
     uint32_t group_m;    // activation-tile swizzle group height (0 -> kGroupM)
     float C;             // 1 / sqrt(128)
+    float softcap;       // > 0: f32 stores write cap * tanh(x / cap) (ktqi_abi.h v11); 0 = none
 };
 
 __device__ __forceinline__ void ktq_load_sv(const uint16_t* svh, uint32_t n, float (&sv)[8]) {
@@ -181,6 +183,10 @@ __device__ __forceinline__ void ktq_store_sv(const Tile& p, uint32_t m, uint32_t
 #pragma unroll
     for (int t = 0; t < 8; ++t) o[t] = (r[t] * p.C) * sv[t];
     if (p.y_dt == 1) {
+        if (p.softcap > 0.f) {
+#pragma unroll
+            for (int t = 0; t < 8; ++t) o[t] = p.softcap * tanhf(o[t] / p.softcap);
+        }
         float* const d = (float*)p.y + (size_t)m * p.y_pitch + n;
         *(f4v*)d = (f4v){ o[0], o[1], o[2], o[3] };
         *(f4v*)(d + 4) = (f4v){ o[4], o[5], o[6], o[7] };

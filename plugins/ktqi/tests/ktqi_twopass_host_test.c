@@ -540,6 +540,26 @@ static int run(const RadKernelInfo* row, int64_t Md, int64_t T, int64_t N, int64
     return row->launch(&a, 0);
 }
 
+/* As run(), but with the version-11 `softcap` param appended (f64). */
+static int run_softcap(const RadKernelInfo* row, int64_t Md, int64_t T, int64_t N, int64_t K,
+                       const char* rate, int m, const char* cb, const char* act, int stacked,
+                       uint32_t ydt, double softcap, Ops* o) {
+    static RadParam pbuf[7];
+    RadArgs a;
+    int64_t need;
+    make_ops(o, T, N, K, m, stacked, ydt);
+    memset(&a, 0, sizeof a);
+    memcpy(pbuf, params(Md, N, K, rate, cb, act), 6 * sizeof(RadParam));
+    pbuf[6] = RAD_F64("softcap", softcap);
+    a.p = pbuf; a.n_p = 7;
+    need = row->scratch(&a);
+    if (need < 0) return (int)RAD_E_SCRATCH - 1000;
+    o->scratch = amalloc((size_t)need);
+    a.t = o->t; a.n_t = 6; a.scratch = o->scratch; a.scratch_bytes = need; a.world_size = 1;
+    reset_calls();
+    return row->launch(&a, 0);
+}
+
 static const RadKernelInfo* row_named(const char* name) {
     int i;
     for (i = 0; i < rad_kernel_count(); ++i) if (!strcmp(rad_kernel_at(i)->name, name)) return rad_kernel_at(i);
@@ -562,6 +582,17 @@ static void test_dispatch(void) {
     free_ops(&o);
     rc = run(rf, 2048, 511, 5120, 17408, "4", 64, "mad", "f16", 0, RAD_BF16, -1, &o);
     check(rc == RAD_OK && n_nt[3] == 1 && last_nt.g.raw == 0, "G: f16 at 511 rows: nt_pass");
+    free_ops(&o);
+    /* version 11 softcap: f32 decode rows carry it into the nt_pass epilogue; a non-f32 y refuses it */
+    rc = run_softcap(rf, 128, 16, 5120, 17408, "4", 64, "mad", "f16", 0, RAD_F32, 20.0, &o);
+    check(rc == RAD_OK && n_nt[3] == 1 && last_nt.g.T == 16 && last_nt.g.y_dt == 1 &&
+          last_nt.g.softcap == 20.0f, "G: softcap 20 reaches nt_pass's f32 epilogue at 16 rows");
+    free_ops(&o);
+    rc = run_softcap(rf, 128, 16, 5120, 17408, "4", 64, "mad", "f16", 0, RAD_BF16, 20.0, &o);
+    check(rc == RAD_E_DTYPE, "G: softcap on a bf16 y is refused (f32 logits only)");
+    free_ops(&o);
+    rc = run_softcap(ra, 4096, 2048, 5120, 17408, "4", 64, "mad", "a8g128", 0, RAD_F32, 20.0, &o);
+    check(rc == RAD_OK && n_gemm >= 1 && last_actq.softcap == 20.0f, "G: softcap reaches the A8 prefill store");
     free_ops(&o);
     /* a8g128, every trunk shape, declared 4096: real rows 1 / 128 the f16 kernel, 129 / 130 / 255 / 512 / 2048 / 4096 the A8 path */
     for (s = 0; s < N_TRUNK; ++s) {
