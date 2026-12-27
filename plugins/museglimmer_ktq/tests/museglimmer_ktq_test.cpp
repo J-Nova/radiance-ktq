@@ -3081,6 +3081,45 @@ void test_qkv_norm_rope_kv_store_fallback() {
     std::printf("  -> OK\n");
 }
 
+void test_tp4_sizing_declare_op_sequence() {
+    /* CT701 TP4 regression: the real declare (max_tok=8192) vs sizing declares
+     * (shape_probe, 256/1024/4096) must emit the IDENTICAL op-name sequence --
+     * Radiance's Builder refuses a sizing declare whose op at an index differs.
+     * Before the fix the 256-row sizing declare dropped the 2*layers lane
+     * overlap=1 all_reduce ops (+ 2 kv_len_trim), so the final gather_rows /
+     * rmsnorm slid into the real declare's all_reduce slot (op 2685). */
+    std::printf("[TEST] TP4 sizing declare emits identical op sequence at 256/1024/4096 vs 8192...\n");
+    unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
+    fill_ktq_trunk(48);
+    MetaKV mk = muse_meta();
+    const RadModelMeta* meta = mk.meta();
+    RadBuilder real;
+    RadBuildCtx ctx = build_ctx(0, 4);
+    ctx.max_tok = 8192;
+    assert(museglimmer_ktq::declare(&real, meta, &ctx) == RAD_OK);
+    std::vector<std::string> want;
+    for (const auto& op : real.ops) want.push_back(op.op);
+    assert(!want.empty());
+    int n_lane = 0;
+    for (const auto& op : real.ops)
+        if (op.op == "all_reduce" && param_i(op, "overlap", 0) == 1) ++n_lane;
+    assert(n_lane == 2 * kLayers);  /* lane ARs declared at the real max_tok */
+    for (int64_t probe_tok : { 256LL, 1024LL, 4096LL }) {
+        RadBuilder probe;
+        RadBuildCtx pc = build_ctx(0, 4);
+        pc.max_tok = probe_tok;
+        pc.shape_probe = 1;
+        assert(museglimmer_ktq::declare(&probe, meta, &pc) == RAD_OK);
+        assert(probe.ops.size() == want.size());
+        for (size_t i = 0; i < want.size(); ++i) assert(probe.ops[i].op == want[i]);
+        int pn = 0;
+        for (const auto& op : probe.ops)
+            if (op.op == "all_reduce" && param_i(op, "overlap", 0) == 1) ++pn;
+        assert(pn == n_lane);
+    }
+    std::printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -3106,6 +3145,7 @@ int main() {
     test_hybrid_cub_and_mad_a8g128();
     test_shape_probe_preserves_live_slot();
     test_qkv_norm_rope_kv_store_fallback();
+    test_tp4_sizing_declare_op_sequence();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }

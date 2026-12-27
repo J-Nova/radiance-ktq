@@ -29,7 +29,11 @@
 #include "embed_ktqi.h"
 #include "embed_tq.h"
 #include "embed_packed.h"
+#ifndef KTQ_SKIP_EBLOCK_OP
+/* RadianceTP4-Lab SDKs ship their own 5-param embed_lookup_eblock (libavx/libref) and ktq_eblock
+ * (libquant); -DKTQ_SKIP_EBLOCK_OP=ON omits ktqi's 7-param rows/schema/freed below. */
 #include "embed_eblock.h"
+#endif
 #include "ktqi_moe.h"
 #include "ktqi_dev.h"
 #include "ktqi_a8_dev.h"
@@ -288,13 +292,16 @@ static const RadConstraint c_moe_dn_rkg[] = {
 };
 #define N_MOE_DN_RKG (int)(sizeof c_moe_dn_rkg / sizeof c_moe_dn_rkg[0])
 
+#ifndef KTQ_SKIP_EBLOCK_OP
 static const RadConstraint c_embed_eblock_dev[] = {
     RAD_CIN("site", "device ram vram"),
 };
 #define N_EMBED_EBLOCK_DEV (int)(sizeof c_embed_eblock_dev / sizeof c_embed_eblock_dev[0])
+#endif
 
 /* rows 0 .. 4 are the dense, quant, rerank, and multi-suh prep rows; 5 .. 8 the embedding gathers (embed_tq and
- * embed_ktqi, device then host) */
+ * embed_ktqi, device then host); the two embed_lookup_eblock rows (28 .. 29) are omitted under
+ * KTQ_SKIP_EBLOCK_OP, shifting only the two trailing down-gather ref rows (see rad_kernel_reference) */
 #define KTQI_N_DENSE_ROWS 5
 
 static const RadKernelInfo k_rows[] = {
@@ -619,6 +626,7 @@ static const RadKernelInfo k_rows[] = {
         .constraints = NULL, .n_constraints = 0,
         .launch = embed_packed_host_launch, .layout = embed_packed_layout, .opd_shape = embed_packed_shape,
     },
+#ifndef KTQ_SKIP_EBLOCK_OP
     {
         .name = "host_embed_lookup_eblock", .op = EMBED_EBLOCK_OP, .family = "vocab",
         .computes = "lossless block-packed BF16 host lookup (ktq_eblock), read in place, every block checked",
@@ -639,6 +647,7 @@ static const RadKernelInfo k_rows[] = {
         .init = embed_eblock_init, .fini = embed_eblock_fini,
         .launch = embed_eblock_device_launch, .layout = embed_eblock_layout, .opd_shape = embed_eblock_shape,
     },
+#endif
     {
         .name = "ref_moe_ktqi_down_gather", .op = KTQI_OP_MOE_DNG, .family = "moe",
         .computes = "the host reference (moe_ref.c): fused down + gather + optional shared/HyperConn",
@@ -739,7 +748,13 @@ const RadOptionSpec* rad_plugin_option_at(int i) {
     return (i < 0 || i >= rad_plugin_option_count()) ? NULL : &k_options[i];
 }
 
-int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 2; }
+int                rad_kernel_schema_count(void) {
+#ifdef KTQ_SKIP_EBLOCK_OP
+    return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 1;  /* dnrkg only; no embed_eblock */
+#else
+    return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 2;  /* dnrkg + embed_eblock */
+#endif
+}
 const RadOpSchema* rad_kernel_schema_at(int i) {
     const int n = ktqi_schema_count();
     const int nm = ktqi_moe_schema_count();
@@ -751,7 +766,9 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
     if (i == n + 4) return embed_packed_schema();
     if (i < n + 5 + nm) return ktqi_moe_schema_at(i - n - 5);
     if (i == n + 5 + nm) return ktqi_moe_dnrkg_schema();
+#ifndef KTQ_SKIP_EBLOCK_OP
     if (i == n + 6 + nm) return embed_eblock_schema();
+#endif
     return 0;
 }
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
@@ -764,7 +781,9 @@ void rad_plugin_freed(const void* base, int64_t bytes) {
     ktqi_fp8_freed(base, bytes);
     ktqi_moe_ssuh_freed(base, bytes);
     ktqi_wcache_freed(base, bytes);
+#ifndef KTQ_SKIP_EBLOCK_OP
     embed_eblock_freed(base, bytes);
+#endif
 }
 
 /* Concurrent (the engine may overlap launches with disjoint operands and scratch): the dense rows,
@@ -791,10 +810,16 @@ int rad_kernel_chain(int i) {
 }
 
 /* the host rows of the two embedding gathers (rows 6 and 8) and of the routed-expert ops (19 .. 26,
- * plus 30 .. 31 for down_gather and down_ragged_gather) are their references; every other row serves */
+ * plus 30 .. 31 -- 28 .. 29 with KTQ_SKIP_EBLOCK_OP -- for down_gather and down_ragged_gather)
+ * are their references; every other row serves */
 int rad_kernel_reference(int i) {
     const int ref0 = KTQI_N_DENSE_ROWS + 14;
+    /* The two down-gather refs sit after the (optionally skipped) eblock rows. */
+#ifdef KTQ_SKIP_EBLOCK_OP
+    const int ref_g0 = KTQI_N_DENSE_ROWS + 23;
+#else
     const int ref_g0 = KTQI_N_DENSE_ROWS + 25;
+#endif
     return i == KTQI_N_DENSE_ROWS + 1 || i == KTQI_N_DENSE_ROWS + 3 ||
            (i >= ref0 && i <= ref0 + 7) || (i >= ref_g0 && i <= ref_g0 + 1);
 }

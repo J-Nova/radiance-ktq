@@ -1593,7 +1593,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         auto lane_ar = [&]() -> rad_op {
             const RadParam lp[] = {
                 RAD_INT("world_size", g.world),
-                RAD_RANGE("numel", kMusePipeMinSlice * g.n_embd, std::max(real_tok, g.max_tok) * g.n_embd),
+                RAD_RANGE("numel", std::min<int64_t>(kMusePipeMinSlice, g.max_tok) * g.n_embd,
+                          std::max(real_tok, g.max_tok) * g.n_embd),
                 RAD_STR("dtype", g.dtype),
                 RAD_INT("exact", g.wire_exact),
                 RAD_INT("min_bytes", g.wire_min_bytes),
