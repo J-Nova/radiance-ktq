@@ -5,7 +5,7 @@
 #
 # Orchestrates:
 #   1. tools/verify_oot.sh      (full Release build, host/claim tests, rad-info, rad-schemas, chain/spill audits, isolated builds)
-#   2. tools/package_release.sh (drop-in 23-plugin .tar.gz, .sha256, and plugin-manifest.json)
+#   2. tools/package_release.sh (drop-in 24-plugin .tar.gz, .sha256, and plugin-manifest.json)
 #   3. tools/smoke_docker_oot.sh --tarball (bind-mount and Dockerfile.overlay on unmodified stock image)
 #   4. tools/release_notes_draft.py (contributor attribution and structured release notes draft)
 #

@@ -292,7 +292,7 @@ def render_impact_report(
     risk = classify_risk(analysis)
     risk_badge = risk["level"].upper()
     abi_line = (
-        f"ABI `{old_abi}` -> **`{new_abi}`** (ABI bump required across all 23 OOT plugins)"
+        f"ABI `{old_abi}` -> **`{new_abi}`** (ABI bump required across all 24 OOT plugins)"
         if analysis["abi_bumped"]
         else f"ABI `{new_abi}` (unchanged from `{old_abi}`)"
     )

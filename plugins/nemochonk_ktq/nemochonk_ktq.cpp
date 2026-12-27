@@ -1097,7 +1097,7 @@ static int probe_moe_experts(RadBuilder* b, Model& m, const char* expert_split) 
                               ? lay.moe_probed.cfg.n_ff_exp
                               : NemoChonkMoe::local_expert_ff(lay.moe_shape, lay.moe_cfg);
         if (lay.moe_probed.cfg.expert_bf16) any_bf16 = true;
-        if (lay.moe_probed.cfg.expert_mx) any_mx = true;
+        if (lay.moe_probed.cfg.expert_mx || lay.moe_probed.cfg.expert_heph) any_mx = true;
         if (!lay.moe.shared.down.mapped) {
             RAD_ARCH_TRY(lay.moe.shared.down.probe(
                 b, m.nm, m.g, m.nm.f("blk.%d.ffn_down_shexp", j),
@@ -1124,7 +1124,7 @@ static int probe_moe_experts(RadBuilder* b, Model& m, const char* expert_split) 
                                 ? m.mtp_moe_probed.cfg.n_ff_exp
                                 : NemoChonkMoe::local_expert_ff(m.mtp_moe_shape, m.mtp_moe_cfg);
         if (m.mtp_moe_probed.cfg.expert_bf16) any_bf16 = true;
-        if (m.mtp_moe_probed.cfg.expert_mx) any_mx = true;
+        if (m.mtp_moe_probed.cfg.expert_mx || m.mtp_moe_probed.cfg.expert_heph) any_mx = true;
         char sh_up_buf[64], sh_dn_buf[64];
         std::snprintf(sh_up_buf, sizeof sh_up_buf, "blk.%d.ffn_up_shexp", l);
         std::snprintf(sh_dn_buf, sizeof sh_dn_buf, "blk.%d.ffn_down_shexp", l);
@@ -1592,7 +1592,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             for (const Layer& lay : m.layers) {
                 if (lay.bl.ffn != 'E') continue;
                 const int64_t lw = s.moe_ff_at(lay.bl.ffn_at);
-                if (lw % ((int64_t)world * 128) != 0) {
+                if (lw % ((int64_t)world * 128) != 0 ||
+                    rad::ktq::HephMoeBank::refuses_slice(b, m.nm, lay.bl.ffn_at, lw / world)) {
                     can_trunk_ws = false;
                     bad_width = lw;
                     bad_layer = lay.bl.ffn_at;
@@ -1602,7 +1603,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (m.want_mtp) {
                 const int ml = (int)s.n_sub;
                 const int64_t mw = s.moe_ff_at(ml);
-                if (mw % ((int64_t)world * 128) != 0) {
+                if (mw % ((int64_t)world * 128) != 0 ||
+                    rad::ktq::HephMoeBank::refuses_slice(b, m.nm, ml, mw / world)) {
                     can_mtp_ws = false;
                     if (bad_layer < 0) {
                         bad_width = mw;

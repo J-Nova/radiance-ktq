@@ -2365,7 +2365,7 @@ int main(int argc, char** argv) {
     check(ver() == RAD_ABI_VERSION, "the plugin's ABI matches this radiance");
     const RadPluginInfo* pi = inf();
     check(pi && pi->kind == RAD_PLUGIN_QUANT && !std::strcmp(pi->name, "ktqquant"), "it is the quant plugin");
-    check(nq() == 4, "four quantiser entries (ktqi + legacy exl3i alias + ktq_hpack + ktq_eblock)");
+    check(nq() == 5, "five quantiser entries (ktqi + legacy exl3i alias + ktq_hpack + ktq_eblock + heph)");
     QI = at(0);
     check(QI && !std::strcmp(QI->name, "ktqi") && QI->decode, "rad_quant_at(0) is ktqi, with a decoder");
     const RadQuantizerInfo* q_leg = at(1);
@@ -2378,7 +2378,9 @@ int main(int argc, char** argv) {
     const RadQuantizerInfo* q_eb = at(3);
     check(q_eb && !std::strcmp(q_eb->name, "ktq_eblock") && q_eb->decode,
           "rad_quant_at(3) is ktq_eblock, with a decoder");
-    check(at(4) == nullptr, "no fifth quantiser");
+    const RadQuantizerInfo* q_he = at(4);
+    check(q_he && !std::strcmp(q_he->name, "heph") && q_he->decode, "rad_quant_at(4) is heph, with a decoder");
+    check(at(5) == nullptr, "no sixth quantiser");
     {
         /* Dual-read decode check: decode_i accepts legacy "exl3i" scheme identically to "ktqi" */
         RadEncoding e_leg{};

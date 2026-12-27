@@ -64,11 +64,12 @@ Outside the four tiers: `qwen35moe` (legacy compatibility in `qwen35_ktq.so`), o
 
 ## Plugins
 
-The release tarball ships **23 plugins** (`10` RDNA 4 kernel libraries, `1` importer, and `12` architecture plugins).
+The release tarball ships **24 plugins** (`11` RDNA 4 kernel libraries, `1` importer, and `12` architecture plugins).
 
 | Plugin | Role | Tier |
 |---|---|---|
 | [`kernels/ktqi.so`](plugins/ktqi/README.md) | Core RDNA 4 KTQ dense, MoE, activation quantizer, rerank, and embedding kernels | Tier 1 |
+| [`kernels/ktqi_heph.so`](plugins/ktqi_heph/README.md) | Kernels for routed experts stored as HEPH records (MXFP4 weights as trellis labels, 2 to 4 bits a weight) | Tier 4 |
 | [`kernels/libr4d_nemochonk.so`](plugins/libr4d_nemochonk/README.md) | NemoChonk-Nano and Flash-422B RDNA 4 delta kernels | Tier 1 |
 | [`kernels/libr4d_qwen4_prefill.so`](plugins/libr4d_qwen4_prefill/README.md) | Qwen 4 zero-LDS sparse QSA prefill kernel | Tier 1 |
 | [`kernels/libr4d_qwen4moe.so`](plugins/libr4d_qwen4moe/README.md) | Qwen 4 delta kernels (16-head QSA score, HyperConn junctions, opt-in f32 router/residual) | Tier 1 / 4 |
