@@ -171,7 +171,7 @@ static int g_t2_group = 0;
 static int g_t2_bm = 0;
 static int g_f16_bm128 = 1;
 static int g_alds_min_rows = KTQI_ALDS_DEFAULT_MIN_ROWS;
-static int g_wcache = 1;
+static int g_wcache = 0;
 static int g_plain_dec = 0;
 
 static int ks_parse_t2_bm(void) {
@@ -237,7 +237,7 @@ static void ks_env_load(void) {
                      ks_parse_env_int("KTQI_ALDS_MIN_ROWS", 2, 17, KTQI_ALDS_DEFAULT_MIN_ROWS),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_wcache,
-                     ks_parse_env_int("KTQI_WCACHE", 0, 1, 1),
+                     ks_parse_env_int("KTQI_WCACHE", 0, 1, 0),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_plain_dec,
                      ks_parse_env_int("KTQI_PLAIN_DEC", 0, 2, 0),
@@ -309,10 +309,11 @@ int ktqi_plain_dec_mode(void) {
     return __atomic_load_n(&g_plain_dec, __ATOMIC_RELAXED);
 }
 
-/* Top-of-scratch bump-ring cache for single-chunk decoded prefill weight planes (A8 int8 wq and T2 f16 raw).
- * Eliminates duplicate Slice-B wdec8 / gemmd / T2 wdec launches during 2-slice TP prefill overlap while using
- * zero extra persistent VRAM buffers. Keyed on immutable model weight planes (wcache = 1), invalidated whenever
- * any launch writes overlapping scratch offsets or rad_plugin_freed() releases the weight or scratch buffer. */
+/* Experimental top-of-scratch bump-ring cache for single-chunk decoded prefill weight planes (A8, T2, FP8, I8).
+ * Disabled by default (KTQI_WCACHE=0) because Radiance sub-allocates RadArgs::scratch as transient per-launch
+ * slices from a shared bump arena across all ops and plugins, and fused gemmd already decodes weights in-kernel.
+ * When opted in for single-plugin tests (KTQI_WCACHE=1), wcache_clobber_locked invalidates across all rings by
+ * physical byte-range overlap and ktqi_wcache_freed clears entries on weight or scratch release. */
 typedef struct KtqiWcacheSlot {
     const void* codes;
     int64_t     off;
@@ -345,12 +346,19 @@ static inline void wcache_unlock(void) {
 
 static void wcache_clobber_locked(const void* scratch, int64_t lo, int64_t hi) {
     if (!scratch || hi <= lo) return;
+    const uintptr_t p0 = (uintptr_t)scratch + (uintptr_t)(lo > 0 ? lo : 0);
+    const uintptr_t p1 = (uintptr_t)scratch + (uintptr_t)hi;
+    if (p1 <= p0) return;
     for (int r = 0; r < KTQI_WCACHE_RINGS; ++r) {
         KtqiWcacheRing* rg = &g_wcache_rings[r];
-        if (rg->scratch != scratch) continue;
+        if (!rg->scratch) continue;
+        const uintptr_t r0 = (uintptr_t)rg->scratch;
         for (int i = 0; i < KTQI_WCACHE_SLOTS; ++i) {
             KtqiWcacheSlot* sl = &rg->slots[i];
-            if (sl->valid && sl->off < hi && lo < sl->off + sl->bytes) sl->valid = 0;
+            if (!sl->valid || sl->bytes <= 0) continue;
+            const uintptr_t s0 = r0 + (uintptr_t)sl->off;
+            const uintptr_t s1 = s0 + (uintptr_t)sl->bytes;
+            if (s0 < p1 && p0 < s1) sl->valid = 0;
         }
     }
 }

@@ -962,8 +962,12 @@ static void test_mad() {
             }
         std::printf("M4 mad dispatch by rows: %d wrong\n", bad);
     }
-    if (WCACHE_HITS && WCACHE_MISSES && WCACHE_RESET && FREED) {
-        // M5: top-of-scratch decoded plane cache across 2-slice interleaved gate_up + down (A8, T2, FP8G, I8G)
+    if (WCACHE_HITS && WCACHE_MISSES && WCACHE_RESET && FREED && ENV_RELOAD) {
+        // M5: opt-in KTQI_WCACHE=1 top-of-scratch decoded plane cache across 2-slice interleaved gate_up + down
+        unsetenv("KTQI_WCACHE");
+        ENV_RELOAD();
+        setenv("KTQI_WCACHE", "1", 1);
+        ENV_RELOAD();
         int bad = 0;
         for (int mode = 0; mode < 4; ++mode) {
             const RadKernelInfo* row = mode == 0 ? RA : RF;
@@ -1045,6 +1049,92 @@ static void test_mad() {
             dfree(d_dn.rec); dfree(d_dn.suh); dfree(d_dn.suh1); dfree(d_dn.svh);
         }
         std::printf("M5 wcache interleaved A8 + T2: %d failed\n", bad);
+
+        // M5b (Issue #621): sub-allocated bump-ring Ctx::scratch_take overlap on cub K=8 (i8t, i8g128, fp8g128)
+        // must produce byte-exact outputs under both default KTQI_WCACHE=0 and opt-in KTQI_WCACHE=1.
+        int bad621 = 0;
+        for (int opt = 0; opt < 2; ++opt) {
+            if (opt == 0) unsetenv("KTQI_WCACHE");
+            else          setenv("KTQI_WCACHE", "1", 1);
+            ENV_RELOAD();
+            for (const char* ac : { "i8t", "i8g128", "fp8g128" }) {
+                const int M = 256, M_decl = 512, K = 512;
+                // Choose N_qg, N_k, N_v so sb_kv > 16 MiB (KTQI_WCACHE_FLOOR) and 2 * sb_kv <= sb_big,
+                // while piece 1 qg at off=0 physically overlaps piece 0 v's cached plane at off=sb_kv.
+                const int N_qg = 6144, N_kv = 1024;
+                Weight w_qg = make_weight(128, KTQI_CB_CUB, N_qg, K, false);
+                Weight w_k  = make_weight(128, KTQI_CB_CUB, N_kv, K, false);
+                Weight w_v  = make_weight(128, KTQI_CB_CUB, N_kv, K, false);
+                Params p_qg_ref(M_decl, N_qg, K, "8", "cub", ac);
+                Params p_kv_ref(M_decl, N_kv, K, "8", "cub", ac);
+                Params p_qg_wc = p_qg_ref, p_kv_wc = p_kv_ref;
+                p_qg_wc.p.push_back(RAD_INT("wcache", 1));
+                p_kv_wc.p.push_back(RAD_INT("wcache", 1));
+                Dev d_qg, d_k, d_v;
+                if (!expect(store_weight(RF, w_qg, p_qg_ref, &d_qg) == RAD_OK &&
+                            store_weight(RF, w_k,  p_kv_ref, &d_k)  == RAD_OK &&
+                            store_weight(RF, w_v,  p_kv_ref, &d_v)  == RAD_OK, "M5b store_weight")) continue;
+                const Run run{M, RAD_BF16, RAD_BF16, 0, false};
+                Xin x0, x1;
+                make_x(run, K, &x0); make_x(run, K, &x1);
+                Out ref_v1 = launch(RF, p_kv_ref, w_v, d_v, run, x1, false);
+
+                // Force arena s_max = 40 MiB and sub-slices sb_kv = 19 MiB, sb_qg = 39 MiB so
+                // piece 0 k=[0..19M), v=[19M..38M) (cached plane at [37.48M..38.00M)), and piece 1
+                // qg=[0..39M) (cached plane at [35.90M..39.00M)) directly overwrites v's cached plane.
+                const int64_t sb_kv = 19LL << 20, sb_qg = 39LL << 20, s_max = 40LL << 20;
+                void* sc = nullptr;
+                HIPCHECK(hipMalloc(&sc, (size_t)s_max));
+                WCACHE_RESET();
+                int64_t cur = 0;
+                auto run_sub = [&](const Params& pa, const Weight& w, const Dev& d, const Xin& x, int64_t sb_op) -> std::vector<char> {
+                    int64_t off = cur;
+                    if (off + sb_op > s_max) off = 0;
+                    cur = off + sb_op;
+                    RadTensor t[6]{};
+                    t[0] = tensor(x.dev, RAD_BF16, M, w.K, x.pitch);
+                    t[1] = tensor(d.rec, KTQI_DT_TILES, w.N / 16, ktqi_row_words(w.K, w.m));
+                    t[2] = tensor(d.suh, RAD_F16, 1, w.K);
+                    t[3] = tensor(d.svh, RAD_F16, w.N, 1);
+                    t[4] = tensor(nullptr, RAD_F16, 1, w.K);
+                    const size_t yb = (size_t)M * w.N * 2;
+                    void* dy = nullptr;
+                    HIPCHECK(hipMalloc(&dy, yb));
+                    t[5] = tensor(dy, RAD_BF16, M, w.N);
+                    RadArgs a{};
+                    a.t = t; a.n_t = 6; a.p = pa.p.data(); a.n_p = (int)pa.p.size(); a.world_size = 2;
+                    a.scratch = (char*)sc + off; a.scratch_bytes = sb_op;
+                    const int rc = RF->launch(&a, nullptr);
+                    HIPCHECK(hipDeviceSynchronize());
+                    std::vector<char> out(yb);
+                    if (rc == RAD_OK) HIPCHECK(hipMemcpy(out.data(), dy, yb, hipMemcpyDeviceToHost));
+                    else out.clear();
+                    FREED(dy, (int64_t)yb);
+                    dfree(dy);
+                    return out;
+                };
+                (void)run_sub(p_qg_wc, w_qg, d_qg, x0, sb_qg);
+                (void)run_sub(p_kv_wc, w_k,  d_k,  x0, sb_kv);
+                (void)run_sub(p_kv_wc, w_v,  d_v,  x0, sb_kv);
+                (void)run_sub(p_qg_wc, w_qg, d_qg, x1, sb_qg);
+                (void)run_sub(p_kv_wc, w_k,  d_k,  x1, sb_kv);
+                const auto got_v1 = run_sub(p_kv_wc, w_v, d_v, x1, sb_kv);
+                const bool ok = expect((opt == 0 ? WCACHE_HITS() == 0 : WCACHE_HITS() == 0) &&
+                                       got_v1 == ref_v1.y,
+                                       std::string("M5b Issue #621 sub-allocated cub K8 ") + ac +
+                                       (opt ? " KTQI_WCACHE=1" : " default KTQI_WCACHE=0") + " byte-exact");
+                bad621 += !ok;
+                FREED(sc, s_max);
+                dfree(sc);
+                dfree(x0.dev); dfree(x1.dev);
+                dfree(d_qg.rec); dfree(d_qg.suh); dfree(d_qg.svh);
+                dfree(d_k.rec);  dfree(d_k.suh);  dfree(d_k.svh);
+                dfree(d_v.rec);  dfree(d_v.suh);  dfree(d_v.svh);
+            }
+        }
+        unsetenv("KTQI_WCACHE");
+        ENV_RELOAD();
+        std::printf("M5b Issue #621 sub-allocated cub K8 scratch overlap: %d failed\n", bad621);
     }
 }
 

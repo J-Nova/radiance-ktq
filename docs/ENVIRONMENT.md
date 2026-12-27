@@ -69,6 +69,7 @@ Radiance `v2.13.0` (Plugin ABI 53) supports per-model plugin options in YAML (`p
 | `KTQI_ALDS_MIN_ROWS` | `9` | `2..17` | Tuning | Minimum rows for coalesced ALDS staging on `MT=1` PREP (`17` disables) in `plugins/ktqi/nt.c`. |
 | `KTQI_PREP_CHAIN_BLOCKS` | `0` (unbounded) | `0..1024` | Tuning | Cap chained `ktqi_nt_prep` grid blocks (`0` disables cap; `32` if `RADIANCE_CHAIN_UNBOUNDED=0`, `plugins/ktqi/ktqi_nt.hip.h`). |
 | `KTQI_RERANK_LEGACY` | `0` | `0`, `1` | Tuning | Force the legacy `ktqi_rerank` path in `plugins/ktqi/rerank.c`. |
+| `KTQI_WCACHE` | `0` | `0`, `1` | Debug / Test | Toggle experimental single-plugin scratch weight-plane cache in `plugins/ktqi/nt.c` (disabled by default because Radiance shares transient `RadArgs::scratch` across plugins). |
 
 ## Shared Architecture Helpers (`common/ktq_arch/`)
 
