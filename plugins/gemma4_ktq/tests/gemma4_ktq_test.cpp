@@ -1538,7 +1538,7 @@ void test_moe_step_issues_the_chain_on_every_router_path() {
             assert(n[2] == p.fused * kMoeLayers && n[3] == p.pair * kMoeLayers);
             assert(n[4] == p.sep * kMoeLayers && n[5] == p.sep * kMoeLayers);
             assert(n[8] == (p.fused ? 0 : kMoeLayers));   /* the router GEMM, where it is not fused into the top-k */
-            assert(n[9] == kMoeLayers);
+            assert(n[9] == (p.n_tok <= 128 ? 0 : kMoeLayers)); /* <=128 fuses gelu_mul into aq_down */
             /* At TP2 exact and TP4 (T <= kAr4FoldRows=16), j_am folds attention's all_reduce into
              * ar_rmsnorm_quant_i8; otherwise norm_add_norm folds attention post-norm + add + ffn_norm. */
             const bool j_am_ar = (cs.world == 2) || (cs.world == 4 && p.n_tok <= 16);
@@ -3914,6 +3914,31 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
             sw14 += (o == "ar_sandwich_rmsnorm" || o == "g4_ar_sandwich_rmsnorm_rot");
         }
         assert(ar14 == 1 && sw14 == 24);
+
+        /* T = 56 (c=8 spec=6 verify in RAD_PHASE_DECODE: 56 * 5376 * 2 = 602,112 B < 768 KiB decode floor)
+         * keeps all 24 ARs fused into chained ar_sandwich_rmsnorm / g4_ar_sandwich_rmsnorm_rot, while
+         * RAD_PHASE_PREFILL at T = 56 (>= 160 KiB prefill floor) uses wht6 standalone all_reduce. */
+        std::vector<int32_t> pos56(56);
+        for (int i = 0; i < 56; ++i) pos56[(size_t)i] = i;
+        int32_t cu56[9] = { 0, 7, 14, 21, 28, 35, 42, 49, 56 };
+        int32_t ql56[8] = { 7, 7, 7, 7, 7, 7, 7, 7 };
+        int32_t cl56[8] = { 64, 64, 64, 64, 64, 64, 64, 64 };
+        int32_t out56[8] = { 6, 13, 20, 27, 34, 41, 48, 55 };
+        RadBatch bd56 = decode_batch();
+        bd56.phase = RAD_PHASE_DECODE;
+        bd56.n_tok = 56; bd56.n_seq = 8; bd56.n_out = 8;
+        bd56.max_q_len = 7; bd56.max_ctx_len = 64;
+        bd56.positions = pos56.data();
+        bd56.cu_seqlens = cu56; bd56.q_lens = ql56; bd56.ctx_lens = cl56; bd56.out_ids = out56;
+        RadCtx cd56; cd56.b = &b; cd56.rank = 0; cd56.world = 2; cd56.batch = &bd56;
+        gemma4_ktq::step(&cd56, &bd56);
+        assert(cd56.step_fail.empty() && report_lint(lint_step(b, { &cd56 })) == 0);
+        int ard56 = 0, swd56 = 0;
+        for (const std::string& o : issued_ops(b, cd56)) {
+            ard56 += (o == "all_reduce");
+            swd56 += (o == "ar_sandwich_rmsnorm" || o == "g4_ar_sandwich_rmsnorm_rot");
+        }
+        assert(ard56 == 1 && swd56 == 24);
     }
 
     /* 4. Hybrid i8a8h fusions: non-fused op_norm_i8h (under control vectors), rmsnorm_had_quant_i8g
