@@ -13,8 +13,8 @@
  *   - logits_gemm:               chained int8 lm_head (M=1..2 MVM + M=3..64 chained WMMA + M>64 WMMA + 2048-wave cliff guard)
  *   - cast:                      chained vectorized bf16->bf16 copy (replaces SDMA blit for M<=64)
  *   - q_norm_rope:               chained 1-D per-head Q RMSNorm + NeoX / proportional RoPE (h128/256/512)
- *   - attn_paged[_qrow]:         chained 0-spill WMMA split-KV (h256 NS=2 DQ=128 gqa=4/8 window>=1 and
- *                                h512 NS=4 DQ=128 gqa=4/8/16 decode/verify)
+ *   - attn_paged[_qrow|_tree]:  chained 0-spill WMMA split-KV (h256 NS=2 DQ=128 gqa=4/8 window>=1 and
+ *                                h512 NS=4 DQ=128 gqa=2/4/8/16 decode/verify/tree)
  */
 
 #include "r4d_plugin.h"
@@ -234,6 +234,19 @@ static const RadOperandSpec oAttnPaged[] = {
     { "out",         RAD_OPD_OUT, 0 },
 };
 
+/* kRadSp_15 + kRadSo_293 */
+static const RadOperandSpec oAttnQrowTree[] = {
+    { "q",           RAD_OPD_IN,  0 },
+    { "kv_cache",    RAD_OPD_IN,  0 },
+    { "block_table", RAD_OPD_IN,  0 },
+    { "seqused",     RAD_OPD_IN,  0 },
+    { "k_descale",   RAD_OPD_IN,  1 },
+    { "v_descale",   RAD_OPD_IN,  1 },
+    { "cu_seqlens",  RAD_OPD_IN,  1 },
+    { "out",         RAD_OPD_OUT, 0 },
+    { "spec_parent", RAD_OPD_IN,  0 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("ar_sandwich_rmsnorm", pArSandwichRmsNorm, oArSandwichRmsNorm,
            "Exact all-reduce of x with optional post-norm, residual add, scalar multiply, "
@@ -265,6 +278,8 @@ static const RadOpSchema kSchemas[] = {
            "f32 online softmax, causal and sliding-window masking."),
     SCHEMA("attn_paged_qrow", pAttnPaged, oAttnPaged,
            "Paged attention with q read at its own row pitch (column slice of a wider row)."),
+    SCHEMA("attn_paged_qrow_tree", pAttnPaged, oAttnQrowTree,
+           "Paged attention over a speculative tree verify with q at its own row pitch."),
 };
 
 /* ==================================================================================== kernels */
@@ -304,7 +319,7 @@ static const RadConstraint cLogitsGemmBf16[] = {
 };
 static const RadConstraint cGemmBf16Mvm[] = {
     C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128), C_GE("K", 128), C_LE("K", 24576),
-    C_DIV("N", 8), C_GE("N", 8), C_IN("dtype", "bf16"),
+    C_DIV("N", 8), C_GE("N", 8), C_LE("N", 1024), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cGeluMulBf16[] = {
     C_GE("M", 1), C_GE("n", 1), C_LE("n", 65536), C_IN("dtype", "bf16"),
@@ -341,6 +356,28 @@ static const RadConstraint cAttnH256Gqa8WinBf16[] = {
 };
 static const RadConstraint cAttnH256Gqa8WinI8[] = {
     C_GE("q_len", 1), C_LE("q_len", 8), C_EQ("head_dim", 256), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+
+/* h256 windowed WMMA split-KV tree verify (q_len 1..64, causal=1, window>=1). */
+static const RadConstraint cAttnH256Gqa4WinTreeBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH256Gqa4WinTreeI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnH256Gqa8WinTreeBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 256), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH256Gqa8WinTreeI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 256), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -475,7 +512,7 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_g4_logits_gemm_bf16, nullptr, nullptr, 0 },
     { "g4_gemm_bf16_mvm", "gemm_nt", "gemm",
       "Chained Wave32 BF16 skinny MVM (M=1..16, adaptive NR=1/2/4, LDS-staged A, v_dot2_f32_bf16)",
-      "M 1..16, K % 128 == 0 (128..24576), N % 8 == 0, bf16 -> bf16",
+      "M 1..16, K % 128 == 0 (128..24576), N % 8 == 0 (8..1024), bf16 -> bf16",
       "Launches 1024 waves across all 64 CUs at N=1024 without 15/16 WMMA dummy-row waste",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
       ROW(cGemmBf16Mvm), NOTUNE,
@@ -745,6 +782,116 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_g4_attn_h512_gqa2_i8,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+
+    /* 36..47: Chained 0-spill WMMA split-KV speculative tree verify (h256 window>=1 + h512) */
+    { "g4_attn_qrow_tree_h256_gqa4w_bf16", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV windowed tree attention (h256, gqa=4, bf16 KV)",
+      "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len 1..64, bf16 KV",
+      "NS=2 DQ=128 split-KV WMMA replacing unchained scalar attn_qrow_tree on E4B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa4WinTreeBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h256_gqa4_bf16,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h256_gqa4w_i8", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV windowed tree attention (h256, gqa=4, i8 KV)",
+      "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len 1..64, i8 KV",
+      "NS=2 DQ=128 split-KV WMMA replacing unchained scalar attn_qrow_tree on E4B SWA layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa4WinTreeI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h256_gqa4_i8,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h256_gqa8w_bf16", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV windowed tree attention (h256, gqa=8, bf16 KV)",
+      "head_dim=256, gqa=8, block_size=16, causal=1, window >= 1, q_len 1..64, bf16 KV",
+      "NS=2 DQ=128 split-KV WMMA replacing unchained scalar attn_qrow_tree on E2B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa8WinTreeBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h256_gqa8_bf16,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h256_gqa8w_i8", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV windowed tree attention (h256, gqa=8, i8 KV)",
+      "head_dim=256, gqa=8, block_size=16, causal=1, window >= 1, q_len 1..64, i8 KV",
+      "NS=2 DQ=128 split-KV WMMA replacing unchained scalar attn_qrow_tree on E2B SWA layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa8WinTreeI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h256_gqa8_i8,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h512_gqa16_bf16", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV tree attention (head_dim=512, gqa=16, bf16 KV)",
+      "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "NS=4 DQ=128 split-KV WMMA for 12B TP1 global tree verify",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa16Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa16_bf16,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h512_gqa16_i8", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV tree attention (head_dim=512, gqa=16, i8 KV)",
+      "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "NS=4 DQ=128 split-KV WMMA for 12B TP1 global tree verify (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa16I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa16_i8,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h512_gqa8_bf16", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV tree attention (head_dim=512, gqa=8, bf16 KV)",
+      "head_dim=512, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on 31B/E2B global layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa8Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa8_bf16,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h512_gqa8_i8", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV tree attention (head_dim=512, gqa=8, i8 KV)",
+      "head_dim=512, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on 31B/E2B global layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa8I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa8_i8,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h512_gqa4_bf16", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV tree attention (head_dim=512, gqa=4, bf16 KV)",
+      "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on E4B/31B-TP4 global layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa4Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa4_bf16,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h512_gqa4_i8", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV tree attention (head_dim=512, gqa=4, i8 KV)",
+      "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on E4B/31B-TP4 global layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa4I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa4_i8,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h512_gqa2_bf16", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV tree attention (head_dim=512, gqa=2, bf16 KV)",
+      "head_dim=512, gqa=2, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on E4B-TP4/31B-TP8 global layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa2Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa2_bf16,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h512_gqa2_i8", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV tree attention (head_dim=512, gqa=2, i8 KV)",
+      "head_dim=512, gqa=2, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on E4B-TP4/31B-TP8 global layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnH512Gqa2I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa2_i8,
+      r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
 };
 
 /* ==================================================================================== exports */

@@ -201,14 +201,9 @@ void test_container_declares_ktqi_ops() {
         const bool is_o  = w->name.find(".attn_o.") != std::string::npos;
         const bool is_dn = w->name.find(".ffn_down.") != std::string::npos;
         const long long aq_planes = param_i(op, "aq_planes");
-#ifdef KTQI_AQ_HAS_FORM_F16
         if (is_o)       assert(aq_planes == LLONG_MIN || aq_planes == 0);
         else if (is_dn) assert(aq_planes == 1);
         else            assert(aq_planes == 2 || aq_planes == 3);
-#else
-        if (is_o || is_dn) assert(aq_planes == LLONG_MIN || aq_planes == 0);
-        else               assert(aq_planes == 2 || aq_planes == 3);
-#endif
         long long N = 0, K = 0;
         for (const auto& p : op.p) { if (p.key == "N") N = p.ival; if (p.key == "K") K = p.ival; }
         assert(N == w->rows && K == w->cols && N % 128 == 0 && K % 128 == 0);
@@ -2046,18 +2041,10 @@ void test_aq_sites_in_dense_and_moe() {
         ctx.max_tok = 512;
         assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
 
-#ifdef KTQI_AQ_HAS_FORM_F16
         /* With form=f16 enabled: 130 base int8/xb ops + 48 regular form=f16 + 23 sandwich form=f16 = 201;
          * KtqNtPrep defers cleanly to form=f16 on a8g128 weights (0 ktqi_nt_prep). */
         assert(count_op(b, KTQI_OP_ACTQ) == 201);
         assert(count_op(b, "ktqi_nt_prep") == 0);
-#else
-        /* 12 layers x (aq_qkv [int8+xb] + aq_down [int8+xb] + aq_o [int8] + aq_gu [int8+xb]) = 84
-         * + sandwich ops: 12 aq_gu [sw+sw_xb] + 11 aq_qkv [sw+sw_xb] = 46 -> 130 ktqi_actq;
-         * 24 prep sites + 23 sandwich + 23 plain = 70 ktqi_nt_prep. */
-        assert(count_op(b, KTQI_OP_ACTQ) == 130);
-        assert(count_op(b, "ktqi_nt_prep") == 70);
-#endif
         assert(!gemma4_ktq::g_model[0].j0.active());
         int gelu_sites = 0, norm_sites = 0, sw_sites = 0, p3 = 0, p2 = 0, p1_none = 0;
         for (const auto& op : b.ops) {
@@ -2097,13 +2084,8 @@ void test_aq_sites_in_dense_and_moe() {
                 n_prep += o == "ktqi_nt_prep";
             }
             if (T == 1)      assert(n_aq == 36 && n_gelu == 0 && n_rq == 1 && n_prep == 0);
-#ifdef KTQI_AQ_HAS_FORM_F16
             else if (T == 8) assert(n_aq == 48 && n_gelu == 0 && n_rq == 1 && n_prep == 0);
             else             assert(n_aq == 48 && n_gelu == 0 && n_rq == 1 && n_prep == 0);
-#else
-            else if (T == 8) assert(n_aq == 0 && n_gelu == 12 && n_rq == 1 && n_prep == 24);
-            else             assert(n_aq == 45 && n_gelu == 1 && n_rq == 2 && n_prep == 1);
-#endif
         }
 
         /* TP2 prefill overlap (T=2048, n_out=1 with FV-A3): 11 overlap layers x 2 slices x 4 sites (88)
@@ -2149,12 +2131,8 @@ void test_aq_sites_in_dense_and_moe() {
             cm.max_tok = 512;
             assert(gemma4_ktq::declare(&bm, &mmeta, &cm) == RAD_OK);
             assert(!gemma4_ktq::g_model[0].layers[0].attn.aq_qkv.any());
-#ifdef KTQI_AQ_HAS_FORM_F16
             /* Pure f16 ffn_down still declares form="f16" gelu_mul AQ across 12 layers. */
             assert(count_op(bm, KTQI_OP_ACTQ) == 12);
-#else
-            assert(count_op(bm, KTQI_OP_ACTQ) == 0);
-#endif
         }
     }
 
@@ -2210,11 +2188,7 @@ void test_aq_sites_in_dense_and_moe() {
             }
             assert(n_ecnt_buf == kMoeLayers);
             if (T == 1)      assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
-#ifdef KTQI_AQ_HAS_FORM_F16
             else if (T == 8) assert(n_aq == 4 * kMoeLayers && n_gelu == 0);
-#else
-            else if (T == 8) assert(n_aq == 0 && n_gelu == kMoeLayers);
-#endif
             else             assert(n_aq == 4 * kMoeLayers && n_gelu == 0);
         }
 
@@ -3201,10 +3175,8 @@ void test_issue_202_draft_head_off_zero_tok_and_head_junctions() {
                 h_ktqi += (o == "ktqi_dense");
             }
             assert(h_ktqi == 19);   /* pre_proj + 4x4 body + output + post_proj */
-#ifdef KTQI_AQ_HAS_FORM_F16
             assert(h_gelu == 0);    /* all 4 head ffn_down linears fuse gelu_mul into ktqi_actq */
             if (world == 2) assert(h_rot == 8);   /* j_pre + 4 j_am + 3 j_ma */
-#endif
         }
         g_v3.clear();
     }
@@ -3442,7 +3414,7 @@ void test_issue_254_moe_aq_sandwich_dng_overlap() {
     mm.m.kv_val = mm.vals.data();
 
     /* 1. MoE TP1 & TP2 exact wire, max_tok=2048:
-     *    - m.overlap stays off on MoE (!m.moe) so 128-expert prefill chunks do not stream twice;
+     *    - m.overlap stays off when max_tok < 2 * mg.rows (2048 < 4096);
      *    - kDownGatherMinRows = 256 keeps c=8 DFlash1 verify (T=128) on chained moe_ktq_down + moe_gather,
      *      while T=256 and T=2048 use single-slice moe_ktq_down_gather;
      *    - norm_add_norm and 7-op/9-op join_add_scale coexist with next-layer KtqAq(pre="rmsnorm"). */
@@ -3517,15 +3489,10 @@ void test_issue_254_moe_aq_sandwich_dng_overlap() {
                     else                    ++n_jf7;
                 }
             }
-#ifdef KTQI_AQ_HAS_FORM_F16
             /* With form=f16 there is no T=2..16 gap band: aq_qkv.takes(8) and gu_aq.sandwich_at(8)
              * are active, so join_add_scale uses 7-opd on layers 0..N-2 and 9-opd on the last layer. */
             assert(n_jf7 == kMoeLayers - 1 && n_jf9 == 1 && n_fin == 0);
             assert(n_ja == 0);
-#else
-            assert(n_jf7 == 0 && n_jf9 == kMoeLayers && n_fin == 0);
-            assert(n_ja == (world == 1 ? kMoeLayers : 0));
-#endif
         }
 
         /* Verify T=128 (c=8 DFlash1 verify, < 256): stays on moe_ktq_down + moe_gather;
@@ -3637,11 +3604,7 @@ void test_issue_254_moe_aq_sandwich_dng_overlap() {
                     /* j_am folds AR (42 ar_sandwich_rmsnorm), j_ma uses PLE sandwich (41), j_last (1). */
                     assert(n_arsw == kE4bLayers && n_sw == kE4bLayers - 1 && n_rq == 1);
                 } else if (T == 8 && world == 2) {
-#ifdef KTQI_AQ_HAS_FORM_F16
                     assert(n_arsw == kE4bLayers && n_sw == kE4bLayers - 1 && n_rq == 1);
-#else
-                    assert(n_arsw == kE4bLayers && n_sw == 0 && n_rq == kE4bLayers);
-#endif
                 } else if (T == 64 && world == 1) {
                     assert(n_sw == 2 * kE4bLayers - 1 && n_arsw == 0 && n_rq == 1);
                 }
@@ -3845,13 +3808,8 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
                     const auto& rec = boff.weights[op.w[0] - 1];
                     const bool is_dn = rec.name.find(".ffn_down.") != std::string::npos;
                     const long long p = param_i(op, "aq_planes");
-#ifdef KTQI_AQ_HAS_FORM_F16
                     if (is_dn) assert(p == 1);
                     else       assert(p == LLONG_MIN || p == 0);
-#else
-                    (void)is_dn;
-                    assert(p == LLONG_MIN || p == 0);
-#endif
                 }
             }
             RadBatch bt = decode_batch();
@@ -4305,6 +4263,224 @@ int main() {
         }
         g_v3.clear();
         printf("  -> OK (Gemma 4 CUB + fp8g128 + KTQ MTP + #502 declare_rot TP1/TP2)\n");
+    }
+    {
+        printf("[TEST] Issue #576: MoE 2-slice prefill overlap (a8g128 + norm_done f16 + lossy off)...\n");
+        fill_moe_container(40, 42, 26);
+        MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
+        std::vector<std::string> akeys;
+        for (const auto& w : g_v3) {
+            if (w.name.find("_exps.") == std::string::npos)
+                akeys.push_back("ktq.act." + w.name);
+        }
+        for (const auto& k : akeys) { mm.keys.push_back(k.c_str()); mm.vals.push_back("a8g128"); }
+        mm.m.n_kv = (int)mm.keys.size();
+        mm.m.kv_key = mm.keys.data();
+        mm.m.kv_val = mm.vals.data();
+
+        int32_t fake_counts[kMoeExperts] = {};
+        std::vector<int32_t> pos4k(4096);
+        for (int i = 0; i < 4096; ++i) pos4k[(size_t)i] = i;
+        const int32_t out1[1] = { 4095 };
+
+        for (int world : { 2, 4 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, world);
+            ctx.max_tok = 4096;
+            assert(declare_moe(b, mm, ctx) == RAD_OK);
+            const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+            assert(gm.moe && gm.overlap && gm.mg.rows == 2048);
+            for (const auto& lay : gm.layers)
+                assert(lay.op_ar_att_ov != 0 && lay.op_ar_ff_ov != 0);
+
+            RadBatch ov{};
+            ov.phase = RAD_PHASE_PREFILL; ov.n_tok = 4096; ov.n_seq = 1; ov.max_q_len = 4096;
+            ov.max_ctx_len = 4096; ov.positions = pos4k.data(); ov.n_out = 1; ov.out_ids = out1;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = world; c.batch = &ov;
+            c.route_counts_ptr = fake_counts;
+            gemma4_ktq::step(&c, &ov);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+
+            int n_ov_ar = 0, n_dng = 0, n_jf7 = 0, n_jf9 = 0, n_fin = 0, n_aq = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o) continue;
+                n_ov_ar += (o->op == "all_reduce" && param_i(*o, "overlap") == 1 && param_i(*o, "exact") == 1);
+                n_dng   += o->op == KTQI_OP_MOE_DNG;
+                n_aq    += o->op == KTQI_OP_ACTQ;
+                n_fin   += (is.op == gm.op_final);
+                if (o->op == "join_add_scale") {
+                    if (is.opd.size() == 9) ++n_jf9;
+                    else                    ++n_jf7;
+                }
+            }
+            assert(n_ov_ar == 4 * kMoeLayers && n_dng == 2 * kMoeLayers);
+            assert(n_jf7 == 2 * (kMoeLayers - 1) && n_jf9 == 2 && n_fin == 0);
+            assert(n_aq == 8 * kMoeLayers);
+        }
+
+        /* Without AQ/NtPrep (f16 mode + nt_prep_off): op_join_a + op_join_f9 drive norm_done=true
+         * on all layers and skip op_final on both slices of the last layer. */
+        {
+            MoeMeta mm_f16(k26.ff, kMoeWidth, kMoeExperts, 2);
+            rad::ktq::ktq_test_pins().nt_prep_off = true;
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, 2);
+            ctx.max_tok = 4096;
+            assert(declare_moe(b, mm_f16, ctx) == RAD_OK);
+            rad::ktq::ktq_test_pins().nt_prep_off = false;
+            const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+            assert(gm.moe && gm.overlap);
+
+            RadBatch ov{};
+            ov.phase = RAD_PHASE_PREFILL; ov.n_tok = 4096; ov.n_seq = 1; ov.max_q_len = 4096;
+            ov.max_ctx_len = 4096; ov.positions = pos4k.data(); ov.n_out = 1; ov.out_ids = out1;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 2; c.batch = &ov;
+            c.route_counts_ptr = fake_counts;
+            gemma4_ktq::step(&c, &ov);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+
+            int n_ja = 0, n_jf7 = 0, n_jf9 = 0, n_fin = 0, n_norm = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o) continue;
+                n_ja   += o->op == "norm_add_norm";
+                n_fin  += (is.op == gm.op_final);
+                n_norm += (o->op == "rmsnorm" && is.op == gm.layers[0].attn.op_norm);
+                if (o->op == "join_add_scale") {
+                    if (is.opd.size() == 9) ++n_jf9;
+                    else                    ++n_jf7;
+                }
+            }
+            assert(n_ja == 2 * kMoeLayers && n_jf7 == 0 && n_jf9 == 2 * kMoeLayers && n_fin == 0);
+            assert(n_norm == 2);   /* layer 0 slices A+B run op_norm; layers 1..N-1 get norm_done from op_join_f9 */
+        }
+
+        /* Lossy wire keeps MoE overlap off even at max_tok=4096. */
+        {
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, 2);
+            ctx.max_tok = 4096;
+            ctx.tp_wire_lossy = 1;
+            assert(declare_moe(b, mm, ctx) == RAD_OK);
+            assert(gemma4_ktq::g_model[0].moe && !gemma4_ktq::g_model[0].overlap);
+        }
+        g_v3.clear();
+        printf("  -> OK\n");
+    }
+    {
+        printf("[TEST] Issue #576: final_logit_softcapping == 0, undeclared logit_softcap, and attn_paged_quant_i8...\n");
+        fill_container(0, 12, 64);
+        /* 1. final_logit_softcapping = 0 */
+        {
+            std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+            std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+            for (size_t i = 0; i < keys.size(); ++i)
+                if (std::strcmp(keys[i], "final_logit_softcapping") == 0) vals[i] = "0";
+            RadModelMeta zmeta = make_meta(keys, vals);
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, 1);
+            assert(gemma4_ktq::declare(&b, &zmeta, &ctx) == RAD_OK);
+            assert(gemma4_ktq::g_model[0].op_cap == 0 && count_op(b, "logit_softcap") == 0);
+            for (int T : { 1, 64 }) {
+                RadBatch bt = T == 1 ? decode_batch() : prefill_batch();
+                bt.n_tok = T;
+                RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &bt;
+                gemma4_ktq::step(&c, &bt);
+                assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+            }
+        }
+        /* 2. undeclared logit_softcap degrades cleanly */
+        {
+            RadModelMeta meta = base_meta();
+            RadBuilder b;
+            b.undeclared.insert("logit_softcap");
+            RadBuildCtx ctx = build_ctx(0, 1);
+            assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+            assert(gemma4_ktq::g_model[0].op_cap == 0 && b.asked_undeclared.empty());
+            bool saw_warn = false;
+            for (const auto& s : b.notes)
+                if (s.find("logit_softcap") != std::string::npos) saw_warn = true;
+            assert(saw_warn);
+            RadBatch bt = decode_batch();
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &bt;
+            gemma4_ktq::step(&c, &bt);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        }
+        /* 3. attn_paged_quant_i8 (op_attn_q8) on unfused w4a8 attention across T=1, FV-A3 T=64, and overlap T=2048 */
+        {
+            fill_container(0, 12, 40);
+            g_v3.erase(std::remove_if(g_v3.begin(), g_v3.end(),
+                                      [](const V3Weight& w) {
+                                          const std::string suf = ".attn_o.weight";
+                                          return w.name.size() >= suf.size() &&
+                                                 w.name.compare(w.name.size() - suf.size(), suf.size(), suf) == 0;
+                                      }),
+                       g_v3.end());
+            RadModelMeta meta = base_meta();
+            const RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_F16, 1, 128);
+            for (int world : { 1, 2 }) {
+                RadBuilder b;
+                for (int l = 0; l < 12; ++l) {
+                    const std::string p = "blk." + std::to_string(l) + ".";
+                    b.encs.push_back({ p + "attn_o.weight", w4 });
+                }
+                RadBuildCtx ctx = build_ctx(0, world);
+                ctx.max_tok = 4096;
+                ctx.kv_dtype = RAD_I8;
+                assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+                const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+                assert(count_op(b, "attn_paged_quant_i8") == 12);
+                for (const auto& lay : gm.layers) assert(lay.attn.op_attn_q8 != 0);
+
+                RadBatch bd = decode_batch();
+                RadCtx cd; cd.b = &b; cd.rank = 0; cd.world = world; cd.batch = &bd;
+                gemma4_ktq::step(&cd, &bd);
+                assert(cd.step_fail.empty() && report_lint(lint_step(b, { &cd })) == 0);
+                int q8_d = 0, q_d = 0;
+                for (const auto& is : cd.issues) {
+                    const RecOp* o = b.op_of(is.op);
+                    if (!o) continue;
+                    q8_d += (o->op == "attn_paged_quant_i8");
+                    if (o->op == "quant_act_i8") ++q_d;
+                }
+                assert(q8_d == 12 && q_d == 0);
+
+                RadBatch b64 = prefill_batch();
+                b64.n_tok = 64; b64.n_out = 1;
+                RadCtx c64; c64.b = &b; c64.rank = 0; c64.world = world; c64.batch = &b64;
+                gemma4_ktq::step(&c64, &b64);
+                assert(c64.step_fail.empty() && report_lint(lint_step(b, { &c64 })) == 0);
+                int q8_fv = 0, q_fv = 0;
+                for (const auto& is : c64.issues) {
+                    const RecOp* o = b.op_of(is.op);
+                    if (!o) continue;
+                    q8_fv += (o->op == "attn_paged_quant_i8");
+                    q_fv  += (o->op == "quant_act_i8");
+                }
+                assert(q8_fv == 11 && q_fv == 1);   /* FV-A3 last layer runs allow_q8=false -> quant_act_i8 at R=1 */
+
+                if (world == 2) {
+                    assert(gm.overlap);
+                    std::vector<int32_t> pos2k(2048);
+                    for (int i = 0; i < 2048; ++i) pos2k[(size_t)i] = i;
+                    const int32_t out1[1] = { 2047 };
+                    RadBatch ov{};
+                    ov.phase = RAD_PHASE_PREFILL; ov.n_tok = 2048; ov.n_seq = 1; ov.max_q_len = 2048;
+                    ov.max_ctx_len = 2048; ov.positions = pos2k.data(); ov.n_out = 1; ov.out_ids = out1;
+                    gemma4_ktq::fv_test_off() = true;
+                    RadCtx cov; cov.b = &b; cov.rank = 0; cov.world = 2; cov.batch = &ov;
+                    gemma4_ktq::step(&cov, &ov);
+                    gemma4_ktq::fv_test_off() = false;
+                    assert(cov.step_fail.empty() && report_lint(lint_step(b, { &cov })) == 0);
+                    int q8_ov = 0;
+                    for (const std::string& o : issued_ops(b, cov)) q8_ov += (o == "attn_paged_quant_i8");
+                    assert(q8_ov == 24);
+                }
+            }
+        }
+        g_v3.clear();
+        printf("  -> OK\n");
     }
     printf("ALL TESTS PASSED.\n");
     return 0;

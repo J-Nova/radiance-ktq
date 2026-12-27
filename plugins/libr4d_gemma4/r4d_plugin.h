@@ -63,6 +63,18 @@ int r4d_rad_g4_attn_h512_gqa8_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_h512_gqa8_i8(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_h512_gqa16_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_h512_gqa16_i8(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h256_gqa4_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h256_gqa4_i8(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h256_gqa8_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h256_gqa8_i8(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h512_gqa2_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h512_gqa2_i8(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h512_gqa4_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h512_gqa4_i8(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h512_gqa8_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h512_gqa8_i8(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h512_gqa16_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h512_gqa16_i8(const RadArgs* a, RadStream s);
 
 /* Pure host shape hooks. */
 int r4d_shape_g4_ar_sandwich_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -77,6 +89,7 @@ int r4d_shape_g4_cast_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* 
 int r4d_shape_g4_gelu_mul_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_g4_q_norm_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_g4_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_g4_attn_paged_tree(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* Pure host weight layout / relayout / unrelayout hooks for i8 logits_gemm (r4d.i8lm.r128). */
 int r4d_rad_g4_layout_i8_logits(const RadParam* p, int n_p, int operand,
