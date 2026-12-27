@@ -2638,6 +2638,50 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
     V3_MAP.clear();
 }
 
+void test_valres_aq_v_and_f16_weights() {
+    std::printf("[TEST] Valres wt_v KtqAq (pre=none, allow_xb=false) and aq_f16 allow_f16_weights parity...\n");
+    FORCE_TOK_KTQI = 0;
+    const int64_t n_layers = 2, E = 256, n_head = 8, n_kv = 2, ff = 512, vocab = 512;
+    MetaBuild mb;
+    mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+    mb.set("use_valres", "1");
+
+    auto add = [&](const char* pat, int l, int64_t r, int64_t c, int stk, int cb, const char* act) {
+        char buf[96];
+        std::snprintf(buf, sizeof buf, pat, l);
+        V3_MAP[buf] = V3Spec{ 64, cb, stk, 0, r, c };
+        mb.set(std::string("ktq.act.") + buf, act);
+    };
+    const int64_t qd = n_head * 128, kvd = n_kv * 128;
+    for (int l = 0; l < (int)n_layers; ++l) {
+        add("blk.%d.attn_q.weight", l, qd, E, 0, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.attn_k.weight", l, kvd, E, 0, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.attn_v.weight", l, kvd, E, 0, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.attn_gate.weight", l, qd, E, 0, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.attn_output.weight", l, E, qd, 0, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.ffn_gate_up.weight", l, 2 * ff, E, 1, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.ffn_down.weight", l, E, ff, 0, KTQI_CB_MAD, "a8g128");
+    }
+    V3_MAP["output.weight"] = V3Spec{ 64, KTQI_CB_MAD, 0, 0, vocab, E };
+    mb.set("ktq.act.output.weight", "a8g128");
+    mb.refresh();
+
+    RadBuilder b{};
+    RadBuildCtx ctx = make_ctx(0, 1, 256);
+    assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+    const RecBuf* b_aqf16 = rad_fake::find_b(b, "aq_f16");
+    assert(b_aqf16 != nullptr);
+    assert(ricursive_ktq::g_models[0]->aq.allow_f16_weights);
+    assert(ricursive_ktq::g_models[0]->aq.name_f16 != nullptr);
+
+    const auto p1  = rad_fake::kit(b, { 1 }, {});
+    const auto p64 = rad_fake::kit(b, {}, { 64 });
+    const auto v = rad_fake::run_passes(b, ricursive_ktq::step, { p1.get(), p64.get() });
+    CHECK_PASSES(b, v);
+    V3_MAP.clear();
+}
+
 }  /* namespace */
 
 int main() {
@@ -2658,6 +2702,7 @@ int main() {
     test_r16_head_proj_span();
     test_int8_records();
     test_aq_f16_nt_prep_and_df2_repl_opt();
+    test_valres_aq_v_and_f16_weights();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_ktq_test: all checks passed\n");
     return 0;
