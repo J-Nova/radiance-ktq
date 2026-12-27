@@ -20,6 +20,10 @@ enum {
     R4D_PRIO_ONLY        = 50,
 };
 
+/* Chained launch cap for libr4d_ricursive: up to 64 token rows. */
+constexpr long long kR4dChainMaxRows = 64;
+inline bool r4d_chain_rows_ok(long long rows) { return rows <= kR4dChainMaxRows; }
+
 extern "C" {
 
 /* Paged and windowed attention (r4d_attn_paged_gqa10.hip). */
