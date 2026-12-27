@@ -5481,7 +5481,7 @@ void test_v2130_parity_and_fixes() {
     };
     auto has_op = [](const RadBuilder& b, const char* op) {
         int n = 0;
-        for (const auto& o : b.ops) if (o.op == op) ++n;
+        for (const auto& o : b.ops) if (o.op == op && o.resolved) ++n;
         return n;
     };
     auto pstr_op = [](const RecOp& op, const char* k) -> std::string {
@@ -5783,7 +5783,7 @@ void test_attngated_gdn_v2130_parity() {
 
     auto has_op = [](const RadBuilder& b, const char* op) {
         int n = 0;
-        for (const auto& o : b.ops) if (o.op == op) ++n;
+        for (const auto& o : b.ops) if (o.op == op && o.resolved) ++n;
         return n;
     };
     auto count_issued = [](const RadBuilder& b, const RadCtx& c, const char* op) {
@@ -5843,7 +5843,7 @@ void test_attngated_gdn_v2130_parity() {
         bk.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
         RadBuildCtx ctx = make_ctx(0, 1, 1024, 262144);
         ctx.max_seqs = 2;
-        ctx.max_spec = 7;
+        ctx.max_spec = 15;
         ctx.draft_tree = 1;
         assert(qwen35_ktq::declare(&bk, mk.meta(), &ctx) == RAD_OK);
         V3_WEIGHTS = nullptr; N_V3 = 0;
