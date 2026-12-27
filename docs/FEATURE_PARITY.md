@@ -20,11 +20,11 @@ Legend:
 | Mid-Chunk State Checkpoint | `ckpt_snap_ok` | YES | YES | YES | N/A | YES | YES | N/A | N/A | N/A | N/A | NO |
 | Lossy TP Wire (`wht6`) | `--tp-wire wht6` | YES | YES | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES | YES | YES | YES |
-| Control Vectors | `control_vector_ok` | YES | YES | YES | YES | YES | YES | YES | YES | NO | NO | NO |
+| Control Vectors | `control_vector_ok` | YES | YES | YES | YES | YES | YES | YES | YES | YES (GLP) | NO | NO |
 | GDN / SSM F16 State | `state_f16_ok` | YES | YES | YES | N/A | YES | N/A | N/A | N/A | N/A | N/A | N/A |
 | Weight Prefetch Control | `--weight-prefetch` | YES | YES | YES | YES | YES | YES | YES | YES | N/A | DFlash2 | NO |
 | Native Speculation | `draft_depth` | YES | YES | MTP / DFlash2 | YES | YES | YES | DFly2 | DFlash2 | DSpark (`mxfp4a8`) | DFlash2 / DFlash1 | MTP / DFlash2 |
-| Coupled Draft Sampling | `--draft-coupling on` | MTP/DF2 | MTP/DF2 | MTP/DF2 | DF2 | YES | N/A | YES | YES (<=15) | NO | DF2 | MTP / DF2 |
+| Coupled Draft Sampling | `--draft-coupling on` | MTP/DF2 | MTP/DF2 | MTP/DF2 | DF2 | YES | N/A | YES | YES (<=15) | YES (DSpark) | DF2 | MTP / DF2 |
 | Short-Block Drafting | `--draft-short-from` | YES | YES | DFlash2 | YES | N/A | N/A | YES | YES | N/A | DFlash2 | N/A |
 | Tree Verification | `tree_pays`, `--draft-tree` | YES | Opt-in (`0`) | N/A | YES | N/A | N/A | N/A | N/A | N/A | Opt-in (`0`) | N/A |
 | KTQ Rerank (TP2/TP4) | `ktqi_rerank` (`vocab_off`) | YES | YES | DFlash2 | DFlash2 | N/A | N/A | N/A | YES | N/A | DFlash2 | YES |
@@ -38,13 +38,13 @@ Notes:
 - Model-specific architecture and kernel details live in each plugin README: [`nemochonk_ktq`](../plugins/nemochonk_ktq/README.md), [`museglimmer_ktq`](../plugins/museglimmer_ktq/README.md), and [`deepseek41_ktq`](../plugins/deepseek41_ktq/README.md).
 - `kv_stream_ok` applies only to sparse or block-addressed attention (`qwen4_ktq`, `hyv4flash`, `nemochonk_ktq`).
 - `ckpt_snap_ok` applies only to recurrent linear-state models that advertise it (`qwen35_ktq`, `qwen4_ktq`, `bailing_ktq`, `nemotronh_ktq`).
-- On `--draft-coupling on`, DFlash1 (`qwen35_ktq`, `gemma4_ktq`, `museglimmer_ktq`), Gemma 4 assistant heads, LiLiCorr (`nemotronh_ktq`), and DSpark (`deepseek41_ktq`) have no coupled walk in stock Radiance.
+- On `--draft-coupling on`, DFlash1 (`qwen35_ktq`, `gemma4_ktq`, `museglimmer_ktq`), Gemma 4 assistant heads, and LiLiCorr (`nemotronh_ktq`) have no coupled walk in stock Radiance.
 
 ## 2. Kernel Plugin Parity
 
 | Kernel Capability | Status | Summary |
 |---|---|---|
-| `ktqi` Dense (`mad`, 1/8 steps) | YES | AQ v10 (`KTQI_IFACE_VERSION = 10`), 129-row A8 threshold, `psplit`, `JOIN`/`JOIN3` fractional loads, 8 KiB LDS MAD GEMV, KS slab, per-model INT8 verify, 0-spill `gemmd`. See [`plugins/ktqi/README.md`](../plugins/ktqi/README.md). |
+| `ktqi` Dense (`cub` + `mad`, 1/8 steps) | YES | AQ v10 (`KTQI_IFACE_VERSION = 10`), `cub` (`K4.5..K8.0`) and `mad` (`K0.125..K8.0`), `i8g128` / `fp8g128` two-pass WMMA prefill, `KtqNtPrep`, `wcache=1`, `psplit`, `JOIN`/`JOIN3` fractional loads, 8 KiB LDS MAD GEMV, KS slab, per-model INT8 verify, 0-spill `gemmd`. See [`plugins/ktqi/README.md`](../plugins/ktqi/README.md). |
 | `ktqi` MoE (`gate_up`/`up`/`down`/`down_gather`/`_mod4`/`_ragged`) | YES | Width-sharded TP and EP, Ragged-KTQ-v1 (`KTQI_MOE_IFACE_VERSION = 8`), latent MoE dims, `relu2` ungated up, fused `h_a8` (`KTQI_MOE_H_A8=1`), shared `suh` prefill, `BM=128` down, `_mod4` ETP, ABI 53 `plugin-options:`, `SideOps`, and protected BF16 outlier experts. |
 | ABI 53 Kernel Chaining (`rad_kernel_chain`) | YES | Unbounded GPU kernel chaining enabled by default (`RADIANCE_CHAIN_UNBOUNDED=1`); `tools/chain_scalar_audit_oot.py --check` (`0` bad) covers all `10` packaged HIP kernel plugins (`ktqi.so` + `9` `libr4d_*` libraries). |
 | KTQ Embeddings & Rerank | YES | `embed_ktqi`, `embed_tq`, `embed_lookup_packed` (`ktq_hpack`), `embed_lookup_eblock` (`ktq_eblock`), and `ktqi_rerank` with `vocab_off` and legacy `exl3i` compatibility. |
