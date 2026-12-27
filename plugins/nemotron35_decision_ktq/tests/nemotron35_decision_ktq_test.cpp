@@ -191,14 +191,16 @@ const RecIssue* find_issued_op(const RadCtx& c, rad_op op, int nth = 0) {
 }
 
 void test_decision_bf16_and_ktq_head_and_aq() {
-    /* 1. BF16 lm_head + m96 KTQ trunk (f16 activations) + multi-sequence readout at <SPECIAL_100>. */
+    /* 1. BF16 lm_head + m96 KTQ trunk (explicit f16 activations) + multi-sequence readout at <SPECIAL_100>. */
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         register_ktq_trunk(2, 96, /*ktq_head=*/false);
         MetaBuild mb;
         RadModelMeta* meta = mb.finish(2);
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(256, 4096, 4, 0);
         assert(nemotron35_decision_ktq::declare(&b, meta, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         const auto& m = nemotron35_decision_ktq::g_model[0];
         assert(!m.wt_head.is_ktq);
         assert(m.b_hout != 0 && m.b_logits != 0 && b.logits == m.b_logits && b.pooled == 0);
@@ -697,8 +699,9 @@ void test_ffn_chunk_and_options() {
         assert(dn1->n == 904 && dn1->opd[5].handle == m.o && dn1->opd[5].offset == 4096 * E && dn1->opd[5].rows == 904);
     }
 
-    /* 5. T=5000, ffn-chunk=4096 (chunks 4096 + 904) exercising KtqNtPrep row slicing. */
+    /* 5. T=5000, ffn-chunk=4096 (chunks 4096 + 904) exercising KtqNtPrep row slicing (explicit f16). */
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         register_ktq_trunk(1, 96, /*ktq_head=*/false);
         MetaBuild mb;
         RadModelMeta* meta = mb.finish(1);
@@ -708,6 +711,7 @@ void test_ffn_chunk_and_options() {
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(5000, 8192, 4, 0);
         assert(nemotron35_decision_ktq::declare(&b, meta, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         const auto& m = nemotron35_decision_ktq::g_model[0];
         assert(m.ffn_rows == 4096);
         assert(m.layers[0].prep_gu.op != 0 && m.layers[0].prep_gu.max_rows == 4096);

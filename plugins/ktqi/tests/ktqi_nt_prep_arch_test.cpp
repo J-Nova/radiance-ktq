@@ -92,6 +92,7 @@ void test_ktq_nt_prep_f16_and_env() {
     std::printf("[TEST] KtqNtPrep on act=f16 (4 projections, step + overlap slices + env toggles)...\n");
     const int64_t K = 6656, qd = 2048, kvd = 128, max_tok = 2048;
 
+    setenv("RADIANCE_KTQ_PREFILL", "off", 1);
     unsetenv("KTQ_FUSE_NT_PREP");
     unsetenv("KTQ_FUSE_NT_PREP_MIN_T");
 

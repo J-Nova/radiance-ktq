@@ -363,7 +363,9 @@ void test_probe_and_puzzle_88_tp() {
         for (int rank : ranks) {
             RadBuilder b{};
             RadBuildCtx ctx = make_ctx(rank, world, 512, 0, 0);
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
             const auto& mod = *nemotronh_ktq::g_models[ctx.slot_base + ctx.rank];
             /* At TP4, F=2304 mod4 (widest=640) shares its 640-wide workspace with F=2560/4=640
              * across E in {368, 432, 496} (12 - 3 = 9 classes). */
@@ -612,7 +614,11 @@ void test_shared_experts_bf16_and_ktq() {
             for (int rank = 0; rank < n_ranks; ++rank) {
                 RadBuilder b{};
                 RadBuildCtx ctx = make_ctx(rank, world, 512, 0);
-                assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+                setenv("RADIANCE_KTQ_PREFILL", "off", 1);
+                setenv("RADIANCE_KTQ_PREFILL", "off", 1);
+            assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
+                unsetenv("RADIANCE_KTQ_PREFILL");
 
                 if (sm == kSharedBf16) {
                     bool saw = false;
@@ -1982,11 +1988,13 @@ void test_issue_256_arn_i8v_dng_span_p2() {
     {
         MetaBuild mb;
         RadModelMeta* m = mb.finish(false, false, false);
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(0, 2, 4096, 0, 0);
         ctx.max_seqs = 24;
         ctx.span_pass_step = 1;
         assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(nemotronh_ktq::g_models[0]->op_logits_span != 0);
         assert(nemotronh_ktq::g_models[0]->op_logits_gather != 0);
 
@@ -2336,7 +2344,9 @@ void test_nt_prep_aq_f16_and_act_same() {
                 ctx.tp_wire_lossy = 1;
                 ctx.tp_wire_min_bytes = 0;
             }
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
 
             /* 40 Mamba + 8 Attn + 40 LatentMoE = 88 ktqi_nt_prep sites (plus res=1 + plain). */
             int n_prep_primary = 0, n_prep_res = 0, n_aq_f16 = 0;
@@ -2381,7 +2391,9 @@ void test_nt_prep_aq_f16_and_act_same() {
             RadBuilder b{};
             RadBuildCtx ctx = make_ctx(0, 2, 256, 0, 0);
             ctx.max_seqs = 8;
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
             auto k8 = rad_fake::kit(b, { 8 }, {});
             auto k256 = rad_fake::kit(b, {}, { 256 }, 0);
             auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { k8.get(), k256.get() }, 0, 2);
@@ -2399,7 +2411,9 @@ void test_nt_prep_aq_f16_and_act_same() {
         {
             RadBuilder b{};
             RadBuildCtx ctx = make_ctx(0, 1, 256, 0, 0);
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
             assert(rad_fake::count_op(b, "ktqi_nt_prep") == 0);
         }
     }
@@ -2482,7 +2496,11 @@ void test_xp_next_and_lilicorr_r16_span() {
                 RadBuilder b{};
                 RadBuildCtx ctx = make_ctx(rank, world, 256, 7, 0);
                 ctx.max_seqs = max_seqs;
-                assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+                setenv("RADIANCE_KTQ_PREFILL", "off", 1);
+                setenv("RADIANCE_KTQ_PREFILL", "off", 1);
+            assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
+                unsetenv("RADIANCE_KTQ_PREFILL");
                 const auto& mod = *nemotronh_ktq::g_models[ctx.slot_base + ctx.rank];
                 assert(mod.wt_head.replicated);
                 assert(mod.lili.head_repl);

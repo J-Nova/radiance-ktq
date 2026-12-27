@@ -2462,11 +2462,12 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
         V3_MAP["output.weight"] = V3Spec{ 96, KTQI_CB_CUB, 0, 0, vocab, E };
     };
 
-    /* 1. Pure cub (act="f16") trunk with use_valres=1 and clamped SwiGLU:
+    /* 1. Pure cub (explicit act="f16" via RADIANCE_KTQ_PREFILL=off) trunk with use_valres=1 and clamped SwiGLU:
      *    - M=1..128 uses KtqAq form="f16" (aq_in, aq_v, aq_o, aq_down; 25 ktqi_actq, 0 ktqi_nt_prep).
      *    - M=129..512 uses KtqNtPrep (prep_in keeping h_buf=w.h for valres_lerp, prep_o sigmoid_mul,
      *      mlp.prep_in allow_single=true, prep_down swiglu_clamped; 20 ktqi_nt_prep, 0 standalone clamp/act_mul). */
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MetaBuild mb;
         mb.build(n_layers, E, n_head, n_kv, ff, vocab);
         reg_cub_trunk(n_head * 128, n_kv * 128);
@@ -2475,6 +2476,7 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(0, 1, 512);
         assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         const RecBuf* b_aqf16 = rad_fake::find_b(b, "aq_f16");
         const RecBuf* b_prep  = rad_fake::find_b(b, "nt_prep");
@@ -2537,9 +2539,11 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
         mb.set("ktq.act.blk.0.attn_k.weight", "a8g128");
         mb.refresh();
 
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(0, 1, 512);
         assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(ricursive_ktq::g_models[0]->layers[0].attn.aq_in.any() == false);
         assert(ricursive_ktq::g_models[0]->layers[0].attn.prep_in.op != 0);
         assert(ricursive_ktq::g_models[0]->layers[0].attn.prep_in.has_non_prep);
@@ -2558,8 +2562,9 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
         assert(count_issued_op(b, *v[1], "silu_mul") == 0);
     }
 
-    /* 3. Graceful fallback when ktqi_nt_prep is undeclared or KTQ_FUSE_NT_PREP=0. */
+    /* 3. Graceful fallback when ktqi_nt_prep is undeclared or KTQ_FUSE_NT_PREP=0 (explicit f16). */
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MetaBuild mb;
         mb.build(n_layers, E, n_head, n_kv, ff, vocab);
         reg_cub_trunk(n_head * 128, n_kv * 128);
@@ -2574,6 +2579,7 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
         const auto vu = rad_fake::run_passes(bu, ricursive_ktq::step, { p256.get() });
         CHECK_PASSES(bu, vu);
         assert(count_issued_op(bu, *vu[0], "swiglu_clamped") == 5);
+        unsetenv("RADIANCE_KTQ_PREFILL");
     }
 
     /* 4. ABI 53 plugin-option df2-repl (on, off, auto fallback to RADIANCE_DF2_REPL, invalid). */

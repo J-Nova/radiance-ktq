@@ -379,8 +379,11 @@ void test_act_modes() {
     RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
     reg_all_ktqi(m);
     {
+        /* Default RADIANCE_KTQ_PREFILL upgrades f16 body weights to i8g128; opt-out keeps f16. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         int n = 0, n_a8g = 0, n_a8t = 0, n_f16 = 0;
         for (const auto& op : b.ops) {
             if (op.op != qwen35_ktq::kKtqiDenseOp) continue;
@@ -432,8 +435,8 @@ void test_act_modes() {
                 if (p.key == "codebook") cb = p.sval;
             }
             const std::string wn = b.weights[op.w[0] - 1].name;
-            if (wn == "blk.0.ssm_z.weight.record")    { assert(cb == "cub" && act == "f16"); saw_z = true; }
-            if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "f16"); saw_dn = true; }
+            if (wn == "blk.0.ssm_z.weight.record")    { assert(cb == "cub" && act == "i8g128"); saw_z = true; }
+            if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "i8g128"); saw_dn = true; }
             if (wn == "output.weight.record")         { assert(cb == "cub" && act == "f16"); saw_head = true; }
             if (wn == "blk.0.ssm_qkv.weight.record")  { assert(cb == "mad" && act == "a8g128"); saw_qkv = true; }
         }
@@ -464,9 +467,11 @@ void test_ktqi() {
         for (auto& w : V3_ALL)
             if (std::strcmp(w.name, v3[i].name) == 0) { w.m = v3[i].m; w.cb = v3[i].cb; }
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
         RadBuilder b{};
         assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         int ni = 0, seen = 0;
         for (const auto& op : b.ops) {
             if (op.op != qwen35_ktq::kKtqiDenseOp) continue;
@@ -973,8 +978,10 @@ void test_fuse() {
         for (const auto& is : c.issues) { const auto* d = b.op_of(is.op); n += d && d->op == op; }
         return n;
     };
+    setenv("RADIANCE_KTQ_PREFILL", "off", 1);
     RadBuilder b;
     assert(build(b) == RAD_OK);
+    unsetenv("RADIANCE_KTQ_PREFILL");
     assert(nops(b, "add_rmsnorm") == 8 + 1 && nops(b, "gdn_conv_recurrent_update") == 3);
     assert(nops(b, "qk_norm_rope_gate_kv_store") == 1 && nops(b, "rope_table") == 1);
     bool cs = false;
@@ -4097,7 +4104,9 @@ void test_m6_hardening_and_perf() {
         ctx.max_seqs = 4; ctx.max_spec = 7;
         ctx.draft_tree = 1;
         ctx.draft_coupling = 1;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(qwen35_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         V3_WEIGHTS = nullptr; N_V3 = 0;
         assert(b.drafter_parents == 0 && b.drafter.block == 8 && b.drafter.proposal_pitch == 7);
         assert(has_op(b, "attn_paged_tree") == 0 && has_op(b, "gdn_conv_recurrent_update_tree") == 0 &&
@@ -4435,7 +4444,9 @@ void test_m6_hardening_and_perf() {
         RadBuildCtx ctx = make_ctx(0, 2, 64, 262144);
         ctx.max_seqs = 4; ctx.max_spec = 2; ctx.draft_coupling = 1;
         ctx.max_out_rows = 256;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(qwen35_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         V3_WEIGHTS = nullptr; N_V3 = 0;
 
         /* 8a. op_dsel (last gather_rows), op_dback (last cast), and op_lm (last ktqi_dense) bound by min(256, 64) = 64. */
@@ -4795,7 +4806,9 @@ void test_mainline_sync_and_p0_fixes() {
         RadBuildCtx ctx = make_ctx(0, 2, 128, 262144);
         ctx.max_seqs = 20;
         ctx.max_spec = 2;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(qwen35_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         V3_WEIGHTS = nullptr; N_V3 = 0;
 
         /* Trunk head gather + MTP head gather = 2 all_gather ops. */
@@ -5344,6 +5357,7 @@ void test_relay_after_layer() {
 
 static void test_nt_prep_f16_and_mixed() {
     printf("[TEST] qwen35_ktq fused ktqi_nt_prep across f16 trunk (TP1/TP2) and mixed a8g128+f16 layers...\n");
+    setenv("RADIANCE_KTQ_PREFILL", "off", 1);
     auto count_decl = [](const RadBuilder& b, const char* op) {
         int n = 0;
         for (const auto& o : b.ops) if (o.op == op) ++n;
@@ -5443,6 +5457,7 @@ static void test_nt_prep_f16_and_mixed() {
         V3_WEIGHTS = nullptr; N_V3 = 0;
     }
 
+    unsetenv("RADIANCE_KTQ_PREFILL");
     printf("  -> OK (pure f16 TP1/TP2 + mixed a8g128/f16/BF16 ktqi_nt_prep, lint clean)\n");
 }
 
@@ -5512,7 +5527,9 @@ void test_v2130_parity_and_fixes() {
         RadBuildCtx ctx = make_ctx(0, 2, 2048, 262144);
         ctx.max_seqs = 2;
         ctx.max_enc_patches = 256;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(qwen35_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         V3_WEIGHTS = nullptr; N_V3 = 0;
 
         assert(qwen35_ktq::g_model[0].media);
@@ -5592,7 +5609,9 @@ void test_v2130_parity_and_fixes() {
             reg_all_ktqi(mm);
             RadBuilder bm{};
             RadBuildCtx ctx = make_ctx(0, 2, 256, 262144);
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             assert(qwen35moe_ktq::declare(&bm, &mm, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
             V3_WEIGHTS = nullptr; N_V3 = 0;
             const auto k16 = kit(bm, {}, { 16 });
             const auto v16 = run_passes(bm, qwen35moe_ktq::step, { k16.get() }, 0, 2);
@@ -5875,7 +5894,9 @@ void test_attngated_gdn_v2130_parity() {
         mark_dense_q();
         RadBuilder b{};
         b.encs = bk.encs;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(qwen35_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         V3_WEIGHTS = nullptr; N_V3 = 0;
 
         assert(has_op(b, "gdn_conv_recurrent_update_had") == 1);

@@ -1071,12 +1071,14 @@ void test_tp2_prime_and_tp4_optimizations() {
      * ar_rmsnorm, T=26 (130 KiB) switches cleanly to 85 standalone all_reduce + 84 add_rmsnorm,
      * and T=256 splits all 40 F32 MoE routers with all_gather. */
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(0, 2, 256, 0);
         ctx.tp_wire_lossy = 1;
         ctx.tp_wire_min_bytes = 128 * 1024;
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         auto pf25 = rad_fake::kit(b, {}, { 25 }, 25);
         auto pf26 = rad_fake::kit(b, {}, { 26 }, 26);
@@ -1103,12 +1105,14 @@ void test_tp2_prime_and_tp4_optimizations() {
      * still folds all 85 ar_rmsnorm over full T=4096 (0 per-pass MoE all_reduce); lossy wire
      * issues 2 per-pass all_reduce per MoE layer (80 + 45 = 125) and 84 add_rmsnorm. */
     for (int lossy : { 0, 1 }) {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(0, 2, 4096, 0);
         ctx.tp_wire_lossy = lossy;
         ctx.tp_wire_min_bytes = 128 * 1024;
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         auto pf4k = rad_fake::kit(b, {}, { 4096 }, 64);
         auto v = rad_fake::run_passes(b, bailing_ktq::step, { pf4k.get() }, 0, 2);
         CHECK_PASSES(b, v);
@@ -1174,14 +1178,16 @@ void test_tp2_prime_and_tp4_optimizations() {
         reg_ling_ktqi(42, true, true);
     }
 
-    /* 3. TP2 non-P2P fallback (ar_rmsnorm refused): falls back to 85 standalone all_reduce +
+    /* 3. TP2 non-P2P fallback (ar_rmsnorm refused, explicit f16): falls back to 85 standalone all_reduce +
      * 84 add_rmsnorm with zero ar_rmsnorm and zero dropped collectives. */
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         undeclare_decomp(b);
         b.refuse.insert("ar_rmsnorm");
         RadBuildCtx ctx = make_ctx(0, 2, 128, 3);
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         auto dc1 = rad_fake::kit(b, { 1 }, {});
         auto r2 = rad_fake::round_pass(b, 3, 2);
@@ -1225,10 +1231,12 @@ void test_tp2_prime_and_tp4_optimizations() {
         m_aq->kv_key = mb_aq.kp.data();
         m_aq->kv_val = mb_aq.vp.data();
 
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
         assert(bailing_ktq::declare(&b, m_aq, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         auto dc1 = rad_fake::kit(b, { 1 }, {});
         auto pf4 = rad_fake::kit(b, {}, { 4 });
@@ -1246,10 +1254,12 @@ void test_tp2_prime_and_tp4_optimizations() {
      * 84 add_rmsnorm, 40 moe_scatter_inv/moe_gather_inv, uneven shared_ff slice 256 / 128,
      * sh_down_first on verify, and 39296 vocab/rank. */
     for (int rank : { 0, 3 }) {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(rank, 4, 128, 3);
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         const int64_t want_sh = rank == 0 ? 256 : 128;
         bool found_sh = false, found_tok = false;
@@ -1289,10 +1299,12 @@ void test_tp2_prime_and_tp4_optimizations() {
 
     /* 6. TP1 shared_one_external: fills b_sgate once per step instead of 40 times. */
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(0, 1, 128, 3);
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         auto dc1 = rad_fake::kit(b, { 1 }, {});
         auto r2 = rad_fake::round_pass(b, 3, 2);
         auto v = rad_fake::run_passes(b, bailing_ktq::step, { dc1.get(), r2.get() }, 0, 1);
@@ -1464,10 +1476,12 @@ void test_shared_experts_ktq_and_fallback() {
         const std::vector<int> ranks = world > 1 ? std::vector<int>{ 0, world - 1 }
                                                  : std::vector<int>{ 0 };
         for (int rank : ranks) {
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             RadBuilder b{};
             undeclare_decomp(b);
             RadBuildCtx ctx = make_ctx(rank, world, 4096, 3);
             assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
 
             int ktq_dense_cnt = 0;
             for (const auto& op : b.ops)
@@ -1524,10 +1538,12 @@ void test_shared_experts_ktq_and_fallback() {
     /* 2. Mixed: ffn_gate_up_shexp KTQ + ffn_down_shexp BF16 on TP4 (ranks 0 and 3). */
     add_shexp_ktq(true, false);
     for (int rank : { 0, 3 }) {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(rank, 4, 128, 3);
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         int ktq_dense_cnt = 0;
         for (const auto& op : b.ops)
@@ -1650,7 +1666,9 @@ void test_kda_projection_fusion() {
             RadBuilder b{};
             undeclare_decomp(b);
             RadBuildCtx ctx = make_ctx(rank, world, 128, 3);
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
             check_unique_maps(b);
 
             int ktq_dense_cnt = 0;
@@ -1711,8 +1729,12 @@ void test_kda_projection_fusion() {
         }
     }
 
-    /* 1b. 3-way attn_qkvfg with a8g128 AQ active on TP2 (1 plane on KDA sites, 42 actq ops) */
+    /* 1b. 3-way attn_qkvfg with a8g128 AQ active on TP2 (1 plane on KDA sites, 42 actq ops, rest f16) */
     {
+        struct OffPrefill {
+            OffPrefill() { setenv("RADIANCE_KTQ_PREFILL", "off", 1); }
+            ~OffPrefill() { unsetenv("RADIANCE_KTQ_PREFILL"); }
+        } off_pf;
         MetaBuild mb_aq;
         RadModelMeta* m_aq = mb_aq.finish(42, false, false);
         for (int l = 0; l < 42; ++l) {
@@ -1773,7 +1795,9 @@ void test_kda_projection_fusion() {
             RadBuilder b{};
             undeclare_decomp(b);
             RadBuildCtx ctx = make_ctx(rank, world, 128, 3);
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
             check_unique_maps(b);
 
             int ktq_dense_cnt = 0;
@@ -1834,8 +1858,12 @@ void test_kda_projection_fusion() {
         }
     }
 
-    /* 2b. 2-way attn_fg with a8g128 AQ active on TP2 (3 planes on KDA sites: qkv at 0, fg at 1..2) */
+    /* 2b. 2-way attn_fg with a8g128 AQ active on TP2 (3 planes on KDA sites: qkv at 0, fg at 1..2, rest f16) */
     {
+        struct OffPrefill {
+            OffPrefill() { setenv("RADIANCE_KTQ_PREFILL", "off", 1); }
+            ~OffPrefill() { unsetenv("RADIANCE_KTQ_PREFILL"); }
+        } off_pf;
         MetaBuild mb_aq;
         RadModelMeta* m_aq = mb_aq.finish(42, false, false);
         for (int l = 0; l < 42; ++l) {
@@ -1947,6 +1975,10 @@ void test_kda_projection_fusion() {
 }
 
 void test_control_vector() {
+    struct OffPrefill {
+        OffPrefill() { setenv("RADIANCE_KTQ_PREFILL", "off", 1); }
+        ~OffPrefill() { unsetenv("RADIANCE_KTQ_PREFILL"); }
+    } off_pf;
     EXPERTS_PLAIN = 0;
     HAS_VIT_WEIGHTS = 0;
     HAS_LINEAR_PROJ_WEIGHTS = 0;
@@ -2843,10 +2875,12 @@ void test_m5_hardening_and_ling32() {
         m_aq->kv_key = mb_aq.kp.data();
         m_aq->kv_val = mb_aq.vp.data();
         {
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             RadBuilder b{};
             undeclare_decomp(b);
             RadBuildCtx ctx = make_ctx(0, 2, 512, 0);
             assert(bailing_ktq::declare(&b, m_aq, &ctx) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
             auto pf = rad_fake::kit(b, {}, { 512 }, 512);
             auto v = rad_fake::run_passes(b, bailing_ktq::step, { pf.get() }, 0, 2);
             CHECK_PASSES(b, v);
@@ -3084,7 +3118,9 @@ void test_prefill_hardening() {
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(0, 2, 512, 3);
         ctx.max_seqs = 8;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         const auto& mdl = bailing_ktq::g_model[0];
         for (int l = 2; l <= 33; ++l) {
@@ -3360,6 +3396,10 @@ void test_issue_255_router_f16_adaptive_mla() {
     /* 7. MoeNorm 2-plane KtqAq when ffn_gate_up_shexp.weight is KTQ a8g128: fuses norm+actq on
      * TP1 / TP2 lossy wire / MTP history pass while preserving TP2 exact-wire ar_rmsnorm. */
     {
+        struct OffPrefill {
+            OffPrefill() { setenv("RADIANCE_KTQ_PREFILL", "off", 1); }
+            ~OffPrefill() { unsetenv("RADIANCE_KTQ_PREFILL"); }
+        } off_pf;
         reg_ling_ktqi(42, true, true);
         for (int l = 2; l <= 42; ++l) {
             char nm[96];
@@ -3739,6 +3779,10 @@ void test_issue_396_fused_group_router() {
 }
 
 void test_v2130_ntprep_aq_f16_opts_calib() {
+    struct OffPrefill {
+        OffPrefill() { setenv("RADIANCE_KTQ_PREFILL", "off", 1); }
+        ~OffPrefill() { unsetenv("RADIANCE_KTQ_PREFILL"); }
+    } off_pf;
     printf("[TEST] v2.13.0 parity: ar_slots_bounded, plugin-options, KtqNtPrep, form=f16 AQ, calib_dir...\n");
     EXPERTS_PLAIN = 0;
     HAS_VIT_WEIGHTS = 0;

@@ -5125,6 +5125,56 @@ static void test_fp8_host(void) {
               "I8G: cub M=129 routes to fused INT8 two-pass prefill");
         free_ops(&o);
 
+        /* mad + i8g128: M=128 stays on exact f16 nt_mad, M=129 routes directly to zero-requant a8_launch
+         * (with ktqi_nt_scratch >= max(fp8_plan, a8_plan), ext_aq support, and KTQI_I8_MIN_ROWS honoring). */
+        rc = run(rf, 2048, 128, 512, 512, "5", 80, "mad", "i8g128", 1, RAD_BF16, -1, &o);
+        check(rc == RAD_OK && n_nt[3] == 1 && n_actq == 0 && n_fp8_actq == 0 && last_nt.cb == KTQI_CB_MAD,
+              "I8G: mad M=128 routes to exact f16 nt_mad");
+        free_ops(&o);
+
+        rc = run(rf, 2048, 129, 512, 512, "5", 80, "mad", "i8g128", 1, RAD_BF16, -1, &o);
+        check(rc == RAD_OK && n_nt[3] == 0 && n_fp8_actq == 0 && n_fp8_gemm == 0 &&
+              n_actq == 1 && n_wdec == 1 && n_gemm == 1 && last_actq.cb == KTQI_CB_MAD && last_actq.mats == 2 &&
+              last_actq.group == 128,
+              "I8G: mad M=129 routes directly to zero-requant a8_launch");
+        free_ops(&o);
+
+        {
+            const int64_t T = 256, N = 1024, K = 512, np = 3, rb = ktqi_aq_row_bytes(K, (int)np);
+            Ops om;
+            RadParam pm[8];
+            RadTensor t7[7];
+            RadArgs am;
+            void* aq = amalloc((size_t)(T * rb));
+            make_ops(&om, T, N, K, 80, 1, RAD_BF16);
+            memcpy(pm, params(1024, N, K, "5", "mad", "i8g128"), 6 * sizeof(RadParam));
+            pm[6] = (RadParam)RAD_INT("aq_plane", 1);
+            pm[7] = (RadParam)RAD_INT("aq_planes", np);
+            memcpy(t7, om.t, 6 * sizeof(RadTensor));
+            memset(&t7[6], 0, sizeof t7[6]);
+            t7[6].data = aq; t7[6].dtype = RAD_U8; t7[6].rank = 2;
+            t7[6].shape[0] = T; t7[6].shape[1] = rb; t7[6].stride[0] = rb; t7[6].stride[1] = 1;
+            memset(&am, 0, sizeof am);
+            am.p = pm; am.n_p = 8; am.t = t7; am.n_t = 7; am.world_size = 1;
+            const int64_t sb_i8 = rf->scratch(&am);
+            KtqiA8Plan a8p;
+            check(ktqi_a8_plan(1024, N, K, 1, 128, KTQI_A8_CHUNK_BYTES, KTQI_FP8_MIN_ROWS, &a8p) == 0 &&
+                  sb_i8 >= a8p.total,
+                  "I8G: mad i8g128 scratch covers a8_plan total");
+            am.scratch_bytes = sb_i8;
+            om.scratch = amalloc((size_t)sb_i8);
+            am.scratch = om.scratch;
+            reset_calls();
+            check(rf->launch(&am, 0) == RAD_OK && n_fp8_actq == 0 && n_fp8_gemm == 0 &&
+                  n_actq == 0 && n_wdec == 1 && n_gemm == 1 &&
+                  (const char*)gemm_log[0].aq == (const char*)aq + K &&
+                  (const char*)gemm_log[0].sa == (const char*)aq + np * K + 4 * (K / 128) &&
+                  gemm_log[0].a_ld == rb && gemm_log[0].sa_ld == rb / 4,
+                  "I8G: mad i8g128 consumes producer KTQI_OPD_AQ directly via a8_launch");
+            free(aq);
+            free_ops(&om);
+        }
+
         /* Issue #554: producer-packed KTQI_OPD_AQ on cub i8g128 skips fp8_actq, sets strided a_ld/sa_ld,
          * reserves wcache pair scratch, and respects KTQI_I8_MIN_ROWS + chain=1 forwarding. */
         {

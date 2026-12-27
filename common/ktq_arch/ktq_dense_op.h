@@ -123,6 +123,8 @@ inline bool ktq_is_head_or_score_weight(const char* name) {
     };
     return ends_with(name, "output.weight") ||
            ends_with(name, "lm_head.weight") ||
+           ends_with(name, "draft_head.weight") ||
+           ends_with(name, "rerank_head.weight") ||
            ends_with(name, "score.weight");
 }
 
@@ -147,7 +149,13 @@ inline int ktq_apply_prefill_env(const char* name, char* out) {
         pre_env_name = "RADIANCE_KTQ_FP8_PREFILL";
         pre_env = std::getenv("RADIANCE_KTQ_FP8_PREFILL");
     }
-    if (pre_env && pre_env[0] != '\0' && std::strcmp(pre_env, "0") != 0 &&
+    if (!pre_env || pre_env[0] == '\0') {
+        if (std::strcmp(out, "f16") == 0 && !ktq_is_head_or_score_weight(name)) {
+            std::snprintf(out, KTQ_ACT_STR, "i8g128");
+        }
+        return RAD_OK;
+    }
+    if (std::strcmp(pre_env, "0") != 0 &&
         std::strcmp(pre_env, "off") != 0 && std::strcmp(pre_env, "f16") != 0) {
         KtqAct a_env{};
         if (ktq_act_parse(pre_env, &a_env) != 0 ||
@@ -282,6 +290,8 @@ inline int ktq_act_same(const char* group, int layer, std::initializer_list<cons
     const KtqDenseWeight* first = nullptr;
     const KtqDenseWeight* first_nongrid = nullptr;
     for (const KtqDenseWeight* w : ws) {
+        /* Plain BF16 fallback weights have no ktqi activation mode. */
+        if (!w->is_ktqi) continue;
         /* Non-grid codebooks (cub) on plain f16 or two-pass i8/fp8 prefill have no a8* grid mode;
          * allow them beside a8g128 mad siblings while requiring cub siblings to match each other. */
         if (w->is_ktqi && !ktq_grid_cb(w->codebook) &&

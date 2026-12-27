@@ -235,14 +235,16 @@ void run_text_prefill(RadBuilder& b, int T, int n_mm = 0) {
 }
 
 void test_embed_ktq_f16_and_a8g128() {
-    /* 1. m96 (6.0 bpw) f16 activations: no AQ buffer declared, 12 KTQ dense ops for 2 layers. */
+    /* 1. m96 (6.0 bpw) explicit f16 activations (RADIANCE_KTQ_PREFILL=off): no AQ buffer declared. */
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         register_ktq_trunk(2, 96);
         MetaBuild mb;
         RadModelMeta* meta = mb.finish(2, /*rerank=*/false, /*vision=*/false);
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(256, 4096, 4, 0);
         assert(nemotron35_embed_ktq::declare(&b, meta, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         const auto& m = nemotron35_embed_ktq::g_model[0];
         assert(!m.rerank && !m.vision.on);
         assert(m.ffn_rows == 256);
@@ -784,8 +786,9 @@ void test_ffn_chunk_and_options() {
         assert(dn1->n == 904 && dn1->opd[5].handle == m.o && dn1->opd[5].offset == 4096 * E && dn1->opd[5].rows == 904);
     }
 
-    /* 6. T=5000, ffn-chunk=4096 (chunks 4096 + 904) exercising KtqNtPrep row slicing. */
+    /* 6. T=5000, ffn-chunk=4096 (chunks 4096 + 904) exercising KtqNtPrep row slicing (explicit f16). */
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         register_ktq_trunk(1, 96);
         MetaBuild mb;
         RadModelMeta* meta = mb.finish(1, /*rerank=*/false, /*vision=*/false);
@@ -795,6 +798,7 @@ void test_ffn_chunk_and_options() {
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(5000, 8192, 4, 0);
         assert(nemotron35_embed_ktq::declare(&b, meta, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         const auto& m = nemotron35_embed_ktq::g_model[0];
         assert(m.ffn_rows == 4096);
         assert(m.layers[0].prep_gu.op != 0 && m.layers[0].prep_gu.max_rows == 4096);

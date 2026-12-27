@@ -76,7 +76,7 @@ Radiance `v2.13.0` (Plugin ABI 53) supports per-model plugin options in YAML (`p
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `KTQ_FUSE_MULTI_GEMM` | `1` | `0`, `1` | Tuning | Enable fused multi-GEMM horizontal projection dispatch (`ktq_fuse.h`, `rad_block_dflash2_ktq.h`). |
-| `RADIANCE_KTQ_PREFILL` | unset | `i8t`, `i8g128`, `i8g256`, `i8g512`, `i8g1024`, `fp8t`, `fp8g128`, `fp8g256`, `fp8g512`, `fp8g1024`, `off` | Supported | Upgrade `f16`-tagged non-head KTQ body weights (`mad` and `cub`) to RDNA 4 two-pass signed INT8 (`iu8`) or FP8 (`E4M3`) WMMA prefill at `M >= 129` without repacking (`M <= 128` stays exact `f16`, `ktq_dense_op.h`). |
+| `RADIANCE_KTQ_PREFILL` | `i8g128` | `i8t`, `i8g128`, `i8g256`, `i8g512`, `i8g1024`, `fp8t`, `fp8g128`, `fp8g256`, `fp8g512`, `fp8g1024`, `off`, `0`, `f16` | Supported | Upgrade `f16`-tagged non-head KTQ body weights (`mad` and `cub`) to RDNA 4 two-pass signed INT8 (`iu8`) or FP8 (`E4M3`) WMMA prefill at `M >= 129` without repacking (`mad` + `i8g128` routes directly to zero-requant `a8_launch`; `M <= 128` stays exact `f16`; set `off` to keep `f16` T2 prefill, `ktq_dense_op.h`). |
 | `RADIANCE_KTQ_FP8_PREFILL` | unset | `fp8t`, `fp8g128`, `fp8g256`, `fp8g512`, `fp8g1024`, `i8t`, `i8g128`, `off` | Supported | Compatibility alias for `RADIANCE_KTQ_PREFILL` when `RADIANCE_KTQ_PREFILL` is unset (`ktq_dense_op.h`). |
 | `KTQ_FUSE_NT_PREP`, `KTQ_FUSE_NT_PREP_MIN_T` | `1`, `1` | `0`/`1`, int | Tuning | Enable chained single-read multi-`suh` `ktqi_nt_prep` attention input preparation and minimum token threshold (`ktq_fuse.h`). |
 | `KTQ_DFLASH_SHARD_FC_I8` | `1` | `0`, `1` | Tuning | Row-shard int8 (`IQ8R`) `dflash.fc.weight` across TP ranks (`rad_block_dflash2_ktq.h`). |
@@ -201,7 +201,7 @@ Radiance `v2.13.0` (Plugin ABI 53) supports per-model plugin options in YAML (`p
 | `RADIANCE_MUSE_AR_SANDWICH_ROT` | `1` | `0`, `1` | Tuning | Fuse `muse_sandwich_norm_rot` and TP2/TP4 `muse_ar_sandwich_norm_rot` rotation into `aq_f16` (`museglimmer_ktq.cpp`). |
 | `RADIANCE_MUSE_FUSE_LOGITS_CAP` | `1` | `0`, `1` | Tuning | Enable chained persistent-WMMA logits plus tanh softcap kernel (`muse_logits_gemm_softcap`). |
 | `RADIANCE_MUSE_FVA3` | `1` | `0`, `1` | Tuning | Enable KV-only first-verify fast path (`museglimmer_ktq.cpp`). |
-| `RADIANCE_MUSE_PREFILL_PIPE` | `1` | `0`, `1` | Tuning | Enable 2-lane TP prefill overlap on exact wire (`museglimmer_ktq.cpp`). |
+| `RADIANCE_MUSE_PREFILL_PIPE` | `1` on exact wire, `0` on lossy wire | `0`, `1` | Tuning | Enable 2-lane TP prefill overlap (`museglimmer_ktq.cpp`). |
 | `RADIANCE_MUSE_DFLASH_PREFETCH` | `12 MiB` | bytes | Tuning | Set DFlash-2 weight prefetch budget on `museglimmer_ktq`. |
 | `RADIANCE_MUSE_DRAFT_TREE` | `0` | `0`, `1` | Supported | Opt-in lossless 16-node DFlash-2 tree verification (`RadArchProbe::tree_pays = 1`, `museglimmer_ktq.cpp`). |
 | `R4D_MUSE_ATTN_WMMA`, `R4D_MUSE_ATTN_BUDGET` | `1`, auto | `0`/`1`, int | Tuning | Toggle RDNA 4 `v_wmma_f32_16x16x16` GQA=16 attention and split-KV workgroup budget in `libr4d_museglimmer.so`. |

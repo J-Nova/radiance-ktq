@@ -303,8 +303,11 @@ static void test_moe_ktqi_ungated() {
             if (mp.declared == "blk.0.ffn_up_exps.0.weight") saw_up_map = true;
         assert(saw_up_map);
         MoeQKTQ::Wire w = make_wire(&b, g, src.cfg);
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         const RecOp *up_op = nullptr, *dn_op = nullptr;
         for (const auto& op : b.ops) {
@@ -673,8 +676,11 @@ static void test_moe_side_ops_tp_and_multipass() {
         w.eff.q8_fed = w.eff.q8_rot = true;
         w.edn = rad::arch::decl_b(&b, "edn", RAD_BF16, { ROWS * TOPK, E });
 
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(moe.gu_trellis);
         moe.sh_down_first_lo = 25;
         moe.sh_down_first_hi = 32;
@@ -1154,8 +1160,11 @@ static void test_moe_ktqi_width_sharded() {
         assert(src.cfg.expert_ktqi == 1);
 
         MoeQKTQ::Wire w = make_wire(&b, g, src.cfg);
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         assert((int)moe.ktq_bank.gu[0].size() == NE && (int)moe.ktq_bank.dn[0].size() == NE);
         for (int64_t i = 0; i < NE; ++i) {
@@ -1228,8 +1237,11 @@ static void test_moe_ktqi_width_sharded() {
         assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
 
         MoeQKTQ::Wire w = make_wire(&b, g, src.cfg);
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         for (int64_t i = 0; i < NE; ++i) {
             const RecWeight& up_rec = b.weights[moe.ktq_bank.gu[0][(size_t)i] - 1];
@@ -1262,8 +1274,11 @@ static void test_moe_ktqi_width_sharded() {
         src.experts = "blk.0.experts";
         assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
         MoeQKTQ::Wire w = make_wire(&b, g, src.cfg);
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         for (int p = 0; p < 4; ++p)
             assert(b.weights[moe.ktq_bank.gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
                    b.weights[moe.ktq_bank.gu[p][0] - 1].d.n_row_parts == 0);
@@ -1286,8 +1301,11 @@ static void test_moe_ktqi_width_sharded() {
         src.experts = "blk.0.experts";
         assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
         MoeQKTQ::Wire w = make_wire(&b, g, src.cfg);
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         for (int p = 0; p < 4; ++p)
             assert(b.weights[moe.ktq_bank.gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
                    b.weights[moe.ktq_bank.gu[p][0] - 1].d.n_row_parts == 0);
@@ -1339,8 +1357,11 @@ static void test_moe_ktqi_width_sharded() {
         src.experts = "blk.0.experts";
         assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
         MoeQKTQ::Wire w = make_wire(&b, g, src.cfg);
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         moe.c.n_ff_exp = 192;
         b.seen_bufs.erase("blk.0.moe_ktqi_h");
         assert(moe.declare_ktqi(&b, nm, 0, { 0, 1, 2, 3, 4, 5, 6, 7 }) == RAD_E_SHAPE);
@@ -1399,8 +1420,11 @@ static void test_moe_gather_q8() {
         w.gather_s8 = rad::arch::decl_b(&b, "gs8", RAD_F32, { g.max_tok, g8 > 0 ? D / g8 : 1 });
         w.gather_g8 = g8;
 
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(b.asked_undeclared.empty());
         assert(moe.gather_inv);
 
@@ -1786,8 +1810,11 @@ static void test_m1_hardening_contracts() {
                                              RAD_NOWEIGHTS),
                                   {}, { w.x });
 
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(moe.has_shared && moe.op_sgate == 0);
         for (const rad_buf cb : b.concurrent) assert(cb != 0);
 
@@ -1877,8 +1904,11 @@ static void test_m1_hardening_contracts() {
                                                         RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
                                              RAD_NOWEIGHTS),
                                   {}, { w.x, w.h.x });
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(moe.prep_sh_gu.op != 0 && !moe.sh_gu_uses_aq_in);
         assert(moe.aq_sh_dn.op == 0 && moe.aq_sh_dn.op_f16 != 0);
         auto k = rad_fake::kit(b, { 4 }, {});
@@ -1971,6 +2001,11 @@ static void test_ktq_dual_read_compat() {
         KtqActScope scope(&meta, "ktq_test");
         char act[KTQ_ACT_STR] = "";
 
+        /* Default (RADIANCE_KTQ_PREFILL unset) upgrades f16 body weights to i8g128; opt-out keeps f16. */
+        unsetenv("RADIANCE_KTQ_PREFILL");
+        unsetenv("RADIANCE_KTQ_FP8_PREFILL");
+        assert(ktq_act_of("blk.0.absent.weight", act) == RAD_OK && std::strcmp(act, "i8g128") == 0);
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(ktq_act_of("blk.0.absent.weight", act) == RAD_OK && std::strcmp(act, "f16") == 0);
         assert(ktq_act_of("blk.0.attn_q.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
         assert(ktq_act_of("blk.0.attn_k.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
@@ -1980,6 +2015,7 @@ static void test_ktq_dual_read_compat() {
         assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.0.attn_bad.weight", act); }) == RAD_E_FORMAT);
         assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.0.attn_bad2.weight", act); }) == RAD_E_FORMAT);
         assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.0.attn_fp8bad.weight", act); }) == RAD_E_FORMAT);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         /* fp8g128 dense weight -> routes to ktqi_dense without ktqi_actq */
         {
@@ -2038,7 +2074,10 @@ static void test_ktq_dual_read_compat() {
         KtqActScope wscope(&wmeta, "ktq_test");
         char act[KTQ_ACT_STR] = "";
         assert(ktq_act_of("blk.0.any_weight.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
+        assert(ktq_act_of("blk.0.override_f16.weight", act) == RAD_OK && std::strcmp(act, "i8g128") == 0);
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(ktq_act_of("blk.0.override_f16.weight", act) == RAD_OK && std::strcmp(act, "f16") == 0);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(ktq_act_of("blk.0.override_a8t.weight", act) == RAD_OK && std::strcmp(act, "a8t") == 0);
 
         const char* lkeys[] = { "exl3.act.*" };
@@ -2113,8 +2152,11 @@ static void test_ktq_dual_read_compat() {
         w.sout = decl_b(&b, "sout", RAD_BF16, { g.max_tok, D });
         w.sgate = decl_b(&b, "sgate", RAD_BF16, { g.max_tok, 1 });
 
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(moe.sh_gu_ktq && moe.sh_dn_ktq);
         assert(rad_fake::find_op(b, KTQI_OP_MOE_GU) != nullptr);
         assert(rad_fake::find_op(b, KTQI_OP_MOE_DN) != nullptr);
@@ -2306,8 +2348,11 @@ static void test_moe_ktqi_protected_bf16() {
                                                         RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
                                              RAD_NOWEIGHTS),
                                   {}, { w.x });
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(moe.prot.size() == 2 && moe.prot[0] == 0 && moe.prot[1] == 5);
         assert(moe.n_reg == 6);
         assert(moe.prot_list && std::strcmp(moe.prot_list, "0,5") == 0);
@@ -2377,8 +2422,11 @@ static void test_moe_ktqi_protected_bf16() {
                                                         RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
                                              RAD_NOWEIGHTS),
                                   {}, { w.x });
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(moe.prot.size() == 2 && moe.n_reg == 6);
         for (size_t j = 0; j < 2; ++j) {
             const RecWeight& pgu = b.weights[moe.w_pgu[j] - 1];
@@ -2421,8 +2469,11 @@ static void test_moe_ktqi_protected_bf16() {
 
         assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
         MoeQKTQ::Wire w = make_wire(&b, g, src.cfg);
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(moe.prot.size() == 2 && moe.prot[0] == 1 && moe.prot[1] == 4);
         assert(moe.prot_list && std::strcmp(moe.prot_list, "1,4") == 0);
         assert(b.weights[moe.w_pgu[0] - 1].name == "blk.0.ffn_gate_up_exps.9.weight");
@@ -2463,8 +2514,11 @@ static void test_moe_ktqi_protected_bf16() {
                                                         RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
                                              RAD_NOWEIGHTS),
                                   {}, { w.x });
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(moe.prot.size() == 2 && moe.n_reg == 4);
         assert(b.weights[moe.w_pgu[0] - 1].d.shard == RAD_SHARD_ROW &&
                b.weights[moe.w_pgu[0] - 1].d.n_row_parts == 0);
@@ -2667,6 +2721,19 @@ static void test_r2_audit_contracts() {
      * weights (mad & cub) to i8g128 or fp8g128 while preserving head/score weights and explicit a8* weights. */
     {
         char act[KTQ_ACT_STR] = {};
+        /* Default (unset) upgrades f16 body weights to i8g128 while keeping head/score weights f16. */
+        unsetenv("RADIANCE_KTQ_PREFILL");
+        unsetenv("RADIANCE_KTQ_FP8_PREFILL");
+        assert(rad::ktq::ktq_act_of("blk.0.attn_q.weight", act) == RAD_OK && std::string(act) == "i8g128");
+        assert(rad::ktq::ktq_act_of("output.weight", act) == RAD_OK && std::string(act) == "f16");
+        assert(rad::ktq::ktq_act_of("mtp.output.weight", act) == RAD_OK && std::string(act) == "f16");
+        assert(rad::ktq::ktq_act_of("lm_head.weight", act) == RAD_OK && std::string(act) == "f16");
+        assert(rad::ktq::ktq_act_of("dflash.draft_head.weight", act) == RAD_OK && std::string(act) == "f16");
+        assert(rad::ktq::ktq_act_of("dflash.rerank_head.weight", act) == RAD_OK && std::string(act) == "f16");
+        assert(rad::ktq::ktq_act_of("score.weight", act) == RAD_OK && std::string(act) == "f16");
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
+        assert(rad::ktq::ktq_act_of("blk.0.attn_q.weight", act) == RAD_OK && std::string(act) == "f16");
+        unsetenv("RADIANCE_KTQ_PREFILL");
         setenv("RADIANCE_KTQ_FP8_PREFILL", "fp8g128", 1);
         assert(rad::ktq::ktq_act_of("blk.0.attn_q.weight", act) == RAD_OK && std::string(act) == "fp8g128");
         assert(rad::ktq::ktq_act_of("output.weight", act) == RAD_OK && std::string(act) == "f16");
@@ -2982,8 +3049,11 @@ static void test_moe_v2130_parity() {
                                                         RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
                                              RAD_NOWEIGHTS),
                                   {}, { w.h.x });
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         assert(moe.calib_bf16());
         assert(moe.gq_exp.want_x);
         assert(moe.op_gu_relu2_fp8 == 0);
@@ -3348,8 +3418,11 @@ static void test_moe_v2130_parity() {
         w.sorted = decl_b(&b, "sorted", RAD_I32, { src.cfg.rows * src.cfg.top_k });
         w.edn = decl_b(&b, "edn", RAD_BF16, { src.cfg.rows * src.cfg.top_k, g.n_embd });
 
+        /* Explicit f16 prefill opt-out to test the f16 KtqNtPrep + aq_f16 fallback contract. */
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         moe.declare_ktqi_down_gather(&b);
         assert(moe.op_dn_gather != 0);
         const RecOp* rdg = b.op_of(moe.op_dn_gather);

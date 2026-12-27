@@ -470,9 +470,11 @@ TEST(qwen4moe_pr51678_defaults_declare_and_step_tp1_tp2_tp4) {
     const RadModelMeta meta = mv.build("qwen4moe", /*n_layer=*/4, 2048, 16, 2, 256, 512);
 
     for (int world : {1, 2, 4}) {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder fb;
         const RadBuildCtx ctx = make_ctx(0, world, 0);
         const int rc = qwen4moe_ktq::declare(&fb, &meta, &ctx);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         REQUIRE_EQ(rc, RAD_OK);
 
         /* Verify width-sharded TP on 512-wide KTQ experts: 512 / world per rank. */
@@ -881,8 +883,10 @@ TEST(qwen4_dense_pr51678_tp1_tp2_tp4_and_mtp) {
         const RadModelMeta meta = mv.build("qwen4", 4, 2048, 16, 2, 256, 12288);
         const RadBuildCtx ctx = make_ctx(0, world, 1);
 
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder fb;
         REQUIRE_EQ(qwen4_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         const auto& m = qwen4_ktq::g_model[0];
         CHECK_EQ(m.g.n_ff, 12288LL / world);
@@ -5701,9 +5705,9 @@ TEST(qwen4exp_hybrid_cub_and_mad_a8g128) {
                 if (p.key == "codebook") cb = p.sval;
             }
             const std::string wn = b.weights[op.w[0] - 1].name;
-            if (wn == "blk.0.ssm_z.weight.record")    { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_z = true; }
-            if (wn == "blk.3.attn_k.weight.record")   { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_k = true; }
-            if (wn == "blk.3.ffn_down.weight.record") { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_dn = true; }
+            if (wn == "blk.0.ssm_z.weight.record")    { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "i8g128"); saw_z = true; }
+            if (wn == "blk.3.attn_k.weight.record")   { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "i8g128"); saw_k = true; }
+            if (wn == "blk.3.ffn_down.weight.record") { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "i8g128"); saw_dn = true; }
             if (wn == "output.weight.record")         { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_head = true; }
             if (wn == "blk.0.ssm_qkv.weight.record")  { CHECK_EQ(cb, "mad"); CHECK_EQ(act, "a8g128"); saw_qkv = true; }
         }
@@ -5761,7 +5765,8 @@ TEST(qwen4_ktq_nt_prep_f16) {
         return mv.build(moe ? "qwen4moe" : "qwen4", 4, 2048, 16, 2, 256, moe ? 512 : TEST_N_FF_DENSE);
     };
 
-    /* 1. Qwen4 dense with act="f16": GdnHcKTQ, AttnQsaKTQ, and MlpHcKTQ share ktqi_nt_prep at TP1 & TP2. */
+    /* 1. Qwen4 dense with explicit act="f16": GdnHcKTQ, AttnQsaKTQ, and MlpHcKTQ share ktqi_nt_prep at TP1 & TP2. */
+    setenv("RADIANCE_KTQ_PREFILL", "off", 1);
     {
         MetaVec mv;
         RadModelMeta meta = make_q4_meta(false, mv);
@@ -5807,6 +5812,7 @@ TEST(qwen4_ktq_nt_prep_f16) {
         }
     }
 
+    unsetenv("RADIANCE_KTQ_PREFILL");
     TEST_SHARED_KTQ = 0;
     TEST_DENSE_KTQ  = 0;
 }
@@ -6121,6 +6127,7 @@ TEST(qwen4_ktq_v2130_parity_and_cub_prefetch) {
     }
 
     TEST_CUB_WEIGHTS.clear();
+    unsetenv("RADIANCE_KTQ_PREFILL");
     TEST_SHARED_KTQ = 0;
     TEST_DENSE_KTQ  = 0;
 }

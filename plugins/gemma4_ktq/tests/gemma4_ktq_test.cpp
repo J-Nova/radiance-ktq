@@ -164,11 +164,13 @@ std::string param_s(const RecOp& op, const char* key) {
 
 void test_container_declares_ktqi_ops() {
     printf("[TEST] every trunk linear of a KTQ container is a ktqi_dense op, fed by the junctions...\n");
+    setenv("RADIANCE_KTQ_PREFILL", "off", 1);
     fill_container(0, 12, 40);   /* K2.5 */
     RadBuilder b;
     RadModelMeta meta = base_meta();
     RadBuildCtx ctx = build_ctx();
     assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+    unsetenv("RADIANCE_KTQ_PREFILL");
 
     /* 10 sliding x 6 (q, k, v, o, gate_up, down) + 2 global x 5 (no v) */
     assert(count_op(b, "ktqi_dense") == 70);
@@ -445,11 +447,13 @@ void run_step(const RadBuilder& b, RadBatch batch, int want_ktqi) {
 
 void test_step_issues_the_ktq_ops() {
     printf("[TEST] a step issues the ktqi_dense ops in the layers' order...\n");
+    setenv("RADIANCE_KTQ_PREFILL", "off", 1);
     fill_container(0, 12, 40);
     RadBuilder b;
     RadModelMeta meta = base_meta();
     RadBuildCtx ctx = build_ctx();
     assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+    unsetenv("RADIANCE_KTQ_PREFILL");
     run_step(b, prefill_batch(), 70);
     run_step(b, decode_batch(), 70);
     /* The 23 block sandwich norms fold directly into ktqi_nt_prep (12 gu + 11 next-attn), leaving
@@ -1509,9 +1513,11 @@ void test_moe_step_issues_the_chain_on_every_router_path() {
     for (const Case& cs : cases) {
         fill_moe_container(40, 42, 26, kMoeWidth, kMoeExperts, cs.kv_g);
         MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, cs.kv_g);
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b;
         RadBuildCtx ctx = build_ctx(cs.rank, cs.world);
         assert(declare_moe(b, mm, ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         struct Path { int n_tok; int fused, pair, sep; };
         const Path paths[] = { { 4, 1, 0, 0 }, { 64, 1, 0, 0 }, { 100, 0, 1, 0 },
                                { 200, 0, 0, 1 }, { 256, 0, 0, 1 } };
@@ -2121,6 +2127,7 @@ void test_aq_sites_in_dense_and_moe() {
 
         /* Mixed act modes in layer 0 (q=a8g128, k/v=f16) keep aq_qkv off cleanly on that layer. */
         {
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             std::vector<const char*> mk(std::begin(k_keys), std::end(k_keys));
             std::vector<const char*> mv(std::begin(k_vals), std::end(k_vals));
             mk.push_back("ktq.act.blk.0.attn_q.weight");
@@ -2130,6 +2137,7 @@ void test_aq_sites_in_dense_and_moe() {
             RadBuildCtx cm = build_ctx();
             cm.max_tok = 512;
             assert(gemma4_ktq::declare(&bm, &mmeta, &cm) == RAD_OK);
+            unsetenv("RADIANCE_KTQ_PREFILL");
             assert(!gemma4_ktq::g_model[0].layers[0].attn.aq_qkv.any());
             /* Pure f16 ffn_down still declares form="f16" gelu_mul AQ across 12 layers. */
             assert(count_op(bm, KTQI_OP_ACTQ) == 12);
@@ -3192,6 +3200,7 @@ void test_issue_199_fva3_and_int8_verify() {
     RadModelMeta meta = base_meta();
 
     /* 1. ktq_kernel_opts_build: K4 (4.0 bpw <= 5.1) -> int8_verify=1; K6 (6.0 bpw > 5.1) -> 0. */
+    setenv("RADIANCE_KTQ_PREFILL", "off", 1);
     for (int m_rate : { 64, 96 }) {
         fill_container(0, 12, m_rate);
         RadBuilder b;
@@ -3207,6 +3216,7 @@ void test_issue_199_fva3_and_int8_verify() {
         }
         assert(n_ktqi == 70);
     }
+    unsetenv("RADIANCE_KTQ_PREFILL");
 
     /* 2. FV-A3 on TP1 and TP2 trunk_overlap (T = 64 and T = 2048): R == 0 KV-only and R = 1 / 3. */
     fill_container(0, 12, 64);
@@ -3762,9 +3772,10 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
         assert(e_rope == kE4bLayers - kE4bOwn);
     }
 
-    /* 2. KtqNtPrep on f16 (all T) and a8g128 (T=2..16 only, defers to KtqAq at T=1 and T>=17),
+    /* 2. KtqNtPrep on explicit f16 (all T) and a8g128 (T=2..16 only, defers to KtqAq at T=1 and T>=17),
      *    plus nt_prep_off disabling it cleanly. */
     {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         fill_container(0, 12, 64);
         RadModelMeta fmeta = base_meta();
         {
@@ -3856,6 +3867,7 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
                 assert(c.step_fail.empty() && report_lint(lint_step(bmx, { &c })) == 0);
             }
         }
+        unsetenv("RADIANCE_KTQ_PREFILL");
     }
 
     /* 3. TP2 wht6 trunk_overlap OFF by default (opt-in via RADIANCE_G4_WHT6_OVERLAP=1), and
@@ -4192,8 +4204,8 @@ int main() {
                 const std::string wn = b.weights[op.w[0] - 1].name;
                 const std::string cb = param_s(op, "codebook");
                 const std::string act = param_s(op, "act");
-                if (wn == "blk.0.attn_k.weight.record")   { assert(cb == "cub" && act == "f16"); saw_cub_k = true; }
-                if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "f16"); saw_cub_dn = true; }
+                if (wn == "blk.0.attn_k.weight.record")   { assert(cb == "cub" && act == "i8g128"); saw_cub_k = true; }
+                if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "i8g128"); saw_cub_dn = true; }
                 if (wn == "output.weight.record")         { assert(cb == "cub" && act == "f16"); saw_cub_head = true; }
                 if (wn == "blk.0.attn_q.weight.record")   { assert(cb == "mad" && act == "a8g128"); saw_mad_q = true; }
             }
@@ -4348,12 +4360,14 @@ int main() {
          * on all layers and skip op_final on both slices of the last layer. */
         {
             MoeMeta mm_f16(k26.ff, kMoeWidth, kMoeExperts, 2);
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             rad::ktq::ktq_test_pins().nt_prep_off = true;
             RadBuilder b;
             RadBuildCtx ctx = build_ctx(0, 2);
             ctx.max_tok = 4096;
             assert(declare_moe(b, mm_f16, ctx) == RAD_OK);
             rad::ktq::ktq_test_pins().nt_prep_off = false;
+            unsetenv("RADIANCE_KTQ_PREFILL");
             const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
             assert(gm.moe && gm.overlap);
 
@@ -4691,6 +4705,8 @@ int main() {
 
         /* 3. Quantized ktqi PLE projections across a8g128, i8g128, fp8g128, f16. */
         for (const char* act_mode : { "a8g128", "i8g128", "fp8g128", "f16" }) {
+            const bool opt_out_f16 = (std::strcmp(act_mode, "f16") == 0);
+            if (opt_out_f16) setenv("RADIANCE_KTQ_PREFILL", "off", 1);
             fill_e4b(40);
             const int want_trunk = (int)g_v3.size();
             g_v3.push_back({ "ple_model_proj.weight", 40, KTQI_CB_MAD, 0, P, kE4b.embd });
@@ -4707,6 +4723,7 @@ int main() {
             RadBuildCtx ctx = build_ctx(0, 1);
             ctx.max_tok = 512;
             assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+            if (opt_out_f16) unsetenv("RADIANCE_KTQ_PREFILL");
 
             const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
             assert(count_op(b, "gemm_nt") == 0);

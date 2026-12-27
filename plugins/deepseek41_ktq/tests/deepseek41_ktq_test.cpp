@@ -925,7 +925,9 @@ static void test_iqr_iq8r_head_o_a_and_encoding_guards() {
         bctx.max_spec = 5;
         bctx.max_out_rows = 100;
 
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         const deepseek41::Model* m = deepseek41::models[0].get();
         assert(m != nullptr && m->gr == 2 && m->head_qa != 0 && m->head_cast != 0 && m->dsp.on);
         assert(m->dsp.head_qa != 0 && m->dsp.head_cast != 0);
@@ -1031,7 +1033,9 @@ static void test_iqr_iq8r_head_o_a_and_encoding_guards() {
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 2;
         bctx.max_tok = 1024; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 0;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         const deepseek41::Model* m = deepseek41::models[0].get();
         assert(m != nullptr && m->head_qa != 0 && m->head_group == 128);
         assert(m->qops.empty());
@@ -1115,7 +1119,9 @@ static void test_uneven_tp8_ktq_and_iq8r_shared_experts() {
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = rank; bctx.world_size = 8;
         bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 5;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         const deepseek41::Model* m = deepseek41::models[rank].get();
         assert(m != nullptr);
         assert(m->layers[0].moe.c.n_ff_shared_all == kFFExp);
@@ -1146,7 +1152,9 @@ static void test_uneven_tp8_ktq_and_iq8r_shared_experts() {
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
         bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 0;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         const deepseek41::Model* m = deepseek41::models[0].get();
         assert(m != nullptr && m->layers[0].moe.sh_gu_ktq && m->layers[0].moe.sh_dn_ktq);
         assert(!m->layers[1].moe.sh_gu_ktq && m->layers[1].moe.sh_gate_up.i8 &&
@@ -1170,7 +1178,9 @@ static void test_uneven_tp8_ktq_and_iq8r_shared_experts() {
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
         bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 0;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         const deepseek41::Model* m = deepseek41::models[0].get();
         assert(m != nullptr && m->layers[1].moe.sh_gate_up.i8 &&
                m->layers[1].moe.sh_gate_up.w_group == 128);
@@ -1214,7 +1224,9 @@ static void test_mzero_tp8_tp4_collective_parity_and_rotary_guards() {
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = rank; bctx.world_size = 8;
         bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 5;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
     }
     const deepseek41::Model* m0 = deepseek41::models[0].get();
     const deepseek41::Model* m4 = deepseek41::models[4].get();
@@ -1533,7 +1545,9 @@ static void test_ar_mhc_pcn_row_caps_tp3_tp4_tp8() {
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 3;
         bctx.max_tok = 96; bctx.max_seqs = 16; bctx.max_ctx = 512; bctx.max_spec = 5;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         check_declared_cap(fb, "ar_mhc_post_collapse_rmsnorm", 4, 32);
         check_declared_cap(fb, "ar_gather_mhc_post_collapse_rmsnorm", 0, -1);
@@ -1571,7 +1585,9 @@ static void test_ar_mhc_pcn_row_caps_tp3_tp4_tp8() {
             bctx.max_tok = 96; bctx.max_seqs = 16; bctx.max_ctx = 512; bctx.max_spec = 5;
             bctx.tp_wire_lossy = lossy;
             bctx.tp_wire_min_bytes = 128 * 1024;
-            assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
             check_declared_cap(fb, "ar_mhc_post_collapse_rmsnorm", 2, 32);
             check_declared_cap(fb, "ar_gather_mhc_post_collapse_rmsnorm", 0, -1);
@@ -1611,7 +1627,9 @@ static void test_ar_mhc_pcn_row_caps_tp3_tp4_tp8() {
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
         bctx.max_tok = 96; bctx.max_seqs = 16; bctx.max_ctx = 512; bctx.max_spec = 5;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         check_declared_cap(fb, "ar_mhc_post_collapse_rmsnorm", 4, 64);
         check_declared_cap(fb, "ar_gather_mhc_post_collapse_rmsnorm", 2, 64);
@@ -1700,7 +1718,9 @@ static void test_ktqi_dense_aq_nt_prep_head_engram_xp_next() {
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 2;
         bctx.max_tok = 256; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 5;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         const deepseek41::Model* m = deepseek41::models[0].get();
         assert(m != nullptr && !m->wktq.empty());
@@ -1847,7 +1867,9 @@ static void test_glp_control_vector_and_dspark_coupling() {
         bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
         bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256; bctx.max_spec = 0;
         bctx.cvec = &cv;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         const deepseek41::Model* m = deepseek41::models[0].get();
         assert(m && m->cv_on != 0 && !m->overlap);
@@ -2133,7 +2155,9 @@ static void test_expert_rates_custom_order_and_ktq_host_table() {
             RadBuildCtx bctx{};
             bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 1;
             bctx.max_tok = 32; bctx.max_seqs = 4; bctx.max_ctx = 256;
-            assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+            setenv("RADIANCE_KTQ_PREFILL", "off", 1);
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
             assert(has_op(fb, "embed_lookup_packed"));
             const deepseek41::Model* m = deepseek41::models[0].get();
             assert(m && m->ple_host.is_packed());
@@ -2264,7 +2288,9 @@ static void test_long_ctx_dsa_and_tp_prefetch() {
         RadBuildCtx bctx{};
         bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
         bctx.max_tok = 1024; bctx.max_seqs = 4; bctx.max_ctx = 1048576;
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         const deepseek41::Model* m = deepseek41::models[0].get();
         assert(m != nullptr && m->cmax == 1048577);
