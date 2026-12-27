@@ -2870,6 +2870,188 @@ void test_hybrid_cub_and_mad_a8g128() {
     std::printf("  -> OK\n");
 }
 
+void test_shape_probe_preserves_live_slot() {
+    std::printf("[TEST] probe reports shape_probe_ok=1 and shape_probe declare leaves live slot untouched...\n");
+    fill_ktq_trunk(48);
+    MetaKV mk_live = muse_meta();
+    RadArchProbe pr{};
+    assert(museglimmer_ktq::probe(mk_live.meta(), &pr) == RAD_OK);
+    assert(pr.shape_probe_ok == 1);
+
+    RadBuilder b_live;
+    RadBuildCtx c_live = build_ctx(0, 1);
+    c_live.max_tok = 512;
+    assert(museglimmer_ktq::declare(&b_live, mk_live.meta(), &c_live) == RAD_OK);
+
+    const auto& live = museglimmer_ktq::g_model[0];
+    const int64_t live_max_tok  = live.g.max_tok;
+    const rad_buf live_bx       = live.b_x;
+    const size_t  live_nlayers  = live.layers.size();
+    const rad_op  live_l0_q     = live.layers[0].op_q;
+    const bool    live_media    = live.media;
+    const bool    live_have_df2 = live.have_df2;
+    assert(live_max_tok == 512 && !live_media && !live_have_df2);
+
+    /* Run shape_probe=1 on the same slot_base=0 with vision + DFlash2 and smaller max_tok=64. */
+    add_dflash2_i8_weights(1);
+    MetaKV mk_probe = with_dflash2(with_vision(muse_meta(), 4));
+    assert(museglimmer_ktq::probe(mk_probe.meta(), &pr) == RAD_OK);
+    assert(pr.shape_probe_ok == 1);
+    RadBuilder b_probe;
+    RadBuildCtx c_probe = build_ctx(0, 1);
+    c_probe.shape_probe     = 1;
+    c_probe.max_tok         = 64;
+    c_probe.max_spec        = 15;
+    c_probe.max_enc_patches = 64;
+    assert(museglimmer_ktq::declare(&b_probe, mk_probe.meta(), &c_probe) == RAD_OK);
+
+    assert(live.g.max_tok == live_max_tok);
+    assert(live.b_x == live_bx);
+    assert(live.layers.size() == live_nlayers);
+    assert(live.layers[0].op_q == live_l0_q);
+    assert(live.media == live_media);
+    assert(live.have_df2 == live_have_df2);
+
+    auto pk = kit(b_live, { 4 }, {});
+    auto passes = run_passes(b_live, museglimmer_ktq::step, { pk.get() }, 0, 1);
+    assert(passes.size() == 1 && passes[0]->step_fail.empty());
+    assert(report_lint(lint_step(b_live, view(passes))) == 0);
+    std::printf("  -> OK\n");
+}
+
+void test_qkv_norm_rope_kv_store_fallback() {
+    std::printf("[TEST] Stock chained qkv_norm_rope_kv_store middle fallback when muse_qk_norm_rope_kv is absent...\n");
+    /* 1. muse_qk_norm_rope_kv undeclared -> declares & issues qkv_norm_rope_kv_store (bf16 & i8 KV),
+     * including TP2 prefill overlap (T=1024) and slice_attn. */
+    for (int kv_dt : { (int)RAD_BF16, (int)RAD_I8 }) {
+        fill_ktq_trunk(48);
+        MetaKV mk = muse_meta();
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            b.undeclared.insert("muse_qk_norm_rope_kv");
+            b.undeclared.insert("muse_rope_table");
+            RadBuildCtx ctx = build_ctx(0, world);
+            ctx.max_tok = 1024;
+            ctx.max_spec = 15;
+            ctx.kv_dtype = kv_dt;
+            ctx.tp_wire_lossy = 0;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            assert(count_op(b, "muse_qk_norm_rope_kv") == 0);
+            assert(count_op(b, "qkv_norm_rope_kv_store") == kLayers);
+
+            int n_rot_layers = 0, n_nope_layers = 0;
+            for (const auto& op : b.ops) {
+                if (op.op != "qkv_norm_rope_kv_store") continue;
+                assert(op.optional);
+                assert(param_i(op, "v_norm", -1) == 0);
+                assert(std::fabs(param_d(op, "q_mult", -1.0) - 3.87) < 1e-4);
+                assert(param_s(op, "mode") == "neox");
+                assert(param_s(op, "dtype") == "bf16");
+                assert(param_s(op, "kv_dtype") == (kv_dt == RAD_I8 ? "i8" : "bf16"));
+                const long long rdim = param_i(op, "rotary_dim", -1);
+                if (rdim == kHd) ++n_rot_layers;
+                else if (rdim == 0) ++n_nope_layers;
+                else assert(false && "unexpected rotary_dim");
+            }
+            assert(n_rot_layers == 6 && n_nope_layers == 2);
+
+            for (int T : { 1, 16, 1024 }) {
+                if (world == 1 && T == 1024) continue;
+                auto pk = (T >= 1024) ? kit(b, {}, { T }) : kit(b, { T }, {});
+                auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+                assert(passes.size() == 1 && passes[0]->step_fail.empty());
+                assert(report_lint(lint_step(b, view(passes))) == 0);
+                const int want_qkv = (world == 2 && T == 1024) ? 2 * (kLayers - 1) + 1 : kLayers;
+                assert(count_issued(b, *passes[0], "qkv_norm_rope_kv_store") == want_qkv);
+                assert(count_issued(b, *passes[0], "muse_qk_norm_rope_kv") == 0);
+                assert(count_issued(b, *passes[0], "rope") == 0);
+                assert(count_issued(b, *passes[0], "kv_store") == 0);
+            }
+        }
+    }
+
+    /* 2. RADIANCE_MUSE_FUSE_QK_KV=0 disables muse_qk_norm_rope_kv and activates qkv_norm_rope_kv_store. */
+    {
+        setenv("RADIANCE_MUSE_FUSE_QK_KV", "0", 1);
+        fill_ktq_trunk(48);
+        MetaKV mk = muse_meta();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        unsetenv("RADIANCE_MUSE_FUSE_QK_KV");
+        assert(count_op(b, "muse_qk_norm_rope_kv") == 0);
+        assert(count_op(b, "qkv_norm_rope_kv_store") == kLayers);
+        auto pk = kit(b, { 16 }, {});
+        auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
+        assert(passes.size() == 1 && passes[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(passes))) == 0);
+        assert(count_issued(b, *passes[0], "qkv_norm_rope_kv_store") == kLayers);
+        assert(count_issued(b, *passes[0], "rope") == 0);
+        assert(count_issued(b, *passes[0], "kv_store") == 0);
+    }
+
+    /* 3. Both muse_qk_norm_rope_kv and qkv_norm_rope_kv_store refused -> falls back to 5 separate ops. */
+    {
+        fill_ktq_trunk(48);
+        MetaKV mk = muse_meta();
+        RadBuilder b;
+        b.undeclared.insert("muse_qk_norm_rope_kv");
+        b.undeclared.insert("muse_rope_table");
+        b.refuse.insert("qkv_norm_rope_kv_store");
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        for (const auto& lay : museglimmer_ktq::g_model[0].layers)
+            assert(lay.op_qkv_store == 0);
+        auto pk = kit(b, { 16 }, {});
+        auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
+        assert(passes.size() == 1 && passes[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(passes))) == 0);
+        assert(count_issued(b, *passes[0], "qkv_norm_rope_kv_store") == 0);
+        assert(count_issued(b, *passes[0], "rope") == 12);
+        assert(count_issued(b, *passes[0], "kv_store") == kLayers);
+    }
+
+    /* 4. Pure cub trunk (attn_output.weight = cub) enables muse_attn_paged_gate_rot and tree_rot. */
+    {
+        g_weights.clear();
+        for (int l = 0; l < kLayers; ++l) {
+            char buf[64];
+            auto add = [&](const char* fmt, int64_t r, int64_t c, int stk) {
+                std::snprintf(buf, sizeof buf, fmt, l);
+                g_weights.push_back({ buf, 88, KTQI_CB_CUB, stk, r, c, 0, 0 });
+            };
+            add("blk.%d.attn_q.weight",      32 * kHd, kEmbd, 0);
+            add("blk.%d.attn_gate.weight",   32 * kHd, kEmbd, 0);
+            add("blk.%d.attn_k.weight",      kKvAll * kHd, kEmbd, 0);
+            add("blk.%d.attn_v.weight",      kKvAll * kHd, kEmbd, 0);
+            add("blk.%d.attn_output.weight", kEmbd, 32 * kHd, 0);
+            add("blk.%d.ffn_gate_up.weight", 2 * kFf, kEmbd, 1);
+            add("blk.%d.ffn_down.weight",    kEmbd, kFf, 0);
+        }
+        add_dflash2_i8_weights();
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.m.n_head = 32;  /* gqa=16 on TP2 */
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.max_spec = 16;
+        ctx.draft_tree = 1;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        for (const auto& lay : museglimmer_ktq::g_model[0].layers) {
+            assert(lay.wo.codebook == KTQI_CB_CUB);
+            assert(lay.op_attn_gate_rot != 0);
+            assert(lay.op_attn_gate_tree_rot != 0);
+        }
+        auto pk = kit(b, { 16 }, {});
+        auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 2);
+        assert(passes.size() == 1 && passes[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(passes))) == 0);
+        assert(count_issued(b, *passes[0], "muse_attn_paged_gate_rot") == kLayers);
+    }
+    std::printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -2893,6 +3075,8 @@ int main() {
     test_padded_ktqi_lm_head_and_rerank();
     test_mixed_ktqi_i8_attention_group();
     test_hybrid_cub_and_mad_a8g128();
+    test_shape_probe_preserves_live_slot();
+    test_qkv_norm_rope_kv_store_fallback();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }
