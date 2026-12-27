@@ -249,6 +249,73 @@ extern "C" int r4d_shape_g4_q_norm_rope(const RadParam* p, int n_p,
     }
 }
 
+extern "C" int r4d_shape_g4_rope_table(const RadParam* p, int n_p,
+                                       int operand, RadOpdDesc* out) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t M   = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t hd  = rad_param_geti(p, n_p, "head_dim", 0);
+    const int64_t rot = rad_param_geti(p, n_p, "rotary_dim", hd);
+    if (M < 1 || hd < 128 || hd > 512 || (hd % 128) != 0 || rot <= 0 || rot > hd || (rot & 1))
+        return RAD_E_SHAPE;
+    switch (operand) {
+        case 0: return set_1d(out, RAD_I32, M);        /* positions */
+        case 1: return set_2d(out, RAD_F32, M, rot);   /* cos_sin [M, 2 * nfreq] */
+        default: return RAD_E_INVAL;
+    }
+}
+
+namespace {
+
+int shape_g4_qkv_common(const RadParam* p, int n_p, int operand, RadOpdDesc* out, bool fast_cs) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t M   = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t hd  = rad_param_geti(p, n_p, "head_dim", 0);
+    const int64_t nq  = rad_param_geti(p, n_p, "n_head", 0);
+    const int64_t nkv = rad_param_geti(p, n_p, "n_head_kv", 0);
+    const int64_t bs  = rad_param_geti(p, n_p, "block_size", 16);
+    const int64_t rot = rad_param_geti(p, n_p, "rotary_dim", hd);
+    const char*   kvd = r4d_pgets(p, n_p, "kv_dtype");
+    if (M < 1 || (hd != 256 && hd != 512) || nq < 0 || nkv < 1 || bs < 1 ||
+        rot < 0 || rot > hd || (rot & 1) || !kvd)
+        return RAD_E_SHAPE;
+    const uint32_t kvdt = rad_dtype_parse(kvd);
+    if (kvdt != RAD_BF16 && kvdt != RAD_I8) return RAD_E_DTYPE;
+    switch (operand) {
+        case 0: return set_2d(out, RAD_BF16, M, (nq > 0 ? nq : 1) * hd); /* q */
+        case 1: return set_2d(out, RAD_BF16, M, nkv * hd);               /* k */
+        case 2: return set_2d(out, RAD_BF16, M, nkv * hd);               /* v */
+        case 3:
+            if (fast_cs) return set_2d(out, RAD_F32, M, rot > 0 ? rot : 2); /* cos_sin */
+            return set_1d(out, RAD_I32, M);                                 /* positions */
+        case 4: return set_1d(out, RAD_BF16, hd);                        /* q_w */
+        case 5: return set_1d(out, RAD_BF16, hd);                        /* k_w */
+        case 6: return set_1d(out, RAD_I32,  M);                         /* slot_mapping */
+        case 7: {                                                        /* kv_cache */
+            std::memset(out, 0, sizeof *out);
+            out->dtype    = kvdt;
+            out->rank     = 4;
+            out->shape[0] = (M + bs - 1) / bs;
+            out->shape[1] = nkv;
+            out->shape[2] = bs;
+            out->shape[3] = (kvdt == RAD_I8) ? (2 * hd + 4) : (2 * hd);
+            return RAD_OK;
+        }
+        default: return RAD_E_INVAL;
+    }
+}
+
+}  /* namespace */
+
+extern "C" int r4d_shape_g4_qkv_norm_rope_kv(const RadParam* p, int n_p,
+                                             int operand, RadOpdDesc* out) {
+    return shape_g4_qkv_common(p, n_p, operand, out, true);
+}
+
+extern "C" int r4d_shape_g4_qkv_norm_rope_kv_store(const RadParam* p, int n_p,
+                                                   int operand, RadOpdDesc* out) {
+    return shape_g4_qkv_common(p, n_p, operand, out, false);
+}
+
 namespace {
 
 int shape_g4_attn_common(const RadParam* p, int n_p,

@@ -160,6 +160,82 @@ static const RadOperandSpec oQNormRope[] = {
     { "q_w",       RAD_OPD_WEIGHT, 0 },
 };
 
+static const RadParamSpec pG4RopeTable[] = {
+    P_INT("M"),
+    P_INT("head_dim"),
+    P_F64("theta"),
+    P_F64O("scale"),
+    P_INTO("rotary_dim"),
+    P_STRO("ladder"),
+};
+static const RadOperandSpec oG4RopeTable[] = {
+    { "positions", RAD_OPD_IN,  0 },
+    { "cos_sin",   RAD_OPD_OUT, 0 },
+};
+
+static const RadParamSpec pG4QkvNormRopeKv[] = {
+    P_INT("M"),
+    P_INT("head_dim"),
+    P_INT("n_head"),
+    P_INT("n_head_kv"),
+    P_F64("eps"),
+    P_INTO("rotary_dim"),
+    P_STRO("ladder"),
+    P_F64O("wadd"),
+    P_INTO("v_from_k"),
+    P_STR("dtype"),
+    P_INTO("v_norm"),
+    P_INT("block_size"),
+    P_STR("kv_dtype"),
+};
+static const RadOperandSpec oG4QkvNormRopeKv[] = {
+    { "q",            RAD_OPD_INOUT,  0 },
+    { "k",            RAD_OPD_IN,     0 },
+    { "v",            RAD_OPD_IN,     1 },
+    { "cos_sin",      RAD_OPD_IN,     0 },
+    { "q_w",          RAD_OPD_WEIGHT, 0 },
+    { "k_w",          RAD_OPD_WEIGHT, 0 },
+    { "slot_mapping", RAD_OPD_IN,     0 },
+    { "kv_cache",     RAD_OPD_INOUT,  0 },
+};
+
+/* kRadSp_172 + kRadSo_190 (verbatim match to Radiance v2.13.0 abi/rad_op_schemas.h) */
+static const RadParamSpec pQkvNormRopeKvStore[] = {
+    P_INT("M"),
+    P_INT("head_dim"),
+    P_INT("n_head"),
+    P_INT("n_head_kv"),
+    P_F64("theta"),
+    P_F64("eps"),
+    P_F64O("scale"),
+    P_STRO("mode"),
+    P_INTO("rotary_dim"),
+    P_STRO("ladder"),
+    P_F64O("wadd"),
+    P_F64O("q_mult"),
+    P_INTO("v_from_k"),
+    P_STR("dtype"),
+    P_INTO("v_norm"),
+    P_INT("block_size"),
+    P_STR("kv_dtype"),
+    P_F64O("k_scale"),
+    P_F64O("v_scale"),
+    P_F64O("yarn_factor"),
+    P_F64O("yarn_low"),
+    P_F64O("yarn_high"),
+    P_F64O("yarn_magnitude"),
+};
+static const RadOperandSpec oQkvNormRopeKvStore[] = {
+    { "q",            RAD_OPD_INOUT,  0 },
+    { "k",            RAD_OPD_INOUT,  0 },
+    { "v",            RAD_OPD_INOUT,  0 },
+    { "positions",    RAD_OPD_IN,     1 },
+    { "q_w",          RAD_OPD_WEIGHT, 1 },
+    { "k_w",          RAD_OPD_WEIGHT, 1 },
+    { "slot_mapping", RAD_OPD_IN,     0 },
+    { "kv_cache",     RAD_OPD_INOUT,  0 },
+};
+
 /* kRadSp_129 + kRadSo_142 */
 static const RadParamSpec pLogitsGemm[] = {
     P_INT("M"),
@@ -265,6 +341,12 @@ static const RadOpSchema kSchemas[] = {
            "pass, with optional bf16 norm output."),
     SCHEMA("q_norm_rope", pQNormRope, oQNormRope,
            "Per-head Q RMSNorm and NeoX or proportional rotary embedding in place (bf16)."),
+    SCHEMA("g4_rope_table", pG4RopeTable, oG4RopeTable,
+           "Per-step NeoX or proportional RoPE cos/sin table [M, 2*nfreq] f32."),
+    SCHEMA("g4_qkv_norm_rope_kv", pG4QkvNormRopeKv, oG4QkvNormRopeKv,
+           "Per-head Q/K/V RMSNorm, precomputed-table RoPE, and paged KV store writing Q and kv_cache only."),
+    SCHEMA("qkv_norm_rope_kv_store", pQkvNormRopeKvStore, oQkvNormRopeKvStore,
+           "qkv_norm_rope, then kv_store of the finished k and v heads into the paged cache, in one launch."),
     SCHEMA("logits_gemm", pLogitsGemm, oLogitsGemm,
            "logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T into f32 logits."),
     SCHEMA("gemm_nt", pGemmNt, oGemmNt,
@@ -336,6 +418,17 @@ static const RadConstraint cQNormRopeH256[] = {
 };
 static const RadConstraint cQNormRopeH512[] = {
     C_GE("M", 1), C_EQ("head_dim", 512), C_GE("n_head", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cG4RopeTable[] = {
+    C_GE("M", 1), C_GE("head_dim", 128), C_LE("head_dim", 512), C_DIV("head_dim", 128),
+};
+static const RadConstraint cG4QkvH256[] = {
+    C_GE("M", 1), C_EQ("head_dim", 256), C_GE("n_head", 0), C_GE("n_head_kv", 1),
+    C_IN("dtype", "bf16"), C_GE("block_size", 1), C_IN("kv_dtype", "bf16,i8"),
+};
+static const RadConstraint cG4QkvH512[] = {
+    C_GE("M", 1), C_EQ("head_dim", 512), C_GE("n_head", 0), C_GE("n_head_kv", 1),
+    C_IN("dtype", "bf16"), C_GE("block_size", 1), C_IN("kv_dtype", "bf16,i8"),
 };
 
 /* h256 windowed WMMA split-KV decode/verify + 32-wave R=256 FlashAttention prefill (E4B gqa=4 W=512, E2B gqa=8 W=512; window=0 stays on stock). */
@@ -604,6 +697,48 @@ static const RadKernelInfo kKernels[] = {
       ROW(cQNormRopeH512), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_q_norm_rope, nullptr, nullptr, nullptr,
       r4d_shape_g4_q_norm_rope, nullptr, nullptr, 0 },
+
+    /* Per-step RoPE table and vectorized wave-packed Q/K/V norm + RoPE + paged KV store */
+    { "g4_rope_table_f32", "g4_rope_table", "attn",
+      "Chained per-step NeoX / proportional RoPE cos/sin table generator",
+      "M >= 1, head_dim in {128, 256, 512}, rotary/head ladder, i32 -> f32",
+      "Computes cos/sin once per step per attention class instead of per head and layer",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cG4RopeTable), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_rope_table, nullptr, nullptr, nullptr,
+      r4d_shape_g4_rope_table, nullptr, nullptr, 0 },
+    { "g4_qkv_norm_rope_kv_h256", "g4_qkv_norm_rope_kv", "attn",
+      "Chained wave-packed Q/K/V RMSNorm + precomputed RoPE + paged KV store (head_dim=256)",
+      "M >= 1, head_dim=256, bf16, kv_dtype in {bf16, i8}",
+      "Vectorized 1-wave/head RDNA 4 prologue using precomputed cos/sin and skipping dead k/v writes",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cG4QkvH256), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_qkv_norm_rope_kv, nullptr, nullptr, nullptr,
+      r4d_shape_g4_qkv_norm_rope_kv, nullptr, nullptr, 0 },
+    { "g4_qkv_norm_rope_kv_h512", "g4_qkv_norm_rope_kv", "attn",
+      "Chained wave-packed Q/K/V RMSNorm + precomputed RoPE + paged KV store (head_dim=512)",
+      "M >= 1, head_dim=512, bf16, kv_dtype in {bf16, i8}, proportional head ladder and v_from_k",
+      "Vectorized 1-wave/head RDNA 4 prologue reusing raw K in registers for v_from_k with zero k/v writeback",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cG4QkvH512), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_qkv_norm_rope_kv, nullptr, nullptr, nullptr,
+      r4d_shape_g4_qkv_norm_rope_kv, nullptr, nullptr, 0 },
+    { "g4_qkv_norm_rope_kv_store_h256", "qkv_norm_rope_kv_store", "attn",
+      "Chained wave-packed stock qkv_norm_rope_kv_store (head_dim=256)",
+      "M >= 1, head_dim=256, bf16, kv_dtype in {bf16, i8}",
+      "Replaces unvectorized libgeneric qkv_norm_rope_kv_store on RDNA 4 with 1-wave/head coalesced loads/stores",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cG4QkvH256), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
+      r4d_shape_g4_qkv_norm_rope_kv_store, nullptr, nullptr, 0 },
+    { "g4_qkv_norm_rope_kv_store_h512", "qkv_norm_rope_kv_store", "attn",
+      "Chained wave-packed stock qkv_norm_rope_kv_store (head_dim=512)",
+      "M >= 1, head_dim=512, bf16, kv_dtype in {bf16, i8}",
+      "Replaces unvectorized libgeneric qkv_norm_rope_kv_store on RDNA 4 with 1-wave/head coalesced loads/stores",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4,
+      ROW(cG4QkvH512), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
+      r4d_shape_g4_qkv_norm_rope_kv_store, nullptr, nullptr, 0 },
 
     /* 12..19: Chained 0-spill WMMA split-KV windowed decode (h256, gqa=4/8, window>=1) */
     { "g4_attn_paged_h256_gqa4w_bf16", "attn_paged", "attn",

@@ -20,6 +20,9 @@ int r4d_rad_g4_logits_gemm_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPP
 int r4d_rad_g4_cast_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_gelu_mul_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_q_norm_rope(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_rope_table(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_qkv_norm_rope_kv(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_qkv_norm_rope_kv_store(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 
 int64_t r4d_rad_g4_attn_h256_scratch(const RadArgs*) {
     const int64_t cap = r4d_chain_unbounded() ? 128 : 32;

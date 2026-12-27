@@ -79,6 +79,7 @@ if(R4D_BUILD_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_logits_i8.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_gemm_bf16.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_elem.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_qkv_norm_rope_kv.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_g4_attn.hip
   )
   set_source_files_properties(${R4D_SRC} PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")

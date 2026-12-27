@@ -43,10 +43,13 @@ int r4d_rad_g4_logits_gemm_i8(const RadArgs* a, RadStream s);
 int r4d_rad_g4_gemm_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_g4_logits_gemm_bf16(const RadArgs* a, RadStream s);
 
-/* Chained elementwise and Q-only norm+RoPE ops. */
+/* Chained elementwise and Q/K/V norm+RoPE(+KV store) ops. */
 int r4d_rad_g4_cast_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_g4_gelu_mul_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_g4_q_norm_rope(const RadArgs* a, RadStream s);
+int r4d_rad_g4_rope_table(const RadArgs* a, RadStream s);
+int r4d_rad_g4_qkv_norm_rope_kv(const RadArgs* a, RadStream s);
+int r4d_rad_g4_qkv_norm_rope_kv_store(const RadArgs* a, RadStream s);
 
 /* Chained split-KV attention entrypoints (h256 windowed WMMA + h512 decode). */
 int64_t r4d_rad_g4_attn_h256_scratch(const RadArgs* a);
@@ -88,6 +91,9 @@ int r4d_shape_g4_gemm_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* 
 int r4d_shape_g4_cast_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_g4_gelu_mul_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_g4_q_norm_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_g4_rope_table(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_g4_qkv_norm_rope_kv(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_g4_qkv_norm_rope_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_g4_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_g4_attn_paged_tree(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 

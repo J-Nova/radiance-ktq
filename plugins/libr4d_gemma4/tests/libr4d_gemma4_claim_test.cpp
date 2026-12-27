@@ -105,8 +105,8 @@ int main(int argc, char** argv) {
 
     const int ns = sc_count();
     const int nk = k_count();
-    assert(ns == 13);
-    assert(nk == 56);  /* 51 base + 5 _host twins */
+    assert(ns == 16);
+    assert(nk == 61);  /* 56 base + 5 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -264,6 +264,30 @@ int main(int argc, char** argv) {
         RadParam pgl[] = { RAD_INT("M", 4), RAD_INT("n", 8192), RAD_STR("dtype", "bf16") };
         assert(gelu->opd_shape(pgl, 3, 0, &dgm) == RAD_OK && dgm.shape[1] == 16384);
         assert(gelu->opd_shape(pgl, 3, 1, &dgm) == RAD_OK && dgm.shape[1] == 8192);
+
+        const RadKernelInfo* rtab = by_name["g4_rope_table_f32"];
+        assert(rtab && rtab->priority == R4D_PRIO_G4 && std::strcmp(rtab->op, "g4_rope_table") == 0);
+        RadParam prt[] = { RAD_INT("M", 16), RAD_INT("head_dim", 512), RAD_F64("theta", 1000000.0),
+                           RAD_INT("rotary_dim", 128), RAD_STR("ladder", "head") };
+        assert(rtab->opd_shape(prt, 5, 0, &dgm) == RAD_OK && dgm.dtype == RAD_I32 && dgm.shape[0] == 16);
+        assert(rtab->opd_shape(prt, 5, 1, &dgm) == RAD_OK && dgm.dtype == RAD_F32 &&
+               dgm.shape[0] == 16 && dgm.shape[1] == 128);
+
+        for (const char* nm : { "g4_qkv_norm_rope_kv_h256", "g4_qkv_norm_rope_kv_h512",
+                                "g4_qkv_norm_rope_kv_store_h256", "g4_qkv_norm_rope_kv_store_h512" }) {
+            const RadKernelInfo* qk = by_name[nm];
+            assert(qk != nullptr && qk->priority == R4D_PRIO_G4);
+        }
+        const RadKernelInfo* qk512 = by_name["g4_qkv_norm_rope_kv_h512"];
+        RadParam pqk[] = {
+            RAD_INT("M", 8), RAD_INT("head_dim", 512), RAD_INT("n_head", 16), RAD_INT("n_head_kv", 2),
+            RAD_F64("eps", 1e-6), RAD_INT("rotary_dim", 128), RAD_STR("ladder", "head"),
+            RAD_INT("v_from_k", 1), RAD_STR("dtype", "bf16"), RAD_INT("v_norm", 1),
+            RAD_INT("block_size", 16), RAD_STR("kv_dtype", "i8"),
+        };
+        assert(qk512->opd_shape(pqk, 12, 0, &dgm) == RAD_OK && dgm.dtype == RAD_BF16 && dgm.shape[1] == 8192);
+        assert(qk512->opd_shape(pqk, 12, 3, &dgm) == RAD_OK && dgm.dtype == RAD_F32 && dgm.shape[1] == 128);
+        assert(qk512->opd_shape(pqk, 12, 7, &dgm) == RAD_OK && dgm.dtype == RAD_I8 && dgm.shape[3] == 1028);
 
         const RadKernelInfo* ar4 = by_name["g4_ar_rmsnorm_quant_i8_4rank_bf16"];
         assert(ar4 && ar4->priority > 50);
