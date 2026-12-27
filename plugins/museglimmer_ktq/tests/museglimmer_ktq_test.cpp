@@ -1028,7 +1028,8 @@ void test_optimize_to_death_paths() {
         assert(p_mid.size() == 1 && p_mid[0]->step_fail.empty());
         assert(report_lint(lint_step(b, view(p_mid))) == 0);
         assert(count_issued(b, *p_mid[0], "ktqi_dense") == 7 * kLayers - 5);
-        assert(count_issued(b, *p_mid[0], "attn_paged") == kLayers - 1);
+        assert(count_issued(b, *p_mid[0], "muse_attn_paged_gate") == kLayers - 1);
+        assert(count_issued(b, *p_mid[0], "attn_paged") == 0);
         assert(count_issued(b, *p_mid[0], "kv_store") == 1);  /* last layer KV-only */
 
         /* Final-chunk prefill (n_out == 1 < T): gathers 1 row before last-layer O/FFN, skips op_gather. */
@@ -2124,7 +2125,8 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
             auto p256 = run_passes(bon, museglimmer_ktq::step, { pk256.get() }, 0, 2);
             assert(p256.size() == 1 && p256[0]->step_fail.empty());
             assert(report_lint(lint_step(bon, view(p256))) == 0);
-            assert(count_issued(bon, *p256[0], "attn_paged") == kLayers);
+            assert(count_issued(bon, *p256[0], "muse_attn_paged_gate") == kLayers - 1);
+            assert(count_issued(bon, *p256[0], "attn_paged") == 1);  /* last-layer fv_last_rows gathers 1 row before gating */
             assert(count_issued(bon, *p256[0], "muse_attn_paged_gate_rot") == 0);
             /* Prefill T=256 > 128 stays out of wide 4*E aq_f16: compact scratch + muse_sandwich_norm + ktqi_nt_prep.
              * Only the last-layer fv_last_rows (R=1) takes aq_o(f16) + muse_ar_sandwich_norm_rot + aq_down(f16). */
@@ -2132,7 +2134,7 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
             assert(count_issued(bon, *p256[0], "muse_sandwich_norm_rot") == 0);
             assert(count_issued(bon, *p256[0], "muse_sandwich_norm") == 0);
             assert(count_issued(bon, *p256[0], "ktqi_nt_prep") == 2 * kLayers - 1);
-            assert(count_issued(bon, *p256[0], "muse_sigmoid_mul") == kLayers - 1);
+            assert(count_issued(bon, *p256[0], "muse_sigmoid_mul") == 0);
             assert(count_issued(bon, *p256[0], "silu_mul") == kLayers - 1);
             assert(count_issued(bon, *p256[0], "ktqi_actq") == 2);  /* last-layer R=1 o + down */
         }

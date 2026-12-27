@@ -813,7 +813,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool fuse_attn_gate_rot = muse_env_on("RADIANCE_MUSE_ATTN_GATE_ROT", true) &&
                                     fuse_attn_gate &&
                                     rad_op_declared(b, "muse_attn_paged_gate_rot");
-    const int64_t attn_gate_hi = std::min<int64_t>(g.max_tok, kMuseAttnGateMaxQ);
+    const int64_t attn_gate_hi = g.max_tok;
 
     const bool tree_want = rad_ctx_draft_head(ctx) && m.taps.n > 0 &&
                            muse_draft_is_dflash2(meta) && ctx->draft_tree != 0 &&
@@ -1176,9 +1176,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!lay.op_o) return RAD_E_INVAL;
         if (lay.aq_o.aq_f16 != 0 && lay.wo.is_ktqi && !lay.wo.r16 &&
             ktq_f16_or_fp8_cb(lay.wo.codebook) && lay.wo.w_suh != 0 && !lay.wo.w_suh1) {
-            if (fuse_attn_gate_rot && attn_gate_hi > 0) {
+            const int64_t attn_gate_rot_hi =
+                std::min<int64_t>(g.max_tok, std::min<int64_t>(kMuseAttnGateMaxQ, lay.aq_o.f16_max_rows));
+            if (fuse_attn_gate_rot && attn_gate_rot_hi > 0) {
                 const rad_op ogr = RAD_OP_OPT(b, "muse_attn_paged_gate_rot",
-                                              RAD_PARAMS(RAD_RANGE("q_len", 1, attn_gate_hi),
+                                              RAD_PARAMS(RAD_RANGE("q_len", 1, attn_gate_rot_hi),
                                                          RAD_INT("head_dim", g.head_dim),
                                                          RAD_INT("gqa", g.gqa()),
                                                          RAD_INT("causal", 1),
@@ -2445,7 +2447,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             praw(batch->cu_seqlens, RAD_I32, Sd + 1),
                             brows(m.b_attn, Td), praw(batch->spec_parent, RAD_I32, Td));
             }
-        } else if (l.op_attn_gate_rot && can_gate_rot && batch->max_q_len <= kMuseAttnGateMaxQ) {
+        } else if (l.op_attn_gate_rot && can_gate_rot && batch->max_q_len <= kMuseAttnGateMaxQ &&
+                   batch->max_q_len <= l.aq_o.f16_max_rows) {
             RAD_ISSUE_N(c, l.op_attn_gate_rot, batch->max_q_len,
                         brows(m.b_q, T), kv_cache(kg, (int)li),
                         praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
@@ -2455,7 +2458,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         brows(m.b_gate, T), brows(m.aq.buf_f16, T), RAD_W(l.wo.w_suh));
             gate_done = true;
             gate_rot_done = true;
-        } else if (l.op_attn_gate && can_fuse_gate && batch->max_q_len <= kMuseAttnGateMaxQ) {
+        } else if (l.op_attn_gate && can_fuse_gate) {
             RAD_ISSUE_N(c, l.op_attn_gate, batch->max_q_len,
                         brows(m.b_q, T), kv_cache(kg, (int)li),
                         praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
@@ -2518,9 +2521,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 l.i8_o.issue(c, R);
             }
             issue_ktq_proj(c, l.op_o, R, l.wo, m.b_attn, m.b_h, aqo);
-            if (batch->phase == RAD_PHASE_DECODE && m.g.world > 1)
-                prefetch_beside(c, l.op_pf_gu, l.pf_gu_w, R);
         }
+        if (batch->phase == RAD_PHASE_DECODE && m.g.world > 1)
+            prefetch_beside(c, l.op_pf_gu, l.pf_gu_w, R);
 
         /* Attention -> FFN sandwich junction (AR + post_norm(1e-8) + add + ffn_norm(1e-5)). */
         const KtqAq*     aqf   = nullptr;
