@@ -513,8 +513,6 @@ struct AttnRicursive {
                 RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h,
                                            { &wt_q, &wt_k }));
             }
-            RAD_ARCH_TRY(i8_v.declare(b, nm.f("blk.%d.attn_v_in", l), g.max_tok, g.n_embd, w.vr,
-                                      { &wt_v }));
         } else {
             if (use_gate) {
                 RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h,
@@ -532,6 +530,9 @@ struct AttnRicursive {
         op_k = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, aqi_decl, 1,
                              prepi_decl);
         if (use_valres) {
+            if (use_gate)
+                op_g = decl_ktq_proj(b, g.max_tok, q_dim, g.n_embd, g.dtype, wt_g, w.h, w.g,
+                                      aqi_decl, 2, prepi_decl);
             op_valres = rw(b, RAD_OP(b, "valres_lerp",
                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                                 RAD_INT("hidden", g.n_embd),
@@ -541,12 +542,11 @@ struct AttnRicursive {
             RAD_ARCH_TRY(aq_v.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0,
                                        g.act_dtype, { &wt_v }, w.aq, w.vr, 0,
                                        0, 0, /*allow_xb=*/false));
+            RAD_ARCH_TRY(i8_v.declare(b, nm.f("blk.%d.attn_v_in", l), g.max_tok, g.n_embd, w.vr,
+                                      { &wt_v }));
             const KtqAq* aqv_decl = aq_v.any() ? &aq_v : nullptr;
             op_v = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_v, w.vr, w.v,
                                   aqv_decl, 0);
-            if (use_gate)
-                op_g = decl_ktq_proj(b, g.max_tok, q_dim, g.n_embd, g.dtype, wt_g, w.h, w.g,
-                                      aqi_decl, 2, prepi_decl);
         } else {
             op_v = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_v, w.h, w.v,
                                   aqi_decl, 2, prepi_decl);

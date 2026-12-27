@@ -393,12 +393,15 @@ void test_ktq_v3_aq_and_fuse() {
     assert(aq_f16_rmsnorm == 10 && aq_f16_rmsnorm_res == 10 && aq_f16_sigmul == 5 &&
            aq_f16_clamp == 5);
 
-    /* Ensure wt_v does NOT take an AQ operand (reads valres_in). */
+    /* Ensure wt_v reads valres_in and takes optional aq_v (reads valres_in and aq). */
     int v_with_valres = 0;
     for (const auto& o : b.ops) {
         if (o.op == "ktqi_dense" && !o.reads.empty()) {
             if (b.bufs[o.reads[0] - 1].name == "valres_in") {
-                assert(o.reads.size() == 1);
+                assert(o.reads.size() == 4 &&
+                       b.bufs[o.reads[1] - 1].name == "aq" &&
+                       b.bufs[o.reads[2] - 1].name == "aq_f16" &&
+                       b.bufs[o.reads[3] - 1].name == "valres_in");
                 ++v_with_valres;
             }
         }
@@ -415,7 +418,8 @@ void test_ktq_v3_aq_and_fuse() {
         assert(issued_aq == want_aq && issued_clamp == want_clamp);
     };
 
-    /* T=1 (xb decode), T=8 (form="f16" AQ), T=32/64/128 (int8_verify AQ), T=512 (prefill AQ). */
+    /* T=1 (xb decode, aq_v skipped for allow_xb=false), T=8 (form="f16" AQ incl. aq_v),
+     * T=32/64/128 (int8_verify AQ), T=512 (prefill AQ). */
     const auto dec1 = rad_fake::kit(b, { 1 }, {});
     const auto v8   = rad_fake::kit(b, {}, { 8 });
     const auto p32  = rad_fake::kit(b, {}, { 32 });
@@ -426,11 +430,11 @@ void test_ktq_v3_aq_and_fuse() {
                                         { dec1.get(), v8.get(), p32.get(), p64.get(), p128.get(), p512.get() });
     CHECK_PASSES(b, v);
     check_counts(b, *v[0], 20, 0); /* T=1 xb */
-    check_counts(b, *v[1], 20, 0); /* T=8 form="f16" */
-    check_counts(b, *v[2], 20, 0); /* T=32 int8_verify */
-    check_counts(b, *v[3], 20, 0); /* T=64 int8_verify */
-    check_counts(b, *v[4], 20, 0); /* T=128 int8_verify */
-    check_counts(b, *v[5], 20, 0); /* T=512 prefill */
+    check_counts(b, *v[1], 25, 0); /* T=8 form="f16" (+5 aq_v) */
+    check_counts(b, *v[2], 25, 0); /* T=32 int8_verify (+5 aq_v) */
+    check_counts(b, *v[3], 25, 0); /* T=64 int8_verify (+5 aq_v) */
+    check_counts(b, *v[4], 25, 0); /* T=128 int8_verify (+5 aq_v) */
+    check_counts(b, *v[5], 25, 0); /* T=512 prefill (+5 aq_v) */
 
     /* High-rate (> 5.1 bpw, m=96 = 6.0 bpw): int8_verify off; T=32/128 use form="f16", T=512 uses int8 AQ. */
     {
@@ -449,9 +453,9 @@ void test_ktq_v3_aq_and_fuse() {
         const auto vh = rad_fake::run_passes(bhi, ricursive_ktq::step,
                                              { h32.get(), h128.get(), h512.get() });
         CHECK_PASSES(bhi, vh);
-        check_counts(bhi, *vh[0], 20, 0);
-        check_counts(bhi, *vh[1], 20, 0);
-        check_counts(bhi, *vh[2], 20, 0);
+        check_counts(bhi, *vh[0], 25, 0);
+        check_counts(bhi, *vh[1], 25, 0);
+        check_counts(bhi, *vh[2], 25, 0);
         for (auto& kv : V3_MAP) kv.second.m = 64;
     }
 
@@ -2459,7 +2463,7 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
     };
 
     /* 1. Pure cub (act="f16") trunk with use_valres=1 and clamped SwiGLU:
-     *    - M=1..128 uses KtqAq form="f16" (aq_in, aq_o, aq_down; 20 ktqi_actq, 0 ktqi_nt_prep).
+     *    - M=1..128 uses KtqAq form="f16" (aq_in, aq_v, aq_o, aq_down; 25 ktqi_actq, 0 ktqi_nt_prep).
      *    - M=129..512 uses KtqNtPrep (prep_in keeping h_buf=w.h for valres_lerp, prep_o sigmoid_mul,
      *      mlp.prep_in allow_single=true, prep_down swiglu_clamped; 20 ktqi_nt_prep, 0 standalone clamp/act_mul). */
     {
@@ -2510,7 +2514,7 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
                                             { p1.get(), p16.get(), p128.get(), p256.get() });
         CHECK_PASSES(b, v);
         for (int idx : { 0, 1, 2 }) {
-            assert(count_issued_op(b, *v[idx], "ktqi_actq") == 20);
+            assert(count_issued_op(b, *v[idx], "ktqi_actq") == 25);
             assert(count_issued_op(b, *v[idx], rad::ktq::kKtqiNtPrepOp) == 0);
             assert(count_issued_op(b, *v[idx], "swiglu_clamped") == 0);
             assert(count_issued_op(b, *v[idx], "valres_lerp") == 5);
