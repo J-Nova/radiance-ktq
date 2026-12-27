@@ -53,7 +53,7 @@ struct HephMoeBank {
     }
 
     /* Whether an even slice of F columns can be cut from the records and has kernels. */
-    static bool slice_ok(int64_t F) { return F % HEPH_SEG == 0 || (HEPH_SEG % F == 0 && heph_down_k_ok(F)); }
+    static bool slice_ok(int64_t F) { return F > 0 && F % 128 == 0 && heph_down_k_ok(F); }
     /* Whether layer l's experts are HEPH records that can't be served in slices of F columns. */
     static bool refuses_slice(RadBuilder* b, rad::arch::Names& nm, int l, int64_t F) {
         RadEncoding e{};
@@ -62,9 +62,9 @@ struct HephMoeBank {
     /* Whether this rank's slice of the width cuts the records where they can be cut. */
     static int check_slice(int l, const Shape& s, const Run& r) {
         if (s.F == s.F_full || (s.F % r.ring[0] == 0 && s.F_at % s.F == 0 && slice_ok(s.F))) return RAD_OK;
-        std::fprintf(stderr, "radiance: layer %d: HEPH experts of width %lld can't be sliced to %lld a rank (slices are 1024 columns or multiples of %d); "
+        std::fprintf(stderr, "radiance: layer %d: HEPH experts of width %lld can't be sliced to %lld a rank (supported slices: %s); "
                              "serve them as whole experts a rank (RADIANCE_NEMO_WIDTH_SPLIT=0) or on fewer ranks\n",
-                     l, (long long)s.F_full, (long long)s.F, (int)HEPH_SEG);
+                     l, (long long)s.F_full, (long long)s.F, HEPH_DOWN_K);
         return RAD_E_UNSUPPORTED;
     }
 
@@ -94,23 +94,29 @@ struct HephMoeBank {
             }
         }
         static const char* const stem[2] = { "ffn_up_exps", "ffn_down_exps" };
+        const bool one_seg = piece && (HEPH_SEG % s.F == 0);
         for (int p = 0; p < 2; ++p) {
             const int64_t R = p ? s.D : s.F, C = p ? s.F : s.D;
             const int shard = !slice ? RAD_SHARD_NONE : p ? RAD_SHARD_COL : RAD_SHARD_ROW;
             for (int plane = 0; plane < 2; ++plane) {
                 const bool cut = piece && p && plane;
                 const int64_t seg = heph_exp_bytes(HEPH_SEG), at = s.F_at / HEPH_SEG * seg;
+                const int64_t decl_c = cut ? (one_seg ? seg : heph_exp_bytes(s.F_full))
+                                           : (plane ? heph_exp_bytes(C) : 0);
+                const int w_shard = (cut && !one_seg) ? RAD_SHARD_NONE : shard;
                 std::vector<rad_weight>& v = *(plane ? exps : labels)[p];
                 v.clear();
                 for (const Run& r : runs)
                     for (int64_t j = r.base; j < r.base + r.len; ++j) {
                         const std::string w = nm.f("blk.%d.%s.%lld.weight", l, stem[p], (long long)gid(j));
                         const char* role = plane ? "exps" : "labels";
-                        const rad_weight h = rad::arch::decl_view(b, nm.f("%s.%s", w.c_str(), role), w.c_str(), role, plane ? (uint32_t)RAD_U8 : (uint32_t)RAD_U32,
-                                                                  { R, cut ? seg : plane ? heph_exp_bytes(C) : heph_row_words(C, r.r4[p]) }, RAD_ACCESS_CONDITIONAL, shard,
-                                                                  rad::arch::grp_expert_slot(l, (int)j, p));
+                        const rad_weight h = rad::arch::decl_view(
+                            b, nm.f("%s.%s", w.c_str(), role), w.c_str(), role,
+                            plane ? (uint32_t)RAD_U8 : (uint32_t)RAD_U32,
+                            { R, plane ? decl_c : heph_row_words(C, r.r4[p]) }, RAD_ACCESS_CONDITIONAL, w_shard,
+                            rad::arch::grp_expert_slot(l, (int)j, p));
                         if (!h) return RAD_E_INVAL;
-                        if (cut) RAD_ARCH_TRY(rad_weight_shard_span(b, h, at, at + seg));
+                        if (cut && one_seg) RAD_ARCH_TRY(rad_weight_shard_span(b, h, at, at + seg));
                         v.push_back(h);
                     }
             }
@@ -137,7 +143,7 @@ struct HephMoeBank {
                         if (at >= r.base && at < r.base + r.len) ps.push_back(RAD_INT(r4_key[t], r.r4[p]));
                 }
                 if (!p) { ps.push_back(RAD_F64("limit", s.limit)); ps.push_back(RAD_INT("round", s.round)); }
-                else if (piece) ps.push_back(RAD_INT("col", s.F_at % HEPH_SEG));
+                else if (piece) ps.push_back(RAD_INT("col", one_seg ? (s.F_at % HEPH_SEG) : s.F_at));
                 const rad_op h = rad_decl_op(b, p ? HEPH_OP_DOWN : HEPH_OP_UP, ps.data(), (int)ps.size(), tab.data(), (int)tab.size());
                 a.op[p] = p ? rad::arch::rw(b, h, { mid[0], mid[1], sorted, eoff }, { out }) : rad::arch::rw(b, h, { in_x, in[0], in[1], sorted, eoff }, { mid[0], mid[1] });
                 if (!a.op[p]) return RAD_E_INVAL;

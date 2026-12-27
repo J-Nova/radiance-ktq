@@ -198,7 +198,9 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
     }
     if (tid < 18) s_mag[tid] = (&kMag[0][0])[tid];
     lds_barrier();
-    if (end - first <= kFewRows && (UP || m.K <= 2048)) {      /* a nearly empty job: its weights decoded in registers, no stages */
+    const int seg_sh = (!UP && m.erow != (int)heph_exp_bytes(m.K)) ? (m.K % 256 == 0 ? 8 : 7) : 11;
+    const int seg = 1 << seg_sh, seg_b = 1 + (seg >> 7), seg_mask = seg - 1;
+    if (end - first <= kFewRows && (UP ? m.K == HEPH_UP_K : (seg == HEPH_SEG && (m.K == 1024 || m.K == 2048)))) {      /* a nearly empty job: its weights decoded in registers, no stages */
         const int n = end - first, tiles = min(width, (m.N - colb) / kCols);
         const uint8_t *const wc = w + (long)colb * wrow, *const ec = ws + (long)colb * m.erow;
         if constexpr (UP) {
@@ -218,7 +220,7 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
     const int arow = tid / TA, a0 = tid % TA, wcol = (TEAM ? wave & 7 : tid / 32) * 16 + (tid & 15), wb = (tid >> 4 & 1) + (TEAM ? wave >> 3 << 1 : 0);      /* wb: the 64 of K of the stage */
     const int a_to = arow * kPitch + a0 * 16;
     const int rows = end - first;
-    const bool wide = !UP && !OWN && m.K > HEPH_SEG;      /* more than one exponent byte a weight row (up's K is 768) */
+    const bool wide = !UP && !OWN && m.K > seg;      /* more than one exponent byte a weight row */
     /* A band of at most 32 rows in a form of four row waves: two row waves by four column waves of two tiles instead, so that eight waves have products and not four (to 16 rows four and not two), half as many each */
     struct Band { bool a_valid, s_valid, a_load, a_store, s_load, few, live[TR], any; int wave_row, colw; uint32_t ap, asp; } bd[TURNS];
     each<TURNS>([&](auto Q) {
@@ -281,8 +283,8 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
     };
     auto load = [&](int k0) {
         load_block<R4>(w0c + Rate<R4>::at(k0 >> 6) + wp, rw, wb & 1);
-        const uint8_t* const p = e0c + (k0 / HEPH_SEG) * (1 + HEPH_SEG / 128) + ep;
-        rx[0] = *(HEPH_G(uint8_t))p; rx[1] = *(HEPH_G(uint8_t))(p + 1 + (k0 % HEPH_SEG >> 7) + (wb >> 1));
+        const uint8_t* const p = e0c + (uint32_t)((k0 >> seg_sh) * seg_b) + ep;
+        rx[0] = *(HEPH_G(uint8_t))p; rx[1] = *(HEPH_G(uint8_t))(p + 1 + ((k0 & seg_mask) >> 7) + (wb >> 1));
     };
     auto store_a = [&](auto Q) {
         const Band& d = bd[decltype(Q)::value];
@@ -663,7 +665,8 @@ template <bool UP, int R4> int launch(const uint8_t* a, const float* as, const i
 #define HEPH_PF(BM, CT, TR, TURNS, OWN) R4D_EMIT(st, (heph_prefill_kernel<BM, CT, TR, TURNS, OWN, UP, R4>), dim3(groups(deal_of(BM * TURNS, CT), CT)), dim3((OWN) == 2 ? 512 : 256), 0, \
                                      a, as, sorted, offset + m.lo[b], y, s, b, n, last, deal_of(BM * TURNS, CT), m)
     /* also from 64 rows on: two bands share a decode as one band of 128 rows does, in the LDS of 64 rows (eight waves a SIMD, not six), and their one-tile loop looks ahead */
-    if constexpr (!UP) if (rows >= 24 && m.K > HEPH_SEG) return HEPH_PF(64, 3, 1, 2, 0);      /* a scale a stage: no registers left for the activations */
+    const int seg = (!UP && m.erow != (int)heph_exp_bytes(m.K)) ? (int)heph_dev_seg(m.K) : HEPH_SEG;
+    if constexpr (!UP) if (m.K > seg) return rows >= 24 ? HEPH_PF(64, 3, 1, 2, 0) : HEPH_PF(32, 3, 1, 1, 0);      /* a scale a stage: no registers left for the activations */
     if (rows >= kTeamRows && m.K % 256 == 0) return HEPH_PF(128, (UP ? 4 : 3), 1, 2, 2);      /* many rows lie in experts of more than 128 */
     if (rows >= 24) return HEPH_PF(64, (UP ? 4 : 3), 1, 2, 1);      /* a second band costs no second read and decode of the weights */
     return HEPH_PF(32, (UP ? 4 : 3), 1, 1, 0);

@@ -101,6 +101,17 @@ int main() {
     assert(run(good, "blk.1.ffn_up_exps.0.weight", 256, 128).rc == RAD_E_UNSUPPORTED);        /* not listed: the next rule */
     assert(run(good, "blk.2.ffn_up_shexp.weight", 256, 128).rc == RAD_E_UNSUPPORTED);
     assert(run(good, "mtp.blk.2.ffn_up_exps.0.weight", 256, 128).rc == RAD_E_UNSUPPORTED);
+    /* Explicit "mtp" entry in heph.json imports mtp.blk.<L>.ffn_{up,down}_exps.<E>.weight. */
+    {
+        const std::string mtp_dir = dir("mtp");
+        std::vector<Weight> mws = {
+            make("mtp_layers.0.experts.0.w1", 12, 4, 256, 128, rg),
+            make("mtp_layers.0.experts.0.w2", 14, 2, 128, 256, rg),
+        };
+        write(mtp_dir, mws, "{\"ring\": [4, 2], \"layers\": {\"mtp\": [12, 14]}}");
+        assert(run(mtp_dir, "mtp.blk.92.ffn_up_exps.0.weight", 256, 128).rc == RAD_OK);
+        assert(run(mtp_dir, "mtp.blk.92.ffn_down_exps.0.weight", 128, 256).rc == RAD_OK);
+    }
     assert(run(good, "blk.2.ffn_up_exps.0.weight", 128, 128).rc == RAD_E_SHAPE);
     /* another rate or ring than it was coded at, one changed code, a scale out of reach */
     const std::string rate = dir("rate"), ring = dir("ring"), code = dir("code"), scale = dir("scale");

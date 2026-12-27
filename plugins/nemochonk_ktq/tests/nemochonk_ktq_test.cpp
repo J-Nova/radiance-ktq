@@ -7591,7 +7591,59 @@ void test_heph_experts() {
         auto h = heph_case(1, 0, true, std::vector<std::pair<int, int>>(16, { 12, 12 }), false);
         assert(h->rc == RAD_E_UNSUPPORTED && !find_op(h->b, HEPH_OP_UP) && !find_weight(h->b, "blk.4.ffn_up_exps.0.weight.labels"));
     }
-    std::printf("  -> HEPH experts: TP2 and TP4 slices, one launch a layer, mixed rates, router order and the missing library OK\n");
+    /* Flash-422B geometry (latent 1536, expert_hidden_dim 7168): TP1, TP2 WS2 (3584), TP4 WS4 (1792) & EP (7168), TP8 WS8 (896) & EP (7168). */
+    for (int world : { 1, 2, 4, 8 }) {
+        for (bool ws : { true, false }) {
+            if (world == 1 && !ws) continue;
+            for (int rank : { 0, world - 1 }) {
+                auto hc = std::make_unique<HephCase>();
+                RadBuilder& b = hc->b;
+                b.encs = {
+                    { "blk.5.ffn_latent_in.weight", mk_iq8r(128) },    { "layers.5.routed_expert_down_proj.weight", mk_iq8r(128) },
+                    { "blk.5.ffn_latent_out.weight", mk_iq8r(128) },   { "layers.5.routed_expert_up_proj.weight", mk_iq8r(128) },
+                    { "blk.5.ffn_up_shexp.weight", mk_iq8r(128) },     { "blk.5.ffn_down_shexp.weight", mk_iq8r(128) },
+                    { "layers.5.shared_experts.w1.weight", mk_iq8r(128) }, { "layers.5.shared_experts.w2.weight", mk_iq8r(128) },
+                    { "blk.5.ffn_gate_inp.weight", mk_bf16() },        { "layers.5.router.weight", mk_bf16() },
+                };
+                for (int e = 0; e < 64; ++e) {
+                    RadEncoding u{}, d{};
+                    assert(heph_encoding_make(11, 4, 7168, 1536, &u) == RAD_OK && heph_encoding_make(9, 2, 1536, 7168, &d) == RAD_OK);
+                    b.encs.push_back({ "blk.5.ffn_up_exps." + std::to_string(e) + ".weight", u });
+                    b.encs.push_back({ "blk.5.ffn_down_exps." + std::to_string(e) + ".weight", d });
+                }
+                NemoChonkFfnShape s{};
+                s.embd = 5632; s.dense_ff = 22528; s.shared_ff = 7168; s.expert_ff = 7168; s.latent = 1536;
+                s.experts = 64; s.top_k = 10;
+                Geom g{};
+                g.n_embd = 5632; g.max_tok = 128; g.max_seqs = 4; g.world = world; g.rank = rank;
+                g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-5; g.i8_group = 128;
+                NemoChonkMoe::Config cfg{};
+                cfg.combine = false;
+                assert(NemoChonkMoe::configure_tp(s, world, rank, ws, &cfg) == RAD_OK);
+                Names nm{};
+                NemoChonkMoe::Wire w{};
+                auto pair = [&](ActQ& a, const char* n) {
+                    a.x = decl_b(&b, nm.f("%s_x", n), RAD_BF16, { 128, 5632 }, RAD_BUF_PERSIST);
+                    a.q8 = decl_b(&b, nm.f("%s_q", n), RAD_I8, { 128, 5632 }, RAD_BUF_PERSIST);
+                    a.s8 = decl_b(&b, nm.f("%s_s", n), RAD_F32, { 128, 44 }, RAD_BUF_PERSIST);
+                    a.g8 = 128; a.q8_fed = a.q8_rot = true;
+                };
+                pair(w.shortcut, "sc"); pair(w.in, "in");
+                w.out = decl_b(&b, "out", RAD_BF16, { 128, 5632 }, RAD_BUF_PERSIST);
+                assert(NemoChonkMoe::declare_wire(&b, nm, g, s, cfg, &w, false, 128) == RAD_OK);
+                hc->rc = hc->moe.declare(&b, nm, g, 5, s, cfg, w, "layers.5");
+                assert(hc->rc == RAD_OK && hc->moe.moe.heph_bank.launches.size() == 1);
+                const auto* up = find_op(b, HEPH_OP_UP);
+                const auto* dn = find_op(b, HEPH_OP_DOWN);
+                const int64_t want_F = ws ? (7168 / world) : 7168;
+                assert(up && op_param_i(*up, "K") == 1536 && op_param_i(*up, "N") == want_F);
+                assert(dn && op_param_i(*dn, "N") == 1536 && op_param_i(*dn, "K") == want_F);
+                if (ws && world > 1) assert(op_param_i(*dn, "col") == rank * want_F);
+                for (int64_t T : { (int64_t)1, (int64_t)64, (int64_t)100 }) assert(issued(*hc, T).size() == 2);
+            }
+        }
+    }
+    std::printf("  -> HEPH experts: Nano-95B & Flash-422B TP1/TP2/TP4/TP8 slices and EP, mixed rates, router order and missing library OK\n");
 }
 
 void test_issue573_ktq_aq_kernel_opts_and_parity() {

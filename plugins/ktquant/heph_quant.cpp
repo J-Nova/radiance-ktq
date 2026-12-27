@@ -51,7 +51,13 @@ int find(const RadParam* o, int n_o, const RadQuantWeight* w, Import* im) {
     char way[8] = "";
     std::string dir, why;
     if (!w || !w->name) return RAD_E_INVAL;
-    if (std::sscanf(w->name, "blk.%d.ffn_%7[a-z]_exps.%d.weight%n", &l, way, &e, &end) != 3 || !end || w->name[end] || l < 0 || e < 0) return RAD_E_UNSUPPORTED;
+    bool is_mtp = false;
+    if (std::sscanf(w->name, "blk.%d.ffn_%7[a-z]_exps.%d.weight%n", &l, way, &e, &end) != 3 || !end || w->name[end] || l < 0 || e < 0) {
+        end = 0;
+        if (std::sscanf(w->name, "mtp.blk.%d.ffn_%7[a-z]_exps.%d.weight%n", &l, way, &e, &end) != 3 || !end || w->name[end] || l < 0 || e < 0)
+            return RAD_E_UNSUPPORTED;
+        is_mtp = true;
+    }
     const int p = !std::strcmp(way, "up") ? 0 : !std::strcmp(way, "down") ? 1 : -1;
     if (p < 0) return RAD_E_UNSUPPORTED;
     for (int i = 0; i < n_o; ++i) {
@@ -63,13 +69,21 @@ int find(const RadParam* o, int n_o, const RadQuantWeight* w, Import* im) {
     if (!plan) return say(w, RAD_E_FORMAT, dir + "/heph.json: " + why);
     const Json* layers = plan->get("layers");
     if (!layers || layers->kind != Json::Obj) return say(w, RAD_E_FORMAT, dir + "/heph.json has no \"layers\"");
-    const Json* lay = layers->get(std::to_string(l).c_str());
+    const Json* lay = is_mtp ? layers->get(("mtp." + std::to_string(l)).c_str())
+                             : layers->get(std::to_string(l).c_str());
+    if (!lay && is_mtp) lay = layers->get("mtp");
     if (!lay) return RAD_E_UNSUPPORTED;
     if (lay->kind == Json::Arr && !lay->arr.empty() && lay->arr[0].kind == Json::Arr) lay = (size_t)e < lay->arr.size() ? &lay->arr[(size_t)e] : nullptr;
     if (!pair_of(lay, p, &im->r4) || !pair_of(plan->get("ring"), p, &im->ring)) return say(w, RAD_E_FORMAT, dir + "/heph.json: no rate or ring for it");
     if (im->r4 == HEPH_RAW) im->ring = 1;
-    im->base = "layers." + std::to_string(l) + ".experts." + std::to_string(e) + (p ? ".w2" : ".w1");
+    im->base = (is_mtp ? "mtp_layers.0.experts." : ("layers." + std::to_string(l) + ".experts.")) + std::to_string(e) + (p ? ".w2" : ".w1");
     im->src = Source::open(dir, &why);
+    if (im->src && is_mtp) {
+        Tensor probe_t;
+        std::string probe_why;
+        if (im->src->find(im->base + ".weight", &probe_t, &probe_why) <= 0)
+            im->base = "layers." + std::to_string(l) + ".experts." + std::to_string(e) + (p ? ".w2" : ".w1");
+    }
     return im->src ? RAD_OK : say(w, RAD_E_FORMAT, why);
 }
 
