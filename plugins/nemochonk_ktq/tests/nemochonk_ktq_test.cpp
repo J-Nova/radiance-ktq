@@ -6562,9 +6562,10 @@ void test_issue508_cub_fp8g128_trunk_and_mtp_ws4() {
                 if (ro->op == "ktqi_nt_prep") ++pf_nt_prep;
                 if (ro->op == "ktqi_dense") ++pf_ktqi_dense;
             }
+            const int want_pf_actq = (world > 1) ? n_sdsa : 0;
             assert(dec_ktqi_dense > 0 && pf_ktqi_dense == dec_ktqi_dense);
             assert(dec_relu2 == n_dense + n_moe);
-            assert(dec_actq == dec_ktqi_dense && pf_actq == 0);
+            assert(dec_actq == dec_ktqi_dense - 1 && pf_actq == want_pf_actq);
             assert(dec_nt_prep == 0 && pf_nt_prep == 0);
             if (gdp_stacked && world == 1) {
                 /* With aq_f16_off=true, stacked cub+fp8g128 falls back to ktqi_nt_prep at T=4. */
@@ -7763,10 +7764,12 @@ void test_issue573_ktq_aq_kernel_opts_and_parity() {
             } else if (T == 4) {
                 assert(n_xb == 0 && n_f16 == trunk_nt && n_i8 == 0);
             } else if (T == 20) {
-                assert(n_xb == 0 && n_f16 == (iv_on ? 0 : trunk_nt) &&
-                       n_i8 == (iv_on ? trunk_nt : 0));
+                /* TP2 SDSA decode shard runs idx_wq_b at rn=10 < 17, so idx_wq_b uses form="f16". */
+                assert(n_xb == 0 && n_f16 == (iv_on ? 1 : trunk_nt) &&
+                       n_i8 == (iv_on ? trunk_nt - 1 : 0));
             } else {
-                assert(n_xb == 0 && n_f16 == 0 && n_i8 == trunk_nt);
+                const int want_f16 = iv_on ? 0 : 1; /* TP2 SDSA decode shard runs idx_wq_b at rn=128 < 129 */
+                assert(n_xb == 0 && n_f16 == want_f16 && n_i8 == trunk_nt - want_f16);
             }
         }
     }
