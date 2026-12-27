@@ -1537,7 +1537,7 @@ static const void* nt_fn_pl(int npw, int mt, bool ks, bool dot, bool pre, bool a
 
 template <class R, class CH>
 static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot, bool pre, bool pl, bool alds1) {
-  if constexpr (R::FRAC) {
+  if constexpr (R::FRAC || R::CBV == KTQI_DEV_CB_CUB) {
     if (pl) return nt_fn_pl<R, CH, true>(npw, mt, ks, dot, pre, alds1);
   }
   return nt_fn_pl<R, CH, false>(npw, mt, ks, dot, pre, alds1);
@@ -1566,16 +1566,21 @@ static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false, boo
                : nt_fn_ch<R, R4dUnchained>(npw, mt, ks, dot, pre, pl, alds1);
 }
 
-// Plain (not nontemporal) weight loads for an nt_pass launch: fractional K below 3.5 at any row count; from K3.5 the decode
-// form at 9..16 rows (KA 3..4) and the slab form past 32 rows. gfx1201, bench_twopass --cold, the 48 : 16 layer, every load
-// plain against NT: fractional K at 16 rows x0.96-0.976 at K3.25-4.5 (gate_up K3.25 / K4.25 168 / 206 us against K3 146,
-// K4 172 with NT: 8-13 % over the integer mix), x0.98-0.99 at 64 / 128 rows, x0.96-0.99 at K <= 2.5 at every row count;
-// but x1.005-1.02 at K >= 3.5 at 1..8 rows, x1.01-1.03 at K4.25-5.5 at 32 rows and K5.5 at 16, and integer K4 / K5
-// x1.01-1.04, so those keep NT. A fractional tile is 2 m bytes (104 B at K3.25): most 128-B lines hold two waves' tiles.
-// INT8 VERIFY's loop and the GEMV keep NT.
+extern "C" int ktqi_plain_dec_mode(void);
+
+// Plain (not nontemporal) weight loads for an nt_pass launch: on cub (integer and fractional K4.5..K8.0),
+// plain cached loads at T <= 16 share 128-B cache lines across waves and retain leading tiles warmed in
+// the 64 MiB Infinity Cache by TP decode prefetch_beside (KTQI_PLAIN_DEC=0 restores NT; 2 enables plain
+// loads for all fractional mad rates at T <= 16 as well).
 template <class R>
 static bool ktqi_plain_loads(int m, int64_t T) {
+  const int pmode = ktqi_plain_dec_mode();
+  if constexpr (R::CBV == KTQI_DEV_CB_CUB) {
+    if (pmode > 0 && T <= 16) return true;
+    return R::FRAC && T > 32;
+  }
   if (!R::FRAC) return false;
+  if (pmode >= 2 && T <= 16) return true;
   return m < 56 || T > 32 || (m < 80 && T > 8 && T <= 16);
 }
 
