@@ -129,11 +129,17 @@ extern "C" int ktqi_fp8_actq(const KtqiFp8Args* a, void* stream) {
 // One wave decodes a (16-row tile rt of chunk, 128-K block kb) via plan.decode(wd):
 // 8 tiles of 16x16 FP16 values, computes exact per-row absmax across all 128 K-elements
 // (lane ^ 16 exchange), stores f32 scale ws[kb][rt*16 + row], and packs to fp8_e4m3 or signed int8 fragment plane wq.
+// Bit-exact RNE int8 pack via IEEE-754 0x4B400000 (1.5 * 2^23) bias add + v_perm_b32 (avoids rintf/v_cvt_i32_f32).
 static __device__ __forceinline__ unsigned i8_pack4_h(const v8h& hv, int base, float inv) {
-  const unsigned q0 = (unsigned)ktqi_a8_q((float)hv[base + 0], inv);
-  const unsigned q1 = (unsigned)ktqi_a8_q((float)hv[base + 1], inv);
-  const unsigned q2 = (unsigned)ktqi_a8_q((float)hv[base + 2], inv);
-  const unsigned q3 = (unsigned)ktqi_a8_q((float)hv[base + 3], inv);
+  auto qbyte = [&](float v) -> unsigned {
+    float q = v * inv;
+    q = q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q);
+    return __float_as_uint(q + 12582912.0f);
+  };
+  const unsigned q0 = qbyte((float)hv[base + 0]);
+  const unsigned q1 = qbyte((float)hv[base + 1]);
+  const unsigned q2 = qbyte((float)hv[base + 2]);
+  const unsigned q3 = qbyte((float)hv[base + 3]);
   const unsigned p01 = __builtin_amdgcn_perm(q1, q0, 0x0C0C0400u);
   const unsigned p23 = __builtin_amdgcn_perm(q3, q2, 0x04000C0Cu);
   return p01 | p23;
@@ -396,7 +402,9 @@ static int fp8_gemmd_go(const KtqiFp8Args* a, unsigned* ctl, void* stream) {
   p.mats = (uint32_t)a->mats;
   p.y_pitch = (uint32_t)a->y_pitch;
   p.y_dt = (uint32_t)a->y_dt;
-  p.group_m = fp8_group_m(p.K, p.mats);
+  /* Cap gemmd raster group_m to the 8 decoded strips per weight tile so excess WGs do not spin-wait. */
+  const uint32_t gm_raw = fp8_group_m(p.K, p.mats);
+  p.group_m = gm_raw > 8u ? 8u : gm_raw;
   p.C = 0.08838834764831845f;
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);
@@ -460,6 +468,9 @@ extern "C" int ktqi_fp8_gemmd(const KtqiFp8Args* a, void* stream) {
   if (a->nc / 128 > 4096) return RAD_E_UNSUPPORTED;
   if (a->M <= 128) return RAD_E_UNSUPPORTED;
   if (a->K > 8192 && a->M <= 4 * (int)ktqi_fp8_tile::kPBM) return RAD_E_UNSUPPORTED;
+  /* At large M, split wdec + waves_per_eu(6,6) gemm avoids gemmd's NW=3 (5,5) occupancy drop
+   * (-33.3% WGs/WGP) and cooperative strip spin-wait while restoring full group_m L2 reuse. */
+  if (a->M >= 4096 || (a->m >= 86 && a->M >= 2048)) return RAD_E_UNSUPPORTED;
   unsigned* const ctl = ktqi_fp8d_ctl_for(stream, a->y);
   if (!ctl) return RAD_E_UNSUPPORTED;
   if (a->cb == KTQI_DEV_CB_CUB) return fp8_gemmd_cb<KTQI_DEV_CB_CUB>(a, ctl, stream);

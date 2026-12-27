@@ -326,7 +326,7 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   constexpr int kSwCacheMaxK = 8192;
   __shared__ float lds[8];
   __shared__ unsigned s_arrived;
-  __shared__ __attribute__((aligned(16))) unsigned short s_sw[SANDWICH ? kSwCacheMaxK : 1];
+  extern __shared__ unsigned short s_sw[];
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int row = (int)blockIdx.x;
@@ -714,7 +714,12 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
     default: return RAD_E_INVAL;
   }
   grid.x = ktqi_cliff_rows(grid.x, grid.y, 8u);
-  return hipLaunchKernel(fn, grid, dim3(256), args, 0, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  /* Dynamic LDS for sandwich norm cache: K * 2 bytes (10.5 KiB at K=5376, 13 KiB at K=6656)
+   * avoids the static 16,420 B > 16 KiB overflow that capped gfx1201 occupancy at 3 WGs/WGP. */
+  const size_t smem = (a->pre == KTQI_AQ_PRE_RMSNORM && (a->gp || a->scl) && a->K <= 8192)
+                          ? (size_t)a->K * sizeof(unsigned short)
+                          : 0u;
+  return hipLaunchKernel(fn, grid, dim3(256), args, smem, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 // ============================================================================= wdec8
@@ -928,7 +933,9 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   p.mats = (uint32_t)a->mats;
   p.y_pitch = (uint32_t)a->y_pitch;
   p.y_dt = (uint32_t)a->y_dt;
-  p.group_m = a8_group_m(p.K, p.mats);
+  /* Cap gemmd raster group_m to the 8 decoded strips per weight tile so excess WGs do not spin-wait. */
+  const uint32_t gm_raw = a8_group_m(p.K, p.mats);
+  p.group_m = gm_raw > 8u ? 8u : gm_raw;
   p.C = KTQI_A8_WS * 0.08838834764831845f;
   // the activation planes: the arena's [mats][M][K] / [mats][M][K / 128], or AQ's packed rows (a_ld set)
   p.a_ld = a->a_ld ? (uint64_t)a->a_ld : (uint64_t)a->K;
