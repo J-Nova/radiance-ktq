@@ -23,7 +23,7 @@ Do not open a public issue or pull request for an unpatched security vulnerabili
 
 To report a security issue privately:
 
-1. Contact the repository maintainer (`@keptn42`) directly on `git.radiance.stilldeadco.de` or via the project contact channel listed on the maintainer profile.
+1. Contact the repository maintainer (`@keptn42`) directly on `git.stilldeadco.de` or via the project contact channel listed on the maintainer profile.
 2. Include the affected release tag or commit SHA, the Radiance base version, a clear description of the impact, and minimal reproduction steps (for example a malformed `.rad` header, recipe input, or plugin call).
 
 ## Response Expectations
@@ -41,5 +41,5 @@ In scope:
 
 Out of scope:
 
-- Vulnerabilities in upstream [Radiance](https://git.radiance.stilldeadco.de/radiance/radiance-ro) core engine code (report those upstream).
+- Vulnerabilities in upstream [Radiance](https://git.stilldeadco.de/radiance/radiance-ro) core engine code (report those upstream).
 - Model output safety or alignment behavior of quantized third-party LLM checkpoints.

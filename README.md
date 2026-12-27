@@ -2,18 +2,18 @@
 
 **KTQuant** - Made of bits and pixels.
 A quantization and inference research project by Hero and keptn42
-[Hugging Face](https://huggingface.co/ktquant) | [Radiance KTQ Plugins](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq)
+[Hugging Face](https://huggingface.co/ktquant) | [Radiance KTQ Plugins](https://git.stilldeadco.de/ktquant/radiance-ktq)
 
-[Releases](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/releases) | [Quantization Tooling](https://git.radiance.stilldeadco.de/ktquant/ktq-tooling) | [Radiance](https://git.radiance.stilldeadco.de/radiance/radiance-ro)
+[Releases](https://git.stilldeadco.de/ktquant/radiance-ktq/releases) | [Quantization Tooling](https://git.stilldeadco.de/ktquant/ktq-tooling) | [Radiance](https://git.stilldeadco.de/radiance/radiance-ro)
 
-Out-of-tree **KTQ** (**Knapsack Trellis Quant**) plugins for unmodified stock [Radiance](https://git.radiance.stilldeadco.de/radiance/radiance-ro) on AMD RDNA 4 (`gfx12`) GPUs.
+Out-of-tree **KTQ** (**Knapsack Trellis Quant**) plugins for unmodified stock [Radiance](https://git.stilldeadco.de/radiance/radiance-ro) on AMD RDNA 4 (`gfx12`) GPUs.
 `main` targets stock Radiance **`v2.13.0`** (**Plugin ABI 53**) with zero core patches, full BF16 multimodal towers, speculative decoding, and backward compatibility with legacy EXL3-V3 `.rad` containers.
 
 ## Quick Start
 
 ### 1. Prebuilt Release Tarball (`gfx1201`)
 
-Download `radiance-ktq-<ver>-r<rev>-linux-x86_64-gfx1201.tar.gz` (for example `radiance-ktq-2.13.0-r0.7.10-linux-x86_64-gfx1201.tar.gz`) from [Releases](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/releases), unpack it, and prepend it to `RADIANCE_HOME`:
+Download `radiance-ktq-<ver>-r<rev>-linux-x86_64-gfx1201.tar.gz` (for example `radiance-ktq-2.13.0-r0.7.10-linux-x86_64-gfx1201.tar.gz`) from [Releases](https://git.stilldeadco.de/ktquant/radiance-ktq/releases), unpack it, and prepend it to `RADIANCE_HOME`:
 
 ```bash
 mkdir -p ./oot-plugins
@@ -97,11 +97,11 @@ The release tarball ships **24 plugins** (`11` RDNA 4 kernel libraries, `1` impo
 
 - **Getting Started:** [Build Guide](docs/BUILD.md) | [Serving Examples](examples/README.md) | [Conversion Recipes](plugins/ktquant/recipes/README.md)
 - **Reference:** [Plugin Options and Env Vars](docs/ENVIRONMENT.md) | [Stock `v2.13.0` Parity Matrix](docs/FEATURE_PARITY.md) | [Glossary](docs/GLOSSARY.md)
-- **Contributing and Operations:** [Contributing and Tier Policy](CONTRIBUTING.md) | [CI and Release Automation](docs/AUTOMATION.md) | [Security Policy](SECURITY.md) | [Quantization Tooling (`ktq-tooling`)](https://git.radiance.stilldeadco.de/ktquant/ktq-tooling)
+- **Contributing and Operations:** [Contributing and Tier Policy](CONTRIBUTING.md) | [CI and Release Automation](docs/AUTOMATION.md) | [Security Policy](SECURITY.md) | [Quantization Tooling (`ktq-tooling`)](https://git.stilldeadco.de/ktquant/ktq-tooling)
 
 ## Credits and License
 
-- **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://git.radiance.stilldeadco.de/radiance/radiance-ro) contributors**: Radiance inference engine, plugin ABI, out-of-tree SDK, stock architectures, computed `mad` codebook, and byte-sum `iqr_gemv_kernel`.
+- **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://git.stilldeadco.de/radiance/radiance-ro) contributors**: Radiance inference engine, plugin ABI, out-of-tree SDK, stock architectures, computed `mad` codebook, and byte-sum `iqr_gemv_kernel`.
 - **[Turboderp](https://github.com/turboderp-org) ([exllamav3](https://github.com/turboderp-org/exllamav3), MIT)**: EXL3 trellis wire format and Hadamard reference decoding specification.
 - **[Dylan Johnston](https://github.com/Dyluhn) ([Hugging Face](https://huggingface.co/Dyluhn), [radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0)**: Foundational EXL3 MoE op contract, host reference, device kernel design, `MoeQ` wiring, and Apache-2.0 `ktq_eblock` lossless BF16 Engram codec.
 - **[Hero422](https://codeberg.org/Hero422) ([Hugging Face](https://huggingface.co/Hero422), [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: EXL3-V3 `mad` quantization stack, foundational RDNA 4 dense kernels and optimizations, initial `ktqi` MoE port, `ktqquant` importer base, and Qwen 3.5 dense plugin.
@@ -115,4 +115,4 @@ Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTI
 
 **KTQuant** - Made of bits and pixels.
 A quantization and inference research project by Hero and keptn42
-[Hugging Face](https://huggingface.co/ktquant) | [Radiance KTQ Plugins](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq)
+[Hugging Face](https://huggingface.co/ktquant) | [Radiance KTQ Plugins](https://git.stilldeadco.de/ktquant/radiance-ktq)

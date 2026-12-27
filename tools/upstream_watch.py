@@ -34,7 +34,7 @@ if str(TOOLS_DIR) not in sys.path:
 import bump_radiance_version  # noqa: E402
 import validate_ci_configs  # noqa: E402
 
-FORGEJO_API = "https://git.radiance.stilldeadco.de/api/v1"
+FORGEJO_API = "https://git.stilldeadco.de/api/v1"
 DOCKER_HUB_TAG_API = "https://hub.docker.com/v2/repositories/{repo}/tags/{tag}"
 ABI_DEFINE_RE = re.compile(r"^\s*#\s*define\s+RAD_ABI_VERSION\s+(\d+)u?\b", re.MULTILINE)
 CONFIG_FLAG_RE = re.compile(r'^\+.*"(?:--)([a-z][a-z0-9-]{2,})"', re.MULTILINE)

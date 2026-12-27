@@ -5,7 +5,7 @@
 *   **Author:** keptn42
 *   **Status:** Archived / Superseded (2026-12-11 proposal)
 *   **Date:** 2026-12-11
-*   **Repositories:** `codeberg.org/keptn42/radup` (primary Go CLI); `https://git.radiance.stilldeadco.de/ktquant/radiance-ktq` (OOT plugin manifest generator; legacy `tools/rad-pm/` retired)
+*   **Repositories:** `codeberg.org/keptn42/radup` (primary Go CLI); `https://git.stilldeadco.de/ktquant/radiance-ktq` (OOT plugin manifest generator; legacy `tools/rad-pm/` retired)
 
 --------------------------------------------------------------------------------
 

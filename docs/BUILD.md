@@ -22,7 +22,7 @@ docker rm "$cid"
 **Option B: Build and install from upstream source (`v2.13.0`):**
 
 ```bash
-git clone --branch v2.13.0 https://git.radiance.stilldeadco.de/radiance/radiance-ro.git radiance
+git clone --branch v2.13.0 https://git.stilldeadco.de/radiance/radiance-ro.git radiance
 cmake -S radiance -B radiance/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/path/to/radiance-sdk
@@ -83,7 +83,7 @@ bash tools/gpu_gate_oot.sh --suite full --build-dir build-hip --home <radiance-h
   --cards 0 --tp 1 --work-dir <work-dir>
 ```
 
-For microbenchmarks, BetterBench `c1..c8` + KL runs, and A/B regression comparison (`eval/bench_oot.py` and `eval/bench_compare.py`), use [`ktquant/ktq-tooling`](https://git.radiance.stilldeadco.de/ktquant/ktq-tooling).
+For microbenchmarks, BetterBench `c1..c8` + KL runs, and A/B regression comparison (`eval/bench_oot.py` and `eval/bench_compare.py`), use [`ktquant/ktq-tooling`](https://git.stilldeadco.de/ktquant/ktq-tooling).
 
 On multi-GPU hosts, pass explicit device indices and matching `--tp` (for example `--cards 0,1 --tp 2` and optional `--cpuset-cpus 0-7`).
 On shared multi-tenant hosts, pass `--lock-cmd <script>` and `--lock-names <csv>` where `<script>` supports `status`, `OWNER=<user> <script> acquire <name> "<reason>"`, and `OWNER=<user> <script> release <name>`.

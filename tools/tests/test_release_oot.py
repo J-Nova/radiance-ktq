@@ -167,8 +167,8 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
         self.assertNotIn("radiance-ktq-ktq-", text)
         self.assertIn("## Contributors", text)
         self.assertIn("[@keptn42](https://codeberg.org/keptn42)", text)
-        self.assertIn("Full contributors list: [CONTRIBUTORS.md](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/src/branch/main/CONTRIBUTORS.md)", text)
-        self.assertIn("Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/exl3-2.5.0-r0.5.1...ktq-2.6.0-r0.6.0-test", text)
+        self.assertIn("Full contributors list: [CONTRIBUTORS.md](https://git.stilldeadco.de/ktquant/radiance-ktq/src/branch/main/CONTRIBUTORS.md)", text)
+        self.assertIn("Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/exl3-2.5.0-r0.5.1...ktq-2.6.0-r0.6.0-test", text)
         # Strict ASCII hygiene.
         for bad_ch in ("\u2014", "\u2013", "\u00b7", "\u2022", "\u2026"):
             self.assertNotIn(bad_ch, text)
@@ -266,8 +266,8 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             self.assertIn("[@C_Tamas](https://codeberg.org/C_Tamas) (1 commit): perf(nemochonk): proposal wave", text)
             self.assertIn("[@keptn42](https://codeberg.org/keptn42) (1 commit): chore(cleanup): tidy headers", text)
             self.assertIn("[@rkcth](https://codeberg.org/rkcth) (reported): chore(cleanup): tidy headers", text)
-            self.assertIn("Full contributors list: [CONTRIBUTORS.md](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/src/branch/main/CONTRIBUTORS.md)", text)
-            self.assertIn("Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/exl3-2.5.0-r0.5.1...ktq-2.6.0-r0.6.0-test", text)
+            self.assertIn("Full contributors list: [CONTRIBUTORS.md](https://git.stilldeadco.de/ktquant/radiance-ktq/src/branch/main/CONTRIBUTORS.md)", text)
+            self.assertIn("Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/exl3-2.5.0-r0.5.1...ktq-2.6.0-r0.6.0-test", text)
 
         # Also verify real commit 34a576e credits rkcth from its Reported-by trailer when present.
         if (REPO_ROOT / ".git").exists():

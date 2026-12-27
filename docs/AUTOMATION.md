@@ -53,7 +53,7 @@ python3 tools/check_release_ready.py \
   --risk-level low
 ```
 
-Stage a **Draft** release on `git.radiance.stilldeadco.de/ktquant/radiance-ktq` with `tools/create_draft_release.py` (uses `CODEBERG_TOKEN` by default until workflows migrate):
+Stage a **Draft** release on `git.stilldeadco.de/ktquant/radiance-ktq` with `tools/create_draft_release.py` (uses `CODEBERG_TOKEN` by default until workflows migrate):
 
 ```bash
 CODEBERG_TOKEN="$(cat /path/to/token)" python3 tools/create_draft_release.py \

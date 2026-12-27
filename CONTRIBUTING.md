@@ -2,7 +2,7 @@
 
 ## Development Workflow
 
-All plugin work happens publicly on [`git.radiance.stilldeadco.de/ktquant/radiance-ktq`](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq) through issues, milestones, topic branches, and pull requests.
+All plugin work happens publicly on [`git.stilldeadco.de/ktquant/radiance-ktq`](https://git.stilldeadco.de/ktquant/radiance-ktq) through issues, milestones, topic branches, and pull requests.
 
 ### Claim an Issue First
 
@@ -73,7 +73,7 @@ Release helper commands (see [`docs/AUTOMATION.md`](docs/AUTOMATION.md)):
 
 `radiance-ktq` holds C++/HIP engine plugins, recipes, and serving configs. Quantization tooling and large model artifacts live in two companion locations:
 
-- **Tooling repository ([`ktquant/ktq-tooling`](https://git.radiance.stilldeadco.de/ktquant/ktq-tooling)):** calibration corpus builders (`calibration/`), Hessian/quantizer patches (`patches/`), local ladder runner (`ktq_ladder/`), QAT tooling (`ktq_qat/`), evaluation harness (`eval/`), and hygiene checks (`tools/check_hygiene.py`).
+- **Tooling repository ([`ktquant/ktq-tooling`](https://git.stilldeadco.de/ktquant/ktq-tooling)):** calibration corpus builders (`calibration/`), Hessian/quantizer patches (`patches/`), local ladder runner (`ktq_ladder/`), QAT tooling (`ktq_qat/`), evaluation harness (`eval/`), and hygiene checks (`tools/check_hygiene.py`).
 - **Shared artifact workspace (`ktq-shared/`):** frozen calibration tensors (`calibration/<model>/`), evaluation corpora and Radiance-native BF16 KLD references (`eval/`), and per-model basis ladders and sanitized reports (`models/<model>/`). Keep calibration datasets and evaluation benchmarks strictly separated.
 
 ## Plugin and Model Maturity Policy
@@ -110,7 +110,7 @@ Model families in `README.md` use four tiers (`Tier 1`, `Tier 2`, `Tier 3`, `Tie
 
 ### Delta Kernel Shadowing and Upstream Policy
 
-- **Tier 1 and Tier 2:** Shadowing stock `libr4d` ops in an OOT `libr4d_*` delta plugin is allowed when it delivers a verified speed or quality advantage. Submit general, non-KTQ RDNA 4 kernels upstream to [`radiance/radiance-ro`](https://git.radiance.stilldeadco.de/radiance/radiance-ro) in small PRs and drop the OOT override once upstream ships an equal or faster implementation.
+- **Tier 1 and Tier 2:** Shadowing stock `libr4d` ops in an OOT `libr4d_*` delta plugin is allowed when it delivers a verified speed or quality advantage. Submit general, non-KTQ RDNA 4 kernels upstream to [`radiance/radiance-ro`](https://git.stilldeadco.de/radiance/radiance-ro) in small PRs and drop the OOT override once upstream ships an equal or faster implementation.
 - **Tier 3 and Tier 4:** Target zero custom HIP (`libr4d_*`) plugins. Keep architecture plugins thin over stock `libr4d` and `ktqi`, and push missing general RDNA 4 ops upstream.
 
 ### Outside the 4 Model Tiers
