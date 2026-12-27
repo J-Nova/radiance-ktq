@@ -126,6 +126,20 @@ inline bool ktq_is_head_or_score_weight(const char* name) {
            ends_with(name, "score.weight");
 }
 
+/* Refuse a ktqi-encoded weight where a plugin requires plain BF16/F32 (for example token_embd or ssm_dt). */
+inline int ktq_check_not_ktqi(RadBuilder* b, const char* name, const char* tag = nullptr,
+                              const char* reason = "BF16/F32") {
+    RadEncoding enc{};
+    if (b && name && rad_weight_encoding(b, name, &enc, nullptr, nullptr) == RAD_OK &&
+        ktqi_encoding_is(&enc)) {
+        std::fprintf(stderr, "radiance: %s: '%s' must remain %s, not ktqi\n",
+                     (tag && *tag) ? tag : ktq_log_tag(), name,
+                     (reason && *reason) ? reason : "BF16/F32");
+        return RAD_E_DTYPE;
+    }
+    return RAD_OK;
+}
+
 inline int ktq_apply_prefill_env(const char* name, char* out) {
     const char* pre_env_name = "RADIANCE_KTQ_PREFILL";
     const char* pre_env = std::getenv("RADIANCE_KTQ_PREFILL");

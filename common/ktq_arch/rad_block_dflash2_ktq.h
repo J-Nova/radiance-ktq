@@ -132,12 +132,6 @@ namespace rad::ktq {
 
 using namespace rad::arch;
 
-/* Stock gemm_nt_q_multi (M <= 16, plain rotated i8a8h, group 128) toggle: enabled by default;
- * KTQ_FUSE_MULTI_GEMM=0 disables it cleanly for A/B testing. */
-inline bool dflash_fuse_multi_gemm_on() {
-    return ktq_fuse_multi_gemm_on();
-}
-
 /* Row-sharding rotated int8 (i8a8h / IQ8R / IQR) dflash.fc.weight across TP ranks + all_gather:
  * halves fc weight VRAM and HBM read traffic per rank on TP2/TP4. Enabled by default;
  * KTQ_DFLASH_SHARD_FC_I8=0 disables it cleanly for A/B testing. */
@@ -146,27 +140,13 @@ inline bool dflash_shard_fc_i8_on() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
-/* Overflow-safe least common multiple of two positive alignments. */
-inline int64_t dflash_align_lcm(int64_t a, int64_t b) {
-    if (a <= 0) return b;
-    if (b <= 0) return a;
-    int64_t x = a, y = b;
-    while (y != 0) {
-        const int64_t r = x % y;
-        x = y;
-        y = r;
-    }
-    const int64_t q = a / x;
-    return b > INT64_MAX / q ? a : q * b;
-}
-
 /* Minimum row alignment for row-sharding a rotated int8 or IQR DFlash2 linear (w_fc or w_gu).
  * Trellis weights require whole trellis runs along N (trellis.block[0], default 256). */
 inline int64_t dflash_w8h_row_align(const RadEncoding& e) {
     int64_t align = RAD_SCALE_GROUP;
     if (linear_w8h_form(e) == W8hForm::Trellis) {
         const RadEncPlane* tp = rad_enc_plane(&e, "trellis");
-        if (tp && tp->block[0] > 0) align = dflash_align_lcm(align, tp->block[0]);
+        if (tp && tp->block[0] > 0) align = ktq_i8_lcm(align, tp->block[0]);
     }
     return align;
 }
@@ -177,7 +157,7 @@ inline int64_t dflash_w8h_col_align(const RadEncoding& e) {
     const W8hForm form = linear_w8h_form(e);
     if (form == W8hForm::None) return RAD_SCALE_GROUP;
     int64_t align = linear_w8h_group(e);
-    if (form != W8hForm::I8) align = dflash_align_lcm(align, 256);
+    if (form != W8hForm::I8) align = ktq_i8_lcm(align, 256);
     return align;
 }
 
@@ -1074,7 +1054,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         if (any_dense_ckv)
             op_qc = dflash_decl_quant(b, qop, crows, g.n_embd, qgr, g.dtype, w.c, w.cq, w.cs);
     }
-    const bool multi_ok = cfg.fuse_multi_gemm && dflash_fuse_multi_gemm_on() && cfg.act_i8 &&
+    const bool multi_ok = cfg.fuse_multi_gemm && ktq_fuse_multi_gemm_on() && cfg.act_i8 &&
                           cfg.act_g8 == RAD_SCALE_GROUP && (g.n_embd % RAD_SCALE_GROUP) == 0 &&
                           (kvd % 16) == 0 && rad_op_declared(b, "gemm_nt_q_multi");
     auto is_plain_i8h = [&](const char* wn) -> bool {
@@ -1349,7 +1329,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         const bool fold_shape = (g.head_dim == 128 ||
                                  (g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0)) &&
                                 !std::strcmp(g.dtype, "bf16") && kv_ok;
-        if (cfg.fuse_qk && fold_shape && !g.rope_mc && g.yarn.factor == 0.0f &&
+        if (cfg.fuse_qk && fold_shape && !g.rope_mc && g.yarn.factor == 0.0f && g.llama3.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
             auto decl_qkr = [&](int64_t rows, int64_t nh, bool no_rope, int64_t bsz,
                                 rad_weight wq, rad_weight wk) {
@@ -2210,11 +2190,6 @@ struct Dflash2MetaOpts {
     void*       on_wire_ctx  = nullptr;
 };
 
-inline long long dflash2_meta_geti(const RadModelMeta* meta, const char* key,
-                                   long long dflt, bool speculators) {
-    return dflash_meta_geti(meta, key, dflt, speculators);
-}
-
 inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMeta* meta,
                                      const RadBuildCtx* ctx, const Geom& target,
                                      const Dflash2MetaOpts& o, Dflash2* df, Dflash2::Wire* dw_out,
@@ -2248,7 +2223,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
                     o.log_prefix, act);
             return RAD_E_UNSUPPORTED;
         }
-        if (dflash2_meta_geti(meta, "sample_from_anchor", 0, true)) {
+        if (dflash_meta_geti(meta, "sample_from_anchor", 0, true)) {
             fprintf(stderr, "%s: this DFlash2 drafter samples from its anchor row; the block's "
                             "anchor predicts nothing\n", o.log_prefix);
             return RAD_E_UNSUPPORTED;
@@ -2267,10 +2242,10 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
         dc.block      = trained;
         dc.tree_nodes = ctx->max_spec;
     }
-    dc.taps     = dflash2_meta_geti(meta, "conv_kernel_size", 2, o.speculators);
-    dc.group    = dflash2_meta_geti(meta, "conv_group_size", 16, o.speculators);
-    dc.sel_rank = dflash2_meta_geti(meta, "selector_rank", 0, o.speculators);
-    dc.sel_topk = dflash2_meta_geti(meta, "selector_top_k", 0, o.speculators);
+    dc.taps     = dflash_meta_geti(meta, "conv_kernel_size", 2, o.speculators);
+    dc.group    = dflash_meta_geti(meta, "conv_group_size", 16, o.speculators);
+    dc.sel_rank = dflash_meta_geti(meta, "selector_rank", 0, o.speculators);
+    dc.sel_topk = dflash_meta_geti(meta, "selector_top_k", 0, o.speculators);
     if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
         fprintf(stderr, "%s: the DFlash2 drafter states no selector geometry (rank %lld, top_k %lld)\n",
                 o.log_prefix, (long long)dc.sel_rank, (long long)dc.sel_topk);
@@ -2313,7 +2288,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
             const long long win = rad_meta_geti(meta, key, 0);
             std::snprintf(key, sizeof key, "%suse_sliding_window", lp);
             if (any_slide || rad_meta_geti(meta, key, 0))
-                dc.window = dflash2_meta_geti(meta, "swa_window_size", win, true);
+                dc.window = dflash_meta_geti(meta, "swa_window_size", win, true);
             const long long nc = rad_meta_geti(meta, "draft.sliding_window_non_causal", -1);
             dc.causal = nc >= 0 ? (nc ? 0 : 1) : (rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0);
         } else {
@@ -2449,18 +2424,18 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
                     saw_ff = true;
                     if (ktqi_encoding_is(&e)) {
                         want_split = true;
-                        ff_align = dflash_align_lcm(ff_align, 128);
+                        ff_align = ktq_i8_lcm(ff_align, 128);
                     } else if (dc.act_i8) {
-                        ff_align = dflash_align_lcm(ff_align, dflash_w8h_row_align(e));
+                        ff_align = ktq_i8_lcm(ff_align, dflash_w8h_row_align(e));
                     }
                 }
                 if (weight_enc(b, dn_wn, &e)) {
                     saw_ff = true;
                     if (ktqi_encoding_is(&e)) {
                         want_split = true;
-                        ff_align = dflash_align_lcm(ff_align, 128);
+                        ff_align = ktq_i8_lcm(ff_align, 128);
                     } else if (dc.act_i8) {
-                        ff_align = dflash_align_lcm(ff_align, dflash_w8h_col_align(e));
+                        ff_align = ktq_i8_lcm(ff_align, dflash_w8h_col_align(e));
                     }
                 }
             }
@@ -2468,18 +2443,16 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
             if (!saw_ff && dc.act_i8) {
                 RadEncoding fe{};
                 if (weight_enc(b, nm.f("dflash.fc.weight"), &fe)) {
-                    ff_align = dflash_align_lcm(ff_align, dflash_w8h_row_align(fe));
-                    ff_align = dflash_align_lcm(ff_align, dflash_w8h_col_align(fe));
+                    ff_align = ktq_i8_lcm(ff_align, dflash_w8h_row_align(fe));
+                    ff_align = ktq_i8_lcm(ff_align, dflash_w8h_col_align(fe));
                 }
             }
         }
         if (want_split && dg.n_ff_all % ff_align == 0 && dg.n_ff % ff_align != 0 &&
             dg.n_ff_all >= (int64_t)dg.world * ff_align) {
-            const int64_t nb = dg.n_ff_all / ff_align;
-            const int64_t base = nb / dg.world, extra = nb % dg.world;
-            const int64_t b0 = (int64_t)dg.rank * base + std::min<int64_t>(dg.rank, extra);
-            dc.ff_lo = b0 * ff_align;
-            dc.ff_hi = (b0 + base + (dg.rank < extra ? 1 : 0)) * ff_align;
+            const Span s = split_span(dg.n_ff_all / ff_align, dg.world, dg.rank);
+            dc.ff_lo = s.first * ff_align;
+            dc.ff_hi = (s.first + s.count) * ff_align;
             dg.n_ff = dc.ff_hi - dc.ff_lo;
         }
     }
@@ -2587,8 +2560,8 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
 
     RAD_ARCH_TRY(dflash_decl_drafter(b, "dflash2", ctx->max_spec, dc.block, dw.tokens, nodes,
                                      dc.full_mask ? 0 : dc.window,
-                                     (int32_t)dflash2_meta_geti(meta, "mask_token_id", -1,
-                                                                o.speculators),
+                                     (int32_t)dflash_meta_geti(meta, "mask_token_id", -1,
+                                                               o.speculators),
                                      o.log_prefix));
     if (o.tree && *o.tree) {
         RAD_ARCH_TRY(rad_drafter_tree(b, dw.parents));
