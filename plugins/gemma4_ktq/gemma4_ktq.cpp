@@ -3239,6 +3239,7 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
         RadEncoding lm_enc{};
         const bool lm_known = weight_enc(b, nm.f("mtp.output.weight"), &lm_enc);
         if (lm_known && rad::arch::linear_is_w8h(lm_enc)) {
+            fprintf(stderr, "radiance: gemma4_ktq: 'mtp.output.weight' is a rotated int8 weight; "
                             "the head is served as a ktqi, bf16, or plain int8/fp8 weight\n");
             return RAD_E_FORMAT;
         }
