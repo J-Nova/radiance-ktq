@@ -104,7 +104,7 @@ int launch_up(const RadArgs* a, RadStream s) {
     } else {
         if (!matrix(q8, RAD_F8E4M3, m.M, m.K, 16) || !matrix(as, RAD_F32, m.M, m.K / 32, 16)) return R4D_NO(RAD_E_SHAPE);
         m.ar = q8->stride[0]; m.asr = as->stride[0];
-        if (m.ar > 4096) return R4D_NO(RAD_E_STRIDE);
+        if (m.ar > 8192 || (uint64_t)m.M * (uint64_t)m.ar >= (1ULL << 32)) return R4D_NO(RAD_E_STRIDE);
         rc = heph_launch_prefill(true, (const uint8_t*)q8->data, (const float*)as->data, (const int32_t*)so->data, (const int32_t*)of->data, q->data, (float*)qs->data, m, s);
     }
     return rc == RAD_OK ? rc : R4D_NO(rc);
@@ -119,7 +119,7 @@ int launch_down(const RadArgs* a, RadStream s) {
     const RadTensor *q = operand(a, HEPH_DN_A), *as = operand(a, HEPH_DN_AS), *so = operand(a, HEPH_DN_SORTED), *of = operand(a, HEPH_DN_OFFSET), *y = operand(a, HEPH_DN_Y);
     if (!vector_i32(so, m.T) || !vector_i32(of, m.experts + 1) || !matrix(q, RAD_F8E4M3, m.T, m.K, 16) || !matrix(as, RAD_F32, m.T, m.K / 32, 16) || !matrix(y, RAD_BF16, m.T, m.N, 16)) return R4D_NO(RAD_E_SHAPE);
     m.ar = q->stride[0]; m.asr = as->stride[0]; m.yr = y->stride[0];
-    if (m.ar > 4096) return R4D_NO(RAD_E_STRIDE);
+    if (m.ar > 8192 || (m.M > HEPH_X_ROWS && (uint64_t)m.T * (uint64_t)m.ar >= (1ULL << 32))) return R4D_NO(RAD_E_STRIDE);
     rc = m.M <= HEPH_X_ROWS ? heph_launch_down((const uint8_t*)q->data, (const float*)as->data, (const int32_t*)so->data, (const int32_t*)of->data, (uint16_t*)y->data, m, r4d_geti_or(a, "chain", 0) != 0, s)
                             : heph_launch_prefill(false, (const uint8_t*)q->data, (const float*)as->data, (const int32_t*)so->data, (const int32_t*)of->data, y->data, nullptr, m, s);
     return rc == RAD_OK ? rc : R4D_NO(rc);
