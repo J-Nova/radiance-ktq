@@ -40,7 +40,7 @@ See [docs/ENVIRONMENT.md](ENVIRONMENT.md) for runtime variables and [docs/GLOSSA
 - `common/ktq_arch/`: Shared C++20 architecture helpers, fused dense/MoE/DFlash2 blocks, and kernel option resolvers.
 - `common/r4d_chain.h`: Shared ABI 53 GPU kernel chaining helpers.
 - `common/tests/`: Shared host unit test harness and claim stubs.
-- `plugins/`: One directory per plugin (`ktqi`, `ktquant`, `libr4d_bailing`, `libr4d_deepseek41`, `libr4d_gemma4`, `libr4d_hy4flash`, `libr4d_museglimmer`, `libr4d_nemochonk`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`, `bailing_ktq`, `deepseek41_ktq`, `gemma4_ktq`, `hyv4flash_ktq`, `museglimmer_ktq`, `nemochonk_ktq`, `nemotron35_decision_ktq`, `nemotron35_embed_ktq`, `nemotronh_ktq`, `qwen35_ktq`, `qwen4_ktq`, `ricursive_ktq`).
+- `plugins/`: One directory per plugin (`ktqi`, `ktqi_heph`, `ktquant`, `libr4d_bailing`, `libr4d_deepseek41`, `libr4d_gemma4`, `libr4d_hy4flash`, `libr4d_museglimmer`, `libr4d_nemochonk`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`, `bailing_ktq`, `deepseek41_ktq`, `gemma4_ktq`, `hyv4flash_ktq`, `museglimmer_ktq`, `nemochonk_ktq`, `nemotron35_decision_ktq`, `nemotron35_embed_ktq`, `nemotronh_ktq`, `qwen35_ktq`, `qwen4_ktq`, `ricursive_ktq`).
 - `examples/`: Serving YAMLs for unmodified stock Radiance `v2.13.0`.
 - `tools/`: Recipe/level tools, `verify_oot.sh`, `package_release.sh`, `release_oot.sh`, `smoke_docker_oot.sh`, `gpu_gate_oot.sh`, and ISA/spill audits.
 
@@ -133,6 +133,7 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 | `KTQ_BUILD_DEEPSEEK41` | `ON` | Build `plugins/deepseek41_ktq` (`deepseek41_ktq.so`) and `plugins/libr4d_deepseek41` (`libr4d_deepseek41.so`) |
 | `KTQ_BUILD_MUSEGLIMMER` | `ON` | Build `plugins/museglimmer_ktq` (`museglimmer_ktq.so`) and `plugins/libr4d_museglimmer` (`libr4d_museglimmer.so`) |
 | `KTQ_BUILD_NEMOCHONK` | `ON` | Build `plugins/nemochonk_ktq` (`nemochonk_ktq.so`) and `plugins/libr4d_nemochonk` (`libr4d_nemochonk.so`) |
+| `KTQ_BUILD_HEPH` | `${KTQ_BUILD_HIP}` | Build `plugins/ktqi_heph` (`ktqi_heph.so`), kernels for trellis-coded MXFP4 (HEPH) experts |
 | `KTQ_OOT_GFX12_TARGETS` | auto | Explicit `gfx12` target list (falls back to `RAD_GPU_TARGETS`, then `CMAKE_HIP_ARCHITECTURES`) |
 | `KTQI_ALIGN_PAGE` | `ON` | Align `ktqi` device functions to 4 KiB (`-falign-functions=4096`) |
 | `KTQI_BUILD_ID` | git hash | Override build ID reported by `ktqi.so` in `rad_plugin_info` |

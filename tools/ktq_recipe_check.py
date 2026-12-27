@@ -1520,7 +1520,7 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
 
 VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "nemochonk", "mistrallarge5", "ricursive", "gemma4", "hy4", "museglimmer", "mistral3", "ministral3", "deepseek41", "qwen4", "qwen4moe", "qwen4exp")
 KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
-KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "ktq_eblock", "rtn", "cast", "gptq", "awq", "copy")
+KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "ktq_eblock", "heph", "rtn", "cast", "gptq", "awq", "copy")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
 VALID_KTQI_CODEBOOKS = ("mad", "cub")
 VALID_KTQ_HPACK_OPTS = {"payload", "scale", "group", "ratio"}
@@ -1762,8 +1762,13 @@ def validate_ktq_eblock_opts(recipe, no, opts):
         sys.exit("%s:%d: invalid ktq_eblock exc=%r (expected a fraction in [0, 1])" % (recipe, no, opts["exc"]))
 
 
+def validate_heph_opts(recipe, no, opts):
+    if set(opts) != {"src"} or not opts["src"]:
+        sys.exit("%s:%d: a heph rule takes src=DIR and nothing else" % (recipe, no))
+
+
 def validate_recipe_file(path):
-    """Parse and statically validate syntax, quantizers, and ktqi/ktq_hpack/ktq_eblock options in a recipe file."""
+    """Parse and statically validate syntax, quantizers, and ktqi/ktq_hpack/ktq_eblock/heph options in a recipe file."""
     rules = parse_recipe(path)
     for no, _pattern, quant, opts in rules:
         if quant not in KNOWN_QUANTIZERS:
@@ -1774,6 +1779,8 @@ def validate_recipe_file(path):
             validate_ktq_hpack_opts(path, no, opts)
         elif quant == "ktq_eblock":
             validate_ktq_eblock_opts(path, no, opts)
+        elif quant == "heph":
+            validate_heph_opts(path, no, opts)
     return rules
 
 

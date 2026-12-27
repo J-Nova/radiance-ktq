@@ -14,6 +14,7 @@ Validated model recipes live in [`plugins/ktquant/recipes/`](recipes/README.md).
 - `rad_quant_at(1)`: `exl3i` (deprecated compatibility alias for `ktqi`, removed in `r0.9.0`).
 - `rad_quant_at(2)`: `ktq_hpack` (per-row lossless canonical Huffman packer for host lookup tables).
 - `rad_quant_at(3)`: `ktq_eblock` (lossless block packer for BF16 host lookup tables larger than memory).
+- `rad_quant_at(4)`: `heph` (packs a HEPH encode of routed MXFP4 experts into `heph.d1` records; nothing is quantized here).
 
 Recipe syntax:
 
@@ -150,13 +151,21 @@ Keep `blk.*.ssm_dt.weight` in BF16 for TP2/TP4 (see `recipes/nemotron-3.5-bolt-7
 
 Any tensor name that does not map to a KTQ rule declines with `RAD_E_UNSUPPORTED` so the next recipe rule handles it.
 
+## HEPH Experts (`heph`)
+
+```text
+blk.*.ffn_*_exps.*.weight heph src=$ENCODE
+```
+
+`src` is a directory with the encoder's shards (MXFP4 codes that lie on the trellis, E8M0 scales), an index, `config.json` and `heph.json` (the rate of each layer or expert); [`tools/heph_source.py`](tools/heph_source.py) makes the last three. A layer that `heph.json` does not list is declined, so the next rule decides it. Every weight is decoded again from the packed record and compared with the source; one difference stops the conversion. Layout: [`heph_quant.h`](heph_quant.h), record: [`common/heph/heph_record.h`](../../common/heph/heph_record.h). Serve the file with [`ktqi_heph`](../ktqi_heph/README.md).
+
 ## Validation Rules
 
 `ktqquant` validates every imported tensor strictly and refuses:
 
 - Invalid rates (`RAD_E_FORMAT`: `m` must be even in `2..128`).
 - Unknown or mismatched codebooks in options or `stamp.json`.
-- Unknown option keys in `ktqi`, `ktq_hpack` or `ktq_eblock` rules (`RAD_E_INVAL`).
+- Unknown option keys in `ktqi`, `ktq_hpack`, `ktq_eblock` or `heph` rules (`RAD_E_INVAL`).
 - `ktq_eblock` sources that are not BF16 values (`RAD_E_DTYPE`).
 - Tile counts that do not match the tensor dimensions.
 - A `rate=` option that disagrees with the source trellis width.
