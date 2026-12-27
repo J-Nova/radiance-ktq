@@ -2260,7 +2260,7 @@ void test_aq_sites_in_dense_and_moe() {
             assert(s2_wide.step_fail.empty() && report_lint(lint_step(b2, { &s2_wide })) == 0);
             int n_ag_wide = 0;
             for (const std::string& o : issued_ops(b2, s2_wide)) n_ag_wide += (o == "all_gather");
-            assert(n_ag_wide == 1);
+            assert(n_ag_wide == (r16 ? 1 : 0));
         }
     }
     printf("  -> OK (dense prefill/decode/TP2-overlap and MoE rmsnorm+gelu_mul AQ sites lint clean)\n");

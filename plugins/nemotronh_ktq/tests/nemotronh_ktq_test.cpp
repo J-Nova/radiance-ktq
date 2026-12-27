@@ -797,6 +797,7 @@ void test_lilicorr_head_modes() {
 
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(0, cs.world, 512, 7, 0);
+        ctx.max_seqs = 5;  /* sr = 35 > KTQI_SPAN_MAX_ROWS (32) exercises replicated full-vocab head */
         assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
         assert(b.drafter_name == "lilicorr");
         assert(b.drafter.kind == RAD_DRAFT_BLOCK);

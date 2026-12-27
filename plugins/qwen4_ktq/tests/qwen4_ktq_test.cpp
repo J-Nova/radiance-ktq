@@ -4272,16 +4272,16 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
         const RadModelMeta meta = mv.build("qwen4exp", 4, 2048, 16, 2, 256, 512);
         RadBuilder fb;
         RadBuildCtx ctx = make_ctx(0, 2, /*max_spec=*/2);
-        ctx.max_seqs = 8;
+        ctx.max_seqs = 12;
         ctx.max_tok = 64;
         REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         const auto& m = qwen4exp_ktq::g_model[0];
         CHECK(m.wt_lm_head.r16);
         CHECK(m.op_logits_span != 0 && m.op_logits_gather != 0);
-        CHECK_EQ(m.head_span_rows, (int64_t)16);
+        CHECK_EQ(m.head_span_rows, (int64_t)32);
         CHECK(m.mtp.op_logits_span != 0 && m.mtp.op_logits_gather != 0);
 
-        /* n_out = 8 <= 16 -> span + all_gather on trunk, and L = 2 <= 16 -> span + all_gather on MTP. */
+        /* n_out = 8 <= 32 -> span + all_gather on trunk, and L = 2 <= 32 -> span + all_gather on MTP. */
         const RadCtx rc_v8 = run_full_step(fb, 0, 2, 8, 8, RAD_PHASE_DECODE);
         CHECK(rc_v8.step_fail.empty());
         CHECK_EQ(count_issued_handle(rc_v8, m.op_logits_span), 1);
@@ -4295,13 +4295,20 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
         CHECK_EQ(count_issued_handle(rc_h, m.mtp.op_logits), 0);
         CHECK_LINT(fb, &rc_v8, &rc_h);
 
-        /* n_out = 20 > 16 falls back to full op_logits. */
+        /* n_out = 20 <= 32 takes span + all_gather; n_out = 34 > 32 falls back to full op_logits. */
         const RadCtx rc_v20 = run_full_step(fb, 0, 2, 24, 20, RAD_PHASE_PREFILL);
         CHECK(rc_v20.step_fail.empty());
         CHECK_LINT(fb, &rc_v20);
-        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits_span), 0);
-        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits_gather), 0);
-        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits), 1);
+        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits_span), 1);
+        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits_gather), 1);
+        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits), 0);
+
+        const RadCtx rc_v34 = run_full_step(fb, 0, 2, 36, 34, RAD_PHASE_PREFILL);
+        CHECK(rc_v34.step_fail.empty());
+        CHECK_LINT(fb, &rc_v34);
+        CHECK_EQ(count_issued_handle(rc_v34, m.op_logits_span), 0);
+        CHECK_EQ(count_issued_handle(rc_v34, m.op_logits_gather), 0);
+        CHECK_EQ(count_issued_handle(rc_v34, m.op_logits), 1);
         TEST_HEAD_KTQ = 0;
     }
 
