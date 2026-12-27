@@ -126,6 +126,31 @@ inline bool ktq_is_head_or_score_weight(const char* name) {
            ends_with(name, "score.weight");
 }
 
+inline int ktq_apply_prefill_env(const char* name, char* out) {
+    const char* pre_env_name = "RADIANCE_KTQ_PREFILL";
+    const char* pre_env = std::getenv("RADIANCE_KTQ_PREFILL");
+    if (!pre_env || pre_env[0] == '\0') {
+        pre_env_name = "RADIANCE_KTQ_FP8_PREFILL";
+        pre_env = std::getenv("RADIANCE_KTQ_FP8_PREFILL");
+    }
+    if (pre_env && pre_env[0] != '\0' && std::strcmp(pre_env, "0") != 0 &&
+        std::strcmp(pre_env, "off") != 0 && std::strcmp(pre_env, "f16") != 0) {
+        KtqAct a_env{};
+        if (ktq_act_parse(pre_env, &a_env) != 0 ||
+            (a_env.kind != KTQ_ACT_FP8T && a_env.kind != KTQ_ACT_FP8G &&
+             a_env.kind != KTQ_ACT_I8T && a_env.kind != KTQ_ACT_I8G)) {
+            std::fprintf(stderr,
+                         "radiance: %s: %s='%s': expected i8t, i8g<N>, fp8t, or fp8g<N> (or off)\n",
+                         ktq_log_tag(), pre_env_name, pre_env);
+            return RAD_E_FORMAT;
+        }
+        if (std::strcmp(out, "f16") == 0 && !ktq_is_head_or_score_weight(name)) {
+            ktq_act_str(&a_env, out);
+        }
+    }
+    return RAD_OK;
+}
+
 /* The mode of weight `name`: its key's value ("ktq.act.<name>", or legacy "exl3.act.<name>" until r0.9.0, issue #71),
  * "f16" when absent. When RADIANCE_KTQ_PREFILL (or compatibility alias RADIANCE_KTQ_FP8_PREFILL) is set to i8t, i8g<N>,
  * fp8t, or fp8g<N>, non-head weights whose container mode is "f16" upgrade to two-pass RDNA 4 INT8/FP8 prefill at
@@ -178,28 +203,7 @@ inline int ktq_act_of(const char* name, char* out) {
             ktq_act_str(&a, out);
         }
     }
-    const char* pre_env_name = "RADIANCE_KTQ_PREFILL";
-    const char* pre_env = std::getenv("RADIANCE_KTQ_PREFILL");
-    if (!pre_env || pre_env[0] == '\0') {
-        pre_env_name = "RADIANCE_KTQ_FP8_PREFILL";
-        pre_env = std::getenv("RADIANCE_KTQ_FP8_PREFILL");
-    }
-    if (pre_env && pre_env[0] != '\0' && std::strcmp(pre_env, "0") != 0 &&
-        std::strcmp(pre_env, "off") != 0 && std::strcmp(pre_env, "f16") != 0) {
-        KtqAct a_env{};
-        if (ktq_act_parse(pre_env, &a_env) != 0 ||
-            (a_env.kind != KTQ_ACT_FP8T && a_env.kind != KTQ_ACT_FP8G &&
-             a_env.kind != KTQ_ACT_I8T && a_env.kind != KTQ_ACT_I8G)) {
-            std::fprintf(stderr,
-                         "radiance: %s: %s='%s': expected i8t, i8g<N>, fp8t, or fp8g<N> (or off)\n",
-                         ktq_log_tag(), pre_env_name, pre_env);
-            return RAD_E_FORMAT;
-        }
-        if (std::strcmp(out, "f16") == 0 && !ktq_is_head_or_score_weight(name)) {
-            ktq_act_str(&a_env, out);
-        }
-    }
-    return RAD_OK;
+    return ktq_apply_prefill_env(name, out);
 }
 
 /* Declared names outlive the declare that made them (rad_arch.h Names); the helpers here have no Names in hand. The engine's
@@ -262,9 +266,20 @@ inline int ktq_act_same(const char* group, int layer, std::initializer_list<cons
     /* a group with an int8 member reads stock's int8 pair, whatever the metadata's mode: KtqI8In checks it whole */
     for (const KtqDenseWeight* w : ws) if (w->is_i8) return RAD_OK;
     const KtqDenseWeight* first = nullptr;
+    const KtqDenseWeight* first_nongrid = nullptr;
     for (const KtqDenseWeight* w : ws) {
-        /* Non-grid codebooks (cub) on plain f16 never join A8 groups; allow them beside a8g128 mad siblings. */
-        if (w->is_ktqi && !ktq_grid_cb(w->codebook) && std::strcmp(w->act, "f16") == 0) continue;
+        /* Non-grid codebooks (cub) on plain f16 or two-pass i8/fp8 prefill have no a8* grid mode;
+         * allow them beside a8g128 mad siblings while requiring cub siblings to match each other. */
+        if (w->is_ktqi && !ktq_grid_cb(w->codebook) &&
+            (std::strcmp(w->act, "f16") == 0 || ktq_act_is_twopass_prefill_str(w->act))) {
+            if (!first_nongrid) { first_nongrid = w; continue; }
+            if (std::strcmp(first_nongrid->act, w->act) != 0) {
+                std::fprintf(stderr, "radiance: %s: blk.%d %s: one activation mode a shared-input group, got '%s' and '%s'\n",
+                             ktq_log_tag(), layer, group, first_nongrid->act, w->act);
+                return RAD_E_FORMAT;
+            }
+            continue;
+        }
         if (!first) { first = w; continue; }
         if (std::strcmp(first->act, w->act) != 0) {
             std::fprintf(stderr, "radiance: %s: blk.%d %s: one activation mode a shared-input group, got '%s' and '%s'\n",
@@ -452,8 +467,9 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         if (ktq_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
         if (!ktq_grid_cb(cb) && (r16 || !ktq_act_is_twopass_prefill_str(out->act))) {
             /* Non-grid codebooks (cub) have no int8 grid: clamp integer a8* (and R16 heads) to f16,
-             * while preserving explicit i8t / i8g<N> / fp8t / fp8g<N> two-pass prefill modes. */
+             * then honor RADIANCE_KTQ_PREFILL on non-head non-R16 body weights. */
             std::snprintf(out->act, sizeof out->act, "f16");
+            if (!r16 && ktq_apply_prefill_env(name, out->act) != RAD_OK) return RAD_E_FORMAT;
         }
 
         /* ktqi_dense takes K and N in whole 128-feature blocks (the rank's extents at tp > 1) */
@@ -754,7 +770,6 @@ struct KtqAq {
             all_i8g128 = all_i8g128 && ktq_aq_i8g128_weight(*w);
             all_f16 = all_f16 && ktq_aq_f16_weight(*w);
             if (!all_a8 && !all_f16) return RAD_OK;
-            if (!all_a8g128 && !all_i8g128) all_a8 = false;
             if (n + (w->w_suh1 ? 2 : 1) > KTQI_AQ_MAX_PLANES) return RAD_OK;
             s[n++] = w->w_suh;
             if (w->w_suh1) s[n++] = w->w_suh1;
@@ -814,7 +829,9 @@ struct KtqAq {
         else if (h_buf)      rad::arch::rw(b, o, { x_buf }, { aq_buf, h_buf });
         else                 rad::arch::rw(b, o, { x_buf }, { aq_buf });
         op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
-        min_rows = all_i8g128 ? ktq_i8_min_rows() : ktq_aq_min_rows();
+        min_rows = all_a8g128 ? ktq_aq_min_rows()
+                 : all_i8g128 ? ktq_i8_min_rows()
+                              : std::max<int64_t>(ktq_aq_min_rows(), ktq_i8_min_rows());
         this->max_tok = max_tok; this->K = K; this->x_width = pair_x ? 2 * K : K;
         this->eps = eps; this->wadd = wadd;
         /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad a8g128 */
@@ -850,7 +867,7 @@ struct KtqAq {
         const bool trivial_m1 = (std::strcmp(pre, "none") == 0 && n == 1);
         const int64_t f16_lo = (all_mad || op_xb != 0 || trivial_m1)
                                    ? (int64_t)(KTQI_AQ_XB_ISSUE_ROWS + 1) : 1;
-        if ((all_mad || all_i8g128) && ktq_aq_f16_enabled() && ab->name_f16 && min_rows > f16_lo) {
+        if (all_a8 && ktq_aq_f16_enabled() && ab->name_f16 && min_rows > f16_lo) {
             const int64_t lo = f16_lo;
             const int64_t hi = std::min<int64_t>(std::min<int64_t>(max_tok, min_rows - 1), ab->rows_f16);
             if (hi >= lo) {

@@ -925,7 +925,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     const int aq_f16 = aq_on && aq->dtype == RAD_F16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
                        (kind == KTQ_ACT_F16 ||
                         (act_is_twopass(kind) && q.g.T < twopass_min_rows(kind)) ||
-                        (!act_is_twopass(kind) && q.g.T < a8_min_rows() && !i8v_band));
+                        (!act_is_twopass(kind) && q.g.T < a8_min_rows()));
     /* version 4: a mad a8g128 launch of 1 .. KTQI_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && !aq_f16 && cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
     /* INT8 VERIFY: from KTQI_AQ_I8V_MIN_ROWS rows below the A8 threshold aq is the int8 form, read by nt_pass_i8 */

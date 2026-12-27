@@ -59,6 +59,7 @@ extern "C" int ktqi_fp8_gemm(const KtqiFp8Args* a, void* stream) {
   p.mats = (uint32_t)a->mats;
   p.y_pitch = (uint32_t)a->y_pitch;
   p.y_dt = (uint32_t)a->y_dt;
+  p.group_m = fp8_group_m(p.K, p.mats);
   p.C = 0.08838834764831845f;   // 1 / sqrt(128)
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);

@@ -304,7 +304,7 @@ static __device__ __forceinline__ void ktqi_fp8_gemmd_body(ktqi_fp8_tile::Tile p
   if (by >= p.gn) return;
   constexpr int kWaves = (int)(PWA * ktqi_fp8_tile::kPWW);
   uint32_t bm, bn;
-  ktqi_fp8_tile::raster(bx, by, bm, bn, p.gn);
+  ktqi_fp8_tile::raster(bx, by, bm, bn, p.gn, p.group_m);
   unsigned* const c = ctl + 3u * bn;
   __shared__ unsigned s_v;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
@@ -396,6 +396,7 @@ static int fp8_gemmd_go(const KtqiFp8Args* a, unsigned* ctl, void* stream) {
   p.mats = (uint32_t)a->mats;
   p.y_pitch = (uint32_t)a->y_pitch;
   p.y_dt = (uint32_t)a->y_dt;
+  p.group_m = fp8_group_m(p.K, p.mats);
   p.C = 0.08838834764831845f;
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);
