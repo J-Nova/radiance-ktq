@@ -92,6 +92,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Names& nm = m.nm;
     const int64_t E = g.n_embd;
 
+    /* Keep output.weight in nemotron35_decision_ktq's KtqKernelOptsScope after declare_trunk() returns. */
+    const KtqKernelOpts kopt = ktq_kernel_opts_build(
+        b, meta, "nemotron35_decision_ktq", (int)g.n_layer,
+        {"blk.%d.attn_q.weight", "blk.%d.attn_k.weight", "blk.%d.attn_v.weight",
+         "blk.%d.attn_o.weight", "blk.%d.ffn_gate_up.weight", "blk.%d.ffn_down.weight"},
+        [&](const char* pat, int l) { return nm.f(pat, l); },
+        /*note=*/false);
+    KtqKernelOptsScope kopt_scope(&kopt);
+
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("lm_head.weight")));
     RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), g.n_vocab, E, RAD_SHARD_NONE,
                                  grp_model(), 0, nullptr, &m.wt_head, 1));
