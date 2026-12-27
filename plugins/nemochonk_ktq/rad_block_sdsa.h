@@ -1019,6 +1019,11 @@ struct Sdsa {
                                    { w.o_sh_x, w.o_sh_q8, w.o_sh_s8 });
                 op_o_exch = rw(b, ho, { w.o_sh_q8, w.o_sh_s8 }, { w.attn.q8, w.attn.s8 });
                 RAD_ARCH_TRY(rad_op_reads(b, op_attn_sh_oq, RAD_BUFS(w.iqq, w.iqs, w.gate)));
+                /* step()'s two lanes run the query exchange beside the indexer: `q_sh` is live
+                 * from the indexer's first launch on (the rest of what the exchanges touch is
+                 * live there already, or marked for two lanes with the routing). */
+                for (const rad_op h : { op_kv_store, op_idx_k_store, op_score })
+                    if (h) RAD_ARCH_TRY(rad_op_reads(b, h, RAD_BUFS(w.q_sh)));
                 if (multi_chunk)
                     RAD_ARCH_TRY(rad_op_reads(b, op_attn_sh_oq,
                                               RAD_BUFS(w.cu_step, w.cu_part)));
@@ -1095,7 +1100,15 @@ struct Sdsa {
         return true;
     }
 
-    void step(RadCtx* ctx, const RadBatch* batch) const {
+    /* `beside(ctx, arg)`, given only where lane 1 may be used (a prefill of the trunk): work that
+     * touches nothing of this block. With it the row-sharded prefill puts its two exchanges, which
+     * mostly wait for the link, on lane 1: the query rows beside the indexer, the outputs beside
+     * `beside`. Every rank takes the same branch, so the collectives keep their order and lane.
+     * `mid(ctx, arg, k)`, given only on a decode step: two launches of the caller's, the second
+     * behind the first, that touch nothing of this block. Part 0 comes behind the dense prep or the
+     * scores, part 1 behind the attention: a recorded pass runs each beside the one before it. */
+    void step(RadCtx* ctx, const RadBatch* batch, void (*beside)(RadCtx*, void*) = nullptr,
+              void* arg = nullptr, void (*mid)(RadCtx*, void*, int) = nullptr) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
@@ -1135,6 +1148,14 @@ struct Sdsa {
                                   (cb->block_table_pitch * core_bs <= kTopk);
         const bool use_dense_prep = !cb->stream && dense_bypass && op_dense_prep && T <= 64;
         const bool use_sparse_prep = !cb->stream && !dense_bypass && op_sparse_prep && T <= 64;
+        bool q_ahead = false;          /* lane 1 carries the query exchange */
+        if (beside && row_sh.active && rad_lane_join(ctx, 0, 1) == RAD_OK &&
+            rad_lane(ctx, 1) == RAD_OK) {
+            RAD_ISSUE_N(ctx, op_q_exch, T, bcol(w.qkv, 0, local_q, T),
+                        brows(w.q_sh, row_sh.sh_rows));
+            q_ahead = true;
+        }
+        if (beside) rad_lane(ctx, 0);
         if (use_dense_prep) {
             RAD_ISSUE_N(ctx, op_dense_prep, T,
                         bcol(w.qkv, local_q, 2 * kHeadDim, T),
@@ -1146,6 +1167,7 @@ struct Sdsa {
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         brows(w.slots, T), brows(w.length, T));
+            if (mid) mid(ctx, arg, 0);
         } else {
             if (!use_sparse_prep) {
                 if (!store_core(ctx, cb, T, false)) return;
@@ -1324,6 +1346,7 @@ struct Sdsa {
                             praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                             praw(batch->positions + r0, RAD_I32, rn), cu_opd,
                             sc_opd, RAD_NONE);
+                if (mid && r0 == row_begin) mid(ctx, arg, 0);
                 const RadOperand dst_slots = dec_sh.active
                     ? brow_slice(w.slots_sh, r0 - row_begin, rn, kTopk)
                     : brow_slice(w.slots, r0, rn, kTopk);
@@ -1354,17 +1377,25 @@ struct Sdsa {
         /* 6. Attention, wo, and the reduction. */
         const bool wo_uses_oq = wo.i8 && wo.i8_rot && !wo.reads_x;
         if (row_sh.active) {
-            RAD_ISSUE_N(ctx, op_q_exch, T, bcol(w.qkv, 0, local_q, T),
-                        brows(w.q_sh, row_sh.sh_rows));
+            if (q_ahead) rad_lane_join(ctx, 1, 0);
+            else RAD_ISSUE_N(ctx, op_q_exch, T, bcol(w.qkv, 0, local_q, T),
+                             brows(w.q_sh, row_sh.sh_rows));
             RAD_ISSUE_N(ctx, op_attn_sh_oq, row_sh.rn,
                         brows(w.q_sh, row_sh.rn), kv_cache(caches.core, layer),
                         brow_slice(w.slots, row_sh.r0, row_sh.rn, kTopk),
                         brow_slice(w.length, row_sh.r0, row_sh.rn, 1),
                         brows(w.o_sh_x, row_sh.rn), brows(w.o_sh_q8, row_sh.rn),
                         brows(w.o_sh_s8, row_sh.rn));
+            const bool o_beside = q_ahead && rad_lane_join(ctx, 0, 1) == RAD_OK &&
+                                  rad_lane(ctx, 1) == RAD_OK;
             RAD_ISSUE_N(ctx, op_o_exch, T,
                         brows(w.o_sh_q8, row_sh.sh_rows), brows(w.o_sh_s8, row_sh.sh_rows),
                         brows(w.attn.q8, T), brows(w.attn.s8, T));
+            if (o_beside) {
+                rad_lane(ctx, 0);
+                beside(ctx, arg);
+                rad_lane_join(ctx, 1, 0);
+            }
         } else if (wo_uses_oq && op_attn_oq && T <= attn_oq_max_rows) {
             RAD_ISSUE_N(ctx, op_attn_oq, T,
                         bcol(w.qkv, 0, local_q, T), kv_cache(caches.core, layer),
@@ -1381,6 +1412,7 @@ struct Sdsa {
                         brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T));
             if (!wo.bf16 && !wo.is_ktqi) attn_quant.step(ctx, T);
         }
+        if (mid) mid(ctx, arg, 1);
         if (cb->stream) kv_stage_next(ctx, caches.core, layer);
         wo.step(ctx, w.attn, w.out, T);
         if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);

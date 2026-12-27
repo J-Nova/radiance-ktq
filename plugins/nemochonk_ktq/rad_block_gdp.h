@@ -144,8 +144,11 @@ struct GdpQ {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    /* `beside(c, arg)`: other work the caller issues right before the prefill rows' gdp_chunk,
-     * whose serial scan leaves most of the card idle. Not called on a step without prefill rows. */
+    /* `beside(c, arg)`: other work the caller issues next to the recurrence, which leaves most of
+     * the card idle: right before the prefill rows' gdp_chunk, or right behind the fused decode
+     * update. That work reads nothing of this block, so a recorded pass runs it beside the update
+     * on the same lane (the core's overlap analysis); behind gdp_out it could not. Called at most
+     * once, and not on a mixed step without prefill rows. */
     void step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*, void*) = nullptr,
               void* arg = nullptr) const;
     /* Pure-prefill single-sequence row slice [r0, r0 + rn) over device cu_piece = {0, rn}.
@@ -515,6 +518,7 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*,
                         brows(w.h.x, rows), RAD_W(w_ab), z, RAD_W(w_gain),
                         f22_bf16_out ? RAD_NONE : brows(w.o.q8, rows),
                         f22_bf16_out ? RAD_NONE : brows(w.o.s8, rows));
+            if (beside && D == S) beside(c, arg);
         } else {
             RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
                         kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, accepted,
