@@ -1282,7 +1282,11 @@ static void test_row_flags(void) {
     const int n0 = CHECKS;
     int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, up4 = -1, dg = -1, ur = -1, dr = -1, drg = -1;
     const int n = rad_kernel_count();
+#ifdef KTQ_SKIP_EBLOCK_OP
+    check(n == 30, "rows.c: the table's count (32 - 2 embed_lookup_eblock rows)");
+#else
     check(n == 32, "rows.c: the table's count");
+#endif
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const int ch = rad_kernel_chain(i);
@@ -1327,12 +1331,22 @@ static void test_row_flags(void) {
               !rad_kernel_concurrent(22) && !rad_kernel_concurrent(23) && !rad_kernel_concurrent(24) &&
               !rad_kernel_concurrent(25) && !rad_kernel_concurrent(26),
           "the host MoE references stay ordered");
+#ifdef KTQ_SKIP_EBLOCK_OP
+    check(!rad_kernel_concurrent(28) && !rad_kernel_concurrent(29),
+          "the host MoE gather references stay ordered (no eblock rows)");
+#else
     check(!rad_kernel_concurrent(30) && !rad_kernel_concurrent(31),
           "the host MoE gather references stay ordered");
+#endif
     check(rad_kernel_reference(19) && rad_kernel_reference(20) && rad_kernel_reference(21) &&
               rad_kernel_reference(22) && rad_kernel_reference(23) && rad_kernel_reference(24) &&
+#ifdef KTQ_SKIP_EBLOCK_OP
+              rad_kernel_reference(25) && rad_kernel_reference(26) && rad_kernel_reference(28) &&
+              rad_kernel_reference(29),
+#else
               rad_kernel_reference(25) && rad_kernel_reference(26) && rad_kernel_reference(30) &&
               rad_kernel_reference(31),
+#endif
           "the host MoE rows are marked as references");
     /* chain parameter forwarding on dense and mad GEMV launches */
     {
@@ -5328,7 +5342,11 @@ static void test_fp8_host(void) {
         const RadKernelInfo* rgu = row_named("ktqi_moe_gate_up");
         const RadKernelInfo* rdn = row_named("ktqi_moe_down");
         const RadKernelInfo* reb = row_named("embed_eblock_gather");
+#ifdef KTQ_SKIP_EBLOCK_OP
+        check(reb == NULL, "embed_eblock_gather omitted under KTQ_SKIP_EBLOCK_OP (SDK owns it)");
+#else
         check(reb != NULL && reb->domain == RAD_DOMAIN_DEVICE, "embed_eblock_gather device row registered");
+#endif
         if (rgu && rdn) {
             const int64_t E = 8, top_k = 2, W = 256, D = 512, M = 256, T = M * top_k;
             const int m = 80; /* K5.0 */
