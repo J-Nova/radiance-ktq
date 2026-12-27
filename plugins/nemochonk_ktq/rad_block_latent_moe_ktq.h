@@ -95,6 +95,7 @@ struct NemoChonkRelu2Mlp {
     int64_t    n_ff = 0, n_embd = 0, up_relu2_rows = 0;
     bool       sharded = false;
     bool       own_reduce = true;
+    rad::ktq::KtqAqBuf*     aq_buf = nullptr;
     rad::ktq::KtqNtPrepBuf* nt_prep_buf = nullptr;
 
     static bool want_fuse_up_relu2() {
@@ -170,6 +171,7 @@ struct NemoChonkRelu2Mlp {
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", up_base), n_ff, g.n_embd));
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", down_base), g.n_embd, n_ff));
         const RadWeightGroup grp = grp_layer(layer);
+        up.aq_buf = aq_buf;
         up.nt_prep_buf = nt_prep_buf;
         RAD_ARCH_TRY(up.declare(b, nm, g, up_base, n_ff, g.n_embd,
                                 do_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp,
@@ -244,6 +246,7 @@ struct NemoChonkRelu2Mlp {
                 }
             }
         }
+        down.aq_buf = aq_buf;
         down.nt_prep_buf = nt_prep_buf;
         RAD_ARCH_TRY(down.declare(b, nm, g, down_base, g.n_embd, n_ff,
                                   do_shard ? RAD_SHARD_COL : RAD_SHARD_NONE, grp,
@@ -303,6 +306,7 @@ struct NemoChonkDense {
         rad_buf out = 0;   /* [max_tok, embd]      bf16, the update; set by the caller */
         rad_buf up = 0;    /* [max_tok, dense_ff]  bf16, w1's output */
         ActQ    ff{};      /* [max_tok, dense_ff]  the clamped relu^2 (+ codes for a quantised w2) */
+        rad::ktq::KtqAqBuf*     aq = nullptr;
         rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
     };
     Geom              g{};
@@ -355,6 +359,7 @@ struct NemoChonkDense {
                 return legacy;
             return stem;
         };
+        mlp.aq_buf = w.aq;
         mlp.nt_prep_buf = w.nt_prep;
         return mlp.declare(b, nm, g, l, res(up_buf), res(dn_buf),
                            nm.ckpt("%s.ffn.ffn.w1.weight", pre),
@@ -402,6 +407,8 @@ struct NemoChonkMoe {
         /* The routed arm's planes (logits, ids, f32 ew, eoff, ecnt, sorted, egu, eff at group 32,
          * edn); its `h` and `route` are set at declare. */
         MoeQKTQ::Wire moe{};
+        rad::ktq::KtqAqBuf*     aq = nullptr;
+        rad::ktq::KtqAqBuf*     aq_route = nullptr;
         rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
         rad::ktq::KtqNtPrepBuf* nt_prep_route = nullptr;
     };
@@ -813,6 +820,7 @@ struct NemoChonkMoe {
         const char* fc1_src = nm.ckpt("%s.routed_expert_down_proj.weight", pre);
         if (!fc1.mapped) RAD_ARCH_TRY(fc1.probe(b, nm, g, lat_in, { fc1_src }));
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", lat_in), s.latent, s.embd));
+        fc1.aq_buf = w.aq_route ? w.aq_route : w.aq;
         fc1.nt_prep_buf = w.nt_prep_route ? w.nt_prep_route : w.nt_prep;
         RAD_ARCH_TRY(fc1.declare(b, nm, g, lat_in, s.latent, s.embd,
                                  RAD_SHARD_NONE, grp, { fc1_src }, w.shortcut, w.lat.x));
@@ -1148,6 +1156,7 @@ struct NemoChonkMoe {
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", fc2_base), s.embd,
                                          fc2_sharded ? (s.latent / g.world) : s.latent));
         op_fc2_ar = 0;
+        fc2.aq_buf = w.aq;
         fc2.nt_prep_buf = w.nt_prep;
         if (fc2_sharded) {
             const int64_t k_loc = s.latent / g.world;
@@ -1166,6 +1175,7 @@ struct NemoChonkMoe {
 
         /* ---- the shared expert over ffn_in, and the combine. */
         shared.own_reduce = shared_own_reduce || cfg.combine;
+        shared.aq_buf = w.aq;
         shared.nt_prep_buf = w.nt_prep;
         RAD_ARCH_TRY(shared.declare(b, nm, g, layer, sh_up, sh_dn,
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),

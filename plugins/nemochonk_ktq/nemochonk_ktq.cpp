@@ -451,6 +451,9 @@ struct Model {
     bool                 want_mtp_ws = false;
     bool                 can_mtp_ws = false;
     int64_t              mtp_sff_align = RAD_SCALE_GROUP;
+    bool                 any_ktqi = false;
+    rad::ktq::KtqAqBuf   aq{};
+    rad::ktq::KtqAqBuf   aq_route{};
     rad::ktq::KtqNtPrepBuf nt_prep_buf{};
     rad::ktq::KtqNtPrepBuf nt_prep_route_buf{};
     /* An int8 trunk (i8 codes, a scale per 128 or IQ8R's 256 of K), from the first dense FFN's w2;
@@ -847,8 +850,10 @@ static bool linear_needs_bf16_x(RadBuilder* b, const LinearQ& lin, const ActQ& a
  * alignment requirements. */
 static int probe_trunk(RadBuilder* b, Model& m) {
     bool any_i8 = false;
+    bool any_ktqi = false;
     int64_t first_i8_g8 = RAD_SCALE_GROUP;
     auto note_i8 = [&](const NemoLinKTQ& lin) {
+        if (lin.is_ktqi) any_ktqi = true;
         if (lin.probed_i8) {
             if (!any_i8) first_i8_g8 = lin.probed_g8;
             any_i8 = true;
@@ -977,6 +982,7 @@ static int probe_trunk(RadBuilder* b, Model& m) {
         break;
     }
 
+    m.any_ktqi = m.any_ktqi || any_ktqi;
     m.trunk_i8 = any_i8;
     m.g.w_bf16 = !any_i8;
     if (any_i8) {
@@ -1054,6 +1060,95 @@ static int probe_trunk(RadBuilder* b, Model& m) {
     }
     m.mtp_sff_align = m.sff_align;
     return RAD_OK;
+}
+
+/* Fallback scan for mixed containers where layer 0 is BF16/IQ8R while later layers or MTP carry
+ * non-head ktqi trunk linears. */
+static bool has_any_ktqi_linear(RadBuilder* b, const Model& m) {
+    auto is_ktqi_name = [&](const char* name) {
+        RadEncoding e{};
+        return name && weight_enc(b, name, &e) && ktqi_encoding_is(&e);
+    };
+    Names& nm = const_cast<Names&>(m.nm);
+    for (const Layer& lay : m.layers) {
+        const Block& bl = lay.bl;
+        if (bl.mixer == 'M') {
+            const int i = bl.mix;
+            for (const char* wname : {
+                     nm.f("blk.%d.gdp_in.weight", i),
+                     nm.f("blk.%d.gdp_out.weight", i),
+                     nm.ckpt("layers.%d.attention.wq.weight", i),
+                     nm.ckpt("layers.%d.attention.wk.weight", i),
+                     nm.ckpt("layers.%d.attention.wv.weight", i),
+                     nm.ckpt("layers.%d.attention.wo_gate.weight", i),
+                     nm.ckpt("layers.%d.attention.wo.weight", i),
+                 }) {
+                if (is_ktqi_name(wname)) return true;
+            }
+        } else {
+            const int i = bl.mix;
+            for (const char* wname : {
+                     nm.f("blk.%d.attn_qkv.weight", i),
+                     nm.f("blk.%d.attn_idx_wq_b.weight", i),
+                     nm.f("blk.%d.attn_output.weight", i),
+                     nm.ckpt("layers.%d.attention.wq.weight", i),
+                     nm.ckpt("layers.%d.attention.indexer.wq_b.weight", i),
+                     nm.ckpt("layers.%d.attention.wo.weight", i),
+                 }) {
+                if (is_ktqi_name(wname)) return true;
+            }
+        }
+        if (bl.ffn == '-') {
+            const int j = bl.ffn_at;
+            for (const char* wname : {
+                     nm.f("blk.%d.ffn_up.weight", j),
+                     nm.f("blk.%d.ffn_down.weight", j),
+                     nm.ckpt("layers.%d.ffn.ffn.w1.weight", j),
+                     nm.ckpt("layers.%d.ffn.ffn.w2.weight", j),
+                 }) {
+                if (is_ktqi_name(wname)) return true;
+            }
+        } else if (bl.ffn == 'E') {
+            const int j = bl.ffn_at;
+            for (const char* wname : {
+                     nm.f("blk.%d.ffn_latent_in.weight", j),
+                     nm.f("blk.%d.ffn_latent_out.weight", j),
+                     nm.f("blk.%d.ffn_up_shexp.weight", j),
+                     nm.f("blk.%d.ffn_down_shexp.weight", j),
+                     nm.ckpt("layers.%d.routed_expert_down_proj.weight", j),
+                     nm.ckpt("layers.%d.routed_expert_up_proj.weight", j),
+                     nm.ckpt("layers.%d.shared_experts.w1.weight", j),
+                     nm.ckpt("layers.%d.shared_experts.w2.weight", j),
+                 }) {
+                if (is_ktqi_name(wname)) return true;
+            }
+        }
+    }
+    if (m.want_mtp) {
+        const int ml = (int)m.s.n_sub;
+        Names& mnm = const_cast<Names&>(m.mtp.nm);
+        for (const char* wname : {
+                 mnm.f("eh_proj.weight"),
+                 mnm.ckpt("mtp_linear.weight"),
+                 mnm.f("blk.%d.attn_qkv.weight", ml),
+                 mnm.f("blk.%d.attn_idx_wq_b.weight", ml),
+                 mnm.f("blk.%d.attn_output.weight", ml),
+                 mnm.f("blk.%d.ffn_latent_in.weight", ml),
+                 mnm.f("blk.%d.ffn_latent_out.weight", ml),
+                 mnm.f("blk.%d.ffn_up_shexp.weight", ml),
+                 mnm.f("blk.%d.ffn_down_shexp.weight", ml),
+                 mnm.ckpt("%s.attention.wq.weight", Ml5Mtp::kPre),
+                 mnm.ckpt("%s.attention.indexer.wq_b.weight", Ml5Mtp::kPre),
+                 mnm.ckpt("%s.attention.wo.weight", Ml5Mtp::kPre),
+                 mnm.ckpt("%s.routed_expert_down_proj.weight", Ml5Mtp::kPre),
+                 mnm.ckpt("%s.routed_expert_up_proj.weight", Ml5Mtp::kPre),
+                 mnm.ckpt("%s.shared_experts.w1.weight", Ml5Mtp::kPre),
+                 mnm.ckpt("%s.shared_experts.w2.weight", Ml5Mtp::kPre),
+             }) {
+            if (is_ktqi_name(wname)) return true;
+        }
+    }
+    return false;
 }
 
 /* Probe dense down projections so dead BF16 dense.ff planes are omitted when every dense layer
@@ -1241,11 +1336,18 @@ static int buffers(RadBuilder* b, Model& m) {
                            g, m.moe_shape.shared_ff, NemoChonkRelu2Mlp::want_shard_shared(),
                            m.sff_align)
                      : 0;
+        const int64_t mtp_sff_loc =
+            m.want_mtp ? NemoChonkRelu2Mlp::local_width(
+                             g, m.mtp_moe_shape.shared_ff, NemoChonkRelu2Mlp::want_shard_shared(),
+                             m.mtp_sff_align)
+                       : 0;
         const int64_t max_k = std::max<int64_t>({
             m.want_mtp ? 2 * E : E,
             dff_loc,
             sff_loc,
+            mtp_sff_loc,
             need_moe ? m.moe_shape.latent : 0,
+            m.want_mtp ? m.mtp_moe_shape.latent : 0,
             s.n_gdp ? m.gdp_cfg.z_dim() : 0,
             need_sdsa ? ((g.n_head_all * Sdsa::kHeadDim) / g.world) : 0,
         });
@@ -1255,10 +1357,38 @@ static int buffers(RadBuilder* b, Model& m) {
         m.nt_prep_route_buf.name = nm.f("ktq.nt_prep_route");
         m.nt_prep_route_buf.rows = T;
         m.nt_prep_route_buf.width = ((2 * E + 127) / 128) * 128;
+        if (m.any_ktqi) {
+            const int64_t f16_cap = std::max<int64_t>(
+                rad::ktq::ktq_aq_f16_max_rows(),
+                std::max<int64_t>((int64_t)(KTQI_FP8_MIN_ROWS - 1),
+                                  rad::ktq::ktq_twopass_min_rows("i8g128") - 1));
+            m.aq.name = nm.f("ktq.aq");
+            m.aq.rows = T;
+            m.aq.width = rad::ktq::ktq_aq_row_width({ { max_k, 2 } });
+            m.aq.name_xb = nm.f("ktq.aq_xb");
+            m.aq.rows_xb = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
+            m.aq.width_xb = rad::ktq::ktq_aq_xb_row_width({ { max_k, 2 } });
+            m.aq.name_f16 = nm.f("ktq.aq_f16");
+            m.aq.rows_f16 = std::min<int64_t>(T, f16_cap);
+            m.aq.width_f16 = rad::ktq::ktq_aq_f16_row_width({ { max_k, 2 } });
+            m.aq.allow_f16_weights = true;
+
+            m.aq_route.name = nm.f("ktq.aq_route");
+            m.aq_route.rows = T;
+            m.aq_route.width = rad::ktq::ktq_aq_row_width({ { E, 2 } });
+            m.aq_route.name_xb = nm.f("ktq.aq_route_xb");
+            m.aq_route.rows_xb = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
+            m.aq_route.width_xb = rad::ktq::ktq_aq_xb_row_width({ { E, 2 } });
+            m.aq_route.name_f16 = nm.f("ktq.aq_route_f16");
+            m.aq_route.rows_f16 = std::min<int64_t>(T, f16_cap);
+            m.aq_route.width_f16 = rad::ktq::ktq_aq_f16_row_width({ { E, 2 } });
+            m.aq_route.allow_f16_weights = true;
+        }
     }
     if (s.n_gdp) {
         m.gdp_wire.h = m.act;
         m.gdp_wire.out = m.y;
+        m.gdp_wire.aq = m.any_ktqi ? &m.aq : nullptr;
         m.gdp_wire.nt_prep = &m.nt_prep_buf;
         const bool gdp_o_i8 = m.gdp_out_i8 && m.gdp_out_g8 > 0 &&
                               (m.gdp_cfg.z_dim() % m.gdp_out_g8) == 0;
@@ -1267,12 +1397,14 @@ static int buffers(RadBuilder* b, Model& m) {
     if (need_sdsa) {
         m.sdsa_wire.in = m.act;
         m.sdsa_wire.out = m.y;
+        m.sdsa_wire.aq = m.any_ktqi ? &m.aq : nullptr;
         m.sdsa_wire.nt_prep = &m.nt_prep_buf;
         RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire, s.idx_heads));
     }
     if (s.n_dense) {
         m.dense_wire.in = m.ffn_act;
         m.dense_wire.out = m.y;
+        m.dense_wire.aq = m.any_ktqi ? &m.aq : nullptr;
         m.dense_wire.nt_prep = &m.nt_prep_buf;
         RAD_ARCH_TRY(NemoChonkDense::declare_wire(b, nm, g, m.moe_shape, &m.dense_wire, m.dff_g8,
                                                   m.need_dense_ff_x, m.dff_align));
@@ -1307,6 +1439,8 @@ static int buffers(RadBuilder* b, Model& m) {
             m.moe_wire.shortcut = m.route;
             m.moe_wire.in = m.ffn_act;
             m.moe_wire.out = m.y;
+            m.moe_wire.aq = m.any_ktqi ? &m.aq : nullptr;
+            m.moe_wire.aq_route = m.any_ktqi ? &m.aq_route : nullptr;
             m.moe_wire.nt_prep = &m.nt_prep_buf;
             m.moe_wire.nt_prep_route = &m.nt_prep_route_buf;
             RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, m.moe_cfg, &m.moe_wire,
@@ -1339,6 +1473,8 @@ static int buffers(RadBuilder* b, Model& m) {
         if (m.want_mtp) {
             if (m.mtp_same_wire) {
                 m.mtp_moe_wire = m.moe_wire;
+                m.mtp_moe_wire.aq = m.any_ktqi ? &m.aq : nullptr;
+                m.mtp_moe_wire.aq_route = m.any_ktqi ? &m.aq : nullptr;
                 m.mtp_moe_wire.nt_prep = &m.nt_prep_buf;
                 m.mtp_moe_wire.nt_prep_route = &m.nt_prep_buf;
                 const auto ewit = m.moe_exp_wires.find(m.mtp_local_eff_w);
@@ -1350,6 +1486,8 @@ static int buffers(RadBuilder* b, Model& m) {
                 m.mtp_moe_wire.shortcut = m.mtp_shortcut_moe ? m.route : m.act;
                 m.mtp_moe_wire.in = m.act;
                 m.mtp_moe_wire.out = m.y;
+                m.mtp_moe_wire.aq = m.any_ktqi ? &m.aq : nullptr;
+                m.mtp_moe_wire.aq_route = m.any_ktqi ? &m.aq : nullptr;
                 m.mtp_moe_wire.nt_prep = &m.nt_prep_buf;
                 m.mtp_moe_wire.nt_prep_route = &m.nt_prep_buf;
                 RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, m.mtp.nm, g, m.mtp_moe_shape,
@@ -1443,6 +1581,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
                                      : weight_codes_dtype(b, m.nm.f("output.weight"), RAD_BF16);
     w.act = m.act;
     w.route = m.mtp_shortcut_moe ? m.route : m.act;
+    w.aq = m.any_ktqi ? &m.aq : nullptr;
     w.nt_prep = &m.nt_prep_buf;
     m.mtp.ahead_off = ctx->weight_prefetch_off;
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
@@ -1513,6 +1652,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     RAD_ARCH_TRY(read_shape(meta, s));
+    const rad::ktq::KtqKernelOpts kopts = rad::ktq::ktq_kernel_opts_build(
+        b, meta, "nemochonk_ktq", !ctx->shape_probe && ctx->rank == 0);
+    rad::ktq::KtqKernelOptsScope kopts_scope(&kopts);
     if (world != 1 && world != 2 && world != 4 && world != 8) {
         fprintf(stderr, "radiance: mistrallarge5: --tp %d; the head splits are built for 1, 2, 4 "
                         "or 8 ranks\n", world);
@@ -1692,6 +1834,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "0, or before the head was declared); serve with 0\n", ctx->max_spec);
             return RAD_E_UNSUPPORTED;
         }
+        if (ktqi_encoding_is(&e)) m.any_ktqi = true;
         if (!m.trunk_i8) {
             /* If the trunk is pure ktqi/bf16 while MTP layer n_sub keeps rotated-int8 linears,
              * enable the shared int8 activation planes so MTP SDSA/MoE linears resolve cleanly. */
@@ -1701,6 +1844,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             bool mtp_i8 = false;
             int64_t mtp_g8 = RAD_SCALE_GROUP;
             auto note_mtp_i8 = [&](const NemoLinKTQ& lin) {
+                if (lin.is_ktqi) m.any_ktqi = true;
                 if (lin.probed_i8) {
                     if (!mtp_i8) mtp_g8 = lin.probed_g8;
                     mtp_i8 = true;
@@ -1768,6 +1912,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     if (s.n_dense) RAD_ARCH_TRY(probe_dense_ff_x(b, m));
     if (s.n_moe || m.want_mtp) RAD_ARCH_TRY(probe_moe_experts(b, m, ctx->expert_split));
+    if (!m.any_ktqi) m.any_ktqi = has_any_ktqi_linear(b, m);
 
     /* Register token embedding (vocab-split BF16 or unsharded KtqHostTable) and untied head.
      * Supports plain BF16 / int8 / FP8 heads as well as natural row-sharded ktqi heads
@@ -2204,11 +2349,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       l1_uses_lat_fp8 ? m.moe_wire.lat.q : (rad_buf)0,
                                       l1_uses_lat_fp8 ? m.moe_wire.lat.s : (rad_buf)0,
                                       m.nt_prep_route_buf.buf,
+                                      m.aq_route.buf, m.aq_route.buf_xb, m.aq_route.buf_f16,
                                       mw.logits, mw.ids, mw.ew, mw.eoff, mw.sorted,
                                       l1_uses_route_inv ? mw.inv : (rad_buf)0 })
                 if (rb) cbufs[ncb++] = rb;
         }
         if (m.nt_prep_buf.buf) cbufs[ncb++] = m.nt_prep_buf.buf;
+        if (m.aq.buf)          cbufs[ncb++] = m.aq.buf;
+        if (m.aq.buf_xb)       cbufs[ncb++] = m.aq.buf_xb;
+        if (m.aq.buf_f16)      cbufs[ncb++] = m.aq.buf_f16;
         cbufs[ncb++] = m.S;
         cbufs[ncb++] = m.y;
         if (l1_uses_rd && m.rd) cbufs[ncb++] = m.rd;
@@ -2226,6 +2375,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * block-boundary wires and transient final_hidden non-aliasable across the window. */
             for (const rad_buf rb : { m.act.x, m.act.q8, m.act.s8,
                                       m.route.x, m.route.q8, m.route.s8,
+                                      m.aq_route.buf, m.aq_route.buf_xb, m.aq_route.buf_f16,
                                       m.ffn_act.x, m.ffn_act.q8, m.ffn_act.s8,
                                       (!m.want_mtp) ? m.final_hidden : (rad_buf)0 })
                 if (rb) cbufs[ncb++] = rb;
