@@ -59,6 +59,7 @@ struct Ml5Mtp {
         /* External frequency shortlist (--draft-vocab): source head name and this rank's ids. */
         const char* head_src = nullptr;
         std::vector<int32_t> vocab;
+        rad::ktq::KtqAqBuf*     aq = nullptr;
         rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
     };
     static bool n_ok(int64_t n) { return n == 3072 || n == 5632; }
@@ -259,6 +260,7 @@ struct Ml5Mtp {
         eh_act.x = concat;
         eh_lin = {};
         eh_lin.mapped = true;
+        eh_lin.aq_buf = w.aq;
         eh_lin.nt_prep_buf = w.nt_prep;
         op_eh_q = 0;
         RadEncoding eh_enc{};

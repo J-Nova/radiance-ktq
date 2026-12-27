@@ -85,11 +85,13 @@ inline int check_trellis_align(RadBuilder* b, const char* wn, int64_t N, int64_t
 
 /* Dual-path linear projection for nemochonk_ktq:
  *   - When `<base>.weight` is encoded as `ktqi` (or legacy `exl3i`), declares KTQ planes
- *     (`record`, `suh`, `svh`, optional `suh.1`), optional 2-plane `KtqNtPrep`, and `ktqi_dense`
- *     (supporting `cub` K4.5..K8.0 and `mad` K0.125..K8.0 with `f16`, `fp8*`, or `a8*`).
+ *     (`record`, `suh`, `svh`, optional `suh.1`), `KtqAq` (`i8g128`/`fp8g128`/`f16`/`a8g128`),
+ *     fallback `KtqNtPrep`, and `ktqi_dense` (`cub` K4.5..K8.0 and `mad` K0.125..K8.0).
  *   - Otherwise falls back 1:1 to `LinearQ` (`i8a8h`, `IQ8R`, `W8hForm::Trellis`, `fp8`, `bf16`). */
 struct NemoLinKTQ : LinearQ {
     rad::ktq::KtqDenseWeight ktq_w{};
+    rad::ktq::KtqAq          aq{};
+    rad::ktq::KtqAqBuf*      aq_buf = nullptr;
     rad::ktq::KtqNtPrep      nt_prep{};
     rad::ktq::KtqNtPrepBuf*  nt_prep_buf = nullptr;
     bool                     is_ktqi = false;
@@ -281,6 +283,7 @@ struct NemoLinKTQ : LinearQ {
             w = 0;
             ws = 0;
             ktq_w = rad::ktq::KtqDenseWeight{};
+            aq = rad::ktq::KtqAq{};
             nt_prep = rad::ktq::KtqNtPrep{};
             ktq_n_parts = 0;
             ktq_er = 0;
@@ -306,10 +309,16 @@ struct NemoLinKTQ : LinearQ {
             }
 
             const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
-            if (nt_prep_buf) {
-                RAD_ARCH_TRY(nt_prep.declare(b, hi, K, g.act_dtype, { &ktq_w }, nt_prep_buf, a.x));
+            if (aq_buf) {
+                RAD_ARCH_TRY(aq.declare(b, hi, K, "none", 0.0, 0.0, g.act_dtype,
+                                        { &ktq_w }, aq_buf, a.x));
             }
-            op = rad::ktq::decl_ktq_proj(b, hi, N, K, g.dtype, ktq_w, a.x, y, nullptr, 0,
+            if (nt_prep_buf) {
+                RAD_ARCH_TRY(nt_prep.declare(b, hi, K, g.act_dtype, { &ktq_w }, nt_prep_buf, a.x,
+                                             aq.any() ? &aq : nullptr));
+            }
+            op = rad::ktq::decl_ktq_proj(b, hi, N, K, g.dtype, ktq_w, a.x, y,
+                                         aq.any() ? &aq : nullptr, 0,
                                          nt_prep.op ? &nt_prep : nullptr);
             w = ktq_w.w_codes;
             return op ? RAD_OK : RAD_E_INVAL;
@@ -317,6 +326,7 @@ struct NemoLinKTQ : LinearQ {
 
         is_ktqi = false;
         ktq_w = rad::ktq::KtqDenseWeight{};
+        aq = rad::ktq::KtqAq{};
         nt_prep = rad::ktq::KtqNtPrep{};
         return LinearQ::declare(b, nm, g, base, n_out, n_in, shard, grp, src, a, y, max_rows,
                                 row_parts, span_lo, span_hi);
@@ -356,11 +366,13 @@ struct NemoLinKTQ : LinearQ {
         const int64_t n = rows > 0 ? rows : (T - r0);
         if (n <= 0) return;
         if (r0 == 0 && n == T && y0 < 0) {
-            const rad::ktq::KtqNtPrep* p = nt_prep.issue(c, T);
-            rad::ktq::issue_ktq_proj(c, op, T, ktq_w, a.x, y, nullptr, p);
+            const rad::ktq::KtqAq* aqp = aq.issue(c, T);
+            const rad::ktq::KtqNtPrep* p = aqp ? nullptr : nt_prep.issue(c, T);
+            rad::ktq::issue_ktq_proj(c, op, T, ktq_w, a.x, y, aqp, p);
         } else {
-            const rad::ktq::KtqNtPrep* p = nt_prep.issue_rows(c, r0, n);
-            rad::ktq::issue_ktq_proj_rows(c, op, n, r0, ktq_w, a.x, K, y, N, nullptr, y0, p);
+            const rad::ktq::KtqAq* aqp = aq.issue_rows(c, r0, n);
+            const rad::ktq::KtqNtPrep* p = aqp ? nullptr : nt_prep.issue_rows(c, r0, n);
+            rad::ktq::issue_ktq_proj_rows(c, op, n, r0, ktq_w, a.x, K, y, N, aqp, y0, p);
         }
     }
 };

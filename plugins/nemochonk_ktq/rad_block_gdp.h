@@ -79,6 +79,7 @@ struct GdpQ {
         rad_buf core = 0;   /* [max_tok, z_dim]      the recurrence's output o */
         ActQ    o{};        /* [max_tok, z_dim]      the gated norm's output, wo's input */
         rad_buf out  = 0;   /* [max_tok, n_embd]     wo's output (this rank's partial sum) */
+        rad::ktq::KtqAqBuf*     aq = nullptr;
         rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
     };
 
@@ -216,6 +217,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         RAD_ARCH_TRY(in.probe(b, nm, g, in_base, { s.wq, s.wk, s.wv, s.wo_gate }));
     RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", in_base), cfg.in_dim(), g.n_embd,
                                      { qd, kd, vd, zd }));
+    in.aq_buf = w.aq;
     in.nt_prep_buf = w.nt_prep;
     RAD_ARCH_TRY(in.declare(b, nm, g, in_base, cfg.in_dim(), g.n_embd,
                             RAD_SHARD_ROW, grp, { s.wq, s.wk, s.wv, s.wo_gate }, w.h, w.in, 0,
@@ -466,6 +468,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
             if (!op_update_fused22) return RAD_E_INVAL;
         }
     }
+    out.aq_buf = w.aq;
     out.nt_prep_buf = w.nt_prep;
     RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));

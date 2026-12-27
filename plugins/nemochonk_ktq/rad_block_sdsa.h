@@ -84,6 +84,7 @@ struct Sdsa {
         rad_buf q_sh = 0, o_sh_x = 0, o_sh_q8 = 0, o_sh_s8 = 0;
         /* Optional TP decode indexer row-sharding scratch ([dec_max_rn, kTopk] / [dec_max_rn]). */
         rad_buf slots_sh = 0, len_sh = 0;
+        rad::ktq::KtqAqBuf*     aq = nullptr;
         rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
     };
 
@@ -415,6 +416,7 @@ struct Sdsa {
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", qkv_stem),
                                          local_q + 2 * kHeadDim, E,
                                          { local_q, kHeadDim, kHeadDim }));
+        qkv.aq_buf = w.aq;
         qkv.nt_prep_buf = w.nt_prep;
         qkv.expect_span_parts = (g.world > 1);
         RAD_ARCH_TRY(qkv.declare(b, nm, g, qkv_stem, local_q + 2 * kHeadDim,
@@ -518,6 +520,7 @@ struct Sdsa {
         if (w.qin.cq() && !wqb_is_ktqi) RAD_ARCH_TRY(qin_quant.declare(b, g, w.qin, E));
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", wqb_stem),
                                          idx_heads * kIdxDim, E));
+        idx_wq_b.aq_buf = w.aq;
         idx_wq_b.nt_prep_buf = w.nt_prep;
         RAD_ARCH_TRY(idx_wq_b.declare(b, nm, g, wqb_stem,
                                       idx_heads * kIdxDim, E, RAD_SHARD_NONE, wg,
@@ -1033,6 +1036,7 @@ struct Sdsa {
         RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.iqq, w.iqs, w.gate)));
         if (multi_chunk) RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.cu_step, w.cu_part)));
         if (w.attn.cq() && !wo_is_ktqi) RAD_ARCH_TRY(attn_quant.declare(b, g, w.attn, local_q));
+        wo.aq_buf = w.aq;
         wo.nt_prep_buf = w.nt_prep;
         RAD_ARCH_TRY(wo.declare(b, nm, g, wo_stem, E, local_q,
                                 RAD_SHARD_COL, wg, { nm.ckpt("%s.wo.weight", ckpt) }, w.attn,
