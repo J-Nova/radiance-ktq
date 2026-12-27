@@ -33,7 +33,7 @@ if str(TOOLS_DIR) not in sys.path:
 import bump_radiance_version  # noqa: E402
 import check_release_ready  # noqa: E402
 
-FORGEJO_API = "https://git.radiance.stilldeadco.de/api/v1"
+FORGEJO_API = "https://git.stilldeadco.de/api/v1"
 
 
 def _http_json(
@@ -83,7 +83,7 @@ def build_release_body(
         body = sec
 
     # Expand relative CONTRIBUTORS.md link to absolute repo link for Forgejo release pages.
-    contrib_url = f"https://git.radiance.stilldeadco.de/{target_repo}/src/branch/main/CONTRIBUTORS.md"
+    contrib_url = f"https://git.stilldeadco.de/{target_repo}/src/branch/main/CONTRIBUTORS.md"
     body = body.replace("[CONTRIBUTORS.md](CONTRIBUTORS.md)", f"[CONTRIBUTORS.md]({contrib_url})")
 
     if artifact_meta and artifact_meta.get("tarball") and "## Release Assets" not in body:

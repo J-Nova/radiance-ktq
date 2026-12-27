@@ -118,7 +118,7 @@ jobs:
 
       - name: Stage Radiance v2.13.0 ABI 53 header-only SDK
         run: |
-          git clone --depth 1 --branch v2.13.0 https://git.radiance.stilldeadco.de/radiance/radiance-ro.git /tmp/radiance-src
+          git clone --depth 1 --branch v2.13.0 https://git.stilldeadco.de/radiance/radiance-ro.git /tmp/radiance-src
           cmake -S /tmp/radiance-src -B /tmp/radiance-cfg -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
@@ -222,7 +222,7 @@ jobs:
 
       - name: Stage Radiance v2.13.0 ABI 53 header-only SDK
         run: |
-          git clone --depth 1 --branch v2.13.0 https://git.radiance.stilldeadco.de/radiance/radiance-ro.git /tmp/radiance-src
+          git clone --depth 1 --branch v2.13.0 https://git.stilldeadco.de/radiance/radiance-ro.git /tmp/radiance-src
           cmake -S /tmp/radiance-src -B /tmp/radiance-cfg -G Ninja \
             -DCMAKE_C_COMPILER=gcc \
             -DCMAKE_CXX_COMPILER=g++ \

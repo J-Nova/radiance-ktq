@@ -164,7 +164,7 @@ def _file_rules(ver: str, abi: int) -> list[tuple[str, list[tuple[str, str]]]]:
             [
                 (r"(Radiance v)\d+\.\d+\.\d+( ABI )\d+", rf"\g<1>{ver}\g<2>{abi}"),
                 (r"(Radiance v)\d+\.\d+\.\d+( via rad-schemas)", rf"\g<1>{ver}\g<2>"),
-                (r"(git clone --depth 1 --branch v)\d+\.\d+\.\d+( https://git\.radiance\.stilldeadco\.de/radiance/radiance-ro\.git)", rf"\g<1>{ver}\g<2>"),
+                (r"(git clone --depth 1 --branch v)\d+\.\d+\.\d+( https://git\.stilldeadco\.de/radiance/radiance-ro\.git)", rf"\g<1>{ver}\g<2>"),
                 (r"(ktq-)\d+\.\d+\.\d+(-r\d+\.\d+\.\d+-ci)", rf"\g<1>{ver}\g<2>"),
             ],
         ),

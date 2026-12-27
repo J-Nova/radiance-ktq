@@ -29,7 +29,7 @@ KTQ architecture plugin (`cub` and `mad` KTQ codebooks, Trellis W8H, and native 
 
 ## Upstream Reference
 
-`nemochonk_ktq.cpp` and its block headers derive from upstream Radiance `mistrallarge5` ([radiance-ro](https://git.radiance.stilldeadco.de/radiance/radiance-ro) PR `#1394` by hazyumps), adapted for KTQ-v1, Trellis W8H, MXFP4, DFlash-2, and `libr4d_nemochonk` fusions.
+`nemochonk_ktq.cpp` and its block headers derive from upstream Radiance `mistrallarge5` ([radiance-ro](https://git.stilldeadco.de/radiance/radiance-ro) PR `#1394` by hazyumps), adapted for KTQ-v1, Trellis W8H, MXFP4, DFlash-2, and `libr4d_nemochonk` fusions.
 
 ## Build and Test
 

@@ -3,7 +3,7 @@
 This document lists all Plugin ABI 53 YAML `plugin-options:` and runtime, tuning, and diagnostic environment variables read by `radiance-ktq` plugins.
 Normal serving does not require setting any tuning variable; every option defaults to the validated production path.
 
-For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR_VISIBLE_DEVICES`), see [docs/BUILD.md](BUILD.md) and upstream [Radiance](https://git.radiance.stilldeadco.de/radiance/radiance-ro).
+For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR_VISIBLE_DEVICES`), see [docs/BUILD.md](BUILD.md) and upstream [Radiance](https://git.stilldeadco.de/radiance/radiance-ro).
 
 ## Stability Legend
 

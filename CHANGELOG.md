@@ -50,6 +50,8 @@ All notable changes to `radiance-ktq` are documented in this file.
 
 - **Core block parity and `common/r4d` header consolidation (PRs #609, #610; Closes #570, #575, #581):**
   - Synced `MlpKTQ` / `DFlash2KTQ` with Radiance `v2.13.0`, deduplicated SDK host helpers (`PR #609`), and consolidated duplicate `r4d` headers into `common/r4d/` (`PR #610`).
+- **Canonical Forgejo domain update (`git.stilldeadco.de`):**
+  - Updated repository URLs, ELF `.comment` metadata, `plugin-manifest.json` generator, CI workflows, release scripts, and docs to `https://git.stilldeadco.de/ktquant/radiance-ktq` and `https://git.stilldeadco.de/radiance/radiance-ro`.
 
 ### Verified
 
@@ -67,7 +69,7 @@ All notable changes to `radiance-ktq` are documented in this file.
 - [@keptn42](https://codeberg.org/keptn42): Diagnosed and fixed the cross-offset transient `RadArgs::scratch` cache overwrite in `ktqi` prefill (PR #622, Closes #621); extended `ktqi_heph`, `HephMoeBank`, and `ktqquant` to dual-model NemoChonk Nano-95B and Flash-422B across all 9 rates `K2.00..K4.00` (PR #620, Closes #619); added 32-wave RDNA 4 WMMA FlashAttention prefill for Gemma 4 (PR #613, Closes #556) and Muse Glimmer 1.5 (PR #617, Closes #569), pipelined `ktqi` two-pass INT8/FP8 prefill GEMMs with hybrid `cub+mad` `KtqAq` (PR #616), Gemma 4 TP2 `c=1..8` chained verify AR retention (PR #618), and DeepSeek-V4.1-Flash `>256K..1M+` fast DSA `index_topk` (PR #611); completed Radiance 2.13.0 parity and `common/r4d` consolidation across `ricursive_ktq`, `nemotron35_*_ktq`, `hyv4flash_ktq`, `qwen35_ktq`, `gemma4_ktq`, `nemochonk_ktq`, `MoeQKTQ`, `MlpKTQ`, and `DFlash2KTQ` (PRs #604-#610, #612, #614); and integrated, hardware-verified, and packaged `ktq-2.13.0-r0.7.10` (PRs #602, #603).
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.9...ktq-2.13.0-r0.7.10
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.9...ktq-2.13.0-r0.7.10
 
 ## ktq-2.13.0-r0.7.9 (2026-12-27)
 
@@ -140,7 +142,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [Pearcenator](https://github.com/Pearcenator), [goodman-b](https://github.com/goodman-b), and the [RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab) contributors (Apache-2.0): Authored the TP4 Hy4.1-Flash RDNA 4 optimizations (tiled sparse attention scoring, `< 32 KiB` LDS MLA attention, spill-free KV projection and staged expansion, 32 KiB-clamped 4-rank all-reduce junctions, single-launch DFly2.1 logit correction and selection fusions, and AVX2 worker-pool Engram host decoding) adapted into the Hy4.1-Flash and core KTQ plugins (Issue #560, integrated in PR #562).
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.8...ktq-2.13.0-r0.7.9
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.8...ktq-2.13.0-r0.7.9
 
 ## ktq-2.13.0-r0.7.8 (2026-12-25)
 
@@ -209,7 +211,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@Sergey7210](https://codeberg.org/Sergey7210): Reported and live-verified the BF16 sigmoid router expert-prefetch mismatch on NemoChonk Nano TP1 `expert_tiered` (`5.1%` -> `84.7%` prediction accuracy, Issue #481, fixed in PR #482).
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.7...ktq-2.13.0-r0.7.8
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.7...ktq-2.13.0-r0.7.8
 
 ## ktq-2.13.0-r0.7.7 (2026-12-23)
 
@@ -263,7 +265,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Ported all 23 plugins and tooling to Radiance `2.13.0` (Plugin ABI 53) with upstream DeepSeek-V4.1, Muse-Glimmer, and Qwen 4 syncs (PR #469), delivered Mistral 5 / NemoChonk `2.13.0` parity including uneven expert splits and pruned per-layer widths (PR #470), added the 10.6x/75x bit-exact single-row MAD decode fast path (PR #468), fixed multi-model fleet auto-load and shared-scale `ktqi` launches (PRs #465 and #467), and verified and packaged `ktq-2.13.0-r0.7.7`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.12.1-r0.7.6...ktq-2.13.0-r0.7.7
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.12.1-r0.7.6...ktq-2.13.0-r0.7.7
 
 ## ktq-2.12.1-r0.7.6 (2026-12-22)
 
@@ -313,7 +315,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Delivered the Muse-Glimmer-1.5-30B and core KTQ dense prefill/verify optimization wave (`+15.2%` `c=4` and `+15.0%` per-stream `c=8` decode, `+53K` TP1 KV capacity, DFlash-2 parity, PRs #457 and #458), updated the target SDK to stock Radiance `v2.12.1` (PR #459), and verified and packaged `ktq-2.12.1-r0.7.6`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.12.0-r0.7.5...ktq-2.12.1-r0.7.6
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.12.0-r0.7.5...ktq-2.12.1-r0.7.6
 
 ## ktq-2.12.0-r0.7.5 (2026-12-22)
 
@@ -363,7 +365,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Delivered the Wave 4 NemoChonk (`+14%` prefill, PR #449) and `ktqi` (`141 -> 76 MiB`, cliff guards, `form="f16"` `ktqi_actq`, PR #450) optimization suites, built the new `libr4d_gemma4.so` RDNA 4 delta kernel plugin and `gemma4_ktq` wiring (PR #451), added the DeepSeek-V4.1-Flash recipe and `v2.12.0` multi-GPU/YAML safeguards (PR #452), and verified and packaged `ktq-2.12.0-r0.7.5`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.12.0-r0.7.4...ktq-2.12.0-r0.7.5
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.12.0-r0.7.4...ktq-2.12.0-r0.7.5
 
 ## ktq-2.12.0-r0.7.4 (2026-12-21)
 
@@ -391,7 +393,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Reverted PR #433 to restore full legacy `exl3`/`exl3i` compatibility across `0.7.x` (PR #447), deferred Issue #71 to `r0.8.0`, and verified and packaged `ktq-2.12.0-r0.7.4`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.12.0-r0.7.3...ktq-2.12.0-r0.7.4
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.12.0-r0.7.3...ktq-2.12.0-r0.7.4
 
 ## ktq-2.12.0-r0.7.3 (2026-12-21)
 
@@ -472,7 +474,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Ported all 22 plugins to Radiance `v2.12.0` with unbounded GPU chaining by default (PR #444), delivered NemoChonk-Flash-422B TP4/TP8 and Ragged-KTQ-v1 support (PRs #420, #421, #432, #435, #436, #437, #439), completed the final legacy `exl3`/`exl3i` cutover (PR #433, Issue #71), ported `libr4d_deepseek41.so` to ABI 52 (PRs #415, #440), landed Muse-Glimmer, Bailing/Ling, Qwen4/Qwen3.5, and upstream safety fixes (PRs #423-#431, #434, #438), and verified and packaged `ktq-2.12.0-r0.7.3`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.11.0-r0.7.2...ktq-2.12.0-r0.7.3
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.11.0-r0.7.2...ktq-2.12.0-r0.7.3
 
 ## ktq-2.11.0-r0.7.2 (2026-12-20)
 
@@ -523,7 +525,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Delivered the Round 10 `ktqi` MoE decode and NemoChonk-Nano prefill/decode optimization wave (PR #416), resolved the DeepSeek-V4.1-Flash `IQR`/`IQ8R`, TP8 collective, `m.bpos`, and `v2.11.0` parity audit findings (PR #414, Issue #407), completed Issue #403 8-library CI schema-probe coverage and helper cleanup, tuned `nemochonk-nano-tp2-fast.yaml`, and verified and packaged `ktq-2.11.0-r0.7.2`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.11.0-r0.7.1...ktq-2.11.0-r0.7.2
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.11.0-r0.7.1...ktq-2.11.0-r0.7.2
 
 ## ktq-2.11.0-r0.7.1 (2026-12-20)
 
@@ -583,7 +585,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Delivered the Muse Glimmer Tier-1 and Tier-2 RDNA 4 kernel and recipe wave (PR #391, PR #402), NemoChonk-Nano Round 9 decode and prefill optimizations (PR #406), the cross-model 3D operand fix for Issue #404 (PR #405) and `nemotron35_decision_ktq` device-pointer fix (PR #392), the Round-2 plugin, core, CI, and documentation audit (PR #399, PR #400, PR #401), and verified and packaged `ktq-2.11.0-r0.7.1`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.11.0-r0.7.0...ktq-2.11.0-r0.7.1
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.11.0-r0.7.0...ktq-2.11.0-r0.7.1
 
 ## ktq-2.11.0-r0.7.0 (2026-12-19)
 
@@ -639,7 +641,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Ported `radiance-ktq` to Radiance `v2.11.0` (Plugin ABI 52) and enabled NemoChonk-Nano by default (PR #387), delivered NemoChonk Round 5/6/7 decode and prefill fusions and updated 1M TP2 configs (PR #374, PR #385, PR #388), fixed non-P2P TP2 host-mailbox AR twins across `libr4d_nemochonk` and `libr4d_museglimmer` (PR #389), optimized `ktqi` MoE prefill with mapped host seqlock and zero-spill `BM=128` down (PR #390), completed the `r0.7.0` repo de-bloat and Tier 1-4 standardization (PR #377, PR #382, PR #383, PR #384), and verified and packaged `ktq-2.11.0-r0.7.0`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.10.1-r0.6.16...ktq-2.11.0-r0.7.0
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.10.1-r0.6.16...ktq-2.11.0-r0.7.0
 
 ## ktq-2.10.1-r0.6.16 (2026-12-19)
 
@@ -677,7 +679,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Added Meta Muse Glimmer 1.0 and 1.5 dense KTQ support (`museglimmer_ktq`, `libr4d_museglimmer`, `ktqquant` `attn_gate`, `ktqi` `post_eps`, TP1/TP2 configs, Issue #371 / PR #372), completed the per-file SPDX copyright audit, `NOTICE` hardening, `lint_repo.py` enforcement, and CMake ELF `.comment` binary attribution (PR #368, PR #369), merged opt-in NemoChonk Round 3 and Round 4 RDNA 4 kernels (PR #370), and verified and packaged `ktq-2.10.1-r0.6.16`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.10.1-r0.6.15...ktq-2.10.1-r0.6.16
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.10.1-r0.6.15...ktq-2.10.1-r0.6.16
 
 ## ktq-2.10.1-r0.6.15 (2026-12-18)
 
@@ -728,7 +730,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Added the zero-format-break layer-shared `suh` MoE INT8 prefill fast path, CBG=2 `up`/SSUH tiling, and Qwen 4 TP2 single-pass prefill + `ar_gather_hc_write` routing (PR #361, PR #365, PR #366), added `nemotron35_decision_ktq` and `tools/decision_proxy.py` (PR #358, PR #359), integrated mainline Tier 4 WIP `nemochonk_ktq` and `libr4d_nemochonk` (PR #365, PR #366), added DeepSeek-V4.1 per-layer trunk MXFP4 and TP8 `f32` `all_gather` (PR #356), and verified and packaged `ktq-2.10.1-r0.6.15`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.10.1-r0.6.14...ktq-2.10.1-r0.6.15
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.10.1-r0.6.14...ktq-2.10.1-r0.6.15
 
 ## ktq-2.10.1-r0.6.14 (2026-12-16)
 
@@ -766,7 +768,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Ported all 16 OOT plugins and tooling to Radiance `v2.10.1` and wired the `v2.10.1` fused `i8a8h` gated folds (`moe_gemm_q_gated` and `gemm_nt_q_gated`) into `MoeQKTQ` and `Dflash2Ktq` (PR #354), extended per-tensor stock rotated INT8 (`i8a8h`) support across all remaining KTQ architecture plugins (PR #351), refreshed the Qwen 4 TP1/TP2 serving profiles and fast YAML (PR #349, PR #350), and verified and packaged `ktq-2.10.1-r0.6.14`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.10.0-r0.6.13...ktq-2.10.1-r0.6.14
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.10.0-r0.6.13...ktq-2.10.1-r0.6.14
 
 ## ktq-2.10.0-r0.6.13 (2026-12-16)
 
@@ -805,7 +807,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Ported all 16 OOT plugins, `libr4d_qwen4moe` HC `xrot` and `qsa_score` schemas, vendored Qwen 4 / DeepSeek-V4.1 headers, and CI/config tooling to Radiance `v2.10.0` (ABI 51) (PR #346), updated the Qwen4-35B-A3B v2 catalog entries (PR #342), and verified and packaged `ktq-2.10.0-r0.6.13`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.12...ktq-2.10.0-r0.6.13
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.12...ktq-2.10.0-r0.6.13
 
 ## ktq-2.9.0-r0.6.12 (2026-12-16)
 
@@ -841,7 +843,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Implemented per-row `int8` planes and lossless Huffman `ktq_hpack` host tables across `ktqimport`, `ktqi`, `ktqquant`, and the Qwen 4, Qwen 3.5, Gemma 4, and Hy4-flash plugins (PR #338), aligned `ktq_hpack` plane 0 with stock `rad_enc_valid()` (PR #340), added `ktq_hpack` recipe validation in `tools/` (PR #339), and verified and packaged `ktq-2.9.0-r0.6.12`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.11...ktq-2.9.0-r0.6.12
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.11...ktq-2.9.0-r0.6.12
 
 ## ktq-2.9.0-r0.6.11 (2026-12-15)
 
@@ -891,7 +893,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Implemented and R9700-verified the `ktqi` MoE prefill LDS/CBG=2 optimizations and opt-in TP2/PP2xTP2 pipelined SP-HC prefill (PR #333), cleared the `ktqi_moe_gemm_kernel` `radisa --strict` `ALU_WAIT_TTMP` warnings (PR #335), added `model-catalog.json` (PR #323), renamed `plugins/ktqquant` to `plugins/ktquant` (PR #329), deduplicated common/Gemma 4/ktquant helpers (PR #321), fixed skipped CI context handling in `check_release_ready.py` (PR #320), promoted Hy4-flash to Tier 3 and updated credits and HF/tooling links (PR #319, PR #324, PR #327, PR #328), and packaged and verified `ktq-2.9.0-r0.6.11`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.10...ktq-2.9.0-r0.6.11
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.10...ktq-2.9.0-r0.6.11
 
 ## ktq-2.9.0-r0.6.10 (2026-12-12)
 
@@ -939,7 +941,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Implemented and R9700-verified the one-command `PP2xTP2` Docker Compose stack and `pp2_proxy.py` (PR #298), parallel `radisa_audit_oot.py` and CI speedup (PR #300), GFX12 chain scalar-cache Rule 1 audit and port (PR #304), repository hygiene and slim README (PR #308), `ktqi` 256-slot/MoE stability, wave-budget tuning, VALU DPP, and multi-rate cohorts (PR #312, PR #315), OOT hardening of `libr4d_qwen4moe` WMMA HC/QSA (`r4dchain`, `kMaxSplits=128`, 58 KiB LDS bounds, PR #303), `libr4d_hy4flash` dead-kernel strip and Tier 3/4 fixes (PR #314), `qwen4_ktq`/`qwen35_ktq`/`gemma4_ktq`/`bailing_ktq`/`nemotronh_ktq` stability, prefill, `int8_verify`, DNG, and `R16` head-span optimizations (PR #263, PR #264, PR #266, PR #313, PR #316, PR #317), and packaged and verified `ktq-2.9.0-r0.6.10`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.9...ktq-2.9.0-r0.6.10
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.9...ktq-2.9.0-r0.6.10
 
 ## ktq-2.9.0-r0.6.9 (2026-12-12)
 
@@ -986,7 +988,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Implemented and R9700-verified the `ktqi` decode/prefill optimizations (PR #289, Closes #287), eliminated all 44 `radisa check --strict` warnings (PR #275, Closes #274), retired redundant kernel shadows and example allowlists (PR #278, PR #280), added `hyv4flash` dual claims (PR #281), integrated opt-in mainline `PP2xTP2` (PR #284), added `nemotron35_embed_ktq` (PR #286), emitted `plugin-manifest.json` and the `radup` spec (PR #268), promoted Ripple-65B to Tier 3 and audited docs in STE01 (PR #288, PR #282), and packaged and verified `ktq-2.9.0-r0.6.9`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.8...ktq-2.9.0-r0.6.9
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.8...ktq-2.9.0-r0.6.9
 
 ## ktq-2.9.0-r0.6.8 (2026-12-11)
 
@@ -1028,7 +1030,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Fixed `ktqi` MoE P0 correctness (PR #258), `libr4d_*` concurrency and bounds guards (PR #251), and architecture prefetch byte clamp / `v2.9.0` parity (PR #250); delivered `ktqi` 8 KiB LDS `mad_gemv`, `JOIN`/`JOIN3`, `MT=1 DBUF`, smooth MoE K-split, and ABI 50 `plugin-options:` (PR #261, PR #267, Ref #257); optimized `bailing_ktq` MTP and TP2/4 `shared_one` (PR #252); stripped 78 stock duplicate rows from `libr4d_hy4flash` (PR #265, Closes #253); audited all plugin docs, examples, and SPDX/derivation headers (PR #269, PR #270, PR #271, PR #272 / Closes #132); and packaged and verified `ktq-2.9.0-r0.6.8`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.7...ktq-2.9.0-r0.6.8
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.7...ktq-2.9.0-r0.6.8
 
 ## ktq-2.9.0-r0.6.7 (2026-12-11)
 
@@ -1071,7 +1073,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Fixed `libr4d_hy4flash` `dsa_query`/`dsa_pool` shadowing and multi-head flatten (PR #246, Closes #244), switched optional DFlash2 and trunk fusion probes to `RAD_OP_OPT` (PR #248), wired ABI 50 `ckpt_snap_ok` recurrent checkpoints across `qwen35_ktq`/`bailing_ktq`/`nemotronh_ktq` (PR #247, Ref #97), added `hyv4flash` `--weight-prefetch` support (PR #249, Closes #101), expanded CI/release automation (PR #243, Closes #242), ran live RDNA 4 promotion gates (#23, #37, #38, #40), and verified the `ktq-2.9.0-r0.6.7` release.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.6...ktq-2.9.0-r0.6.7
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.9.0-r0.6.6...ktq-2.9.0-r0.6.7
 
 ## ktq-2.9.0-r0.6.6 (2026-12-10)
 
@@ -1099,7 +1101,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Radiance `v2.9.0` (Plugin ABI 50) port, `libr4d_hy4flash` `kv_store` `rope_dim` schema alignment, and ABI-agnostic host test cleanup (PR #241, Closes #240), `CONTRIBUTORS.md` and enforced per-contributor release credits (PR #236), upstream release watcher, `radiance-target.json` ABI sync, and `auto_release_gate.sh` (PR #237), and full `v2.9.0` release verification.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.8.0-r0.6.5...ktq-2.9.0-r0.6.6
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.8.0-r0.6.5...ktq-2.9.0-r0.6.6
 
 ## ktq-2.8.0-r0.6.5 (2026-12-10)
 
@@ -1128,7 +1130,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): 4-bit per-group affine PLE n-gram table support in `qwen4_ktq` (`embed_lookup_planes`, PR #234), Phase 1 CPU CI expansion (privacy lint, GCC + Clang dual-compiler host matrix, `rad-schemas` diff, and 11 isolated `HIP=OFF` builds with `ccache`, PR #233 / Closes #223), live R9700 milestone gates (#89, #152, #171, #222), and release verification.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.8.0-r0.6.4...ktq-2.8.0-r0.6.5
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.8.0-r0.6.4...ktq-2.8.0-r0.6.5
 
 ## ktq-2.8.0-r0.6.4 (2026-12-09)
 
@@ -1176,7 +1178,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@Nunze](https://codeberg.org/Nunze): `ktqi` 4-class `_mod4` ETP MoE ops, zero-spill kernarg `planes_of`, `RateFrac` JOIN 3-load path, and `gfx1201` perf improvements (PR #217 / #228, original authorship preserved).
 - [@keptn42](https://codeberg.org/keptn42): Radiance `v2.8.0` port and mirrored bugfixes (PR #231), `libr4d_qwen4_prefill` zero-LDS `BQ=2`/`BQ=4` sparse QSA prefill plugin (PR #226), `qwen4_ktq` `--prefill-span` and TP1 `moe_ktq_down_gather` + fused `gate_up` I8 prep (PRs #224, #227), protected BF16 outlier experts (PR #172), `KTQI_MOE_H_A8=1` `AUTO`/`dot_run` extension and `ktqi_gpu_test` fix (PR #153), `Ktqr4dDenseGemm` `768 B` kernarg split and `hidden >= 2560` scoping (PR #228), 4-tier model policy, and release verification.
 
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.7.0-r0.6.3...ktq-2.8.0-r0.6.4
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.7.0-r0.6.3...ktq-2.8.0-r0.6.4
 
 ## ktq-2.7.0-r0.6.3 (2026-12-08)
 
@@ -1225,7 +1227,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@Hero422](https://codeberg.org/Hero422): `ktqi` and `qwen35_ktq` Pass 6 optimizations (PR #166, 10 commits: TP2+ replicated R16 `lm_head` split, FV-A3 last-layer prefill elision, decode-band RMSNorm AQ producer optimization, and `test_aq --bench` decode-band + 2048-row GB/s benchmark).
 - [@keptn42](https://codeberg.org/keptn42): Radiance `v2.7.0` (ABI 49) port and `libr4d_qwen4moe` pure-delta cleanup (PRs #219, #220), `libr4d_bailing` BF16 WMMA MLA prefill plugin and `bailing_ktq`/`ktqi` 512-expert MoE prefill + MTP fixes (PRs #208, #209, #218, #219), Gemma 4 AQ v10 sandwich norm fusion and optimizations (PRs #212, #213, #214, #215), Ricursive / `libr4d_ricursive` hardening and wave-2 optimizations (PRs #193, #194, #195, #196, #210), Qwen 4 MTP parity (PR #211), PR label CI gate (PR #197), and release verification.
 
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.6.0-r0.6.2...ktq-2.7.0-r0.6.3
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.6.0-r0.6.2...ktq-2.7.0-r0.6.3
 
 ## ktq-2.6.0-r0.6.2 (2026-12-07)
 
@@ -1265,7 +1267,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@rkcth](https://codeberg.org/rkcth): `ktqi` RDNA 4 MoE decode and prefill optimizations (PR #167, 10 commits: fused decode `rotate128` via double-buffered XOR-swizzled LDS, 16 KiB LDS 8-waves/SIMD decode occupancy, sparse `W_moe <= 512` F16 WMMA + deterministic K-split, zero-`ds_bpermute` `moe_i8_pass`, and bit-exact trellis load reductions across `K=5` and fractional rates).
 - [@keptn42](https://codeberg.org/keptn42): Radiance `v2.6.0` ABI 48 `host-build` CI job (PR #174), `spill_audit_oot.py` and expanded lint/config validation (PRs #170, #173), `ktqi` KFD load-guard hardening, MoE env caching, and dead-file cleanup (PR #175), neutral GPU gate defaults (PR #168), security/environment/glossary/recipe onboarding docs and Gemma 4 example split (PRs #161, #162, #163, #164, #169), and release verification.
 
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.6.0-r0.6.1...ktq-2.6.0-r0.6.2
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.6.0-r0.6.1...ktq-2.6.0-r0.6.2
 
 ## ktq-2.6.0-r0.6.1 (2026-12-06)
 
@@ -1302,7 +1304,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@Hero422](https://codeberg.org/Hero422): `ktqi` and `qwen35_ktq` RDNA 4 kernel optimizations part 2 (PR #150, 31 commits: `KTQI_IFACE_VERSION` 8 per-model INT8 VERIFY, double-buffered 4-tile MoE `int8` prefill, fractional-K / sub-1 zero-spill GEMV, TP2 all-reduce norm fusion, and R9700 microbench tooling).
 - [@keptn42](https://codeberg.org/keptn42): `gemma4_ktq` `shape_probe_ok` fix (PR #155), `libr4d_qwen4moe` `hc_mix_ctr` fix (PR #158), `qwen4_ktq` `b_hout` live buffer fix (PR #160), `verify_oot.sh` `--skip-isolated` + `ccache` fast verification mode (PR #151), KTQ intro docs (PR #149), and release verification.
 
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.6.0-r0.6.0...ktq-2.6.0-r0.6.1
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.6.0-r0.6.0...ktq-2.6.0-r0.6.1
 
 ## ktq-2.6.0-r0.6.0 (2026-12-06)
 
@@ -1356,7 +1358,7 @@ Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare
 - [@keptn42](https://codeberg.org/keptn42): Radiance `v2.6.0` (ABI 48) port, KTQ migration and `radiance-ktq` rename, Qwen 4 hybrid `i8a8h` + `ktq-v1` MoE and `libr4d_qwen4moe` chained RDNA 4 fusions, `ktqi_moe` dispatch/K-split optimizations, GPU gate and release tooling, and R9700 verification.
 - [@rkcth](https://codeberg.org/rkcth): Hardening review catches on DFlash2 `repl_layers` / `kv_draft` / optional op guards (`34a576e`) and Qwen vision `enc_merge` / `RAD_DT_INVALID` fixes.
 
-Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/exl3-2.5.0-r0.5.1...ktq-2.6.0-r0.6.0
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/exl3-2.5.0-r0.5.1...ktq-2.6.0-r0.6.0
 
 ## exl3-2.5.0-r0.5.1 (2026-12-04)
 

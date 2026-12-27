@@ -33,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
-FORGEJO_API = "https://git.radiance.stilldeadco.de/api/v1"
+FORGEJO_API = "https://git.stilldeadco.de/api/v1"
 
 import generate_plugin_manifest  # noqa: E402
 
