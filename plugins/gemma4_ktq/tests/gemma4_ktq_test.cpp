@@ -1538,7 +1538,7 @@ void test_moe_step_issues_the_chain_on_every_router_path() {
             assert(n[2] == p.fused * kMoeLayers && n[3] == p.pair * kMoeLayers);
             assert(n[4] == p.sep * kMoeLayers && n[5] == p.sep * kMoeLayers);
             assert(n[8] == (p.fused ? 0 : kMoeLayers));   /* the router GEMM, where it is not fused into the top-k */
-            assert(n[9] == kMoeLayers);
+            assert(n[9] == (p.n_tok <= 128 ? 0 : kMoeLayers)); /* <=128 fuses gelu_mul into aq_down */
             /* At TP2 exact and TP4 (T <= kAr4FoldRows=16), j_am folds attention's all_reduce into
              * ar_rmsnorm_quant_i8; otherwise norm_add_norm folds attention post-norm + add + ffn_norm. */
             const bool j_am_ar = (cs.world == 2) || (cs.world == 4 && p.n_tok <= 16);
