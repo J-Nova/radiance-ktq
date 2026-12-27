@@ -202,4 +202,23 @@ template <int... R> struct Rates {
 };
 __device__ __forceinline__ void lds_fence() { asm volatile("" ::: "memory"); }
 
+template <int R4> struct UpSet { Block<R4> r[3]; uint32_t e[2]; };
+template <int R4> struct Column { Block<R4> r; uint32_t e, f; };
+
+template <int X> __device__ __forceinline__ float merge(bool hi, float u, float v) {
+    const float a = hi ? v : u, b = hi ? u : v;
+    return a + __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, b), 0x160 | X, 0xF, 0xF, true));
+}
+
+template <class RATES> constexpr int share_above() { return RATES::has(8) || RATES::has(9) || RATES::has(10) || RATES::has(12) ? 32 : 20; }
+template <class RATES> constexpr bool once_from_9() { return !(RATES::has(13) || RATES::has(15)); }
+template <class RATES> inline bool serves(const HephMeta& m) { for (int b = 0; b < m.runs; ++b) if (!RATES::has(m.r4[b])) return false; return RATES::B > 1 || m.runs == 1; }
+
+inline int heph_env_int(const char* name, int dflt) { const char* e = getenv(name); return e && *e ? atoi(e) : dflt; }
+inline int heph_decode_groups(int most, bool* chain) {
+    static const int unbounded = heph_env_int("RADIANCE_CHAIN_UNBOUNDED", 1);
+    if (*chain && !unbounded) *chain = most <= 48;
+    return most;
+}
+
 }  // namespace

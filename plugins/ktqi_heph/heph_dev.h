@@ -33,5 +33,8 @@ struct HephMeta {
 static_assert(sizeof(HephMeta) <= 512, "the kernels' arguments end before the chain record");
 
 int heph_launch_up(const uint16_t* x, const int32_t* sorted, const int32_t* offset, uint8_t* q, float* s, const HephMeta& m, bool chain, void* stream);
+int heph_launch_up_1536(const uint16_t* x, const int32_t* sorted, const int32_t* offset, uint8_t* q, float* s, const HephMeta& m, bool chain, void* stream);
 int heph_launch_down(const uint8_t* a, const float* as, const int32_t* sorted, const int32_t* offset, uint16_t* y, const HephMeta& m, bool chain, void* stream);
+int heph_launch_down_flex(const uint8_t* a, const float* as, const int32_t* sorted, const int32_t* offset, uint16_t* y, const HephMeta& m, bool chain, void* stream);
+int heph_launch_down_7168(const uint8_t* a, const float* as, const int32_t* sorted, const int32_t* offset, uint16_t* y, const HephMeta& m, bool chain, void* stream);
 int heph_launch_prefill(bool up, const uint8_t* a, const float* as, const int32_t* sorted, const int32_t* offset, void* y, float* s, const HephMeta& m, void* stream);

@@ -52,7 +52,12 @@ endif()
 if(R4D_BUILD_HIP)
   rad_add_plugin(ktqi_heph kernels
     SOURCES     heph_rows.cpp
-    HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode.hip ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_prefill.hip
+    HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode.hip
+                ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode_down.hip
+                ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode_flash_up.hip
+                ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode_flash_flex.hip
+                ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode_flash_7168.hip
+                ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_prefill.hip
     GPU_TARGETS ${R4D_GPU_TARGETS}
     INCLUDES    ${HEPH_INCLUDES}
   )
