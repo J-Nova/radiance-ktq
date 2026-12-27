@@ -54,6 +54,13 @@ if(KTQ_BUILD_TESTS)
   endif()
 endif()
 
+if(KTQ_BUILD_TESTS)
+  add_executable(r4d_gdp_scratch_test tests/r4d_gdp_scratch_test.cpp)
+  target_include_directories(r4d_gdp_scratch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME r4d_gdp_scratch_test COMMAND r4d_gdp_scratch_test)
+  set_tests_properties(r4d_gdp_scratch_test PROPERTIES LABELS "host;unit;fast")
+endif()
+
 if(R4D_BUILD_HIP)
   set(R4D_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_gemm_f32_wmma.hip

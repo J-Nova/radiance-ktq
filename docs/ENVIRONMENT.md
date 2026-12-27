@@ -174,7 +174,7 @@ Radiance `v2.13.0` (Plugin ABI 53) supports per-model plugin options in YAML (`p
 | `RADIANCE_NEMO_GDP_VS`, `RADIANCE_NEMO_GDP_CHUNK_GVS`, `RADIANCE_NEMO_GDP_FUSE_REPLAY` | auto | `1`/`4`/`8`, `8`/`16`/`auto`, `0`/`1` | Tuning | Override explicit GDP V-split, `nemo_gdp_chunk` `GVS`, and replay fusion (`rad_block_gdp.h`). |
 | `RADIANCE_NEMO_ROUTER_W128` | auto | `0`, `1` | Tuning | Toggle `w128` sigmoid router kernel (`libr4d_nemochonk`). |
 | `RADIANCE_NEMO_AR_SLOT_MIB` | `10` | `1..64` | Tuning | Set N-rank P2P scratch slot cap in MiB (`10` = 1-chunk 4K WHT6 on TP4, `libr4d_nemochonk`). |
-| `RADIANCE_NEMO_WHT6_MAX_BLKS`, `RADIANCE_NEMO_WHT6_OVERLAP_BLOCKS` | `64`, `8` | `1..64`, `4..16`/`1..32` | Tuning | Set non-overlapped WHT6 block cap and overlap=1 WHT6 block cap (`libr4d_nemochonk`). |
+| `RADIANCE_NEMO_WHT6_MAX_BLKS`, `RADIANCE_NEMO_WHT6_OVERLAP_BLOCKS` | `64`, `32` | `1..64`, `4..16`/`1..32` | Tuning | Set non-overlapped WHT6 block cap and overlap=1 WHT6 block cap (`libr4d_nemochonk`). |
 | `RADIANCE_NEMO_SDSA_DENSE_BYPASS`, `RADIANCE_NEMO_SDSA_FUSED`, `RADIANCE_NEMO_FUSE_SDSA_PREP`, `RADIANCE_NEMO_SDSA_FUSED_OQ` | auto | `0`, `1` | Tuning | Toggle SDSA dense bypass, sparse fusions, prep fusion, and fused `o_q` quantizer (`rad_block_sdsa.h`). |
 | `RADIANCE_NEMO_SDSA_STOCK_PF`, `RADIANCE_NEMO_SDSA_L3_MB`, `RADIANCE_NEMO_SDSA_ROW_SHARD` | auto | `0`, `1`, int | Tuning | Opt into stock prefill MQA, 64 MiB MALL score slicing, and TP SDSA row sharding (`rad_block_sdsa.h`). |
 | `RADIANCE_NEMO_SHARD_DSA` | `1` | `0`, `1` | Tuning | Shard SDSA indexer scoring and top-k selection to local TP query rows (`0` disables, `rad_block_sdsa.h`). |
