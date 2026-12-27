@@ -6,6 +6,7 @@
  * here, in C++ (no python): an ourq-style level (fractional trellises in exllamav3's layout, stamp.json) for the mad
  * codebook, the mad and hash stamp forms, and the rows=r16 head. */
 #include "rad_quant.h"
+#include "heph_record.h"
 #include "ktq_decode.h"
 #include "ktq_hpack.h"
 #include "ktqi_encoding.h"
@@ -2426,6 +2427,71 @@ int main(int argc, char** argv) {
     {
         const RadQuantizerInfo* const all[] = { QI, q_leg, q_hp, q_eb };
         test_ktq_eblock(all, 4);
+    }
+    {
+        /* ABI round-trip and multi-thread determinism for rad_quant_at(4) ("heph"). */
+        std::string hdir = make_temp_dir();
+        const HephCode* hc = heph_code_of(13);
+        check(hc != nullptr, "heph r4=13 code exists");
+        const int64_t hrows = 256, hcols = 256;
+        std::vector<uint8_t> hlab((size_t)(hrows * hcols), 0);
+        std::vector<uint8_t> hscales((size_t)(hrows * (hcols / 32)), 122);
+        std::vector<uint8_t> hexps((size_t)(hrows * heph_exp_bytes(hcols)), 0);
+        std::vector<uint32_t> hlabels((size_t)(hrows * heph_row_words(hcols, 13)), 0);
+        std::vector<uint8_t> hcodes((size_t)(hrows * (hcols / 2)), 0);
+        uint32_t seed = 0x51A7BEEFu;
+        for (int64_t i = 0; i < hrows * hcols; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            const HephPhase& ph = hc->ph[(i & 3) % hc->phases];
+            hlab[(size_t)i] = (uint8_t)((seed >> 16) & ((1u << (ph.coded + ph.free)) - 1));
+        }
+        check(!heph_pack_labels(hc, hrows, hcols, hlab.data(), hlabels.data()) &&
+              !heph_pack_exps(hrows, hcols, hscales.data(), hexps.data()) &&
+              !heph_decode(hc, 4, hrows, hcols, hlabels.data(), hexps.data(), hcodes.data(), nullptr),
+              "heph fixture encode/decode");
+        std::string st_hdr =
+            "{\"layers.0.experts.0.w1.weight\":{\"dtype\":\"U8\",\"shape\":[256,128],\"data_offsets\":[0," +
+            std::to_string(hcodes.size()) +
+            "]},\"layers.0.experts.0.w1.weight_scale\":{\"dtype\":\"U8\",\"shape\":[256,8],\"data_offsets\":[" +
+            std::to_string(hcodes.size()) + "," + std::to_string(hcodes.size() + hscales.size()) + "]}}";
+        const uint64_t hlen = st_hdr.size();
+        std::string st_blob((const char*)&hlen, 8);
+        st_blob += st_hdr;
+        st_blob.append((const char*)hcodes.data(), hcodes.size());
+        st_blob.append((const char*)hscales.data(), hscales.size());
+        auto write_f = [&](const std::string& p, const std::string& s) {
+            FILE* f = std::fopen(p.c_str(), "wb");
+            check(f && std::fwrite(s.data(), 1, s.size(), f) == s.size(), "write heph fixture file");
+            if (f) std::fclose(f);
+        };
+        write_f(hdir + "/model.safetensors", st_blob);
+        write_f(hdir + "/config.json", "{\"num_hidden_layers\": 1, \"quantization_config\": {\"quant_method\": \"ktq\"}}");
+        write_f(hdir + "/heph.json", "{\"ring\": [4, 2], \"layers\": {\"0\": [13, 12]}}");
+
+        RadParam ho[1] = { RAD_STR("src", hdir.c_str()) };
+        RadQuantWeight hw = weight("blk.0.ffn_up_exps.0.weight", hrows, hcols);
+        RadEncoding he{};
+        check(q_he->encoding(ho, 1, &hw, &he) == RAD_OK, "heph ABI encoding");
+        check(q_he->row_block(ho, 1, &hw) == 0, "heph ABI row_block is 0");
+
+        ::setenv("KTQ_HEPH_THREADS", "1", 1);
+        std::vector<uint8_t> c1((size_t)hrows, 0), e1((size_t)(he.plane[2].extent[0] * he.plane[2].extent[1]), 0);
+        std::vector<uint32_t> l1((size_t)(he.plane[1].extent[0] * he.plane[1].extent[1]), 0);
+        void* const p1[3] = { c1.data(), l1.data(), e1.data() };
+        check(q_he->quantize(ho, 1, &hw, nullptr, 0, hrows, p1) == RAD_OK, "heph ABI quantize 1 thread");
+
+        ::setenv("KTQ_HEPH_THREADS", "6", 1);
+        std::vector<uint8_t> c6((size_t)hrows, 0), e6(e1.size(), 0);
+        std::vector<uint32_t> l6(l1.size(), 0);
+        void* const p6[3] = { c6.data(), l6.data(), e6.data() };
+        check(q_he->quantize(ho, 1, &hw, nullptr, 0, hrows, p6) == RAD_OK, "heph ABI quantize 6 threads");
+        check(l1 == l6 && e1 == e6, "heph ABI multi-thread planes match single-thread bit for bit");
+        ::unsetenv("KTQ_HEPH_THREADS");
+
+        std::remove((hdir + "/model.safetensors").c_str());
+        std::remove((hdir + "/config.json").c_str());
+        std::remove((hdir + "/heph.json").c_str());
+        ::rmdir(hdir.c_str());
     }
 
     std::vector<std::string> cleanup = {

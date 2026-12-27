@@ -215,6 +215,12 @@ Radiance `v2.13.0` (Plugin ABI 53) supports per-model plugin options in YAML (`p
 | `RADIANCE_R4D_CHAIN_SKIP` | unset | non-empty | Debug / Test | Disable kernel chaining export in `libr4d_qwen4_prefill`, `libr4d_qwen4moe`, and `libr4d_deepseek41` for A/B debugging (`r4d_rows.cpp`). |
 | `RAD_R4D_TRACE` | `0` | `0`, `1` | Debug / Test | Trace delta kernel dispatches across `libr4d_*` delta kernel plugins (`r4d_args.h`). |
 
+## KTQ Quantizer Importer Plugin (`ktqquant.so`)
+
+| Variable | Default | Values | Stability | Description |
+|---|---|---|---|---|
+| `KTQ_HEPH_THREADS` | unset (uses `OMP_NUM_THREADS` or CPU affinity mask up to `32`) | `1..64` | Tuning | Override worker thread count for `heph_quantize()` row-band packing and verification during `rad-convert` (`plugins/ktquant/heph_quant.cpp`). |
+
 ## See Also
 
 - [docs/BUILD.md](BUILD.md): Build options, CMake toggles, and GPU gate usage.
