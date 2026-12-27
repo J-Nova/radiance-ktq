@@ -158,6 +158,11 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter, nullptr, nullptr, 0 },
 };
 
+/* Dispatch log globals referenced by common/r4d/r4d_emit.h. */
+const void** r4d_dispatch_log = nullptr;
+int          r4d_dispatch_cap = 0;
+int          r4d_dispatch_n   = 0;
+
 /* ==================================================================================== exports */
 
 static const RadPluginInfo kInfo = {

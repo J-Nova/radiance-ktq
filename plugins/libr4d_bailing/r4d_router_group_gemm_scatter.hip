@@ -14,7 +14,7 @@
  *     at 8 waves/WG capped to <= 48 WGs (<= 384 waves) when chained by default, reusing LDS for
  *     the last-WG group top-k + stable scatter.
  */
-#include "r4d_chain.h"
+#include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -318,12 +318,12 @@ __device__ __forceinline__ size_t bsg_rowGo(uint32_t rowstride, uint32_t row0,
 
 __device__ __forceinline__ void bsg_split_f32_pair(float f0, float f1,
                                                    uint32_t* hw, uint32_t* lw) {
-    const uint32_t h0 = r4d_bf16_hi_rne_nan(f0);
-    const uint32_t h1 = r4d_bf16_hi_rne_nan(f1);
-    const uint32_t l0 = r4d_bf16_hi_rne_nan(f0 - __uint_as_float(h0 & 0xffff0000u));
-    const uint32_t l1 = r4d_bf16_hi_rne_nan(f1 - __uint_as_float(h1 & 0xffff0000u));
-    *hw = r4d_bf16_pack_hi(h0, h1);
-    *lw = r4d_bf16_pack_hi(l0, l1);
+    const uint32_t h0 = bf16_hi_rne_nan(f0);
+    const uint32_t h1 = bf16_hi_rne_nan(f1);
+    const uint32_t l0 = bf16_hi_rne_nan(f0 - __uint_as_float(h0 & 0xffff0000u));
+    const uint32_t l1 = bf16_hi_rne_nan(f1 - __uint_as_float(h1 & 0xffff0000u));
+    *hw = bf16_pack_hi(h0, h1);
+    *lw = bf16_pack_hi(l0, l1);
 }
 
 __device__ __forceinline__ void bsg_frag_f32_2bf(const float* p,
@@ -436,10 +436,10 @@ void bailing_router_decode_kernel(
                 for (uint32_t m = 0u; m < RM; ++m) {
                     const uint32_t rm = (RM <= 4u) ? m : (m < M ? m : (M - 1u));
                     const bsg_v2u av = *(bsg_gu2_32)(A + (size_t)rm * (size_t)g.K + (size_t)k0);
-                    acc0[m] = fmaf(r4d_bf16w_lo(av[0]), wv[0], acc0[m]);
-                    acc1[m] = fmaf(r4d_bf16w_hi(av[0]), wv[1], acc1[m]);
-                    acc0[m] = fmaf(r4d_bf16w_lo(av[1]), wv[2], acc0[m]);
-                    acc1[m] = fmaf(r4d_bf16w_hi(av[1]), wv[3], acc1[m]);
+                    acc0[m] = fmaf(bf16w_lo(av[0]), wv[0], acc0[m]);
+                    acc1[m] = fmaf(bf16w_hi(av[0]), wv[1], acc1[m]);
+                    acc0[m] = fmaf(bf16w_lo(av[1]), wv[2], acc0[m]);
+                    acc1[m] = fmaf(bf16w_hi(av[1]), wv[3], acc1[m]);
                 }
             }
         } else {
@@ -504,7 +504,7 @@ void bailing_router_decode_kernel(
         for (uint32_t le = tid; le < nl; le += blockDim.x) sl.cnt[le] = 0;
         for (uint32_t e0 = tid; e0 < ne; e0 += blockDim.x) {
             sl.u.rg.bias[e0] = !bias ? 0.0f
-                                     : bbf ? r4d_bf16_to_f32(((const uint16_t*)bias)[e0])
+                                     : bbf ? bf16_to_f32(((const uint16_t*)bias)[e0])
                                            : ((const float*)bias)[e0];
         }
         lds_barrier();
@@ -609,7 +609,7 @@ void bailing_router_wmma_kernel(
         for (uint32_t le = tid; le < nl; le += blockDim.x) sl.cnt[le] = 0;
         for (uint32_t e0 = tid; e0 < ne; e0 += blockDim.x) {
             sl.u.rg.bias[e0] = !bias ? 0.0f
-                                     : bbf ? r4d_bf16_to_f32(((const uint16_t*)bias)[e0])
+                                     : bbf ? bf16_to_f32(((const uint16_t*)bias)[e0])
                                            : ((const float*)bias)[e0];
         }
         lds_barrier();
