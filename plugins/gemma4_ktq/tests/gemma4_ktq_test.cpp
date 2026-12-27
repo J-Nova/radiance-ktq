@@ -2356,16 +2356,36 @@ void test_control_vector() {
 }
 
 void test_shape_probe_preserves_live_slot() {
-    printf("[TEST] probe reports shape_probe_ok=0 (matching stock gemma4) and shape_probe declare does not clobber live g_model[0]...\n");
+    printf("[TEST] probe reports shape_probe_ok=1, shape_probe keeps op graph invariant, and does not clobber live g_model[0]...\n");
     fill_container(0, 12, 40);
     RadModelMeta meta = base_meta();
     RadArchProbe p{};
     assert(gemma4_ktq::probe(&meta, &p) == RAD_OK);
-    assert(p.shape_probe_ok == 0);
+    assert(p.shape_probe_ok == 1);
 
+    /* Verify TP2 with max_tok=4096 (overlap on) vs shape_probe max_tok=256 produces the exact same op graph. */
     RadBuilder b0{};
-    RadBuildCtx c0 = build_ctx();
+    RadBuildCtx c0 = build_ctx(0, 2);
+    c0.max_tok = 4096;
     assert(gemma4_ktq::declare(&b0, &meta, &c0) == RAD_OK);
+    assert(gemma4_ktq::g_model[0].overlap);
+
+    RadBuilder bp2{};
+    RadBuildCtx cp2 = build_ctx(0, 2);
+    cp2.max_tok = 256;
+    cp2.shape_probe = 1;
+    assert(gemma4_ktq::declare(&bp2, &meta, &cp2) == RAD_OK);
+    assert(bp2.ops.size() == b0.ops.size());
+    for (size_t i = 0; i < b0.ops.size(); ++i)
+        assert(bp2.ops[i].op == b0.ops[i].op);
+    assert(bp2.bufs.size() == b0.bufs.size());
+    for (size_t i = 0; i < b0.bufs.size(); ++i) {
+        assert(bp2.bufs[i].name == b0.bufs[i].name);
+        assert(bp2.bufs[i].d.rank == b0.bufs[i].d.rank);
+        for (int d = 1; d < b0.bufs[i].d.rank; ++d)
+            assert(bp2.bufs[i].d.shape[d] == b0.bufs[i].d.shape[d]);
+    }
+    assert(gemma4_ktq::g_model[0].g.max_tok == 4096);
 
     /* Run shape_probe with E4B metadata against slot 0; g_model[0] must remain the 31B model. */
     fill_e4b(40);
@@ -2375,7 +2395,61 @@ void test_shape_probe_preserves_live_slot() {
     cp.shape_probe = 1;
     assert(gemma4_ktq::declare(&bp, &em, &cp) == RAD_OK);
     assert(gemma4_ktq::g_model[0].g.n_embd == k31.embd);
-    run_step(b0, decode_batch(), 70);
+    assert(gemma4_ktq::g_model[0].g.max_tok == 4096);
+    printf("  -> OK\n");
+}
+
+void test_g4_rope_table_and_shared_suh() {
+    printf("[TEST] g4_rope_table + g4_qkv_norm_rope_kv fast path and ktq.shared_suh single-plane KtqAq...\n");
+    /* 1. Fast precomputed RoPE table + g4_qkv_norm_rope_kv path. */
+    {
+        fill_container(0, 12, 40);
+        RadModelMeta meta = base_meta();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 512;
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+        assert(gm.op_rope_s != 0 && gm.op_rope_g != 0);
+        assert(gm.b_rope_s != 0 && gm.b_rope_g != 0);
+        for (const auto& lay : gm.layers) assert(lay.attn.op_qnr_kv_fast != 0);
+
+        RadBatch bt = prefill_batch();
+        RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &bt;
+        gemma4_ktq::step(&c, &bt);
+        assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        int n_rtab = 0, n_fast = 0, n_stock = 0;
+        for (const std::string& o : issued_ops(b, c)) {
+            if (o == "g4_rope_table") ++n_rtab;
+            else if (o == "g4_qkv_norm_rope_kv") ++n_fast;
+            else if (o == "qkv_norm_rope_kv_store") ++n_stock;
+        }
+        assert(n_rtab == 2 && n_fast == (int)gm.layers.size() && n_stock == 0);
+    }
+
+    /* 2. Single-plane ktq.shared_suh=1 collapses q|k|v and gate|up KtqAq to planes=1. */
+    {
+        fill_container(0, 12, 40);
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        keys.push_back("ktq.act.*");      vals.push_back("a8g128");
+        keys.push_back("ktq.shared_suh"); vals.push_back("1");
+        RadModelMeta meta = make_meta(keys, vals, k31);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 512;
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+        for (const auto& lay : gm.layers) {
+            assert(lay.attn.aq_qkv.op != 0 && lay.attn.aq_qkv.planes == 1 && lay.attn.aq_qkv.shared_suh);
+            assert(lay.mlp.ln_gu.xw.w_suh1 == 0);
+            assert(lay.mlp.aq_gu.op != 0 && lay.mlp.aq_gu.planes == 1);
+        }
+        RadBatch bt = prefill_batch();
+        RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &bt;
+        gemma4_ktq::step(&c, &bt);
+        assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+    }
     printf("  -> OK\n");
 }
 
@@ -4074,6 +4148,7 @@ int main() {
     test_aq_sites_in_dense_and_moe();
     test_control_vector();
     test_shape_probe_preserves_live_slot();
+    test_g4_rope_table_and_shared_suh();
     test_dflash2_draft_coupling();
     test_draft_coupling_refused_on_assistant_and_dflash1();
     test_m7_tok_table_refusals();

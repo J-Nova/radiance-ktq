@@ -39,7 +39,7 @@ KTQ architecture plugin (`mad` codebook) for the Gemma 4 and MedGemma 2 family. 
   - Refuses unpadded expert widths (pad experts to `768` and dense arm to `2560`), non-KTQ experts, mixed rates, uneven expert counts, and assistant-head speculation on MoE.
 - **Multimodal, speculation, and engine contracts:**
   - Keeps BF16 vision towers (`Gemma4Vision`, `Gemma4UnifiedVision`), audio encoders (`Gemma4Audio`, `Gemma4UnifiedAudio`), and drafters (assistant head, DFlash, DFlash2 with `draft_tree`, `draft-coupling`, `ktqi_rerank`).
-  - Supports `bf16` and `i8` KV cache (`i4r` is refused to match stock Gemma 4). Sets `chain_pays = RAD_CHAIN_ALWAYS`, `control_vector_ok = 1`, `shape_probe_ok = 0`, FV-A3 last-layer prefill elision, and `RAD_ARCH_MULTI_INSTANCE`.
+  - Supports `bf16` and `i8` KV cache (`i4r` is refused to match stock Gemma 4). Sets `chain_pays = RAD_CHAIN_ALWAYS`, `control_vector_ok = 1`, `shape_probe_ok = 1`, FV-A3 last-layer prefill elision, and `RAD_ARCH_MULTI_INSTANCE`.
 
 ## Upstream Reference
 

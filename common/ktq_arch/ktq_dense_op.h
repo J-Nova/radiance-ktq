@@ -228,6 +228,33 @@ inline int ktq_act_of(const char* name, char* out) {
     return ktq_apply_prefill_env(name, out);
 }
 
+/* Single-plane shared-suh metadata check: returns true when the container explicitly declares
+ * identical suh sign vectors for `site` (e.g. "ktq.shared_suh.blk.0.attn_qkv" or global
+ * "ktq.shared_suh" / "ktq.shared_suh.*" set to "1" / "true" / "on"). */
+inline bool ktq_shared_suh_of(const char* site) {
+    const RadModelMeta* m = ktq_act_meta();
+    if (!m) return false;
+    auto parse_bool = [](const char* v) -> int {
+        if (!v || !*v) return -1;
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0)
+            return 1;
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0)
+            return 0;
+        return -1;
+    };
+    if (site && *site) {
+        char key[320];
+        if (std::snprintf(key, sizeof key, "ktq.shared_suh.%s", site) < (int)sizeof key) {
+            const int r = parse_bool(rad_meta_gets(m, key, nullptr));
+            if (r >= 0) return r == 1;
+        }
+    }
+    const int r1 = parse_bool(rad_meta_gets(m, "ktq.shared_suh", nullptr));
+    if (r1 >= 0) return r1 == 1;
+    const int r2 = parse_bool(rad_meta_gets(m, "ktq.shared_suh.*", nullptr));
+    return r2 == 1;
+}
+
 /* Declared names outlive the declare that made them (rad_arch.h Names); the helpers here have no Names in hand. The engine's
  * arena probe declares at several step sizes on parallel threads, so the pool is locked, and node-based: a stored string never
  * moves, and a name asked again (every re-declare) is the same string. */
@@ -581,8 +608,9 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         if (!fmt_plane(wname, sizeof wname, "svh")) return RAD_E_INVAL;
         out->w_svh = rad_decl_weight(b, wname, &dsvh);
 
-        /* 4. optional suh1 [1, K] if stacked */
-        if (stacked) {
+        /* 4. optional suh1 [1, K] if stacked (omitted when container declares shared_suh for this weight) */
+        const bool use_suh1 = stacked && !ktq_shared_suh_of(name);
+        if (use_suh1) {
             RadWeightDecl dsuh1{};
             dsuh1.source = name;
             dsuh1.planes = "suh.1";
@@ -597,7 +625,7 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
             out->w_suh1 = rad_decl_weight(b, wname, &dsuh1);
         }
 
-        if (!out->w_codes || !out->w_suh || !out->w_svh || (stacked && !out->w_suh1))
+        if (!out->w_codes || !out->w_suh || !out->w_svh || (use_suh1 && !out->w_suh1))
             return RAD_E_INVAL;
 
         if (spanned && world > 1) {
@@ -755,11 +783,17 @@ struct KtqAq {
     int64_t max_tok = 0, K = 0, x_width = 0;   /* declare's, for declare_res / issue_rows */
     double  eps = 0, wadd = 0;
     bool    all_mad = false;
+    bool    shared_suh = false;
 
     bool any() const { return op != 0 || op_f16 != 0; }
 
     /* The plane consumer i's weight starts at (its aq_plane). */
-    static int plane_of(std::initializer_list<const KtqDenseWeight*> ws, const KtqDenseWeight* w) {
+    static int plane_of(std::initializer_list<const KtqDenseWeight*> ws, const KtqDenseWeight* w,
+                        bool shared = false) {
+        if (shared) {
+            for (const KtqDenseWeight* v : ws) if (v == w) return 0;
+            return -1;
+        }
         int p = 0;
         for (const KtqDenseWeight* v : ws) {
             if (v == w) return p;
@@ -772,7 +806,8 @@ struct KtqAq {
      * its consumers without aq). */
     int declare(RadBuilder* b, int64_t max_tok, int64_t K, const char* pre, double eps, double wadd, uint32_t act_dtype,
                 std::initializer_list<const KtqDenseWeight*> ws, KtqAqBuf* ab, rad_buf x_buf, rad_buf x2_buf,
-                rad_weight gain, rad_buf h_buf, bool allow_xb = true, double limit = 0.0, bool reserve_xb = false) {
+                rad_weight gain, rad_buf h_buf, bool allow_xb = true, double limit = 0.0, bool reserve_xb = false,
+                bool shared_suh_in = false) {
         *this = KtqAq{};
         if (!b || !pre || !x_buf || max_tok <= 0 || K <= 0) return RAD_E_INVAL;
         const bool norm = std::strcmp(pre, "rmsnorm") == 0;
@@ -786,6 +821,7 @@ struct KtqAq {
         bool all_a8g128 = true;
         bool all_i8g128 = true;
         bool all_f16 = true;
+        bool any_suh1 = false;
         for (const KtqDenseWeight* w : ws) {
             if (!w) return RAD_OK;
             all_a8 = all_a8 && ktq_aq_weight(*w);
@@ -794,11 +830,17 @@ struct KtqAq {
             all_i8g128 = all_i8g128 && ktq_aq_i8g128_weight(*w);
             all_f16 = all_f16 && ktq_aq_f16_weight(*w);
             if (!all_a8 && !all_f16) return RAD_OK;
-            if (n + (w->w_suh1 ? 2 : 1) > KTQI_AQ_MAX_PLANES) return RAD_OK;
-            s[n++] = w->w_suh;
-            if (w->w_suh1) s[n++] = w->w_suh1;
+            if (w->w_suh1) any_suh1 = true;
+            if (shared_suh_in && !any_suh1) {
+                if (n == 0) s[n++] = w->w_suh;
+            } else {
+                if (n + (w->w_suh1 ? 2 : 1) > KTQI_AQ_MAX_PLANES) return RAD_OK;
+                s[n++] = w->w_suh;
+                if (w->w_suh1) s[n++] = w->w_suh1;
+            }
         }
         if (n == 0) return RAD_OK;
+        shared_suh = shared_suh_in && !any_suh1;
         for (int i = n; i < KTQI_AQ_MAX_PLANES; ++i) s[i] = s[0];   /* weights fill their slots in order: s0 stands in */
         std::vector<rad_weight> wts(s, s + KTQI_AQ_MAX_PLANES);
         if (norm) wts.push_back(gain);
@@ -1263,6 +1305,7 @@ struct KtqNtPrep {
 
     int plane_of(const KtqDenseWeight* w) const {
         if (!w || n_members == 0) return -1;
+        if (shared_suh) return serves(w) ? 0 : -1;
         int p = 0;
         for (int i = 0; i < n_members; ++i) {
             if (members[i] == w) return p;
@@ -1271,12 +1314,14 @@ struct KtqNtPrep {
         return -1;
     }
 
+    bool shared_suh = false;
+
     int declare(RadBuilder* b, int64_t max_tok, int64_t K_in, uint32_t act_dtype,
                 std::initializer_list<const KtqDenseWeight*> ws, KtqNtPrepBuf* pb, rad_buf x_buf,
                 const KtqAq* aq_site = nullptr,
                 const char* pre_in = "none", double eps_in = 0.0, double wadd_in = 0.0,
                 rad_buf x2_buf = 0, rad_weight g_wt = 0, rad_buf h_buf = 0,
-                bool allow_single = false, double limit_in = 0.0) {
+                bool allow_single = false, double limit_in = 0.0, bool shared_suh_in = false) {
         *this = KtqNtPrep{};
         if (!b || !x_buf || max_tok <= 0 || K_in <= 0) return RAD_E_INVAL;
         const char* pre_str = pre_in ? pre_in : "none";
@@ -1337,10 +1382,19 @@ struct KtqNtPrep {
             use_f16_only = true;
             non_prep = (na8 > 0) || any_other;
             if (any_twopass) hi = std::min<int64_t>(hi, twopass_lim - 1);
+            bool any_suh1 = false;
             for (int i = 0; i < nf16; ++i) {
                 sel_ws[n_sel++] = f16_ws[i];
-                s[n++] = f16_ws[i]->w_suh;
-                if (f16_ws[i]->w_suh1) s[n++] = f16_ws[i]->w_suh1;
+                if (f16_ws[i]->w_suh1) any_suh1 = true;
+            }
+            if (shared_suh_in && !any_suh1 && nf16 > 0) {
+                s[n++] = f16_ws[0]->w_suh;
+                shared_suh = true;
+            } else {
+                for (int i = 0; i < nf16; ++i) {
+                    s[n++] = f16_ws[i]->w_suh;
+                    if (f16_ws[i]->w_suh1) s[n++] = f16_ws[i]->w_suh1;
+                }
             }
             if (aq_site && aq_site->op_f16) {
                 if (aq_site->f16_min_rows <= lo && aq_site->f16_max_rows >= hi) return RAD_OK;
@@ -1350,11 +1404,20 @@ struct KtqNtPrep {
         } else if (na8 > 0 && !any_other && (f16_planes + a8_planes) >= 2 &&
                    (f16_planes + a8_planes) <= KTQI_AQ_MAX_PLANES) {
             if (!ktq_aq_enabled() || !ktq_aq_f16_enabled() || !rad_op_declared(b, KTQI_OP_ACTQ)) return RAD_OK;
+            bool any_suh1 = false;
             for (const KtqDenseWeight* w : ws) {
                 if (!w) continue;
                 sel_ws[n_sel++] = w;
-                s[n++] = w->w_suh;
-                if (w->w_suh1) s[n++] = w->w_suh1;
+                if (w->w_suh1) any_suh1 = true;
+            }
+            if (shared_suh_in && !any_suh1 && n_sel > 0) {
+                s[n++] = sel_ws[0]->w_suh;
+                shared_suh = true;
+            } else {
+                for (int i = 0; i < n_sel; ++i) {
+                    s[n++] = sel_ws[i]->w_suh;
+                    if (sel_ws[i]->w_suh1) s[n++] = sel_ws[i]->w_suh1;
+                }
             }
             if (aq_site && aq_site->op_f16) return RAD_OK;
             const int64_t a8_lim = (aq_site && aq_site->op)
