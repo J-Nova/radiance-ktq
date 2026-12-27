@@ -2,6 +2,65 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.13.0-r0.7.11 (2026-12-27)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and existing legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Up to +28% faster prompt prefill on Muse Glimmer 1.5 30B and +26% on Gemma 4 31B:** Automatically enables INT8 prefill and RDNA 4 dual-issue compilation across all plugins with no manual environment variables needed. Live two-card R9700 64K prefill climbs by `+19.1%` to `+28.9%` on Muse Glimmer (`3,347.9 -> 4,208.1 tok/s` on `m595`; `3,509.1 -> 4,179.9 tok/s` on `m695`) and by `+15.9%` to `+26.1%` on Gemma 4 31B (`2,239.2 -> 2,596.0 tok/s` on `m487`; `2,014.9 -> 2,540.3 tok/s` on `m600`), while reclaiming `1.42 GiB` per card of decode VRAM on Muse Glimmer.
+- **Fixed NemoChonk decode corruption when prompt length mod 64 equals 43:** Fixes an uninitialized factor load in the linear-attention single-sequence prefill fast path that corrupted decode state whenever a prompt landed on `43 mod 64` tokens (reported by `@phrost`).
+- **Fixed four-card RDNA 4 preemption page faults and added four-card HEPH segment support:** Eliminates a four-card RDNA 4 GPU preemption page fault under overlapped prefill with zero register spills, adds multi-threaded HEPH expert conversion and flexible segment widths (`128` to `2048` columns) for four-card splits, and doubles multi-card output-head span capacity from `16` to `32` tokens.
+- **Fused output-head logit softcapping and leaner short-batch attention:** Fuses logit softcapping directly into the FP32 output-head matrix pass so models like Muse Glimmer skip a separate post-pass kernel, and caps split-KV overhead on short decode steps.
+
+### Added
+
+- **Flexible HEPH segment widths (`e2s128..e2s2048`) and multi-threaded `HephPool` conversion (PRs #626, #643 / #630):**
+  - Added a persistent worker pool (`HephPool`) in `plugins/ktquant/heph_quant.cpp` for deterministic multi-threaded ring-band `heph_quantize` conversion (`KTQ_HEPH_THREADS` / `OMP_NUM_THREADS`, `PR #626`).
+  - Added `e2s128..e2s2048` segment encoding, decoding, and device layout conversion across `common/heph/heph_record.h`, `common/ktq_arch/heph_moe_bank.h`, `plugins/ktqi_heph/heph_rows.cpp`, and `plugins/ktquant/heph_quant.cpp` (`PR #643` / `#630`), preserving `e2s2048` as the default when `heph.json` omits `seg` (`"seg": 0` selects `heph_best_seg`, explicit `128..2048` supported), guarding 2-bit exponent deltas against spread > 3, and passing `seg` explicitly to `exps_table`.
+- **Fused `ktqi_dense` FP32 `softcap` epilogue (`KTQI_IFACE_VERSION = 11`) and `KTQ_SKIP_EBLOCK_OP` build option (PR #643 / #629, #638):**
+  - Added optional `softcap` (`f64`, ABI v11) to `ktqi_dense` across `epilogue_block` (post-KS), `ktqi_8a8`, and `ktqi_fp8_tile` (refusing non-FP32 outputs with `RAD_E_DTYPE`) and wired `head_softcap_fused` (guarded on `wt_head.is_ktqi`) in `museglimmer_ktq` (`PR #643` / `#638`).
+  - Added `-DKTQ_SKIP_EBLOCK_OP=ON` (`OFF` by default) to omit `ktqi`'s 7-param `embed_lookup_eblock` rows when building against third-party SDKs that ship their own (`PR #643` / `#629`).
+
+### Performance
+
+- **Repeatable RDNA 4 VOPD build and core `ktqi` prefill rework (PRs #631, #634; Closes #627, #632):**
+  - Auto-enabled `/opt/rocm-repeatable/lib/llvm/bin/clang++` (`RAD_HIP_VOPD_REPEATABLE=ON`) when present so all OOT HIP targets emit repeatable RDNA 4 VOPD dual-issue instructions (`PR #631`).
+  - Routed `mad` `i8g128` prefill (`M >= 129`) directly to `a8_launch`, defaulted `f16` body prefill to `i8g128`, wired VOPD `acc_i8_bias()` fold, coalesced 32-`kb` `Sa` LDS preload, bank-free 2-tile Hadamard epilogue, split large-`M` `cub` `wdec` + `(6,6)` `gemm` (`group_m <= 8`), `rintf`-free int8 packing, and dynamic `extern __shared__` sandwich-norm LDS (`PRs #631, #634`).
+- **Muse Glimmer 1.5 30B prefill, memory, and decode tuning (PRs #631, #643 / #636; Closes #627):**
+  - Capped `libr4d_museglimmer` full-attention (`window=0`) claims at `q_len <= 32`, defaulted `RADIANCE_MUSE_PREFILL_PIPE` off on lossy `wht6` wire, fixed `v.pos`/`v.vcrd` `shape_probe` arena lending (`1.42 GiB/rank` reclaimed), updated TP2 examples to `checkpoint-policy: tip-only` and `max-num-batched-tokens: 8192`, raised `KTQI_SPAN_MAX_ROWS` from `16` to `32`, and capped small-q split-KV splits (`ns <= 8` at `q <= 2`, `ns <= 16` at `q <= 16`) (`PRs #631, #643`).
+  - Live `2x R9700 TP2` (`230 W`, `64K` prompt): `m595` `+25.7%` (`3,347.9 -> 4,208.1 tok/s`), `m695` `+19.1%` (`3,509.1 -> 4,179.9 tok/s`), `m650` (`tip-only` `8K`) `+28.9%` (`3,078.0 -> 3,967.0 tok/s`).
+- **Gemma 4 31B flagship prefill rework (PRs #639, #642; Closes #635, #640):**
+  - Added vectorized RDNA 4 `g4_rope_table`, `g4_qkv_norm_rope_kv` (`6.0x-6.8x` faster than `libgeneric`, zero dead K/V BF16 writeback), chained stock `qkv_norm_rope_kv_store`, `shape_probe_ok = 1` arena lending, metadata-gated single-plane `ktq.shared_suh`, and a zero-spill 16-wave `NS=2 DQ=256 R=128` `h512` flash prefill kernel with SGPR hoisting and `s_q` LDS Q-tail pipelining (`attn_paged_qrow(h512)` `-18.7%` vs `r0.7.10`).
+  - Live `2x R9700 TP2` (`230 W`, `64K` prompt): `m487` `+15.9%` (`2,239.2 -> 2,596.0 tok/s`, `tip-only` `8K`: `3,309.9` at `32K` / `2,597.3` at `64K`), `m600-noa8` `+26.1%` (`2,014.9 -> 2,540.3 tok/s`, `+33.5%` at `2K`).
+
+### Fixed
+
+- **Fixed NemoChonk GDP prefill `prompt_tokens % 64 == 43` (`Lc == 1`) state corruption (PR #641; Closes #637):**
+  - Guarded `fetch_factors` stride (`step = in ? 32u : 0u`) and Phase 2 `sm.uhi`/`sm.ulo` stores (`if (role * 16 < b.Lc)`) in `plugins/libr4d_nemochonk/r4d_gdp_scan3.h` so `Lc == 1` tail blocks never read uninitialized `Tw` bytes (0 VGPR spills across 989 kernels) and added a 67-case `0xFF` poisoned-scratch GPU regression sweep (`M = 1..64`, `H = 6/10/12`, `M = 1323`) in `libr4d_nemochonk_gpu_test.hip`.
+- **Fixed gfx1201 CWSR preemption page fault on 4-wave FP8/I8 GEMM and TP4 `shape_probe` sizing declare (PR #643 / #628, #629):**
+  - Routed all `ktqi_fp8_gemm` and `ktqi_fp8_gemmd` launches through the 0-spill 8-wave `PWA=2` kernels instead of 4-wave `PWA=1` kernels, eliminating the gfx1201 CWSR preemption page fault under TP4 overlap streams with `0` VGPR spills (`PR #643` / `#628`).
+  - Added the TP4 `shape_probe` sizing-declare regression test (`256/1024/4096` vs `8192`) in `museglimmer_ktq_test.cpp` (`PR #643` / `#629`).
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.13.0` SDK (Plugin ABI 53, `gfx1201`, `/opt/rocm-repeatable` LLVM 24 `RAD_HIP_VOPD_REPEATABLE=ON`):**
+  - `24/24` shipped OOT plugins + `59/59` (`100%`) `ctest -L host` suites + `104/104` Python tool tests + `KTQ_SKIP_EBLOCK_OP=ON` (`ktqi_twopass_host_test` `886` checks) pass; `tools/lint_repo.py --privacy` and `tools/validate_ci_configs.py` (`27` examples, `3` workflows, `28` recipes) clean; `rad-info --plugins` (`0` load errors, `ktqquant 0.4.0` advertising `heph`) and `rad-schemas` (`436` shared ops across stock + OOT kernels, `0` disagree); `tools/chain_scalar_audit_oot.py --check` (`3,210` chained kernels, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire); `tools/spill_audit_oot.py --check --check-scratch --check-waterfall` (`6,060/6,060` strict OOT kernels across all `10` pure OOT kernel binaries `0` spills, `0` private scratch, `0` waterfalls; `0` VGPR spills across `543` `libr4d_hy4flash.so` kernels).
+- **Live RDNA 4 (`gfx1201`) GPU suites and hardware gates (`stilldeadcode/radiance:2.13.0`):**
+  - `19/19` (`100%`) `ctest -L gpu` suites pass on AMD Radeon AI PRO R9700 (`ktqi_gpu_test`, `ktqi_twopass`, `ktqi_twopass_nofuse`, `ktqi_ks`, `ktqi_r16`, `ktqi_aq`, `ktqi_rerank`, `ktqi_moe`, `embed_ktqi_gpu_test`, `ktqi_heph_gpu_test`, and all 9 `libr4d_*_gpu_test` suites including the 67-case poisoned-scratch NemoChonk `M % 64 == 43` sweep), plus live `2x R9700 TP2` prefill ladders on Muse Glimmer 1.5 30B and Gemma 4 31B.
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py`):**
+  - `11` `gfx1201` kernel binaries, `85` unique ELF objects, `6,795` kernels, `170` functions, `29,097,782/29,097,782` (`100.0%`) instructions decoded, `0` errors, `0` incomplete (`0` warnings across 9/11 binaries including `ktqi.so`, `ktqi_heph.so`, `libr4d_gemma4.so`, and `libr4d_museglimmer.so`; 6 advisory LLVM 24 `[REVIEW]` notices on unmodified `libr4d_hy4flash`/`libr4d_nemochonk` all-reduce kernels).
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.13.0`):**
+  - Verified on `radiance-ktq-2.13.0-r0.7.11-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@goodman-b](https://git.stilldeadco.de/goodman-b): Isolated the gfx1201 4-wave `PWA=1` CWSR preemption page fault under TP4 overlap streams (PR #628), added `KTQ_SKIP_EBLOCK_OP` and the TP4 `shape_probe` sizing-declare regression test (PR #629), added flexible `e2s128..e2s2048` HEPH segment support for TP4 width shards (PR #630), raised `KTQI_SPAN_MAX_ROWS` from 16 to 32 with small-q split-KV caps (PR #636), and authored the ABI v11 fused `ktqi_dense` FP32 `softcap` epilogue (PR #638), all integrated with preserved commit authorship in PR #643.
+- [@phrost](https://git.stilldeadco.de/phrost): Reported, isolated across all 64 prompt-length residues, and provided a complete reproducer and root-cause analysis for the NemoChonk GDP prefill `prompt_tokens % 64 == 43` (`Lc == 1`) state corruption bug (Issue #637, fixed in PR #641).
+- [@keptn42](https://git.stilldeadco.de/keptn42): Implemented multi-threaded `HephPool` conversion (PR #626); fixed the NemoChonk GDP `Lc == 1` uninitialized `Tw` load with a 67-case poisoned-scratch GPU test (PR #641, Closes #637); delivered the repeatable VOPD build and Waves P0-P3 prefill rework across `ktqi`, Muse Glimmer 1.5 30B, and Gemma 4 31B (PRs #631, #634, #639, #642; Closes #627, #632, #635, #640); integrated and hardened community PRs #628/#629/#630/#636/#638 with 0-spill `PWA=2` routing and review fixes (PR #643); and verified and packaged `ktq-2.13.0-r0.7.11`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.10...ktq-2.13.0-r0.7.11
+
 ## ktq-2.13.0-r0.7.10 (2026-12-27)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, new KTQ-v1-Next HEPH models, and existing legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion and no YAML changes are required.
