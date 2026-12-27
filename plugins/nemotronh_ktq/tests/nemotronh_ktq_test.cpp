@@ -1992,14 +1992,14 @@ void test_issue_256_arn_i8v_dng_span_p2() {
         setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(0, 2, 4096, 0, 0);
-        ctx.max_seqs = 24;
+        ctx.max_seqs = 36;
         ctx.span_pass_step = 1;
         assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
         unsetenv("RADIANCE_KTQ_PREFILL");
         assert(nemotronh_ktq::g_models[0]->op_logits_span != 0);
         assert(nemotronh_ktq::g_models[0]->op_logits_gather != 0);
 
-        /* Decode with n_out = 4 (<= 16): 89 ar_rmsnorm, 0 all_reduce, 1 all_gather for lm_head. */
+        /* Decode with n_out = 4 (<= 32): 89 ar_rmsnorm, 0 all_reduce, 1 all_gather for lm_head. */
         auto kd4 = rad_fake::kit(b, { 1, 1, 1, 1 }, {});
         auto vd4 = rad_fake::run_passes(b, nemotronh_ktq::step, { kd4.get() }, 0, 2);
         CHECK_PASSES(b, vd4);
@@ -2010,13 +2010,20 @@ void test_issue_256_arn_i8v_dng_span_p2() {
         assert(rad_fake::count_issued(ops4, "add") == 40); /* 40 MoE shared-arm op_join adds, 0 residual adds */
         assert(rad_fake::count_issued(ops4, "all_gather") == 1);
 
-        /* Decode with n_out = 20 (> 16): lm_head falls back to full replicated op_logits. */
+        /* Decode with n_out = 20 (<= 32): takes span + all_gather; n_out = 34 (> 32) falls back to op_logits. */
         auto kd20 = rad_fake::kit(b, std::vector<int>(20, 1), {});
         auto vd20 = rad_fake::run_passes(b, nemotronh_ktq::step, { kd20.get() }, 0, 2);
         CHECK_PASSES(b, vd20);
         const auto ops20 = rad_fake::issued_ops(b, *vd20[0]);
         assert(rad_fake::count_issued(ops20, "ar_rmsnorm") == 89);
-        assert(rad_fake::count_issued(ops20, "all_gather") == 0);
+        assert(rad_fake::count_issued(ops20, "all_gather") == 1);
+
+        auto kd34 = rad_fake::kit(b, std::vector<int>(34, 1), {});
+        auto vd34 = rad_fake::run_passes(b, nemotronh_ktq::step, { kd34.get() }, 0, 2);
+        CHECK_PASSES(b, vd34);
+        const auto ops34 = rad_fake::issued_ops(b, *vd34[0]);
+        assert(rad_fake::count_issued(ops34, "ar_rmsnorm") == 89);
+        assert(rad_fake::count_issued(ops34, "all_gather") == 0);
 
         /* Prefill T = 4096 with n_out == 0 and span_pass_step = 1:
          * - 1 MoE pass instead of 2 (40 moe_scatter_inv + 40 moe_ktq_down_gather).
