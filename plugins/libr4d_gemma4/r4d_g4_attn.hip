@@ -1554,13 +1554,13 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_ALIGN);
 
     const bool unbounded = r4d_chain_unbounded();
-    const bool chain     = (r4d_geti_or(a, "chain", 0) != 0) && (rows <= (unbounded ? 128 : 64));
     int64_t qmax_est = cu ? r4d_geti_or(a, "q_len", rows) : (rows / n_seq);
     if (qmax_est <= 0 || qmax_est > rows) qmax_est = rows;
     if (TREE && qmax_est > 64) return R4D_NO(RAD_E_SHAPE);
-    const bool q16_ok = r4d_aligned(q->data, 16) && ((q_rs | q_hs) & 7) == 0;
-    const bool o16_ok = r4d_aligned(o->data, 16) && ((o_rs | o_hs) & 7) == 0;
-    const bool pf_flash = !TREE && !chain && (qmax_est > 64) && (rows >= n_seq * 32) && q16_ok && o16_ok;
+    const bool q16_ok   = r4d_aligned(q->data, 16) && ((q_rs | q_hs) & 7) == 0;
+    const bool o16_ok   = r4d_aligned(o->data, 16) && ((o_rs | o_hs) & 7) == 0;
+    const bool pf_flash = !TREE && (qmax_est > 64) && (rows >= n_seq * 32) && q16_ok && o16_ok;
+    const bool chain    = !pf_flash && (r4d_geti_or(a, "chain", 0) != 0) && (rows <= (unbounded ? 128 : 64));
 
     constexpr int R_DEC  = (HD == 256) ? kH256R      : kH512R;
     constexpr int R_PF   = (HD == 256) ? kH256FlashR : kH512FlashR;
