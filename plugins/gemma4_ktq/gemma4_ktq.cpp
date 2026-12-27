@@ -1283,16 +1283,21 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
      * (zero overhead at T=1..16) while reserving xb width so sandwich ktqi_actq and int8_verify /
      * prefill actq serve KV-shared layers on E2B/E4B. */
     if (w.aq && ln_q.ktq) {
+        const bool prev_f16w = w.aq->allow_f16_weights;
+        w.aq->allow_f16_weights = true;
+        int rc_aqq = RAD_OK;
         if (w.aq_norm_pre) {
-            RAD_ARCH_TRY(aq_qkv.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
-                                        { &ln_q.xw }, w.aq, w.x, 0, w_norm, 0));
+            rc_aqq = aq_qkv.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
+                                    { &ln_q.xw }, w.aq, w.x, 0, w_norm, 0);
         } else {
-            RAD_ARCH_TRY(aq_qkv.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
-                                        { &ln_q.xw }, w.aq, w.h, 0, 0, 0,
-                                        /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true));
+            rc_aqq = aq_qkv.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
+                                    { &ln_q.xw }, w.aq, w.h, 0, 0, 0,
+                                    /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true);
         }
+        w.aq->allow_f16_weights = prev_f16w;
+        RAD_ARCH_TRY(rc_aqq);
     }
-    RAD_ARCH_TRY(ln_q.finalize_ktq_proj(b, g, w.h, w.q, aq_qkv.op ? &aq_qkv : nullptr, 0));
+    RAD_ARCH_TRY(ln_q.finalize_ktq_proj(b, g, w.h, w.q, aq_qkv.any() ? &aq_qkv : nullptr, 0));
     RAD_ARCH_TRY(ln_o.declare(b, nm, g, nm.f("blk.%d.attn_o", l),
                               { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
                               g.n_embd, qd, RAD_SHARD_COL, grp_layer(l), w.attn, w.h,
@@ -2169,12 +2174,18 @@ static int64_t g4_wht6_exact_floor_bytes(const Geom& g) {
 
 /* Whether the exact fused AR+junction kernel can absorb the all-reduce at T rows:
  * always on --tp-wire exact, and under lossy wires (e.g. wht6) whenever the message sits below
- * the TP2 fused crossover floor (or TP4 exact wire threshold / untiled). */
-static bool g4_junc_ar_exact(const Geom& g, int64_t T) {
+ * the TP2 fused crossover floor (or TP4 exact wire threshold / untiled). During RAD_PHASE_DECODE
+ * (c=1..8 speculative verify up to T=64 rows = 672 KiB on 31B), lift the default floor to 768 KiB
+ * so c=3..8 verify never breaks 120 AQL chains onto 240 unchained wht6 launches. */
+static bool g4_junc_ar_exact(const Geom& g, int64_t T, int phase = RAD_PHASE_PREFILL) {
     if (g.world == 2) {
         if (ar_wire_is_exact(g, T)) return true;
         const int64_t numel = T * g.n_embd;
-        return numel > 0 && numel * 2 < g4_wht6_exact_floor_bytes(g);
+        int64_t floor_b = g4_wht6_exact_floor_bytes(g);
+        const char* env = std::getenv("RADIANCE_G4_WHT6_EXACT_KB");
+        if (phase == RAD_PHASE_DECODE && !(env && *env))
+            floor_b = std::max<int64_t>(floor_b, (int64_t)786432);
+        return numel > 0 && numel * 2 < floor_b;
     }
     if (g.world == 4) {
         const int64_t numel = T * g.n_embd;
@@ -3456,7 +3467,7 @@ void Gemma4Head::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_ecopy, T, brows(b_e, T), bcol(b_c, 0, n_trunk, T));
     ln_pre.step(c, pre_in, b_x, T);
 
-    const bool far = fuse_ar && T <= ar_rows && g4_junc_ar_exact(hg, T);
+    const bool far = fuse_ar && T <= ar_rows && g4_junc_ar_exact(hg, T, batch->phase);
     const rad::ktq::KtqAq*     aq_q_in   = nullptr;
     const rad::ktq::KtqNtPrep* prep_q_in = nullptr;
     bool l0_norm_done = false;
@@ -3980,10 +3991,15 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                                  { nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, ll) },
                                  E, g.n_ff, RAD_SHARD_COL, grp_layer(l), w.ffn, w.ff2,
                                  {}, nullptr, true));
-    if (w.aq && ln_down.ktq)
-        RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "gelu_mul", 0.0, 0.0, g.act_dtype,
-                                     { &ln_down.xw }, w.aq, w.gu, 0, 0, 0));
-    RAD_ARCH_TRY(ln_down.finalize_ktq_proj(b, g, w.ffn, w.ff2, aq_down.op ? &aq_down : nullptr, 0));
+    if (w.aq && ln_down.ktq) {
+        const bool prev_f16w = w.aq->allow_f16_weights;
+        w.aq->allow_f16_weights = true;
+        const int rc_aqd = aq_down.declare(b, g.max_tok, g.n_ff, "gelu_mul", 0.0, 0.0, g.act_dtype,
+                                           { &ln_down.xw }, w.aq, w.gu, 0, 0, 0);
+        w.aq->allow_f16_weights = prev_f16w;
+        RAD_ARCH_TRY(rc_aqd);
+    }
+    RAD_ARCH_TRY(ln_down.finalize_ktq_proj(b, g, w.ffn, w.ff2, aq_down.any() ? &aq_down : nullptr, 0));
     /* Non-KTQ dense-arm scratch buffers used inside SideOps must not alias routed transients. */
     for (rad_buf sb : { ln_gu.q8, ln_gu.s8, ln_gu.a16, ln_down.q8, ln_down.s8, ln_down.a16 })
         if (sb) RAD_ARCH_TRY(rad_buf_concurrent(b, sb));
@@ -6361,7 +6377,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (cut > 0) final_done = trunk_overlap(c, m, batch, cut, fv);
     else if (m.fuse && m.j0.active()) j0_i8_ready = m.j0.step(c, T);
     /* the junctions carry the reductions in front of them when the exact wire runs */
-    const bool far = m.fuse_ar && T <= m.ar_rows && g4_junc_ar_exact(m.g, T);
+    const bool far = m.fuse_ar && T <= m.ar_rows && g4_junc_ar_exact(m.g, T, batch->phase);
     const bool use_jlast = m.fuse && m.j_last.op != 0;
     const int64_t lo = 0;
     const int64_t hi = (int64_t)m.layers.size();
@@ -6497,7 +6513,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.b_fv_attn, R));
         RAD_ISSUE_N(c, m.op_fv_cx, R, brows(m.b_fv_x, R), brows(m.b_x, R));
         RAD_ISSUE_N(c, m.op_fv_ca, R, brows(m.b_fv_attn, R), brows(l.attn.w.attn, R));
-        const bool far_r = m.fuse_ar && R <= m.ar_rows && g4_junc_ar_exact(m.g, R);
+        const bool far_r = m.fuse_ar && R <= m.ar_rows && g4_junc_ar_exact(m.g, R, batch->phase);
         l.attn.step_back(c, batch, R, m.fuse, far_r);
         const rad::ktq::KtqAq* mlp_aq_r =
             (m.fuse && !far_r && l.mlp.aq_gu.sandwich_at(R))
