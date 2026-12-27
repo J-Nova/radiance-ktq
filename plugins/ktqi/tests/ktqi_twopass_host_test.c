@@ -3421,13 +3421,13 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_wcache_on() == 0, "V: KTQI_WCACHE default disabled (0)");
         {
             RadParam pw[7] = {
-                { "M", RAD_P_INT, 4096, 0.0, NULL, 0, 0 },
-                { "N", RAD_P_INT, 21504, 0.0, NULL, 0, 0 },
-                { "K", RAD_P_INT, 5376, 0.0, NULL, 0, 0 },
-                { "rate", RAD_P_STR, 0, 0.0, "4", 0, 0 },
-                { "codebook", RAD_P_STR, 0, 0.0, "mad", 0, 0 },
-                { "act", RAD_P_STR, 0, 0.0, "a8g128", 0, 0 },
-                { "wcache", RAD_P_INT, 1, 0.0, NULL, 0, 0 },
+                RAD_INT("M", 4096),
+                RAD_INT("N", 21504),
+                RAD_INT("K", 5376),
+                RAD_STR("rate", "4"),
+                RAD_STR("codebook", "mad"),
+                RAD_STR("act", "a8g128"),
+                RAD_INT("wcache", 1),
             };
             RadArgs aw;
             memset(&aw, 0, sizeof aw);
@@ -5396,7 +5396,7 @@ static void test_fp8_host(void) {
  *      clobbering so piece 1 attn_v re-decodes weights instead of reading overwritten scales. */
 static void test_issue_621_wcache_suballoc_overlap(void) {
     const int n0 = CHECKS;
-    const RadKernelInfo* rf = find_row("ktqi_gemm_nt");
+    const RadKernelInfo* rf = row_named("ktqi_gemm_nt");
     const int64_t M_decl = 2048, T = 1024;
     const int64_t N_qg = 6144, K_qg = 5120;
     const int64_t N_kv = 512,  K_kv = 5120;
