@@ -1346,12 +1346,26 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
     static_assert(R == kH512FlashR && (R % GQA) == 0 && (NW % NS) == 0 && NTHR == 512,
                   "h512 v2 prefill geometry");
 
-    __shared__ u32x4    s_k[16 * 64];        /* 16,384 B: c_swiz = c ^ (key & 7), 0 bank conflicts */
+    union SharedKU {
+        u32x4 k[16 * 64];                    /* 16,384 B: c_swiz = c ^ (key & 7), 0 bank conflicts */
+        struct {
+            int scan[NW];
+            int res[2];
+        } init;
+    };
+    __shared__ SharedKU s_ku;
     __shared__ u32x4    s_v[HD * 2];         /* 16,384 B: col_swiz = col ^ ((dim >> 2) & 1), 0 conflicts */
     __shared__ float4   s_x[NW * 2 * 32];    /* 16,384 B: disjoint from s_k and s_v -> 3 barriers/tile */
-    __shared__ unsigned s_sc[KV8 == 2 ? 16 : 1];
-    __shared__ int      s_scan[NW];
-    __shared__ int      s_res[2];
+    /* Keep kQReg chunks in registers (14 for bf16, 12 for i8) and 2 pre-converted chunks in LDS
+     * s_q (16,384 B): 16 + 16 + 16 + 16 = 64.000 KiB exact LDS, 0 VGPR spills across all GQA/KV8.
+     * For KV8==0 all 16 chunks stay in reg+LDS (0 L1 reloads). For KV8==2, 14/16 chunks stay in
+     * reg+LDS and the final 2 chunks are prefetched from L1 overlapped behind the 2 LDS s_q WMMAs
+     * while keeping K and V global loads overlapped. */
+    constexpr int kQReg = (KV8 == 2) ? 12 : 14;
+    constexpr int kQLds = 2;
+    constexpr int kQL1  = (DQ / 16) - kQReg - kQLds; /* 2 for i8, 0 for bf16 */
+    static_assert(kQReg + kQLds + kQL1 == (DQ / 16) && kQLds == 2, "64 KiB exact LDS layout");
+    __shared__ u32x4    s_q[kQLds * NTHR];   /* 16,384 B */
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -1369,9 +1383,10 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
 
     int s = -1, lt = 0;
     if (A.cu) {
-        find_tile<BQ, NW>(A.cu, A.n_seq, tile, s_scan, s_res, s, lt);
+        find_tile<BQ, NW>(A.cu, A.n_seq, tile, s_ku.init.scan, s_ku.init.res, s, lt);
         s  = __builtin_amdgcn_readfirstlane(s);
         lt = __builtin_amdgcn_readfirstlane(lt);
+        lds_barrier(); /* Free s_ku.init before the first K staging into s_ku.k. */
     } else {
         s  = tile / A.tps;
         lt = tile - s * A.tps;
@@ -1383,6 +1398,10 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
         else      { tokb = s * A.q_len; qlen = A.q_len; }
         ctx = A.seqused[s];
     }
+    /* Scalar-loaded sequence bounds are wave-uniform; hoist to SGPRs to save ~15 VGPRs across loop. */
+    tokb = __builtin_amdgcn_readfirstlane(tokb);
+    qlen = __builtin_amdgcn_readfirstlane(qlen);
+    ctx  = __builtin_amdgcn_readfirstlane(ctx);
     const int pfirst = lt * BQ;
     const int npos   = s >= 0 ? imax(0, imin(BQ, qlen - pfirst)) : 0;
     if (A.n_split > 1 && kh == 0 && z == 0 && tid == 0) {
@@ -1407,8 +1426,10 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
     }
     const int hi_sp = imin(hi, lo_a + kt_hi * 16);
 
-    const float kds    = A.kdes ? A.kdes[(long long)s * A.kv_heads + kh] : 1.0f;
-    const float vds    = A.vdes ? A.vdes[(long long)s * A.kv_heads + kh] : 1.0f;
+    const float kds    = __uint_as_float(__builtin_amdgcn_readfirstlane(
+        __float_as_uint(A.kdes ? A.kdes[(long long)s * A.kv_heads + kh] : 1.0f)));
+    const float vds    = __uint_as_float(__builtin_amdgcn_readfirstlane(
+        __float_as_uint(A.vdes ? A.vdes[(long long)s * A.kv_heads + kh] : 1.0f)));
     const float sscale = A.qscale * kds;
 
     const int  prg_lo = (rg * 16) / GQA;
@@ -1416,13 +1437,8 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
     const bool rg_ok  = prg_lo < npos;
 
     using QFrag = typename std::conditional<KV8 == 2, v8h, v8s>::type;
-    /* Keep the first kQReg chunks (44 VGPRs) in registers and stream the remaining 5 chunks from
-     * L1/L2 during QK^T WMMAs so oacc[16] + qf[11] + loop state fit strictly inside 256 VGPRs
-     * with 0 spills and 0 private scratch across all GQA/KV8 instantiations. */
-    constexpr int kQReg = 11;
-    static_assert(kQReg < DQ / 16, "kQReg must be < DQ/16");
     QFrag qf[kQReg];
-    const uint16_t* qp_base = nullptr;
+    const uint16_t* qp_tail = nullptr;
     {
         const int  n    = lane & 15;
         const int  h    = lane >> 4;
@@ -1430,17 +1446,20 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
         const int  pq   = rq / GQA;
         const int  gq   = rq - pq * GQA;
         const bool rval = pq < npos;
-        qp_base = A.q + (long long)(tok0 + (rval ? pq : 0)) * A.q_rs +
-                  (long long)(kh * GQA + gq) * A.q_hs + sl * DQ + 8 * h;
+        const uint16_t* qp = A.q + (long long)(tok0 + (rval ? pq : 0)) * A.q_rs +
+                             (long long)(kh * GQA + gq) * A.q_hs + sl * DQ + 8 * h;
+        if constexpr (kQL1 > 0) qp_tail = qp + (kQReg + kQLds) * 16;
 #pragma unroll
-        for (int kc = 0; kc < kQReg; ++kc) {
-            const u32x4 qw = rval ? ld_u32x4(qp_base + kc * 16) : zero_u32x4();
+        for (int kc = 0; kc < kQReg + kQLds; ++kc) {
+            const u32x4 qw = rval ? ld_u32x4(qp + kc * 16) : zero_u32x4();
             if constexpr (KV8 == 2) {
                 const u32x4 qh = { bf16w_to_f16x2(qw[0]), bf16w_to_f16x2(qw[1]),
                                    bf16w_to_f16x2(qw[2]), bf16w_to_f16x2(qw[3]) };
-                qf[kc] = __builtin_bit_cast(v8h, qh);
+                if (kc < kQReg) qf[kc] = __builtin_bit_cast(v8h, qh);
+                else            s_q[(kc - kQReg) * NTHR + tid] = qh;
             } else {
-                qf[kc] = __builtin_bit_cast(v8s, qw);
+                if (kc < kQReg) qf[kc] = __builtin_bit_cast(v8s, qw);
+                else            s_q[(kc - kQReg) * NTHR + tid] = qw;
             }
         }
     }
@@ -1464,16 +1483,12 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
         const int lb = k0 >> 4;
         int blk = -1;
         if (lb < A.max_blocks && k0 < hi_sp) blk = A.bt[(long long)s * A.bt_rs + lb];
+        blk = __builtin_amdgcn_readfirstlane(blk);
         const bool tok = (blk >= 0 && blk < A.n_blocks);
         const unsigned char* base =
             A.kv + ((long long)(tok ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
 
         if constexpr (KV8 == 2) {
-            if (wave == 0 && lane < 16) {
-                const int kks = k0 + lane;
-                s_sc[lane] = (tok && kks >= lo && kks < hi_sp)
-                    ? *reinterpret_cast<const unsigned*>(base + lane * SLOT + 2 * HD) : 0u;
-            }
             /* Issue K and V global loads together so V latency hides behind K unpack ALU. */
             const int   key  = wave;
             const int   ch   = lane;
@@ -1489,29 +1504,31 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
                 ? *reinterpret_cast<const uint2*>(vp) : make_uint2(0u, 0u);
             const uint2 pv1  = (tok && kb1 >= lo && kb1 < hi_sp)
                 ? *reinterpret_cast<const uint2*>(vp + SLOT) : make_uint2(0u, 0u);
-
             {
-                const unsigned u0 = pk[0] ^ 0x80808080u, u1 = pk[1] ^ 0x80808080u;
-                const unsigned u2 = pk[2] ^ 0x80808080u, u3 = pk[3] ^ 0x80808080u;
                 const int c0 = (2 * ch) ^ (key & 7), c1 = c0 ^ 1;
-                s_k[key * 64 + c0] = (u32x4){ i8_pair_to_f16x2(u0, u0, 0u, 1u),
-                                              i8_pair_to_f16x2(u0, u0, 2u, 3u),
-                                              i8_pair_to_f16x2(u1, u1, 0u, 1u),
-                                              i8_pair_to_f16x2(u1, u1, 2u, 3u) };
-                s_k[key * 64 + c1] = (u32x4){ i8_pair_to_f16x2(u2, u2, 0u, 1u),
-                                              i8_pair_to_f16x2(u2, u2, 2u, 3u),
-                                              i8_pair_to_f16x2(u3, u3, 0u, 1u),
-                                              i8_pair_to_f16x2(u3, u3, 2u, 3u) };
+                const unsigned u0 = pk[0] ^ 0x80808080u, u1 = pk[1] ^ 0x80808080u;
+                s_ku.k[key * 64 + c0] = (u32x4){ i8_pair_to_f16x2(u0, u0, 0u, 1u),
+                                                 i8_pair_to_f16x2(u0, u0, 2u, 3u),
+                                                 i8_pair_to_f16x2(u1, u1, 0u, 1u),
+                                                 i8_pair_to_f16x2(u1, u1, 2u, 3u) };
+                asm volatile("" ::: "memory");
+                const unsigned u2 = pk[2] ^ 0x80808080u, u3 = pk[3] ^ 0x80808080u;
+                s_ku.k[key * 64 + c1] = (u32x4){ i8_pair_to_f16x2(u2, u2, 0u, 1u),
+                                                 i8_pair_to_f16x2(u2, u2, 2u, 3u),
+                                                 i8_pair_to_f16x2(u3, u3, 0u, 1u),
+                                                 i8_pair_to_f16x2(u3, u3, 2u, 3u) };
             }
+            asm volatile("" ::: "memory");
             {
                 const int base_dim = chv * 8, kp_lo = kp & 3, col0 = kp >> 2;
                 const int csw0 = col0 ^ ((base_dim >> 2) & 1);
-                const int csw1 = col0 ^ (((base_dim + 4) >> 2) & 1);
                 const unsigned ua0 = pv0.x ^ 0x80808080u, ub0 = pv1.x ^ 0x80808080u;
                 s_vu[(base_dim + 0) * 8 + csw0 * 4 + kp_lo] = i8_pair_to_f16x2(ua0, ub0, 0u, 0u);
                 s_vu[(base_dim + 1) * 8 + csw0 * 4 + kp_lo] = i8_pair_to_f16x2(ua0, ub0, 1u, 1u);
                 s_vu[(base_dim + 2) * 8 + csw0 * 4 + kp_lo] = i8_pair_to_f16x2(ua0, ub0, 2u, 2u);
                 s_vu[(base_dim + 3) * 8 + csw0 * 4 + kp_lo] = i8_pair_to_f16x2(ua0, ub0, 3u, 3u);
+                asm volatile("" ::: "memory");
+                const int csw1 = col0 ^ (((base_dim + 4) >> 2) & 1);
                 const unsigned ua1 = pv0.y ^ 0x80808080u, ub1 = pv1.y ^ 0x80808080u;
                 s_vu[(base_dim + 4) * 8 + csw1 * 4 + kp_lo] = i8_pair_to_f16x2(ua1, ub1, 0u, 0u);
                 s_vu[(base_dim + 5) * 8 + csw1 * 4 + kp_lo] = i8_pair_to_f16x2(ua1, ub1, 1u, 1u);
@@ -1527,8 +1544,8 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
             const u32x4 k0w = k_ok ? ld_u32x4(base + key * SLOT + (2 * ch + 0) * 16) : zero_u32x4();
             const u32x4 k1w = k_ok ? ld_u32x4(base + key * SLOT + (2 * ch + 1) * 16) : zero_u32x4();
             const int c0 = (2 * ch) ^ (key & 7), c1 = c0 ^ 1;
-            s_k[key * 64 + c0] = k0w;
-            s_k[key * 64 + c1] = k1w;
+            s_ku.k[key * 64 + c0] = k0w;
+            s_ku.k[key * 64 + c1] = k1w;
 
             /* BF16 V: 8 key-pairs x 64 chunks of 8 dims (16 B = u32x4 per key, XOR-swizzled). */
             const int kp  = lane & 7;
@@ -1567,7 +1584,7 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
             const int cbase = sl * 32 + h;
 #pragma unroll
             for (int kc = 0; kc < kQReg; ++kc) {
-                const u32x4 kw = s_k[n * 64 + ((cbase + kc * 2) ^ ksw)];
+                const u32x4 kw = s_ku.k[n * 64 + ((cbase + kc * 2) ^ ksw)];
                 if constexpr (KV8 == 2) {
                     sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
                         __builtin_bit_cast(v8h, kw), qf[kc], sacc);
@@ -1577,20 +1594,49 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
                 }
                 if ((kc & 1) == 1) asm volatile("" : "+v"(sacc));
             }
-#pragma unroll
-            for (int kc = kQReg; kc < DQ / 16; ++kc) {
-                const u32x4 qw = rval ? ld_u32x4(qp_base + kc * 16) : zero_u32x4();
-                const u32x4 kw = s_k[n * 64 + ((cbase + kc * 2) ^ ksw)];
-                if constexpr (KV8 == 2) {
-                    const u32x4 qh = { bf16w_to_f16x2(qw[0]), bf16w_to_f16x2(qw[1]),
-                                       bf16w_to_f16x2(qw[2]), bf16w_to_f16x2(qw[3]) };
+            if constexpr (kQL1 > 0) {
+                /* 2-stage pipeline: hide each tail L1 load behind one LDS s_q WMMA so only 1
+                 * u32x4 (4 VGPRs) is live at a time instead of 2 (0 VGPR spills). */
+                {
+                    const u32x4 qw0 = rval ? ld_u32x4(qp_tail + 0 * 16) : zero_u32x4();
+                    const u32x4 kw0 = s_ku.k[n * 64 + ((cbase + (kQReg + 0) * 2) ^ ksw)];
+                    const u32x4 qv0 = s_q[0 * NTHR + tid];
                     sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
-                        __builtin_bit_cast(v8h, kw), __builtin_bit_cast(v8h, qh), sacc);
-                } else {
-                    sacc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
-                        __builtin_bit_cast(v8s, kw), __builtin_bit_cast(v8s, qw), sacc);
+                        __builtin_bit_cast(v8h, kw0), __builtin_bit_cast(v8h, qv0), sacc);
+                    const u32x4 kw2 = s_ku.k[n * 64 + ((cbase + (kQReg + kQLds + 0) * 2) ^ ksw)];
+                    const u32x4 qh0 = { bf16w_to_f16x2(qw0[0]), bf16w_to_f16x2(qw0[1]),
+                                        bf16w_to_f16x2(qw0[2]), bf16w_to_f16x2(qw0[3]) };
+                    sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                        __builtin_bit_cast(v8h, kw2), __builtin_bit_cast(v8h, qh0), sacc);
+                    asm volatile("" : "+v"(sacc));
                 }
-                asm volatile("" : "+v"(sacc));
+                {
+                    const u32x4 qw1 = rval ? ld_u32x4(qp_tail + 1 * 16) : zero_u32x4();
+                    const u32x4 kw1 = s_ku.k[n * 64 + ((cbase + (kQReg + 1) * 2) ^ ksw)];
+                    const u32x4 qv1 = s_q[1 * NTHR + tid];
+                    sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                        __builtin_bit_cast(v8h, kw1), __builtin_bit_cast(v8h, qv1), sacc);
+                    const u32x4 kw3 = s_ku.k[n * 64 + ((cbase + (kQReg + kQLds + 1) * 2) ^ ksw)];
+                    const u32x4 qh1 = { bf16w_to_f16x2(qw1[0]), bf16w_to_f16x2(qw1[1]),
+                                        bf16w_to_f16x2(qw1[2]), bf16w_to_f16x2(qw1[3]) };
+                    sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                        __builtin_bit_cast(v8h, kw3), __builtin_bit_cast(v8h, qh1), sacc);
+                    asm volatile("" : "+v"(sacc));
+                }
+            } else {
+#pragma unroll
+                for (int kc = kQReg; kc < kQReg + kQLds; ++kc) {
+                    const u32x4 kw = s_ku.k[n * 64 + ((cbase + kc * 2) ^ ksw)];
+                    const u32x4 qv = s_q[(kc - kQReg) * NTHR + tid];
+                    if constexpr (KV8 == 2) {
+                        sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                            __builtin_bit_cast(v8h, kw), __builtin_bit_cast(v8h, qv), sacc);
+                    } else {
+                        sacc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                            __builtin_bit_cast(v8s, kw), __builtin_bit_cast(v8s, qv), sacc);
+                    }
+                    asm volatile("" : "+v"(sacc));
+                }
             }
             /* s_x is disjoint from s_k and s_v: no barrier needed before writing partial scores. */
             s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
@@ -1599,6 +1645,14 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
         lds_barrier(); /* Barrier 2: partner slice score ready in s_x */
 
         if (rg_vis) {
+            unsigned sc_lane = 0u;
+            if constexpr (KV8 == 2) {
+                if (lane < 16) {
+                    const int kks = k0 + lane;
+                    sc_lane = (tok && kks >= lo && kks < hi_sp)
+                        ? *reinterpret_cast<const unsigned*>(base + lane * SLOT + 2 * HD) : 0u;
+                }
+            }
             {
                 const float4 a0 = s_x[(other * 2 + 0) * 32 + lane];
                 sacc[0] = (sl == 0) ? (sacc[0] + a0.x) : (a0.x + sacc[0]);
@@ -1622,8 +1676,9 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     if constexpr (KV8 == 2) {
+                        const unsigned scw = __shfl(sc_lane, 8 * h + e, 32);
                         const float ks = (float)__builtin_bit_cast(
-                            _Float16, (unsigned short)(s_sc[8 * h + e] & 0xffffu));
+                            _Float16, (unsigned short)(scw & 0xffffu));
                         sacc[e] *= (ks * sscale);
                     } else {
                         sacc[e] *= sscale;
@@ -1638,8 +1693,9 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
                     if (A.causal) vis = vis && (kk <= posq);
                     if (A.window > 0) vis = vis && (posq - kk < A.window);
                     if constexpr (KV8 == 2) {
+                        const unsigned scw = __shfl(sc_lane, 8 * h + e, 32);
                         const float ks = (float)__builtin_bit_cast(
-                            _Float16, (unsigned short)(s_sc[8 * h + e] & 0xffffu));
+                            _Float16, (unsigned short)(scw & 0xffffu));
                         sacc[e] = vis ? sacc[e] * (ks * sscale) : -__builtin_inff();
                     } else {
                         sacc[e] = vis ? sacc[e] * sscale : -__builtin_inff();
@@ -1675,11 +1731,12 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
                     l += (float)ph[0] + (float)ph[1];
 #endif
                     if constexpr (KV8 == 2) {
-                        const float vs0 = (float)__builtin_bit_cast(
-                            _Float16, (unsigned short)(s_sc[8 * h + 2 * q + 0] >> 16));
-                        const float vs1 = (float)__builtin_bit_cast(
-                            _Float16, (unsigned short)(s_sc[8 * h + 2 * q + 1] >> 16));
+                        const unsigned sc0 = __shfl(sc_lane, 8 * h + 2 * q + 0, 32);
+                        const unsigned sc1 = __shfl(sc_lane, 8 * h + 2 * q + 1, 32);
+                        const float vs0 = (float)__builtin_bit_cast(_Float16, (unsigned short)(sc0 >> 16));
+                        const float vs1 = (float)__builtin_bit_cast(_Float16, (unsigned short)(sc1 >> 16));
                         pw[q] = f16x2_exact(p0 * vs0, p1 * vs1);
+                        asm volatile("" : "+v"(l));
                     } else {
                         pw[q] = pr;
                     }
