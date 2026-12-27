@@ -53,7 +53,10 @@ if(KTQ_BUILD_TESTS)
     r4d_fuse.cpp
   )
   set_target_properties(libr4d_hy4flash_schema_probe PROPERTIES PREFIX "")
-  target_include_directories(libr4d_hy4flash_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(libr4d_hy4flash_schema_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
   target_link_libraries(libr4d_hy4flash_schema_probe PRIVATE radiance::abi)
 
   add_executable(libr4d_hy4flash_host_test
@@ -62,7 +65,10 @@ if(KTQ_BUILD_TESTS)
     r4d_shapes.cpp
     r4d_fuse.cpp
   )
-  target_include_directories(libr4d_hy4flash_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(libr4d_hy4flash_host_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
   if(TARGET ktq_test_headers)
     target_link_libraries(libr4d_hy4flash_host_test PRIVATE ktq_test_headers)
   else()
@@ -128,6 +134,8 @@ if(R4D_BUILD_HIP)
     HIP_SOURCES ${R4D_SRC}
     GPU_TARGETS ${R4D_GPU_TARGETS}
     INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../common
     LIBS        Threads::Threads)
 
   set_target_properties(libr4d_hy4flash PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
@@ -140,7 +148,10 @@ if(R4D_BUILD_HIP)
 
   if(KTQ_BUILD_TESTS)
     add_executable(libr4d_hy4flash_claim_test tests/libr4d_hy4flash_claim_test.cpp)
-    target_include_directories(libr4d_hy4flash_claim_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(libr4d_hy4flash_claim_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_hy4flash_claim_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()
@@ -154,7 +165,10 @@ if(R4D_BUILD_HIP)
 
     add_executable(libr4d_hy4flash_gpu_test tests/libr4d_hy4flash_gpu_test.hip)
     set_source_files_properties(tests/libr4d_hy4flash_gpu_test.hip PROPERTIES LANGUAGE HIP)
-    target_include_directories(libr4d_hy4flash_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(libr4d_hy4flash_gpu_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_hy4flash_gpu_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()
