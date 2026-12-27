@@ -638,7 +638,7 @@ void test_ktq_aq_hybrid_cub_i8g128_mad_a8g128() {
 
     assert(std::strcmp(wq.act, "i8g128") == 0 && std::strcmp(wgate.act, "i8g128") == 0);
     assert(std::strcmp(wk.act, "a8g128") == 0 && std::strcmp(wv.act, "a8g128") == 0);
-    assert(ktq_act_same("attn", 0, { &wq, &wgate, &wk, &wv }) == RAD_OK);
+    assert(rad::ktq::ktq_act_same("attn", 0, { &wq, &wgate, &wk, &wv }) == RAD_OK);
 
     const rad_weight w_g = rad::arch::decl_w(&b, "g", RAD_BF16, { K }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_layer(0));
     const rad_weight w_post = rad::arch::decl_w(&b, "p", RAD_BF16, { K }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_layer(0));
