@@ -2627,6 +2627,7 @@ void test_flash422b_ragged_tp1_tp4_tp8() {
                 assert(op_param_i(o, "chunk_exp") == 64);
                 assert(op_param_i(o, "top_k") == 10);
                 assert(op_param_i(o, "m") == 40);
+                assert(op_param_s(o, "codebook") == "mad");
                 assert(op_param_i(o, "h_rot") == 1);
                 assert(op_param_i(o, "hc_n") == 0);
                 assert(op_param_i(o, "gated") == 0);

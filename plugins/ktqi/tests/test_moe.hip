@@ -3379,7 +3379,8 @@ static void test_flash422b_suite() {
         rkg.p = {
             RAD_INT("n_expert", ne), RAD_INT("n_chunks", nc), RAD_INT("chunk_exp", chunk_exp),
             RAD_INT("top_k", k), RAD_INT("K", max_W), RAD_INT("N", D), RAD_INT("m", m_dn),
-            RAD_INT("h_rot", h_rot), RAD_INT("hc_n", hc_n), RAD_INT("gated", gated), RAD_INT("M", M)
+            RAD_STR("codebook", "mad"), RAD_INT("h_rot", h_rot), RAD_INT("hc_n", hc_n),
+            RAD_INT("gated", gated), RAD_INT("M", M)
         };
         rkg.t.assign(KTQI_DNRKG_N_OPD, RadTensor{});
         rkg.t[KTQI_DNRKG_X]      = mat_t(d_h, RAD_F16, T, h_pitch);
@@ -3735,7 +3736,8 @@ static void test_flash422b_suite() {
                  RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_STR("act", "relu2"), RAD_F64("limit", 16.0) };
         rkg.p = { RAD_INT("n_expert", ne), RAD_INT("n_chunks", nc), RAD_INT("chunk_exp", ce),
                   RAD_INT("top_k", k), RAD_INT("K", max_W), RAD_INT("N", D), RAD_INT("m", 32),
-                  RAD_INT("h_rot", 1), RAD_INT("hc_n", 4), RAD_INT("gated", 1), RAD_INT("M", M) };
+                  RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_INT("hc_n", 4),
+                  RAD_INT("gated", 1), RAD_INT("M", M) };
         du.t.assign(KTQI_UPRK_N_OPD, RadTensor{});
         du.t[KTQI_UPRK_A] = mat_t(d_a, RAD_BF16, M, D);
         du.t[KTQI_UPRK_SORTED] = vec_t(d_s, RAD_I32, T);
@@ -4730,7 +4732,8 @@ static void bench_ragged_shape(const RkBenchShape& sh) {
             DevOp rkg{};
             rkg.p = { RAD_INT("n_expert", sh.ne), RAD_INT("n_chunks", nc), RAD_INT("chunk_exp", sh.chunk_exp),
                       RAD_INT("top_k", sh.k), RAD_INT("K", max_W), RAD_INT("N", sh.D), RAD_INT("m", sh.m_dn),
-                      RAD_INT("h_rot", sh.h_rot), RAD_INT("hc_n", 0), RAD_INT("gated", 0), RAD_INT("M", ntok) };
+                      RAD_STR("codebook", "mad"), RAD_INT("h_rot", sh.h_rot), RAD_INT("hc_n", 0),
+                      RAD_INT("gated", 0), RAD_INT("M", ntok) };
             rkg.t.assign(KTQI_DNRKG_N_OPD, RadTensor{});
             rkg.t[KTQI_DNRKG_X] = th; rkg.t[KTQI_DNRKG_SORTED] = ts; rkg.t[KTQI_DNRKG_OFF] = to;
             std::vector<float> ew_h((size_t)(ntok * sh.k), 0.1f);

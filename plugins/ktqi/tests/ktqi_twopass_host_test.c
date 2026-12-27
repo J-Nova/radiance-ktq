@@ -2961,12 +2961,22 @@ static void test_issue_257_opts_ksplit_validation(void) {
                     RadParam pdg[] = {
                         RAD_INT("n_expert", ne_rk), RAD_INT("n_chunks", 2), RAD_INT("chunk_exp", ce_rk),
                         RAD_INT("top_k", top_k_rk), RAD_INT("K", W_rk), RAD_INT("N", D_rk),
-                        RAD_INT("m", 32), RAD_INT("h_rot", 1), RAD_INT("hc_n", 0), RAD_INT("gated", 0),
-                        RAD_RANGE("M", 1, Mg), RAD_INT("chain", 0),
+                        RAD_INT("m", 32), RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+                        RAD_INT("hc_n", 0), RAD_INT("gated", 0), RAD_RANGE("M", 1, Mg), RAD_INT("chain", 0),
                     };
                     RadArgs adg;
                     memset(&adg, 0, sizeof adg);
-                    adg.p = pdg; adg.n_p = 12; adg.t = tdg; adg.n_t = KTQI_DNRKG_N_OPD; adg.world_size = 1;
+                    adg.p = pdg; adg.n_p = 13; adg.t = tdg; adg.n_t = KTQI_DNRKG_N_OPD; adg.world_size = 1;
+                    int has_cb_cin = 0;
+                    for (int ci = 0; ci < rdg->n_constraints; ++ci) {
+                        if (rdg->constraints[ci].key &&
+                            strcmp(rdg->constraints[ci].key, "codebook") == 0 &&
+                            rdg->constraints[ci].op == RAD_C_IN &&
+                            rdg->constraints[ci].sval &&
+                            strcmp(rdg->constraints[ci].sval, "mad") == 0)
+                            has_cb_cin = 1;
+                    }
+                    check(has_cb_cin, "T: down_ragged_gather constraint restricts codebook to mad");
                     const int64_t scdg = rdg->scratch(&adg);
                     setenv("KTQI_MOE_H_A8", "0", 1);
                     ktqi_moe_env_reload();
@@ -2994,12 +3004,15 @@ static void test_issue_257_opts_ksplit_validation(void) {
                     unsetenv("KTQI_MOE_H_A8");
                     ktqi_moe_env_reload();
                     RadOpdDesc odg;
-                    check(rdg->opd_shape(pdg, 12, KTQI_DNRKG_Y, &odg) == RAD_OK &&
+                    check(rdg->opd_shape(pdg, 13, KTQI_DNRKG_Y, &odg) == RAD_OK &&
                           odg.dtype == RAD_BF16 && odg.shape[0] == Mg && odg.shape[1] == D_rk,
                           "T: down_ragged_gather opd_shape y matches [M, N]");
-                    check(rdg->opd_shape(pdg, 12, KTQI_DNRKG_DN2, &odg) == RAD_OK &&
+                    check(rdg->opd_shape(pdg, 13, KTQI_DNRKG_DN2, &odg) == RAD_OK &&
                           (odg.flags & RAD_OPD_F_ABSENT),
                           "T: down_ragged_gather opd_shape dn_2 absent when n_chunks=2");
+                    pdg[7] = RAD_STR("codebook", "cub");
+                    check(rdg->opd_shape(pdg, 13, KTQI_DNRKG_Y, &odg) == RAD_E_UNSUPPORTED,
+                          "T: down_ragged_gather rejects codebook=cub");
                     free(dummy_sc); free(gx); free(gs); free(go); free(gew); free(gsh); free(gy);
                 }
                 free(blob_u); free(blob_d);
