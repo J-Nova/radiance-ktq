@@ -196,7 +196,9 @@ void test_decision_bf16_and_ktq_head_and_aq() {
         assert(!m.wt_head.is_ktq);
         assert(m.b_hout != 0 && m.b_logits != 0 && b.logits == m.b_logits && b.pooled == 0);
         assert(b.kv_groups.empty());
-        assert(m.aq_buf.buf == 0);
+        assert(m.aq_buf.buf == 0 && m.aq_buf.buf_f16 != 0 && m.aq_buf.rows_f16 == 256);
+        assert(count_op(b, "attn_dense") == 2 && count_op(b, "embed_attn") == 0);
+        assert(find_b(b, "q") == nullptr && find_b(b, "k") == nullptr && find_b(b, "v") == nullptr);
 
         /* Two sequences in one batch: [0..16) and [16..32), readout at each sequence's last token. */
         std::vector<int32_t> tok(32, 42), pos(32), cu = {0, 16, 32}, oids = {15, 31};
@@ -223,7 +225,7 @@ void test_decision_bf16_and_ktq_head_and_aq() {
         nemotron35_decision_ktq::step(&rc, &bt);
         assert(rc.step_fail.empty());
         assert(report_lint(lint_step(b, {&rc})) == 0);
-        assert(count_issued(b, &rc, "embed_attn") == 2);
+        assert(count_issued(b, &rc, "attn_dense") == 2);
         assert(count_issued(b, &rc, "gather_rows") == 1);
         assert(count_issued(b, &rc, "logits_gemm") == 1);
         assert(count_issued(b, &rc, "ktqi_dense") == 12);
@@ -240,7 +242,8 @@ void test_decision_bf16_and_ktq_head_and_aq() {
         assert(nemotron35_decision_ktq::declare(&b, meta, &ctx) == RAD_OK);
         const auto& m = nemotron35_decision_ktq::g_model[0];
         assert(m.wt_head.is_ktq);
-        assert(m.aq_buf.buf != 0);
+        assert(m.aq_buf.buf != 0 && m.aq_buf.buf_f16 != 0);
+        assert(m.aq_buf.rows_f16 == KTQI_AQ_MIN_ROWS - 1);
         assert(m.layers[0].aq_qkv.min_rows == KTQI_AQ_MIN_ROWS);
 
         /* T=200 (>=129): AQ active, all 200 rows emitted via ktqi_dense head. */
@@ -278,6 +281,7 @@ void test_decision_bf16_and_ktq_head_and_aq() {
         RadBuildCtx ctx = make_ctx(256, 4096, 4, 0);
         assert(nemotron35_decision_ktq::declare(&b, meta, &ctx) == RAD_OK);
         assert(nemotron35_decision_ktq::g_model[0].layers[0].aq_qkv.min_rows == KTQI_AQ_I8V_MIN_ROWS);
+        assert(nemotron35_decision_ktq::g_model[0].aq_buf.rows_f16 == KTQI_AQ_I8V_MIN_ROWS - 1);
 
         std::vector<int32_t> tok(32, 1), pos(32), cu = {0, 32}, oids = {31};
         for (int i = 0; i < 32; ++i) pos[(size_t)i] = i;
@@ -321,6 +325,8 @@ void test_decision_bf16_and_ktq_head_and_aq() {
         assert(nemotron35_decision_ktq::declare(&b, meta, &ctx) == RAD_OK);
         const auto& m = nemotron35_decision_ktq::g_model[0];
         assert(m.wt_head.codebook == KTQI_CB_CUB && std::strcmp(m.wt_head.act, "fp8g128") == 0);
+        assert(m.aq_buf.rows_f16 == KTQI_FP8_MIN_ROWS - 1);
+        assert(find_b(b, "q") == nullptr && find_b(b, "k") == nullptr && find_b(b, "v") == nullptr);
         assert(m.layers[0].op_pack_q == 0 && m.layers[0].op_pack_k == 0);
 
         for (int T : {64, 200}) {
@@ -513,11 +519,123 @@ void test_per_tensor_int8_and_refusals() {
     }
 }
 
+void test_ffn_chunk_and_options() {
+    assert(nemotron35_decision_ktq::option_count() == 1);
+    const RadOptionSpec* opt = nemotron35_decision_ktq::option_at(0);
+    assert(opt != nullptr && opt->key && std::strcmp(opt->key, "ffn-chunk") == 0);
+    assert(opt->type == RAD_OPT_INT && opt->deflt && std::strcmp(opt->deflt, "8192") == 0);
+    assert(nemotron35_decision_ktq::option_at(-1) == nullptr);
+    assert(nemotron35_decision_ktq::option_at(1) == nullptr);
+
+    /* 1. Default (8192), 0 (whole step), and < 0 refusal. */
+    register_ktq_trunk(1, 96, /*ktq_head=*/false);
+    {
+        MetaBuild mb;
+        RadModelMeta* meta = mb.finish(1);
+        RadBuildCtx ctx = make_ctx(10000, 16384, 4, 0);
+
+        RadBuilder b_def{};
+        assert(nemotron35_decision_ktq::declare(&b_def, meta, &ctx) == RAD_OK);
+        assert(nemotron35_decision_ktq::g_model[0].ffn_rows == 8192);
+        assert(find_b(b_def, "gate_up")->d.shape[0] == 8192);
+        assert(find_b(b_def, "ff")->d.shape[0] == 8192);
+
+        RadParam p_zero = RAD_INT("ffn-chunk", 0);
+        meta->options = &p_zero;
+        meta->n_options = 1;
+        RadBuilder b_zero{};
+        assert(nemotron35_decision_ktq::declare(&b_zero, meta, &ctx) == RAD_OK);
+        assert(nemotron35_decision_ktq::g_model[0].ffn_rows == 10000);
+        assert(find_b(b_zero, "gate_up")->d.shape[0] == 10000);
+        assert(find_b(b_zero, "ff")->d.shape[0] == 10000);
+
+        RadParam p_bad = RAD_INT("ffn-chunk", -1);
+        meta->options = &p_bad;
+        meta->n_options = 1;
+        RadBuilder b_bad{};
+        assert(stderr_of_rc([&] {
+                   return nemotron35_decision_ktq::declare(&b_bad, meta, &ctx);
+               }) == RAD_E_INVAL);
+    }
+
+    /* 2. ffn-chunk=2 multi-chunk execution at T=5 (chunks 2, 2, 1) + decision logits readout. */
+    {
+        register_ktq_trunk(2, 96, /*ktq_head=*/true);
+        MetaBuild mb;
+        RadModelMeta* meta = mb.finish(2);
+        RadParam p_chunk = RAD_INT("ffn-chunk", 2);
+        meta->options = &p_chunk;
+        meta->n_options = 1;
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(16, 4096, 4, 2);
+        assert(nemotron35_decision_ktq::declare(&b, meta, &ctx) == RAD_OK);
+        const auto& m = nemotron35_decision_ktq::g_model[0];
+        assert(m.ffn_rows == 2 && m.aq_buf.rows_f16 == 2);
+
+        std::vector<int32_t> tok = {10, 20, 30, 40, 100}, pos = {0, 1, 2, 3, 4}, cu = {0, 5}, oids = {4};
+        RadBatch bt{};
+        bt.phase = RAD_PHASE_PREFILL;
+        bt.n_tok = 5;
+        bt.n_seq = 1;
+        bt.n_out = 1;
+        bt.max_q_len = 5;
+        bt.token_ids = tok.data();
+        bt.positions = pos.data();
+        bt.cu_seqlens = cu.data();
+        bt.out_ids = oids.data();
+        RadCtx rc{};
+        rc.b = &b;
+        rc.world = 1;
+        rc.batch = &bt;
+        nemotron35_decision_ktq::step(&rc, &bt);
+        assert(rc.step_fail.empty() && report_lint(lint_step(b, {&rc})) == 0);
+        assert(count_issued(b, &rc, "attn_dense") == 2);
+        assert(count_issued(b, &rc, "ktqi_actq") == 6);
+        assert(count_issued(b, &rc, "silu") == 0);
+        assert(count_issued(b, &rc, "ktqi_dense") == 21); /* 20 trunk + 1 head */
+    }
+
+    /* 3. All-i8a8h FFN sets aq_buf.rows_f16 == 0 and runs ffn-chunk=2 cleanly. */
+    {
+        register_ktq_trunk(2, 96, /*ktq_head=*/false);
+        for (int l = 0; l < 2; ++l) {
+            char buf[128];
+            std::snprintf(buf, sizeof buf, "blk.%d.ffn_gate_up.weight", l);
+            g_v3[buf].i8 = 1;
+            std::snprintf(buf, sizeof buf, "blk.%d.ffn_down.weight", l);
+            g_v3[buf].i8 = 1;
+        }
+        MetaBuild mb;
+        mb.kv("ffn-chunk", "2");
+        RadModelMeta* meta = mb.finish(2);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(16, 4096, 4, 0);
+        assert(nemotron35_decision_ktq::declare(&b, meta, &ctx) == RAD_OK);
+        const auto& m = nemotron35_decision_ktq::g_model[0];
+        assert(m.aq_buf.rows_f16 == 0 && m.aq_buf.buf_f16 == 0);
+
+        std::vector<int32_t> tok(5, 1), pos = {0, 1, 2, 3, 4}, cu = {0, 5}, oids = {4};
+        RadBatch bt{};
+        bt.phase = RAD_PHASE_PREFILL;
+        bt.n_tok = 5; bt.n_seq = 1; bt.n_out = 1; bt.max_q_len = 5;
+        bt.token_ids = tok.data(); bt.positions = pos.data();
+        bt.cu_seqlens = cu.data(); bt.out_ids = oids.data();
+        RadCtx rc{}; rc.b = &b; rc.world = 1; rc.batch = &bt;
+        nemotron35_decision_ktq::step(&rc, &bt);
+        assert(rc.step_fail.empty() && report_lint(lint_step(b, {&rc})) == 0);
+        assert(count_issued(b, &rc, "had_quant_act_i8g") == 12);
+        assert(count_issued(b, &rc, "gemm_nt_q") == 12);
+        assert(count_issued(b, &rc, "ktqi_dense") == 8);
+    }
+    g_v3.clear();
+}
+
 }  /* namespace */
 
 int main() {
     test_decision_bf16_and_ktq_head_and_aq();
     test_per_tensor_int8_and_refusals();
+    test_ffn_chunk_and_options();
     std::printf("nemotron35_decision_ktq_test: all checks passed\n");
     return 0;
 }
