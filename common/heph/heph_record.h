@@ -181,18 +181,30 @@ HEPH_CX int64_t heph_exp_src_cols(int64_t eb) {
     const int64_t q = eb / (1 + HEPH_SEG / 128), rem = eb % (1 + HEPH_SEG / 128);
     return eb <= 0 || rem == 1 ? 0 : q * HEPH_SEG + (rem ? (rem - 1) * 128 : 0);
 }
-/* Lossless device-side exps slice for non-1024-multiple pieces (896, 1792, 3584 out of 7168) across 2048 boundaries. */
+/* Lossless device-side exps slice for non-1024-multiple pieces (896, 1792, 3584 out of 7168) across 2048 boundaries.
+ * Rebases each sub-segment to its own maximum group E8M0 byte (src[0] - min_d) so every group's byte is unchanged and
+ * B_sub == 255 holds iff at least one group inside the sub-segment itself has E8M0 == 255 (NaN). */
 static inline int heph_exps_subseg_slice(int64_t rows, int64_t cols, int64_t c0, int64_t n, const uint8_t* exps, uint8_t* out) {
     const int64_t eb = heph_exp_bytes(cols), seg = heph_dev_seg(n), f = seg / 128;
-    int64_t r, s;
+    int64_t r, s, i;
     if (cols % 128 || c0 % seg || n % seg || HEPH_SEG % seg || c0 < 0 || n <= 0 || c0 + n > cols) return -1;
     for (r = 0; r < rows; ++r)
         for (s = 0; s < n; s += seg) {
             const int64_t col = c0 + s;
             const uint8_t* src = exps + r * eb + (col / HEPH_SEG) * (1 + HEPH_SEG / 128);
-            *out++ = src[0];
-            memcpy(out, src + 1 + (col % HEPH_SEG) / 128, (size_t)f);
-            out += f;
+            const uint8_t* fld = src + 1 + (col % HEPH_SEG) / 128;
+            int min_d = 3, j;
+            for (i = 0; i < f; ++i)
+                for (j = 0; j < 4; ++j) {
+                    const int d = (fld[i] >> (2 * j)) & 3;
+                    if (d < min_d) min_d = d;
+                }
+            *out++ = (uint8_t)(src[0] - min_d);
+            for (i = 0; i < f; ++i) {
+                int v = 0;
+                for (j = 0; j < 4; ++j) v |= (((fld[i] >> (2 * j)) & 3) - min_d) << (2 * j);
+                *out++ = (uint8_t)v;
+            }
         }
     return 0;
 }

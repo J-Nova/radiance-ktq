@@ -104,8 +104,9 @@ __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_down_7168_kernel(
                             z += swap16_fi(z);
                             if (__ballot(nan[0]) != 0u) tile_nan |= (1u << t);
                             if (__ballot(nan[1]) != 0u) tile_nan |= (1u << (t + 1));
-                            const float z00 = __builtin_amdgcn_readlane(z, 0), z01 = __builtin_amdgcn_readlane(z, 1);
-                            const float z10 = __builtin_amdgcn_readlane(z, 2), z11 = __builtin_amdgcn_readlane(z, 3);
+                            auto rdlane_f = [](float x, int l) { return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), l)); };
+                            const float z00 = rdlane_f(z, 0), z01 = rdlane_f(z, 1);
+                            const float z10 = rdlane_f(z, 2), z11 = rdlane_f(z, 3);
                             if ((lane & ~1) == t) {
                                 tile_z[0] += (lane & 1) ? z01 : z00;
                                 if constexpr (NR > 1) tile_z[1] += (lane & 1) ? z11 : z10;
