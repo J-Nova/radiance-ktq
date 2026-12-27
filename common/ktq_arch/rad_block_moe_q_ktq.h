@@ -2045,11 +2045,13 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit, int64_t s, int64_t co_w = 0) -> int {
-        if (!split || !h) return RAD_OK;
+        if (!h) return RAD_OK;
         if (co_w > 0) {
+            if (!split && (ep || g.world <= 1)) return RAD_OK;
             const int64_t lo = g.rank * co_w;
             return rad_weight_shard_span(b, h, lo / unit, (lo + co_w) / unit);
         }
+        if (!split) return RAD_OK;
         if (c.cyclic6) {
             const int64_t block = (g.rank - (s + l) % 6 + 6) % 6;
             if (block >= 5) return RAD_E_INVAL;

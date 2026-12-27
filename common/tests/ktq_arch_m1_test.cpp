@@ -2904,6 +2904,7 @@ static void test_moe_v2130_parity() {
             w.egu = decl_b(&b, "egu", RAD_BF16, { src.cfg.rows * src.cfg.top_k, src.cfg.n_ff_exp });
             w.eff.group = RAD_MX_GROUP; w.eff.ue8m0 = true;
             assert(w.eff.declare_qs(&b, nm, g, "eff", src.cfg.n_ff_exp, src.cfg.rows * src.cfg.top_k, false, true) == RAD_OK);
+            w.eff.x = decl_b(&b, "eff.x", RAD_BF16, { src.cfg.rows * src.cfg.top_k, src.cfg.n_ff_exp });
             w.edn = decl_b(&b, "edn", RAD_BF16, { src.cfg.rows * src.cfg.top_k, g.n_embd });
 
             const rad_op op_seed = rw(&b, RAD_OP(&b, "fill",
