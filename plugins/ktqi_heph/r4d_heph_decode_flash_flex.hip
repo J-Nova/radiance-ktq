@@ -85,11 +85,17 @@ __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_down_flex_kernel(
                         const int got = share->take(min(kClaim, units - u1), at);
                         u1 += got; cols += TURN * got;
                     }
-                    uint32_t qt[PR][BL][4]; float acc[PR][NR]; bool nan[PR];
+                    uint32_t qt[PR][BL][4]; float acc[PR][NR]; bool nan[PR]; int sh[PR];
                     if constexpr (R4 != HEPH_RAW) each<PR>([&](auto Q) { constexpr int q = decltype(Q)::value; each<BL>([&](auto L) { constexpr int l = decltype(L)::value; tail<R4>(b[q ^ 1][l].r.v, qt[q][l]); }); });
                     each<PR>([&](auto Q) {
                         constexpr int q = decltype(Q)::value;
                         nan[q] = false;
+                        bool hi_e = false;
+                        each<BL>([&](auto L) {
+                            constexpr int l = decltype(L)::value;
+                            if (32 * l + block < NBLK) hi_e = hi_e || (b[q][l].e >= 240u && b[q][l].e < 255u);
+                        });
+                        sh[q] = ((__ballot(hi_e) & side_m) != 0u) ? 20 : 0;
                         each<NR>([&](auto I) { acc[q][decltype(I)::value] = 0.0f; });
                         each<BL>([&](auto L) {
                             constexpr int l = decltype(L)::value;
@@ -97,7 +103,7 @@ __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_down_flex_kernel(
                                 uint32_t w[16];
                                 block_bytes<R4>(b[q][l].r.v, qt[q][l], w);
                                 const uint32_t f = b[q][l].f >> fsh;
-                                const int eb = (int)b[q][l].e - 127 + kByteShift, ex[2] = { eb - (int)(f & 3u), eb - (int)(f >> 2 & 3u) };
+                                const int eb = (int)b[q][l].e - 127 + kByteShift - sh[q], ex[2] = { eb - (int)(f & 3u), eb - (int)(f >> 2 & 3u) };
                                 nan[q] = nan[q] || b[q][l].e == 255u;
                                 each<NR>([&](auto I) {
                                     constexpr int r = decltype(I)::value;
@@ -120,6 +126,8 @@ __global__ __launch_bounds__(256) R4D_WAVES(8) void heph_down_flex_kernel(
                     else { const float t = merge<2>(lane & 2, v[0], v[1]), u = merge<2>(lane & 2, v[2], v[3]); z = merge<4>(lane & 4, t, u); }
                     if constexpr (LANES > 8) z = r4d_dpp_xor_add<0x168>(z);
                     if constexpr (LANES > 16) z += swap16_fi(z);
+                    const int zsh = (lane & 1) ? sh[1] : sh[0];
+                    if (zsh) z = __builtin_amdgcn_ldexpf(z, zsh);
                     const bool nan0 = (__ballot(nan[0]) & side_m) != 0u, nan1 = (__ballot(nan[1]) & side_m) != 0u;
                     if ((lane & 1) ? nan1 : nan0) z = __uint_as_float(kNaN);
                     const int row = (lane >> 1) & 3;
