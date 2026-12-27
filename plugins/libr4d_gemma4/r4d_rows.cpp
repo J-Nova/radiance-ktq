@@ -338,24 +338,24 @@ static const RadConstraint cQNormRopeH512[] = {
     C_GE("M", 1), C_EQ("head_dim", 512), C_GE("n_head", 1), C_IN("dtype", "bf16"),
 };
 
-/* h256 windowed WMMA split-KV decode/verify (E4B gqa=4 W=512, E2B gqa=8 W=512; prefill and window=0 stay on stock). */
+/* h256 windowed WMMA split-KV decode/verify + 32-wave R=256 FlashAttention prefill (E4B gqa=4 W=512, E2B gqa=8 W=512; window=0 stays on stock). */
 static const RadConstraint cAttnH256Gqa4WinBf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_EQ("head_dim", 256), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH256Gqa4WinI8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_EQ("head_dim", 256), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnH256Gqa8WinBf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 8), C_EQ("head_dim", 256), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_EQ("head_dim", 256), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH256Gqa8WinI8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 8), C_EQ("head_dim", 256), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_EQ("head_dim", 256), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -382,43 +382,85 @@ static const RadConstraint cAttnH256Gqa8WinTreeI8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
-/* h512 WMMA split-KV decode/verify (gqa=2/4/8/16, bf16 & i8 KV; q_len > 64 prefill stays on stock). */
+/* h512 WMMA split-KV decode/verify + 32-wave R=128 FlashAttention prefill (gqa=2/4/8/16, bf16 & i8 KV). */
 static const RadConstraint cAttnH512Gqa16Bf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa16I8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnH512Gqa8Bf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa8I8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnH512Gqa4Bf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa4I8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnH512Gqa2Bf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 2),
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 2),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnH512Gqa2I8[] = {
+    C_GE("q_len", 1), C_EQ("head_dim", 512), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+
+/* h512 WMMA split-KV speculative tree verify (q_len 1..64, causal=1, window>=0). */
+static const RadConstraint cAttnH512Gqa16TreeBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH512Gqa16TreeI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnH512Gqa8TreeBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH512Gqa8TreeI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnH512Gqa4TreeBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH512Gqa4TreeI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnH512Gqa2TreeBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH512Gqa2TreeI8[] = {
     C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 2),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
@@ -825,7 +867,7 @@ static const RadKernelInfo kKernels[] = {
       "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
       "NS=4 DQ=128 split-KV WMMA for 12B TP1 global tree verify",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
-      ROW(cAttnH512Gqa16Bf16), NOTUNE,
+      ROW(cAttnH512Gqa16TreeBf16), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa16_bf16,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
@@ -834,7 +876,7 @@ static const RadKernelInfo kKernels[] = {
       "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
       "NS=4 DQ=128 split-KV WMMA for 12B TP1 global tree verify (i8 KV)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
-      ROW(cAttnH512Gqa16I8), NOTUNE,
+      ROW(cAttnH512Gqa16TreeI8), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa16_i8,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
@@ -843,7 +885,7 @@ static const RadKernelInfo kKernels[] = {
       "head_dim=512, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
       "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on 31B/E2B global layers",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
-      ROW(cAttnH512Gqa8Bf16), NOTUNE,
+      ROW(cAttnH512Gqa8TreeBf16), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa8_bf16,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
@@ -852,7 +894,7 @@ static const RadKernelInfo kKernels[] = {
       "head_dim=512, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
       "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on 31B/E2B global layers (i8 KV)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
-      ROW(cAttnH512Gqa8I8), NOTUNE,
+      ROW(cAttnH512Gqa8TreeI8), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa8_i8,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
@@ -861,7 +903,7 @@ static const RadKernelInfo kKernels[] = {
       "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
       "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on E4B/31B-TP4 global layers",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
-      ROW(cAttnH512Gqa4Bf16), NOTUNE,
+      ROW(cAttnH512Gqa4TreeBf16), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa4_bf16,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
@@ -870,7 +912,7 @@ static const RadKernelInfo kKernels[] = {
       "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
       "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on E4B/31B-TP4 global layers (i8 KV)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
-      ROW(cAttnH512Gqa4I8), NOTUNE,
+      ROW(cAttnH512Gqa4TreeI8), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa4_i8,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
@@ -879,7 +921,7 @@ static const RadKernelInfo kKernels[] = {
       "head_dim=512, gqa=2, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
       "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on E4B-TP4/31B-TP8 global layers",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
-      ROW(cAttnH512Gqa2Bf16), NOTUNE,
+      ROW(cAttnH512Gqa2TreeBf16), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa2_bf16,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
@@ -888,7 +930,7 @@ static const RadKernelInfo kKernels[] = {
       "head_dim=512, gqa=2, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
       "NS=4 DQ=128 split-KV WMMA replacing scalar attn_qrow_tree on E4B-TP4/31B-TP8 global layers (i8 KV)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
-      ROW(cAttnH512Gqa2I8), NOTUNE,
+      ROW(cAttnH512Gqa2TreeI8), NOTUNE,
       nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa2_i8,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
