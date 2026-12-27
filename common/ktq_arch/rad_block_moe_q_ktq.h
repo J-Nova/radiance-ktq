@@ -769,11 +769,11 @@ struct MoeQKTQ {
     static EFmt efmt_of(int f, const RadEncoding& fe);
     struct Serve {
         int         f = 0;
-        int64_t     ff = 0;   /* full unsharded expert intermediate width (0 = layer default) */
         EFmt        ef{ 0, nullptr, 0, 0, nullptr };
         int         ktq_m = 0;
         int         ktq_cb = -1;
         RadEncoding enc{};
+        int64_t     ff = 0;   /* full unsharded expert intermediate width (0 = layer default) */
     };
     static bool same_serve(const Serve& a, const Serve& b) {
         const auto seq = [](const char* x, const char* y) {
