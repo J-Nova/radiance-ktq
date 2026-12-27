@@ -33,11 +33,63 @@ static void test_slices(void) {
         }
     }
     CHECK(!wrong, "%d rows of %d pieces differ from the whole weight's", wrong, n);
-    CHECK(heph_exps_slice(R, C, 1920, 256, ex, sx) == -1 && heph_exps_slice(R, C, 64, 128, ex, sx) == -1 && heph_exps_slice(R, C, 3968, 256, ex, sx) == -1, "a piece that can't be cut is");
+    CHECK(heph_exps_slice(R, C, 64, 128, ex, sx) == -1 && heph_exps_slice(R, C, 3968, 256, ex, sx) == -1, "a piece that can't be cut is");
+    CHECK(heph_exps_slice(R, C, 1920, 256, ex, sx) == 0, "a piece straddling 2048 now cuts (per-step offset)");
     printf("%d pieces of 4096 to 128 columns\n", n);
 }
 
-int main(void) {
+/* Segment geometry: 7168/4 = 1792 = 7*256 (not divisible by 512/1024/2048), 7168 -> 1024,
+ * 3584 -> 1024, 896 -> 256. Round-trip pack/decode at each segment, and slice_seg of a 7168
+ * e2s1024 row at TP4 offsets decodes to the same columns. */
+static void test_seg(void) {
+    CHECK(heph_best_seg(1792) == 256 && heph_best_seg(7168) == 1024 && heph_best_seg(3584) == 512 && heph_best_seg(896) == 128 && heph_best_seg(768) == 256 && heph_best_seg(2048) == 2048 && heph_best_seg(192) == 0 && heph_best_seg(100) == 0, "best_seg");
+    CHECK(heph_shard_seg(7168, 4) == 256 && heph_shard_seg(7168, 2) == 512 && heph_shard_seg(7168, 1) == 1024 && heph_shard_seg(7168, 8) == 128 && heph_shard_seg(7168, 3) == 0, "shard_seg");
+    CHECK(heph_exp_bytes_seg(1792, 2048) == 15 && heph_exp_bytes_seg(1792, 1024) == 16 && heph_exp_bytes_seg(1792, 512) == 18 && heph_exp_bytes_seg(1792, 256) == 21 && heph_exp_bytes_seg(7168, 1024) == 63 && heph_exp_bytes_seg(7168, 2048) == 60, "exp_bytes_seg");
+    CHECK(heph_exp_bytes_seg(1792, 256) == heph_best_exp_bytes(1792), "best_exp_bytes");
+    CHECK(heph_exp_src_cols_seg(heph_exp_bytes_seg(1792, 512), 512) == 1792 && heph_exp_src_cols_seg(heph_exp_bytes_seg(1792, 256), 256) == 1792 && heph_exp_src_cols(heph_exp_bytes(1792)) == 1792, "exp_src_cols_seg");
+    { char b[32]; CHECK(heph_scheme_for_seg(512, b, sizeof b) && !strcmp(b, "heph.d1/mxfp4/e2s512") && heph_seg_of_scheme(b) == 512 && heph_seg_of_scheme("heph.d1/mxfp4/e2s2048") == 2048 && heph_seg_of_scheme("heph.d1/mxfp4/e2s96") == 0 && heph_seg_of_scheme("heph.d2/mxfp4/e2s256") == 0, "scheme"); }
+    enum { R = 4, C = 1792 };
+    static uint32_t w[R * C / 128 * 16];
+    static uint8_t e8[R * C / 32], ex[R * 28], ex2[R * 21], c2[R * C / 2], s2[R * C / 32];
+    int seg, r4, i, r;
+    for (seg = 128; seg <= 2048; seg <<= 1) {
+        for (i = 0; i < R * C / 32; ++i) e8[i] = (uint8_t)(100 + rnd() % 4);
+        CHECK(heph_pack_exps_seg(R, C, seg, e8, ex) == 0, "pack seg %d", seg);
+        for (r4 = 8; r4 <= 16; ++r4) {
+            const HephCode* c = heph_code_of(r4);
+            for (i = 0; i < R * C / 128 * r4; ++i) w[i] = rnd();
+            CHECK(heph_decode_seg(c, 1, R, C, seg, w, ex, c2, s2) == 0 && !memcmp(e8, s2, sizeof e8), "decode seg %d r4 %d", seg, r4);
+            if (c) { /* re-pack from the decoded labels at another segment: scales round-trip */
+                CHECK(heph_pack_exps_seg(R, C, 256, s2, ex2) == 0 && heph_decode_seg(c, 1, R, C, 256, w, ex2, c2, s2) == 0 && !memcmp(e8, s2, sizeof e8), "repack 256 seg %d", seg); }
+        }
+    }
+    /* 7168 e2s1024: TP4 slices at 0/1792/3584/5376 decode to the whole's columns. */
+    enum { W = 7168 };
+    static uint8_t we8[2 * W / 32], wex[2 * 63], wsc[2 * W / 32], wcodes[2 * W / 2], sx[2 * 16], sc2[2 * 1792 / 32], c3[2 * 1792 / 2];
+    static uint32_t ww[2 * W / 128 * 12], sw[2 * 1792 / 128 * 12];
+    for (i = 0; i < 2 * W / 32; ++i) we8[i] = (uint8_t)(100 + rnd() % 4);
+    CHECK(heph_pack_exps_seg(2, W, 1024, we8, wex) == 0, "7168 pack");
+    const HephCode* c = heph_code_of(12);
+    for (i = 0; i < 2 * W / 128 * 12; ++i) ww[i] = rnd();
+    CHECK(heph_decode_seg(c, 1, 2, W, 1024, ww, wex, wcodes, wsc) == 0, "7168 decode");
+    int c0, wrong = 0;
+    for (c0 = 0; c0 < W; c0 += 1792) {
+        for (r = 0; r < 2; ++r) memcpy(sw + r * (1792 / 128 * 12), ww + r * (W / 128 * 12) + c0 / 128 * 12, (size_t)(1792 / 128 * 12) * 4);
+        CHECK(heph_exps_slice_seg(2, W, 1024, c0, 1792, wex, sx) == 0, "slice %d", c0);
+        CHECK(heph_decode_seg(c, 1, 2, 1792, 1024, sw, sx, c3, sc2) == 0, "slice decode %d", c0);
+        for (r = 0; r < 2; ++r) wrong += memcmp(c3 + r * 1792 / 2, wcodes + r * W / 2 + c0 / 2, 1792 / 2) || memcmp(sc2 + r * 1792 / 32, wsc + r * W / 32 + c0 / 32, 1792 / 32);
+    }
+    CHECK(!wrong, "%d TP4 slices differ", wrong);
+    /* encoding round-trip: e2s256 for 1792, e2s2048 unchanged for 768/2048 */
+    { RadEncoding e; HephWeight h; const char* why;
+      CHECK(heph_encoding_make_seg(12, 2, 128, 1792, 0, &e) == RAD_OK && !strcmp(e.scheme, "heph.d1/mxfp4/e2s256") && e.plane[2].extent[1] == 21 && heph_encoding_read(&e, &h, &why) == RAD_OK && h.seg == 256, "1792 encoding %s", why ? why : "");
+      CHECK(heph_encoding_make(12, 2, 128, 1792, &e) == RAD_OK && !strcmp(e.scheme, HEPH_SCHEME_FULL) && e.plane[2].extent[1] == 15 && heph_encoding_read(&e, &h, &why) == RAD_OK && h.seg == 2048, "legacy 1792");
+      CHECK(heph_encoding_make_seg(12, 2, 128, 1792, 512, &e) == RAD_OK && !strcmp(e.scheme, "heph.d1/mxfp4/e2s512") && e.plane[2].extent[1] == 18 && heph_encoding_read(&e, &h, &why) == RAD_OK && h.seg == 512, "explicit 512");
+      CHECK(heph_encoding_make_seg(12, 2, 128, 1792, 96, &e) != RAD_OK, "bad seg"); }
+    printf("segment geometry + e2s128..2048 round-trips + 7168 TP4 slices\n");
+}
+
+int main(void) { test_seg();
     enum { R = 8, C = 768 };
     static uint8_t lab[R * C], codes[R * C / 2], again[R * C / 2], e8[R * C / 32], e2[R * C / 32], ex[R * 8], l2[R * C];
     static uint32_t w[R * C / 128 * 16], w2[R * C / 128 * 16];

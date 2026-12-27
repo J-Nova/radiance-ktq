@@ -12,6 +12,9 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -34,6 +37,7 @@ int say(const RadQuantWeight* w, int rc, const std::string& why) {
 struct Import {
     Source*     src = nullptr;
     int         r4 = 0, ring = 0;
+    int64_t     seg = 0;   /* exponent segment from heph.json "seg"; 0 = heph_best_seg(cols) */
     std::string base;   /* layers.<L>.experts.<E>.w1 */
 };
 
@@ -248,6 +252,13 @@ int find(const RadParam* o, int n_o, const RadQuantWeight* w, Import* im) {
     if (!lay) return RAD_E_UNSUPPORTED;
     if (lay->kind == Json::Arr && !lay->arr.empty() && lay->arr[0].kind == Json::Arr) lay = (size_t)e < lay->arr.size() ? &lay->arr[(size_t)e] : nullptr;
     if (!pair_of(lay, p, &im->r4) || !pair_of(plan->get("ring"), p, &im->ring)) return say(w, RAD_E_FORMAT, dir + "/heph.json: no rate or ring for it");
+    {   /* optional "seg": a segment size, or [up, down] like ring; 0/absent = heph_best_seg(cols) */
+        const Json* sg = plan->get("seg");
+        if (sg && sg->kind == Json::Arr && !sg->arr.empty() && sg->arr[0].kind == Json::Num) {
+            if ((size_t)p < sg->arr.size() && sg->arr[(size_t)p].kind == Json::Num) im->seg = (int64_t)sg->arr[(size_t)p].num;
+        } else if (sg && sg->kind == Json::Num) im->seg = (int64_t)sg->num;
+        if (im->seg && !heph_seg_ok(im->seg)) return say(w, RAD_E_FORMAT, dir + "/heph.json: seg must be 128..2048, power of two");
+    }
     if (im->r4 == HEPH_RAW) im->ring = 1;
     im->base = (is_mtp ? "mtp_layers.0.experts." : ("layers." + std::to_string(l) + ".experts.")) + std::to_string(e) + (p ? ".w2" : ".w1");
     im->src = Source::open(dir, &why);
@@ -287,7 +298,7 @@ int heph_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncodi
         Import im;
         const int rc = find(o, n_o, w, &im);
         if (rc != RAD_OK) return rc;
-        if (w->rank != 2 || heph_encoding_make(im.r4, im.ring, w->rows, w->cols, out) != RAD_OK)
+        if (w->rank != 2 || heph_encoding_make_seg(im.r4, im.ring, w->rows, w->cols, im.seg, out) != RAD_OK)
             return say(w, RAD_E_SHAPE, "no record for r4 " + std::to_string(im.r4) + ", ring " + std::to_string(im.ring) + " at " + std::to_string(w->rows) + " x " + std::to_string(w->cols));
         return RAD_OK;
     } catch (const std::bad_alloc&) { return RAD_E_NOMEM; }
@@ -316,8 +327,10 @@ int heph_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float*, i
         const HephCode* const code = heph_code_of(im.r4);
         uint32_t* const labels = static_cast<uint32_t*>(planes[1]);
         uint8_t* const exps = static_cast<uint8_t*>(planes[2]);
+        const int64_t seg = im.seg ? im.seg : heph_best_seg(cols);
+        if (!seg) return RAD_E_SHAPE;
         const int64_t rw = heph_row_words(cols, im.r4);
-        const int64_t eb = heph_exp_bytes(cols);
+        const int64_t eb = heph_exp_bytes_seg(cols, seg);
         const int64_t n_groups = rows / im.ring;
         const uint8_t* const codes_ptr = tl_sc.codes.data();
         const uint8_t* const scales_ptr = tl_sc.scales.data();
@@ -349,7 +362,7 @@ int heph_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float*, i
                 uint32_t* const s_labels = labels + (size_t)(sr0 * rw);
                 uint8_t* const s_exps = exps + (size_t)(sr0 * eb);
 
-                if (heph_pack_exps(srn, cols, s_scales, s_exps)) {
+                if (heph_pack_exps_seg(srn, cols, seg, s_scales, s_exps)) {
                     r.exp_err = true;
                     return;
                 }
@@ -371,7 +384,7 @@ int heph_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float*, i
                 const size_t s2_need = (size_t)(srn * sb_row);
                 if (sc.codes2.size() < c2_need) sc.codes2.resize(c2_need);
                 if (sc.scales2.size() < s2_need) sc.scales2.resize(s2_need);
-                if (heph_decode(code, im.ring, srn, cols, s_labels, s_exps, sc.codes2.data(), sc.scales2.data())) {
+                if (heph_decode_seg(code, im.ring, srn, cols, seg, s_labels, s_exps, sc.codes2.data(), sc.scales2.data())) {
                     r.shape_err = true;
                     return;
                 }
@@ -396,7 +409,7 @@ int heph_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float*, i
             if (res[(size_t)k].oom) return RAD_E_NOMEM;
         for (int k = 0; k < nt; ++k)
             if (res[(size_t)k].exp_err)
-                return say(w, RAD_E_FORMAT, "a scale is more than 3 steps below its row's largest; the encoder has to raise it");
+                return say(w, RAD_E_FORMAT, "a scale is more than 3 steps below its segment's largest; the encoder has to raise it");
         int64_t total_off = 0;
         for (int k = 0; k < nt; ++k) {
             if (res[(size_t)k].off < 0) return RAD_E_SHAPE;
@@ -430,8 +443,8 @@ int heph_decode_rows(const RadEncoding* e, const RadQuantWeight* w, const void* 
     try {
         const int64_t lo = row0 / h.ring * h.ring, hi = (row0 + rows + h.ring - 1) / h.ring * h.ring, c = h.cols;
         std::vector<uint8_t> codes((size_t)((hi - lo) * c / 2)), scales((size_t)((hi - lo) * c / 32));
-        if (heph_decode(h.code, h.ring, hi - lo, c, static_cast<const uint32_t*>(planes[1]) + lo * heph_row_words(c, h.r4),
-                        static_cast<const uint8_t*>(planes[2]) + lo * heph_exp_bytes(c), codes.data(), scales.data()))
+        if (heph_decode_seg(h.code, h.ring, hi - lo, c, h.seg, static_cast<const uint32_t*>(planes[1]) + lo * heph_row_words(c, h.r4),
+                        static_cast<const uint8_t*>(planes[2]) + lo * heph_exp_bytes_seg(c, h.seg), codes.data(), scales.data()))
             return RAD_E_SHAPE;
         static const float val[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
         for (int64_t r = 0; r < rows; ++r)

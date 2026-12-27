@@ -206,6 +206,25 @@ int main() {
         ::unsetenv("KTQ_HEPH_THREADS");
     }
 
+    /* TP4 Flash geometry: a 1792-wide down weight (7168/4) is auto-written e2s256, and
+     * heph_quantize is bit-identical with OMP_NUM_THREADS=1 vs 4 (ring-band parallel). */
+    {
+        const std::string wide = dir("wide");
+        std::vector<Weight> wws{ make("layers.4.experts.0.w2", 12, 2, 256, 1792, rg) };
+        write(wide, wws, "{\"ring\": [4, 2], \"layers\": {\"4\": [12, 12]}}");
+        assert(::setenv("OMP_NUM_THREADS", "1", 1) == 0);
+        Planes a = run(wide, "blk.4.ffn_down_exps.0.weight", 256, 1792);
+        assert(a.rc == RAD_OK && !std::strcmp(a.e.scheme, "heph.d1/mxfp4/e2s256") && a.e.plane[2].extent[1] == 21);
+        assert(::setenv("OMP_NUM_THREADS", "4", 1) == 0);
+        Planes b = run(wide, "blk.4.ffn_down_exps.0.weight", 256, 1792);
+        assert(b.rc == RAD_OK && b.labels == a.labels && b.exps == a.exps && !std::strcmp(b.e.scheme, a.e.scheme));
+        /* Explicit seg=512 in heph.json: e2s512 container, 18 exponent bytes a row. */
+        const std::string s512 = dir("s512");
+        write(s512, wws, "{\"ring\": [4, 2], \"seg\": [256, 512], \"layers\": {\"4\": [12, 12]}}");
+        Planes c = run(s512, "blk.4.ffn_down_exps.0.weight", 256, 1792);
+        assert(c.rc == RAD_OK && !std::strcmp(c.e.scheme, "heph.d1/mxfp4/e2s512") && c.e.plane[2].extent[1] == 18 && c.labels == a.labels);
+        ::unsetenv("OMP_NUM_THREADS");
+    }
     assert(!std::system(("rm -r " + root).c_str()));
     std::printf("heph_quant_test: ALL PASS (%d of 16 single changed codes refused)\n", refused);
 }
