@@ -678,12 +678,17 @@ void test_attention(const std::map<std::string, const RadKernelInfo*>& by_name) 
     test_attn_case(by_name.at("g4_attn_qrow_h512_gqa4_bf16"),   512,  4, 2, 7,  384, 0, false, true);
     test_attn_case(by_name.at("g4_attn_paged_h512_gqa4_bf16"),  512,  4, 2, 7,  384, 0, false, false);
     test_attn_case(by_name.at("g4_attn_qrow_h512_gqa2_i8"),     512,  2, 1, 7,  512, 0, true,  true);
-    /* MT_Q=2 R=128 h512 WMMA prefill path across gqa=2/4/8/16, bf16 & i8 KV, chained & unchained. */
-    test_attn_case(by_name.at("g4_attn_qrow_h512_gqa8_i8"),     512,  8, 2, 96,  256, 0, true,  true);
-    test_attn_case(by_name.at("g4_attn_paged_h512_gqa8_i8"),    512,  8, 1, 160, 320, 0, true,  false);
-    test_attn_case(by_name.at("g4_attn_qrow_h512_gqa16_i8"),    512, 16, 1, 96,  192, 0, true,  true);
-    test_attn_case(by_name.at("g4_attn_qrow_h512_gqa4_i8"),     512,  4, 1, 96,  192, 0, true,  true);
-    test_attn_case(by_name.at("g4_attn_paged_h512_gqa2_bf16"),  512,  2, 1, 96,  192, 0, false, false);
+    /* 32-wave R=128/R=256 FlashAttention prefill path across h512 & windowed h256, bf16 & i8 KV, split-KV & unsplit. */
+    test_attn_case(by_name.at("g4_attn_qrow_h512_gqa8_i8"),     512,  8, 2, 96,  256, 0,   true,  true);
+    test_attn_case(by_name.at("g4_attn_paged_h512_gqa8_i8"),    512,  8, 1, 160, 768, 0,   true,  false);
+    test_attn_case(by_name.at("g4_attn_qrow_h512_gqa16_i8"),    512, 16, 1, 96,  640, 0,   true,  true);
+    test_attn_case(by_name.at("g4_attn_qrow_h512_gqa16_bf16"),  512, 16, 1, 96,  640, 0,   false, true);
+    test_attn_case(by_name.at("g4_attn_qrow_h512_gqa4_i8"),     512,  4, 1, 96,  512, 0,   true,  true);
+    test_attn_case(by_name.at("g4_attn_paged_h512_gqa2_bf16"),  512,  2, 1, 96,  512, 0,   false, false);
+    test_attn_case(by_name.at("g4_attn_paged_h256_gqa4w_bf16"), 256,  4, 1, 160, 800, 512, false, false);
+    test_attn_case(by_name.at("g4_attn_paged_h256_gqa4w_i8"),   256,  4, 1, 160, 800, 512, true,  false);
+    test_attn_case(by_name.at("g4_attn_paged_h256_gqa8w_bf16"), 256,  8, 1, 96,  704, 512, false, false);
+    test_attn_case(by_name.at("g4_attn_paged_h256_gqa8w_i8"),   256,  8, 1, 96,  704, 512, true,  false);
     /* Tree verify (attn_paged_qrow_tree, multi-tile q_len > BQ + window >= 1 and h512). */
     test_attn_case(by_name.at("g4_attn_qrow_tree_h256_gqa4w_bf16"), 256,  4, 2, 24,  640, 512, false, true, true);
     test_attn_case(by_name.at("g4_attn_qrow_tree_h256_gqa4w_i8"),   256,  4, 1, 12,  640, 512, true,  true, true);
