@@ -35,7 +35,7 @@
 
 /* ============================================================================ op schemas */
 
-/* 9 stock ABI 53 schemas (exact match to abi/rad_op_schemas.h). */
+/* 6 stock ABI 53 schemas (exact match to abi/rad_op_schemas.h). */
 static const RadParamSpec pAllReduce[] = {
     P_INT("world_size"), P_INT("numel"), P_STR("dtype"), P_INT("exact"),
     P_INTO("min_bytes"), P_INTO("hops"), P_INTO("overlap"),
@@ -69,23 +69,6 @@ static const RadOperandSpec oArMhcPcn[] = {
     { "y",    RAD_OPD_OUT,    0 },
 };
 
-static const RadParamSpec pDsparkWalk[] = {
-    P_INT("M"), P_INT("step"), P_INT("steps"), P_INT("rank"), P_INT("n_vocab"),
-    P_INT("N"), P_INT("vocab_off"), P_INT("world"), P_INTO("anchor_stride"),
-    P_STR("dtype"), P_INTO("form"), P_INTO("succ_sharded"),
-};
-static const RadOperandSpec oDsparkWalk[] = {
-    { "logits", RAD_OPD_IN,     0 },
-    { "anchor", RAD_OPD_IN,     0 },
-    { "prev",   RAD_OPD_IN,     1 },
-    { "pred",   RAD_OPD_WEIGHT, 0 },
-    { "succ",   RAD_OPD_WEIGHT, 0 },
-    { "keys",   RAD_OPD_INOUT,  1 },
-    { "tokens", RAD_OPD_OUT,    0 },
-    { "mm_r",   RAD_OPD_WEIGHT, 1 },
-    { "mm_t",   RAD_OPD_WEIGHT, 1 },
-};
-
 static const RadParamSpec pMoeGemmQ[] = {
     P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"), P_INT("group"),
     P_STR("a_order"), P_STR("dtype"), P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"),
@@ -102,16 +85,6 @@ static const RadOperandSpec oMoeGemmQ[] = {
     { "w_odd_scale",   RAD_OPD_WTAB,   0 },
     { "y",             RAD_OPD_OUT,    0 },
     { "split",         RAD_OPD_IN,     1 },
-};
-
-static const RadParamSpec pSwigluClampedQuant[] = {
-    P_INT("M"), P_INT("n"), P_F64("limit"), P_INT("group"), P_STR("dtype"),
-};
-static const RadOperandSpec oSwigluClampedQuant[] = {
-    { "gate_up",  RAD_OPD_IN,  0 },
-    { "q",        RAD_OPD_OUT, 0 },
-    { "scale",    RAD_OPD_OUT, 0 },
-    { "out_bf16", RAD_OPD_OUT, 1 },
 };
 
 static const RadParamSpec pIndexScore[] = {
@@ -136,17 +109,6 @@ static const RadOperandSpec oIndexTopk[] = {
     { "keep",      RAD_OPD_IN,  1 },
     { "positions", RAD_OPD_IN,  0 },
     { "sel",       RAD_OPD_OUT, 0 },
-};
-
-static const RadParamSpec pRopeRowsRt[] = {
-    P_INT("M"), P_INT("n_head"), P_INT("head_dim"), P_INT("rot"), P_INT("off"),
-    P_STR("mode"), P_INT("inverse"), P_INT("block"), P_STR("format"), P_STR("scale"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oRopeRowsRt[] = {
-    { "x",         RAD_OPD_INOUT, 0 },
-    { "cos_sin",   RAD_OPD_IN,    0 },
-    { "positions", RAD_OPD_IN,    0 },
 };
 
 /* 4 OOT fused schemas declared by deepseek41_ktq. */
@@ -217,12 +179,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("all_reduce",                          pAllReduce,           oAllReduce,           "8-rank chained exact all-reduce"),
     SCHEMA("all_gather",                          pAllGather,           oAllGather,           "8-rank chained all-gather"),
     SCHEMA("ar_mhc_post_collapse_rmsnorm",        pArMhcPcn,            oArMhcPcn,            "8-rank chained exact AR + mHC post + collapse + rmsnorm"),
-    SCHEMA("dspark_walk_step",                    pDsparkWalk,          oDsparkWalk,          "chained DSpark full-vocab Markov walk step"),
     SCHEMA("moe_gemm_q",                          pMoeGemmQ,            oMoeGemmQ,            "chained persistent direct-dot MXFP4 MoE decode"),
-    SCHEMA("swiglu_clamped_quant_fp8",            pSwigluClampedQuant,  oSwigluClampedQuant,  "chained clamped SwiGLU + per-128 FP8 quant"),
     SCHEMA("index_score",                         pIndexScore,          oIndexScore,          "chained streamed 8-key FP8 index score"),
     SCHEMA("index_topk",                          pIndexTopk,           oIndexTopk,           "chained register-held top-512 radix select"),
-    SCHEMA("rope_rows_roundtrip",                 pRopeRowsRt,          oRopeRowsRt,          "vectorized uint4 prefill GPT-J RoPE + roundtrip"),
     SCHEMA("ar_gather_mhc_post_collapse_rmsnorm", pArGatherMhcPcn,      oArGatherMhcPcn,      "8-rank chained MoE gather + AR + mHC post + collapse + rmsnorm"),
     SCHEMA("router_scored_topk_scatter",          pRouterScoredScatter, oRouterScoredScatter, "chained scored top-k routing + stable scatter"),
     SCHEMA("gemm_nt_ggml_pair",                   pGemmNtGgmlPair,      oGemmNtGgmlPair,      "chained Q8_0 paired BF16-WMMA GEMM"),
@@ -290,7 +249,7 @@ static const RadConstraint cAr8GatherMhcPcnHost[] = {
 
 static const RadConstraint cRouterScoredScatter[] = {
     C_GE("M", 1), C_LE("M", 64), C_GE("n_expert", 1), C_LE("n_expert", 512),
-    C_GE("top_k", 1), C_LE("top_k", 16), C_IN("dtype", "f32"),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "f32"),
     C_IN("score", "sqrtsoftplus sigmoid softmax"),
 };
 
@@ -321,33 +280,11 @@ static const RadConstraint cIndexTopk512[] = {
     C_GE("M", 1), C_LE("M", 48), C_EQ("topk", 512), C_GE("ratio", 1), C_LE("ratio", 2),
 };
 
-static const RadConstraint cDsparkWalk[] = {
-    C_GE("M", 1), C_GE("steps", 1), C_GE("step", 0), C_GE("rank", 32), C_LE("rank", 512),
-    C_DIV("rank", 32), C_GE("n_vocab", 1), C_GE("N", 0), C_GE("vocab_off", 0),
-    C_GE("world", 1), C_LE("world", 64), C_IN("dtype", "f32"),
-};
-
 static const RadConstraint cMoeMxfp4Decode[] = {
     C_GE("M", 1), C_LE("M", 48), C_GE("N", 1),
     C_GE("K", 128), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_LE("top_k", 32), C_EQ("group", 128),
     C_IN("a_order", "token sorted"), C_IN("dtype", "mxfp4a8"),
-};
-
-static const RadConstraint cSwigluClampedQuant[] = {
-    C_GE("M", 1), C_GE("n", 4), C_DIV("n", 4),
-    C_EQ("group", 128), C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cRopeRtPrefillFp8[] = {
-    C_GE("M", 64), C_EQ("block", 32), C_DIV("head_dim", 2), C_DIV("off", 2), C_IN("mode", "gptj"),
-    C_IN("format", "fp8_e4m3"), C_IN("scale", "ue8m0 f32"),
-    C_IN("dtype", "bf16"),
-};
-static const RadConstraint cRopeRtPrefillFp4[] = {
-    C_GE("M", 64), C_EQ("block", 32), C_DIV("head_dim", 2), C_DIV("off", 2), C_IN("mode", "gptj"),
-    C_IN("format", "fp4_e2m1"), C_IN("scale", "ue8m0 e4m3"),
-    C_IN("dtype", "bf16"),
 };
 
 /* ============================================================================ kernel rows */
@@ -448,7 +385,7 @@ static const RadKernelInfo kRows[] = {
     /* 14: Chained router_scored_topk_scatter. */
     { "ds41_router_scored_topk_scatter", "router_scored_topk_scatter", "moe",
       "chained single-WG scored top-k routing + stable counting sort + optional gate fill",
-      "M<=64, n_expert<=512, top_k<=16, f32, sqrtsoftplus/sigmoid/softmax", "exact float-float + double fallback",
+      "M<=64, n_expert<=512, top_k<=32, f32, sqrtsoftplus/sigmoid/softmax", "exact float-float + double fallback",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cRouterScoredScatter), NOTUNE,
       nullptr, nullptr, r4d_rad_ds41_router_scored_topk_scatter,
       nullptr, nullptr, nullptr, r4d_shape_ds41_router_scored_topk_scatter, nullptr, nullptr, 0 },
@@ -494,50 +431,18 @@ static const RadKernelInfo kRows[] = {
       nullptr, nullptr, r4d_rad_ds41_index_topk_512,
       r4d_rad_ds41_index_topk_scratch, nullptr, nullptr, r4d_shape_ds41_index_topk, nullptr, nullptr, 0 },
 
-    /* 20: Chained DSpark full-vocabulary Markov walk step. */
-    { "ds41_dspark_walk_step_chained", "dspark_walk_step", "dflash",
-      "chained DSpark full-vocabulary Markov walk step (form 0 and LDS form 1)",
-      "rank in [32,512] div 32, f32 logits, bf16 pred/succ", "bit-exact with stock dspark_walk_step",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cDsparkWalk), NOTUNE,
-      nullptr, nullptr, r4d_rad_ds41_dspark_walk_step,
-      nullptr, nullptr, nullptr, r4d_shape_ds41_dspark_walk_step, nullptr, nullptr, 0 },
-
-    /* 21: Chained persistent direct-dot MXFP4 MoE decode. */
+    /* 20: Chained persistent direct-dot MXFP4 MoE decode. */
     { "ds41_moe_mxfp4_decode", "moe_gemm_q", "moe",
       "chained persistent ballot-compacted direct-dot MXFP4 MoE decode",
       "M<=48, mxfp4a8, group=128, a_group=128|32, parts=1|2, n_expert<=512", "exact E2M1xE4M3 fdot2 + E8M0",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cMoeMxfp4Decode), NOTUNE,
       nullptr, nullptr, r4d_rad_ds41_moe_mxfp4_decode,
       nullptr, r4d_ds41_layout_moe_mxfp4, nullptr, r4d_shape_ds41_moe_gemm_q, nullptr, nullptr, 0 },
-
-    /* 22: Chained clamped SwiGLU + FP8 quant. */
-    { "ds41_swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8", "moe",
-      "chained clamped SwiGLU + per-128 FP8 quantizer",
-      "group=128, n%4==0, bf16", "bit-exact with libgeneric swiglu_clamped_quant_fp8",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cSwigluClampedQuant), NOTUNE,
-      nullptr, nullptr, r4d_rad_ds41_swiglu_clamped_quant_fp8,
-      nullptr, nullptr, nullptr, r4d_shape_ds41_swiglu_clamped_quant_fp8, nullptr, nullptr, 0 },
-
-    /* 23-24: Vectorized prefill rope_rows_roundtrip (valid FP8 and FP4 format-scale pairs). */
-    { "ds41_rope_rt_prefill", "rope_rows_roundtrip", "attn",
-      "vectorized uint4 prefill GPT-J RoPE + block-32 FP8 roundtrip",
-      "M>=64, block=32, gptj, fp8_e4m3 (ue8m0/f32), bf16",
-      "bit-exact with stock rope_rows_roundtrip",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cRopeRtPrefillFp8), NOTUNE,
-      nullptr, nullptr, r4d_rad_ds41_rope_rt_prefill,
-      nullptr, nullptr, nullptr, r4d_shape_ds41_rope_rt, nullptr, nullptr, 0 },
-    { "ds41_rope_rt_prefill_fp4", "rope_rows_roundtrip", "attn",
-      "vectorized uint4 prefill GPT-J RoPE + block-32 FP4 roundtrip",
-      "M>=64, block=32, gptj, fp4_e2m1 (ue8m0/e4m3), bf16",
-      "bit-exact with stock rope_rows_roundtrip",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cRopeRtPrefillFp4), NOTUNE,
-      nullptr, nullptr, r4d_rad_ds41_rope_rt_prefill,
-      nullptr, nullptr, nullptr, r4d_shape_ds41_rope_rt, nullptr, nullptr, 0 },
 };
 
 static const int kNumRows = (int)(sizeof(kRows) / sizeof(kRows[0]));
 static const int kNumCollectiveRows = 14; /* rows 0..13 are 8-rank collectives */
-static const int kNumChainedRows    = 23; /* rows 23..24 are prefill-only (M >= 64), stay plain */
+static const int kNumChainedRows    = 21; /* all 21 rows support chaining */
 
 const void** r4d_dispatch_log = nullptr;
 int          r4d_dispatch_cap = 0;
@@ -583,7 +488,7 @@ static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_deepseek41",
     "0.1.0",
-    "RDNA4 (gfx1201) DeepSeek-V4.1 TP8 collective, DSpark, sparse, and prefill kernel library",
+    "RDNA4 (gfx1201) DeepSeek-V4.1 TP8 collective, sparse, and MoE kernel library",
     "gfx1201",
 };
 

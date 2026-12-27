@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// Derived from StillDeadcode/radiance libr4d/r4d_moe_mxfp4.hip and libgeneric/gen_glm.hip (v2.10.1), modified for KTQ.
+// Derived from StillDeadcode/radiance libr4d/r4d_moe_mxfp4.hip (v2.10.1), modified for KTQ.
 /* r4d_ds41_mxfp4.hip -- Chained RDNA 4 persistent direct-dot MXFP4 MoE decode (`moe_gemm_q`,
- * dtype="mxfp4a8", M <= 48, group=128, a_group=128|32, parts=1|2) and chained clamped SwiGLU FP8
- * quantizer (`swiglu_clamped_quant_fp8`, group=128).
+ * dtype="mxfp4a8", M <= 48, group=128, a_group=128|32, parts=1|2).
  *
  * Replaces stock's unchained WMMA moe_gemm_q(mxfp4a8) (which launches n_expert+1 blocks even when
- * only 8 experts are active) and libgeneric's unchained swiglu_clamped_quant_fp8 with 100%-chained
- * gfx12xx kernels for DeepSeek-V4.1 mixed MXFP4+KTQ MoE decode and verify steps. */
+ * only 8 experts are active) with a 100%-chained gfx12xx kernel for DeepSeek-V4.1 mixed
+ * MXFP4+KTQ MoE decode and verify steps. */
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -322,57 +321,6 @@ int parse_mx_table(const RadTensor* t, uint32_t dt_a, uint32_t dt_b, int bits,
     return RAD_OK;
 }
 
-__device__ __forceinline__ uint32_t ds41_fp8_pack4(float a, float b, float c, float d, float inv) {
-    int pk = __builtin_amdgcn_cvt_pk_fp8_f32(
-        fminf(fmaxf(a * inv, -448.0f), 448.0f),
-        fminf(fmaxf(b * inv, -448.0f), 448.0f), 0, false);
-    pk = __builtin_amdgcn_cvt_pk_fp8_f32(
-        fminf(fmaxf(c * inv, -448.0f), 448.0f),
-        fminf(fmaxf(d * inv, -448.0f), 448.0f), pk, true);
-    return (uint32_t)pk;
-}
-
-template <class CH>
-__global__ __launch_bounds__(256) void ds41_swiglu_clamped_quant_kernel(
-    const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,
-    uint8_t* __restrict__ q, float* __restrict__ s,
-    long gp, long yp, long qp, long sp, long rows, int n, int nkb, float limit) {
-    if constexpr (CH::on) r4d_chain_wait();
-    const int lane = (int)(threadIdx.x & 31u), wave = (int)(threadIdx.x >> 5);
-    const int nw = (int)(blockDim.x >> 5);
-    const uint64_t u_rows = rows > 0 ? (uint64_t)rows : 0ull;
-    for (uint64_t r = (uint64_t)blockIdx.x; r < u_rows; r += (uint64_t)gridDim.x) {
-        for (int kb = wave; kb < nkb; kb += nw) {
-            const int c0 = kb * 128 + lane * 4;
-            float v[4], m = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int c = c0 + j;
-                v[j] = 0.0f;
-                if (c < n) {
-                    const float g = fminf(bf16_to_f32(gu[r * (uint64_t)gp + (uint64_t)(uint32_t)c]), limit);
-                    const float u = fminf(
-                        fmaxf(bf16_to_f32(gu[r * (uint64_t)gp + (uint64_t)(uint32_t)n + (uint64_t)(uint32_t)c]),
-                              -limit),
-                        limit);
-                    const uint16_t h = f32_to_bf16((g / (1.0f + expf(-g))) * u);
-                    if (y) y[r * (uint64_t)yp + (uint64_t)(uint32_t)c] = h;
-                    v[j] = bf16_to_f32(h);
-                }
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[j]));
-            m = r4d_wave_max(m);
-            const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
-            if (lane == 0) s[r * (uint64_t)sp + (uint64_t)(uint32_t)kb] = sc;
-            const float inv = 1.0f / sc;
-            const uint32_t pk = ds41_fp8_pack4(v[0], v[1], v[2], v[3], inv);
-            if (c0 < n) __builtin_memcpy(q + r * (uint64_t)qp + (uint64_t)(uint32_t)c0, &pk, 4);
-        }
-    }
-    if constexpr (CH::on) r4d_chain_done();
-}
-
 }  // namespace
 
 extern "C" int r4d_rad_ds41_moe_mxfp4_decode(const RadArgs* a, RadStream stream) {
@@ -478,48 +426,4 @@ extern "C" int r4d_rad_ds41_moe_mxfp4_decode(const RadArgs* a, RadStream stream)
     if (sorted_a) DS41_MX_GO(false, true);
     DS41_MX_GO(false, false);
 #undef DS41_MX_GO
-}
-
-extern "C" int r4d_rad_ds41_swiglu_clamped_quant_fp8(const RadArgs* a, RadStream stream) {
-    if (!a || a->n_t < 3) return R4D_NO(RAD_E_INVAL);
-    const RadTensor* gu = r4d_opt(a, 0);
-    const RadTensor* q  = r4d_opt(a, 1);
-    const RadTensor* sc = r4d_opt(a, 2);
-    const RadTensor* y  = a->n_t > 3 ? r4d_opt(a, 3) : nullptr;
-    if (!gu || !q || !sc || !gu->data || !q->data || !sc->data) return R4D_NO(RAD_E_INVAL);
-
-    const long n = (long)r4d_geti_or(a, "n", 0), nkb = (n + 127) / 128;
-    const float limit = (float)r4d_getf(a, "limit", 0.0);
-    if (gu->dtype != RAD_BF16 || q->dtype != RAD_F8E4M3 || sc->dtype != RAD_F32 ||
-        (y && y->dtype != RAD_BF16))
-        return R4D_NO(RAD_E_DTYPE);
-    if (r4d_geti_or(a, "group", 128) != 128 || n < 4 || (n % 4) != 0 || n > INT_MAX / 2 ||
-        !std::isfinite(limit) || limit <= 0.0f)
-        return R4D_NO(RAD_E_SHAPE);
-    long long rows = 0, qr = 0, sr = 0, yr = 0;
-    const long long gp = r4d_rows_pitch(gu, 2 * n, &rows);
-    const long long qp = r4d_rows_pitch(q, n, &qr);
-    const long long sp = r4d_rows_pitch(sc, nkb, &sr);
-    const long long yp = y ? r4d_rows_pitch(y, n, &yr) : 0;
-    if (gp < 2 * n || qp < n || sp < nkb || rows < 1 ||
-        qr != rows || sr != rows || (y && (yp < n || yr != rows)))
-        return R4D_NO(RAD_E_SHAPE);
-
-    const unsigned thr = (unsigned)(nkb < 8 ? nkb : 8) * 32u;
-    const unsigned waves = thr / 32u;
-    /* Cap chained grid to <= 256 waves (<= 384 chain_room() budget) and <= 128 blocks; grid-stride
-     * row loop covers arbitrary rows (including > 65535 prefill batches). Lift on
-     * RADIANCE_CHAIN_UNBOUNDED=1. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 256LL;
-    const bool ch_cap = chain && !r4d_ds41_chain_unbounded();
-    const unsigned chain_cap = (256u / waves) < 128u ? (256u / waves) : 128u;
-    const unsigned grid_x = ch_cap
-        ? (unsigned)(rows < (long long)chain_cap ? rows : (long long)chain_cap)
-        : (unsigned)(rows < 65535LL ? rows : 65535LL);
-    return R4D_CH_EMIT(chain, stream, (ds41_swiglu_clamped_quant_kernel<CH>),
-                       dim3(grid_x), dim3(thr), 0,
-                       (const uint16_t*)gu->data, y ? (uint16_t*)y->data : (uint16_t*)nullptr,
-                       (uint8_t*)q->data, (float*)sc->data, (long)gp,
-                       y ? (long)yp : 0L, (long)qp, (long)sp,
-                       (long)rows, (int)n, (int)nkb, limit);
 }

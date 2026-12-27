@@ -290,24 +290,6 @@ __device__ __forceinline__ void rs_exp_n(float (&v)[N]) {
     for (int i = 0; i < N; ++i) v[i] = y[i];
 }
 
-template <int N>
-__device__ __forceinline__ void rs_log1p_n(float (&v)[N]) {
-    uint32_t bad = 0u;
-    float y[N];
-#pragma unroll 1
-    for (int i = 0; i < N; ++i) {
-        if (!rs_log1p_fast(v[i], y[i])) bad |= (1u << (unsigned)i);
-    }
-    if (bad != 0u) {
-#pragma unroll 1
-        for (int i = 0; i < N; ++i) {
-            if (bad & (1u << (unsigned)i)) y[i] = rs_log1p_ref(v[i]);
-        }
-    }
-#pragma unroll
-    for (int i = 0; i < N; ++i) v[i] = y[i];
-}
-
 __device__ __forceinline__ unsigned long long rs_rank_key(float rank, int e) {
     uint32_t u = __float_as_uint(rank);
     if (u == 0x80000000u) u = 0u;
