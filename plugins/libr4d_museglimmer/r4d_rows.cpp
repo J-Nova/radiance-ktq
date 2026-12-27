@@ -501,12 +501,12 @@ static const RadConstraint cMuseAttnTreeGqa8I8[] = {
 };
 
 static const RadConstraint cMuseAttnPagedGqa16FullBf16[] = {
-    C_GE("q_len", 17), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 17), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_EQ("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnPagedGqa16FullI8[] = {
-    C_GE("q_len", 17), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 17), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_EQ("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -521,12 +521,12 @@ static const RadConstraint cMuseAttnPagedGqa16WinI8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cMuseAttnPagedGqa8FullBf16[] = {
-    C_GE("q_len", 17), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 17), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_EQ("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnPagedGqa8FullI8[] = {
-    C_GE("q_len", 17), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 17), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_EQ("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };

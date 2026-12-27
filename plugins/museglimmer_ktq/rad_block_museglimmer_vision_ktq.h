@@ -425,9 +425,12 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
     b_ff  = decl_b(b, nm.f("v.ff"),  RAD_BF16, { P, ff });
     b_idx = decl_b(b, nm.f("v.idx"), RAD_I32,  { P });
     b_inv = decl_b(b, nm.f("v.inv"), RAD_I32,  { P });
-    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P });
+    /* Keep non-row extent 1 invariant during shape_probe so Radiance lends the activation arena. */
+    const int64_t P_max = ctx->max_enc_patches;
+    const int64_t R_max = P_max / mm;
+    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P_max });
     b_cuw  = decl_b(b, nm.f("v.cuw"),  RAD_I32,  { P + 1 });
-    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R }) : 0;
+    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R_max }) : 0;
     b_mh   = decl_b(b, nm.f("v.mh"),   RAD_BF16, { R, mm * width });
     b_m1   = decl_b(b, nm.f("v.m1"),   RAD_BF16, { R, proj_ff });
     b_m2   = decl_b(b, nm.f("v.m2"),   RAD_BF16, { R, proj_ff });

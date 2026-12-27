@@ -26,6 +26,7 @@ models:
     max-model-len: 262144
     max-num-seqs: 8
     max-num-batched-tokens: 8192
+    checkpoint-policy: tip-only
     num-speculative-tokens: 6
     draft-window: adaptive
     vision-tower-placement: ram

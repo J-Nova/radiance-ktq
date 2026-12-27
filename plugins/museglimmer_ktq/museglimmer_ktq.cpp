@@ -1580,18 +1580,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* 2-lane TP2/TP4 prefill overlap (default ON across exact and lossy wht6/ti8 wires;
-     * RADIANCE_MUSE_PREFILL_PIPE=0 disables). Lane-1 reductions declare overlap=1 so they launch
-     * the narrow 8x256 kernel without stealing CUs from concurrent Lane-0 ktqi GEMMs. */
-    m.overlap = muse_env_on("RADIANCE_MUSE_PREFILL_PIPE", true) && g.world > 1 &&
-                g.max_tok >= 2 * kMusePipeMinSlice;
+    /* 2-lane TP2/TP4 prefill overlap: default ON only on exact wire; default OFF on lossy
+     * wht6/ti8 wires where 2-slice splits double trellis weight decodes and saturate 8-CU
+     * wht6_lane. Keep the op graph invariant during shape_probe using the real step budget. */
+    const int64_t real_tok = (ctx->shape_probe && slot >= 0 && slot < MAX_SLOTS && g_model[slot].g.max_tok > 0)
+                                 ? g_model[slot].g.max_tok : g.max_tok;
+    m.overlap = muse_env_on("RADIANCE_MUSE_PREFILL_PIPE", g.wire_exact != 0) && g.world > 1 &&
+                real_tok >= 2 * kMusePipeMinSlice;
     for (const Layer& lay : m.layers)
         m.overlap = m.overlap && lay.op_ar && lay.op_far;
     if (m.overlap) {
         auto lane_ar = [&]() -> rad_op {
             const RadParam lp[] = {
                 RAD_INT("world_size", g.world),
-                RAD_RANGE("numel", kMusePipeMinSlice * g.n_embd, g.max_tok * g.n_embd),
+                RAD_RANGE("numel", kMusePipeMinSlice * g.n_embd, std::max(real_tok, g.max_tok) * g.n_embd),
                 RAD_STR("dtype", g.dtype),
                 RAD_INT("exact", g.wire_exact),
                 RAD_INT("min_bytes", g.wire_min_bytes),

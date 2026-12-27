@@ -29,6 +29,16 @@ const RadConstraint* find_constraint(const RadKernelInfo* k, const char* key) {
     return nullptr;
 }
 
+const RadConstraint* find_constraint_op(const RadKernelInfo* k, const char* key, int op) {
+    if (!k || !k->constraints) return nullptr;
+    for (int i = 0; i < k->n_constraints; ++i) {
+        if (k->constraints[i].key && std::strcmp(k->constraints[i].key, key) == 0 &&
+            k->constraints[i].op == op)
+            return &k->constraints[i];
+    }
+    return nullptr;
+}
+
 bool ends_with(const char* s, const char* suffix) {
     if (!s || !suffix) return false;
     const size_t ns = std::strlen(s), nf = std::strlen(suffix);
@@ -214,17 +224,19 @@ int main(int argc, char** argv) {
         assert(by_name.count("muse_attn_paged_h128_gqa4w_i8") == 0);
     }
     {
-        /* Split gqa=16 and gqa=8 stock attn_paged rows: window == 0 constrains q_len >= 17 so
-         * plugin_order under RADIANCE_HOME=/oot:/stock auto-load never shadows stock libr4d
-         * chained decode (q_len <= 16 for both gqa=16 and gqa=8). */
+        /* Split gqa=16 and gqa=8 stock attn_paged rows: window == 0 constrains q_len in [17, 32]
+         * so stock libr4d serves both chained decode (q_len <= 16) and TILE=48 full-attention
+         * prefill (q_len >= 33), while window >= 1 SWA prefill stays on libr4d_museglimmer. */
         static_assert(R4D_PRIO_MUSE_ATTN_GQA16_FULL == 65, "gqa16 full must yield to stock chained 70");
         static_assert(R4D_PRIO_MUSE_ATTN_GQA8 == 65, "gqa8 full must yield to stock chained 70");
         for (const char* nm : { "muse_attn_paged_h128_gqa16_bf16", "muse_attn_paged_h128_gqa16_i8" }) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN_GQA16_FULL && k->priority < 70);
-            const RadConstraint* cq = find_constraint(k, "q_len");
-            assert(cq != nullptr && cq->op == RAD_C_GE && cq->ival == 17);
+            const RadConstraint* cq_lo = find_constraint_op(k, "q_len", RAD_C_GE);
+            const RadConstraint* cq_hi = find_constraint_op(k, "q_len", RAD_C_LE);
+            assert(cq_lo != nullptr && cq_lo->ival == 17);
+            assert(cq_hi != nullptr && cq_hi->ival == 32);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == 0);
         }
@@ -232,6 +244,7 @@ int main(int argc, char** argv) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN && k->priority > 70);
+            assert(find_constraint_op(k, "q_len", RAD_C_LE) == nullptr);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
         }
@@ -239,8 +252,10 @@ int main(int argc, char** argv) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN_GQA8 && k->priority < 70);
-            const RadConstraint* cq = find_constraint(k, "q_len");
-            assert(cq != nullptr && cq->op == RAD_C_GE && cq->ival == 17);
+            const RadConstraint* cq_lo = find_constraint_op(k, "q_len", RAD_C_GE);
+            const RadConstraint* cq_hi = find_constraint_op(k, "q_len", RAD_C_LE);
+            assert(cq_lo != nullptr && cq_lo->ival == 17);
+            assert(cq_hi != nullptr && cq_hi->ival == 32);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == 0);
         }
@@ -248,6 +263,7 @@ int main(int argc, char** argv) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN && k->priority > 70);
+            assert(find_constraint_op(k, "q_len", RAD_C_LE) == nullptr);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
         }
