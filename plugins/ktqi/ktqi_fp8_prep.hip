@@ -354,15 +354,6 @@ void ktqi_fp8_gemmd_kernel(ktqi_fp8_tile::Tile p, KtqiFp8Args a, unsigned* ctl) 
   ktqi_fp8_gemmd_body<R, 2, I8>(p, a, ctl);
 }
 
-template <class R, bool I8 = false>
-__global__ __launch_bounds__(ktqi_fp8_tile::kPWW * ktqi_fp8_tile::kWave)
-// gfx1201 (RDNA 4) CWSR: preempting 4-wave PWA=1 kernels with >192 VGPRs (216/224) from a high-priority
-// overlap stream (e.g. TP4 PREFILL_PIPE lane1 all-reduce at cut=256) corrupts v[216:217] (w_wave base pointer) -> [gfxhub] page faults; waves_per_eu(8,8) caps at <=192 VGPRs, eliminating the fault with zero prefill regression.
-__attribute__((amdgpu_waves_per_eu(8, 8)))
-void ktqi_fp8_gemmd_64_kernel(ktqi_fp8_tile::Tile p, KtqiFp8Args a, unsigned* ctl) {
-  ktqi_fp8_gemmd_body<R, 1, I8>(p, a, ctl);
-}
-
 #define KTQI_FP8D_SLOTS 256
 #define KTQI_FP8D_CTL (3 * 4096)
 static __device__ unsigned ktqi_fp8d_ctl[KTQI_FP8D_SLOTS * KTQI_FP8D_CTL];
@@ -416,16 +407,8 @@ static int fp8_gemmd_go(const KtqiFp8Args* a, unsigned* ctl, void* stream) {
   KtqiFp8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&p, &q, &ctl};
-  if (a->M <= 64 || gm128 * gn < 64u) {
-    const unsigned gm64 = (unsigned)((a->M + 63) / 64);
-    unsigned gn_pad = ktqi_cliff_rows(gn, gm64, kPWW);
-    if (gn_pad > 65535u) gn_pad = gn;
-    const dim3 grid64(gm64, gn_pad);
-    const void* fn64 = a->i8 ? (const void*)ktqi_fp8_gemmd_64_kernel<R, true>
-                             : (const void*)ktqi_fp8_gemmd_64_kernel<R, false>;
-    return hipLaunchKernel(fn64, grid64, dim3(kPWW * kWave), args, 0,
-                           (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
-  }
+  // Always dispatch the 8-wave PWA=2 kernel (0 VGPR spills) to avoid the gfx1201 CWSR preemption
+  // fault seen on 4-wave PWA=1 >192-VGPR kernels under TP4 overlap streams.
   unsigned gn_pad = ktqi_cliff_rows(gn, gm128, kPWaves);
   if (gn_pad > 65535u) gn_pad = gn;
   const dim3 grid(gm128, gn_pad);

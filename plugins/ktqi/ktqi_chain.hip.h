@@ -68,9 +68,7 @@ __device__ __forceinline__ const R4dChainRec* r4d_chain_rec() {
 #define R4D_CHAIN_FAST 8
 #endif
 #ifndef R4D_CHAIN_SLOW
-/* Large grids (nblk > R4D_CHAIN_SMALL): poll every 4 cycles instead of 16 so a
- * chained handoff (e.g. a large KS grid) is not overshot by up to 16 cycles. */
-#define R4D_CHAIN_SLOW 4
+#define R4D_CHAIN_SLOW 16
 #endif
 #ifndef R4D_CHAIN_TINY
 #define R4D_CHAIN_TINY 16

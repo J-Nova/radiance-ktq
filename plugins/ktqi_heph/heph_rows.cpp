@@ -34,12 +34,10 @@ int table(const RadTensor* t, uint32_t dtype, long n, long rows, long cols, cons
 }
 /* The exponents of K columns. The core describes a weight to a launch by its DECLARED shape, also where the layout hook stored something else: a piece narrower than its segment (relayout_down) comes as
  * rows of the whole segment's bytes, and what the pointers lead to are rows of heph_exp_bytes(K) bytes without a gap. */
-int exps_table(const RadTensor* t, long n, long rows, long K, const void** p, int* step, int* row) {
+int exps_table(const RadTensor* t, long n, long rows, long K, int64_t seg, const void** p, int* step, int* row) {
+    if (!heph_seg_ok(seg)) return RAD_E_INVAL;
     if (!t || t->rank != 3 || t->shape[2] == heph_exp_bytes(K)) return table(t, RAD_U8, n, rows, heph_exp_bytes(K), p, step, row);
-    /* Source record of any segment (e2s128..e2s2048): first seg (2048 down) whose row byte
-     * count inverts to a wider source width. heph_exp_bytes(K) above covers the common case. */
-    int64_t src_cols = 0;
-    for (int64_t seg = HEPH_SEG; seg >= HEPH_SEG_MIN && !src_cols; seg >>= 1) src_cols = heph_exp_src_cols_seg(t->shape[2], seg);
+    const int64_t src_cols = heph_exp_src_cols_seg(t->shape[2], seg);
     if (src_cols <= 0 || K >= src_cols || (HEPH_SEG % K != 0 && heph_dev_seg(K) == HEPH_SEG)) return RAD_E_SHAPE;
     const int rc = table(t, RAD_U8, n, rows, t->shape[2], p, step, row);
     if (rc == RAD_OK && *step) return RAD_E_STRIDE;      /* stored pieces are found by pointers only */
@@ -49,6 +47,8 @@ int exps_table(const RadTensor* t, long n, long rows, long K, const void** p, in
 int weights(const RadArgs* a, int first, bool up, HephMeta* m) {
     static const char* const kR4[HEPH_TABLES] = { "r4", "r4_1", "r4_2", "r4_3", "r4_4", "r4_5", "r4_6", "r4_7" };
     const int ring = (int)r4d_geti_or(a, "ring", 0);
+    const int64_t seg = up ? HEPH_SEG : r4d_geti_or(a, "seg", HEPH_SEG);
+    if (!heph_seg_ok(seg)) return RAD_E_INVAL;
     m->rcost = 12;      /* the best split of single launches: up a column of weights costs a row on it, down three */
     for (int t = 0; t < HEPH_TABLES; ++t) {
         const int at = heph_table_at(m->experts, t), n = heph_table_at(m->experts, t + 1) - at, r4 = (int)r4d_geti_or(a, kR4[t], 0);
@@ -58,7 +58,7 @@ int weights(const RadArgs* a, int first, bool up, HephMeta* m) {
         if (r4 != HEPH_RAW && ring != (up ? HEPH_UP_RING : HEPH_DOWN_RING)) return RAD_E_UNSUPPORTED;
         int wrow = 0, erow = 0;
         int rc = table(operand(a, first + 2 * t), RAD_U32, n, m->N, heph_row_words(m->K, r4), &m->w[t], &m->wstep[t], &wrow);
-        if (rc == RAD_OK) rc = exps_table(operand(a, first + 2 * t + 1), n, m->N, m->K, &m->e[t], &m->estep[t], &erow);
+        if (rc == RAD_OK) rc = exps_table(operand(a, first + 2 * t + 1), n, m->N, m->K, seg, &m->e[t], &m->estep[t], &erow);
         if (rc != RAD_OK) return rc;
         if (m->runs == 0 || m->r4[m->runs - 1] != r4) {
             if (m->runs == HEPH_RUNS) return RAD_E_UNSUPPORTED;

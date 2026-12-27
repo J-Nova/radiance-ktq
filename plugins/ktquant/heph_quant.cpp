@@ -37,7 +37,7 @@ int say(const RadQuantWeight* w, int rc, const std::string& why) {
 struct Import {
     Source*     src = nullptr;
     int         r4 = 0, ring = 0;
-    int64_t     seg = 0;   /* exponent segment from heph.json "seg"; 0 = heph_best_seg(cols) */
+    int64_t     seg = HEPH_SEG;   /* exponent segment from heph.json "seg"; absent = 2048, 0 = heph_best_seg(cols) */
     std::string base;   /* layers.<L>.experts.<E>.w1 */
 };
 
@@ -252,12 +252,12 @@ int find(const RadParam* o, int n_o, const RadQuantWeight* w, Import* im) {
     if (!lay) return RAD_E_UNSUPPORTED;
     if (lay->kind == Json::Arr && !lay->arr.empty() && lay->arr[0].kind == Json::Arr) lay = (size_t)e < lay->arr.size() ? &lay->arr[(size_t)e] : nullptr;
     if (!pair_of(lay, p, &im->r4) || !pair_of(plan->get("ring"), p, &im->ring)) return say(w, RAD_E_FORMAT, dir + "/heph.json: no rate or ring for it");
-    {   /* optional "seg": a segment size, or [up, down] like ring; 0/absent = heph_best_seg(cols) */
+    {   /* optional "seg": a segment size, or [up, down] like ring; absent = e2s2048, 0 = heph_best_seg(cols) */
         const Json* sg = plan->get("seg");
         if (sg && sg->kind == Json::Arr && !sg->arr.empty() && sg->arr[0].kind == Json::Num) {
             if ((size_t)p < sg->arr.size() && sg->arr[(size_t)p].kind == Json::Num) im->seg = (int64_t)sg->arr[(size_t)p].num;
         } else if (sg && sg->kind == Json::Num) im->seg = (int64_t)sg->num;
-        if (im->seg && !heph_seg_ok(im->seg)) return say(w, RAD_E_FORMAT, dir + "/heph.json: seg must be 128..2048, power of two");
+        if (im->seg && !heph_seg_ok(im->seg)) return say(w, RAD_E_FORMAT, dir + "/heph.json: seg must be 0 or 128..2048, power of two");
     }
     if (im->r4 == HEPH_RAW) im->ring = 1;
     im->base = (is_mtp ? "mtp_layers.0.experts." : ("layers." + std::to_string(l) + ".experts.")) + std::to_string(e) + (p ? ".w2" : ".w1");

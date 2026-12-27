@@ -1856,7 +1856,7 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
  * the whole weight's (the replicated R16 head split over the ranks); no AQ. Issued as issue_ktq_proj issues the whole. */
 inline rad_op decl_ktq_proj_span(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K, const KtqDenseWeight& wt,
                                  int64_t row0, int64_t rec_rows, rad_buf in_act, rad_buf out_act,
-                                 int chain = 0, int wcache = 1, double softcap = 0.0) {
+                                 double softcap = 0.0, int wcache = 1) {
     if (!wt.is_ktqi) return 0;   /* int8 and bf16 weights have no row span op */
     std::vector<rad_weight> wts = { wt.w_codes, wt.w_suh, wt.w_svh };
     if (wt.w_suh1) wts.push_back(wt.w_suh1);
@@ -1871,10 +1871,9 @@ inline rad_op decl_ktq_proj_span(RadBuilder* b, int64_t max_tok, int64_t N, int6
         RAD_INT("row0", row0),
         RAD_INT("rec_rows", rec_rows),
         RAD_INT("wcache", wcache),
-        RAD_INT("chain", chain),
         RAD_F64("softcap", softcap)
     };
-    rad_op op = rad_decl_op(b, kKtqiDenseOp, params, softcap > 0.0 ? 12 : 11, wts.data(), (int)wts.size());
+    rad_op op = rad_decl_op(b, kKtqiDenseOp, params, softcap > 0.0 ? 11 : 10, wts.data(), (int)wts.size());
     if (!op) return 0;
     return rad::arch::rw(b, op, { in_act }, { out_act });
 }

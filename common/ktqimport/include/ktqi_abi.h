@@ -152,7 +152,6 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
         { "row0",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 9: a row span (ktqi_span_parse) */
         { "rec_rows", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "wcache",   RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* 1: immutable model weight eligible for scratch plane cache */
-        { "chain",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* 1: r4dchain forms (decl_ktq_proj_span) */
         { "softcap",  RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 11: absent / 0 = none; > 0 fuses cap * tanh(x / cap) into the f32 epilogue */
     };
     static const RadOperandSpec nt_opd[KTQI_N_OPD] = {

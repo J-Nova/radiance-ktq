@@ -24,17 +24,6 @@ void ktqi_fp8_gemm_kernel(ktqi_fp8_tile::Tile p) {
   if constexpr (CH::on) r4d_chain_done();
 }
 
-template <bool I8 = false, class CH = R4dUnchained>
-__global__ __launch_bounds__(ktqi_fp8_tile::kPWW * ktqi_fp8_tile::kWave)
-// gfx1201 (RDNA 4) CWSR: preempting 4-wave PWA=1 kernels with >192 VGPRs (216/224) from a high-priority
-// overlap stream (e.g. TP4 PREFILL_PIPE lane1 all-reduce at cut=256) corrupts v[216:217] (w_wave base pointer) -> [gfxhub] page faults; waves_per_eu(8,8) caps at <=192 VGPRs, eliminating the fault with zero prefill regression.
-__attribute__((amdgpu_waves_per_eu(8, 8)))
-void ktqi_fp8_gemm_64_kernel(ktqi_fp8_tile::Tile p) {
-  if constexpr (CH::on) r4d_chain_wait();
-  ktqi_fp8_tile::ktq_fp8_body<1, I8>(p);
-  if constexpr (CH::on) r4d_chain_done();
-}
-
 extern "C" int ktqi_fp8_gemm(const KtqiFp8Args* a, void* stream) {
   using namespace ktqi_fp8_tile;
   if (!a || a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 ||
@@ -71,18 +60,8 @@ extern "C" int ktqi_fp8_gemm(const KtqiFp8Args* a, void* stream) {
   p.gn = gn;
   const bool ch = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
   void* args[] = {&p};
-  if (a->M <= 64 || gm128 * gn < 64u) {
-    const unsigned gm64 = (unsigned)((a->M + 63) / 64);
-    unsigned gn_pad = cliff_rows(gn, gm64, kPWW);
-    if (gn_pad > 65535u) gn_pad = gn;
-    const dim3 grid64(gm64, gn_pad);
-    const void* fn64 = a->i8 ? (ch ? (const void*)ktqi_fp8_gemm_64_kernel<true, r4dchain>
-                                   : (const void*)ktqi_fp8_gemm_64_kernel<true, R4dUnchained>)
-                             : (ch ? (const void*)ktqi_fp8_gemm_64_kernel<false, r4dchain>
-                                   : (const void*)ktqi_fp8_gemm_64_kernel<false, R4dUnchained>);
-    return hipLaunchKernel(fn64, grid64, dim3(kPWW * kWave), args, 0,
-                           (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
-  }
+  // Always dispatch the 8-wave PWA=2 kernel (0 VGPR spills) to avoid the gfx1201 CWSR preemption
+  // fault seen on 4-wave PWA=1 >192-VGPR kernels under TP4 overlap streams.
   unsigned gn_pad = cliff_rows(gn, gm128, kPWaves);
   if (gn_pad > 65535u) gn_pad = gn;
   const dim3 grid(gm128, gn_pad);

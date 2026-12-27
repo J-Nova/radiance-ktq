@@ -206,12 +206,16 @@ int main() {
         ::unsetenv("KTQ_HEPH_THREADS");
     }
 
-    /* TP4 Flash geometry: a 1792-wide down weight (7168/4) is auto-written e2s256, and
-     * heph_quantize is bit-identical with OMP_NUM_THREADS=1 vs 4 (ring-band parallel). */
+    /* TP4 Flash geometry: omitted "seg" preserves legacy e2s2048; explicit "seg": 0 selects
+     * heph_best_seg(1792) = e2s256, and heph_quantize is bit-identical across thread counts. */
     {
-        const std::string wide = dir("wide");
+        const std::string def2048 = dir("wide_def");
         std::vector<Weight> wws{ make("layers.4.experts.0.w2", 12, 2, 256, 1792, rg) };
-        write(wide, wws, "{\"ring\": [4, 2], \"layers\": {\"4\": [12, 12]}}");
+        write(def2048, wws, "{\"ring\": [4, 2], \"layers\": {\"4\": [12, 12]}}");
+        Planes d0 = run(def2048, "blk.4.ffn_down_exps.0.weight", 256, 1792);
+        assert(d0.rc == RAD_OK && !std::strcmp(d0.e.scheme, HEPH_SCHEME_FULL) && d0.e.plane[2].extent[1] == 15);
+        const std::string wide = dir("wide");
+        write(wide, wws, "{\"ring\": [4, 2], \"seg\": 0, \"layers\": {\"4\": [12, 12]}}");
         assert(::setenv("OMP_NUM_THREADS", "1", 1) == 0);
         Planes a = run(wide, "blk.4.ffn_down_exps.0.weight", 256, 1792);
         assert(a.rc == RAD_OK && !std::strcmp(a.e.scheme, "heph.d1/mxfp4/e2s256") && a.e.plane[2].extent[1] == 21);

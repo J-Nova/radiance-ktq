@@ -1678,7 +1678,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     m.softcap > 0.0f ? (double)m.softcap : 0.0);
         if (!m.op_logits) return RAD_E_INVAL;
         /* The head writes f32 logits, so ktqi_dense's epilogue can cap them in-register (v11). */
-        m.head_softcap_fused = m.softcap > 0.0f && rad_op_resolved(b, m.op_logits);
+        m.head_softcap_fused = m.wt_head.is_ktqi && m.softcap > 0.0f && rad_op_resolved(b, m.op_logits);
         if (m.wt_head.replicated && m.wt_head.r16 && g.world > 1) {
             const int64_t V = head_padded ? m.head_rows : g.n_vocab_all;
             const int64_t span_n = V / g.world;
@@ -1687,7 +1687,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 rad_buf bspan = decl_b(b, nm.f("logits_span"), RAD_F32, {span_rows, span_n});
                 const rad_op os = bspan
                     ? decl_ktq_proj_span(b, span_rows, span_n, g.n_embd, m.wt_head,
-                                         (int64_t)g.rank * span_n, V, m.b_hout, bspan, 1, 1,
+                                         (int64_t)g.rank * span_n, V, m.b_hout, bspan,
                                          m.softcap > 0.0f ? (double)m.softcap : 0.0)
                     : 0;
                 if (os && rad_op_resolved(b, os)) {

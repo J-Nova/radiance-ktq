@@ -224,7 +224,11 @@ static inline int heph_exps_slice_seg(int64_t rows, int64_t cols, int64_t seg, i
                 const int fb = src[1 + col % seg / 128];
                 int j;
                 int v = 0;
-                for (j = 0; j < 4; ++j) v |= (max_abs - (src[0] - (fb >> 2 * j & 3))) << 2 * j;
+                for (j = 0; j < 4; ++j) {
+                    const int d = max_abs - (src[0] - (fb >> 2 * j & 3));
+                    if (d < 0 || d > 3) return -1;
+                    v |= d << 2 * j;
+                }
                 *out++ = (uint8_t)v;
             }
         }
@@ -274,7 +278,11 @@ static inline int heph_exps_subseg_slice_seg(int64_t rows, int64_t cols, int64_t
                 const uint8_t* src = exps + r * eb + col / src_seg * (1 + src_seg / 128);
                 const int fb = src[1 + col % src_seg / 128];
                 int v = 0;
-                for (int jj = 0; jj < 4; ++jj) v |= (max_abs - (src[0] - (fb >> 2 * jj & 3))) << 2 * jj;
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int d = max_abs - (src[0] - (fb >> 2 * jj & 3));
+                    if (d < 0 || d > 3) return -1;
+                    v |= d << 2 * jj;
+                }
                 *out++ = (uint8_t)v;
             }
         }
