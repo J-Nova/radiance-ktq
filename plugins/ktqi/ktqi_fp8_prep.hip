@@ -356,7 +356,9 @@ void ktqi_fp8_gemmd_kernel(ktqi_fp8_tile::Tile p, KtqiFp8Args a, unsigned* ctl) 
 
 template <class R, bool I8 = false>
 __global__ __launch_bounds__(ktqi_fp8_tile::kPWW * ktqi_fp8_tile::kWave)
-__attribute__((amdgpu_waves_per_eu(R::NW == 3 ? 5 : 6, R::NW == 3 ? 5 : 6)))
+// gfx1201 (RDNA 4) CWSR: preempting 4-wave PWA=1 kernels with >192 VGPRs (216/224) from a high-priority
+// overlap stream (e.g. TP4 PREFILL_PIPE lane1 all-reduce at cut=256) corrupts v[216:217] (w_wave base pointer) -> [gfxhub] page faults; waves_per_eu(8,8) caps at <=192 VGPRs, eliminating the fault with zero prefill regression.
+__attribute__((amdgpu_waves_per_eu(8, 8)))
 void ktqi_fp8_gemmd_64_kernel(ktqi_fp8_tile::Tile p, KtqiFp8Args a, unsigned* ctl) {
   ktqi_fp8_gemmd_body<R, 1, I8>(p, a, ctl);
 }
