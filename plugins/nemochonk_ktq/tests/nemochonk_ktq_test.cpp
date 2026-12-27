@@ -6647,6 +6647,181 @@ void test_issue508_cub_fp8g128_trunk_and_mtp_ws4() {
     std::printf("  -> Issue #508 cub+fp8g128 trunk/MTP linears, sharded cub lm_head (TP1/2/4), and MTP blk.92 ktqi K2.5/cub WS2/WS4 + lint_step OK\n");
 }
 
+void test_issue561_tp_sdsa_i8g128_and_cub_moe() {
+    auto mk_ktqi_enc = [](int m, int cb, int stacked, int64_t rows, int64_t cols) {
+        RadEncoding e{};
+        assert(ktqi_encoding_make(m, cb, stacked, rows, cols, &e) == RAD_OK);
+        return e;
+    };
+    auto step_model_once = [](RadBuilder& b, int world, int rank, int64_t T, int64_t S,
+                              int draft_pass, int64_t n_draft_out) {
+        std::vector<int32_t> tok((size_t)T, 7), pos((size_t)T), slots((size_t)T);
+        for (int64_t i = 0; i < T; ++i) {
+            pos[(size_t)i] = (int32_t)(64 + i);
+            slots[(size_t)i] = (int32_t)i;
+        }
+        const int64_t pitch = 256;
+        std::vector<int32_t> bt((size_t)(S * pitch), 0);
+        std::vector<int32_t> cu((size_t)(S + 1), 0);
+        std::vector<int32_t> ctxl((size_t)S, 64);
+        std::vector<int32_t> seqused((size_t)S, 0);
+        std::vector<int32_t> out_ids((size_t)S, 0);
+        std::vector<int32_t> seq_ids((size_t)S, 0);
+        std::vector<int32_t> nacc((size_t)S, 1);
+        std::vector<int32_t> sidx((size_t)(S * 4), 0);
+        const int64_t per_s = T / S;
+        for (int64_t s = 0; s < S; ++s) {
+            cu[(size_t)(s + 1)] = (int32_t)((s == S - 1) ? T : (s + 1) * per_s);
+            const int32_t slen = cu[(size_t)(s + 1)] - cu[(size_t)s];
+            seqused[(size_t)s] = 64 + slen;
+            out_ids[(size_t)s] = cu[(size_t)(s + 1)] - 1;
+            seq_ids[(size_t)s] = (int32_t)s;
+            sidx[(size_t)(s * 4)] = (int32_t)s;
+        }
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.slot_mapping = slots.data();
+            kb.block_table = bt.data();
+            kb.block_table_pitch = pitch;
+            kb.seqused = seqused.data();
+            kb.state_index = sidx.data();
+            kb.state_index_pitch = 4;
+            kb.block_size = 16;
+            kvb.push_back(kb);
+        }
+        RadBatch batch{};
+        batch.n_tok = T;
+        batch.n_seq = S;
+        batch.draft_pass = draft_pass;
+        batch.phase = (draft_pass == 0 && T >= 64) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+        batch.max_q_len = (int32_t)(T / S);
+        batch.max_q_len_prefill = (batch.phase == RAD_PHASE_PREFILL) ? (int32_t)T : 0;
+        batch.n_tok_decode = (batch.phase == RAD_PHASE_PREFILL) ? 0 : T;
+        batch.n_seq_decode = (batch.phase == RAD_PHASE_PREFILL) ? 0 : S;
+        batch.n_out = S;
+        batch.out_ids = out_ids.data();
+        batch.n_draft_out = n_draft_out;
+        batch.draft_out_ids = n_draft_out > 0 ? out_ids.data() : nullptr;
+        batch.seq_ids = seq_ids.data();
+        batch.token_ids = tok.data();
+        batch.positions = pos.data();
+        batch.cu_seqlens = cu.data();
+        batch.ctx_lens = ctxl.data();
+        batch.num_accepted = nacc.data();
+        batch.kv = kvb.data();
+        batch.n_kv_groups = (int)kvb.size();
+        RadCtx c{ &b, &batch };
+        c.rank = rank;
+        c.world = world;
+        c.slot_base = 0;
+        nemochonk_ktq::step(&c, &batch);
+        assert(c.step_fail.empty());
+        return c;
+    };
+
+    for (int world : { 2, 4 }) {
+        /* 1. RADIANCE_KTQ_PREFILL=i8g128 env override + cub trunk + cub trunk/MTP MoE at TP2 & TP4 */
+        setenv("RADIANCE_KTQ_PREFILL", "i8g128", 1);
+        NanoMetaFixture fx(8);
+        fx.kvs.push_back({ "ktq.act.output.weight", "f16" });
+        fx.kk.clear();
+        fx.vv.clear();
+        for (const auto& kv : fx.kvs) {
+            fx.kk.push_back(kv.first.c_str());
+            fx.vv.push_back(kv.second.c_str());
+        }
+        fx.meta.n_kv = (int)fx.kk.size();
+        fx.meta.kv_key = fx.kk.data();
+        fx.meta.kv_val = fx.vv.data();
+
+        RadBuilder b{};
+        b.encs.push_back({ "token_embd.weight", mk_bf16() });
+        b.encs.push_back({ "mtp.eh_proj.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 3072, 6144) });
+        b.encs.push_back({ "mtp_linear.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 3072, 6144) });
+        b.encs.push_back({ "ffn_up.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 12288, 3072) });
+        b.encs.push_back({ "ffn_down.weight", mk_ktqi_enc(72, KTQI_CB_CUB, 0, 3072, 12288) });
+        b.encs.push_back({ "ffn_up_shexp.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 4096, 3072) });
+        b.encs.push_back({ "ffn_down_shexp.weight", mk_ktqi_enc(72, KTQI_CB_CUB, 0, 3072, 4096) });
+        b.encs.push_back({ "ffn_latent_in.weight", mk_ktqi_enc(88, KTQI_CB_CUB, 0, 768, 3072) });
+        b.encs.push_back({ "ffn_latent_out.weight", mk_ktqi_enc(88, KTQI_CB_CUB, 0, 3072, 768) });
+        b.encs.push_back({ "ffn_gate_inp.weight", mk_bf16() });
+        b.encs.push_back({ "ffn_up_exps.", mk_ktqi_enc(72, KTQI_CB_CUB, 0, 4096, 768) });
+        b.encs.push_back({ "ffn_down_exps.", mk_ktqi_enc(72, KTQI_CB_CUB, 0, 768, 4096) });
+        b.encs.push_back({ "gdp_in.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 18432, 3072) });
+        b.encs.push_back({ "gdp_out.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 3072, 1536) });
+        b.encs.push_back({ "attn_qkv.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 8704, 3072) });
+        b.encs.push_back({ "attn_idx_wq_b.weight", mk_ktqi_enc(72, KTQI_CB_CUB, 0, 512, 3072) });
+        b.encs.push_back({ "attn_idx_wkw.weight", mk_bf16() });
+        b.encs.push_back({ "attn_output.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, 3072, 8192) });
+        b.encs.push_back({ "output.weight", mk_ktqi_enc(96, KTQI_CB_CUB, 0, 131072, 3072) });
+
+        RadBuildCtx ctx{};
+        ctx.world_size = world;
+        ctx.rank = world - 1;
+        ctx.max_tok = 512;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 4;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
+
+        const auto& m = *nemochonk_ktq::models[rad_build_slot(&ctx)];
+        int saw_sdsa = 0, saw_moe = 0;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.mixer == '*') {
+                ++saw_sdsa;
+                assert(lay.sdsa.qkv.is_ktqi);
+                assert(lay.sdsa.qkv.ktq_w.codebook == KTQI_CB_CUB);
+                /* Issue #561: TP>1 uneven-parts cub SDSA attn_qkv must preserve i8g128! */
+                assert(std::strcmp(lay.sdsa.qkv.ktq_w.act, "i8g128") == 0);
+                assert(std::strcmp(lay.sdsa.idx_wq_b.ktq_w.act, "i8g128") == 0);
+                assert(std::strcmp(lay.sdsa.wo.ktq_w.act, "i8g128") == 0);
+            }
+            if (lay.bl.ffn == 'E') {
+                ++saw_moe;
+                assert(lay.moe.moe.c.expert_ktqi == 1);
+                const auto* up_op = b.op_of(lay.moe.moe.op_gu);
+                assert(up_op != nullptr && up_op->op == KTQI_OP_MOE_UP);
+                assert(op_param_s(*up_op, "codebook") == "cub" &&
+                       op_param_s(*up_op, "dtype") == "4.5");
+            }
+        }
+        assert(saw_sdsa > 0 && saw_moe > 0);
+        assert(m.have_mtp && std::strcmp(m.mtp_sdsa.qkv.ktq_w.act, "i8g128") == 0);
+
+        RadCtx c_dec = step_model_once(b, world, world - 1, 4, 1, 0, 0);
+        RadCtx c_pf  = step_model_once(b, world, world - 1, 256, 1, 0, 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c_dec })) == 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c_pf })) == 0);
+
+        /* 2. Non-two-pass grid-only a8g128 on cub SDSA attn_qkv still resets cleanly to f16 */
+        NanoMetaFixture fx_a8(8);
+        fx_a8.kvs.push_back({ "ktq.act.*", "a8g128" });
+        fx_a8.kk.clear();
+        fx_a8.vv.clear();
+        for (const auto& kv : fx_a8.kvs) {
+            fx_a8.kk.push_back(kv.first.c_str());
+            fx_a8.vv.push_back(kv.second.c_str());
+        }
+        fx_a8.meta.n_kv = (int)fx_a8.kk.size();
+        fx_a8.meta.kv_key = fx_a8.kk.data();
+        fx_a8.meta.kv_val = fx_a8.vv.data();
+        RadBuilder b_a8{};
+        b_a8.encs = b.encs;
+        assert(nemochonk_ktq::declare(&b_a8, &fx_a8.meta, &ctx) == RAD_OK);
+        const auto& m_a8 = *nemochonk_ktq::models[rad_build_slot(&ctx)];
+        for (const auto& lay : m_a8.layers) {
+            if (lay.bl.mixer == '*') {
+                assert(std::strcmp(lay.sdsa.qkv.ktq_w.act, "f16") == 0);
+            }
+        }
+    }
+    std::printf("  -> Issue #561 TP2/TP4 cub SDSA attn_qkv preserves i8g128 + cub trunk/MTP MoE + lint_step OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6682,6 +6857,7 @@ int main() {
     test_pr1_v2130_parity_s8_head_trellis_vram_dflash2();
     test_r2_sdsa_sparse_prep_and_tbo();
     test_issue508_cub_fp8g128_trunk_and_mtp_ws4();
+    test_issue561_tp_sdsa_i8g128_and_cub_moe();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }
