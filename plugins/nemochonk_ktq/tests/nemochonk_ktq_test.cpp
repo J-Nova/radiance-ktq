@@ -3851,6 +3851,7 @@ void test_no_router_row_split_and_calib_dne_guard() {
         src.cfg.no_reduce = 1;
         src.cfg.expert_bf16 = 1;
         src.cfg.calib = 1;
+        src.cfg.calib_out = "/tmp/rad_calib_test";
 
         const int64_t slots = src.cfg.rows * src.cfg.top_k;
         MoeQKTQ::Wire w{};

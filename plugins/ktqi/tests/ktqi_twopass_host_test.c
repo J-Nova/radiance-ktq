@@ -1282,7 +1282,7 @@ static void test_row_flags(void) {
     const int n0 = CHECKS;
     int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, up4 = -1, dg = -1, ur = -1, dr = -1, drg = -1;
     const int n = rad_kernel_count();
-    check(n == 30, "rows.c: the table's count");
+    check(n == 32, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const int ch = rad_kernel_chain(i);
@@ -1327,9 +1327,12 @@ static void test_row_flags(void) {
               !rad_kernel_concurrent(22) && !rad_kernel_concurrent(23) && !rad_kernel_concurrent(24) &&
               !rad_kernel_concurrent(25) && !rad_kernel_concurrent(26),
           "the host MoE references stay ordered");
+    check(!rad_kernel_concurrent(30) && !rad_kernel_concurrent(31),
+          "the host MoE gather references stay ordered");
     check(rad_kernel_reference(19) && rad_kernel_reference(20) && rad_kernel_reference(21) &&
               rad_kernel_reference(22) && rad_kernel_reference(23) && rad_kernel_reference(24) &&
-              rad_kernel_reference(25) && rad_kernel_reference(26),
+              rad_kernel_reference(25) && rad_kernel_reference(26) && rad_kernel_reference(30) &&
+              rad_kernel_reference(31),
           "the host MoE rows are marked as references");
     /* chain parameter forwarding on dense and mad GEMV launches */
     {

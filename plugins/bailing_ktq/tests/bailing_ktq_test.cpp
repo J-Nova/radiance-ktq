@@ -1092,7 +1092,7 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[1].get(), "all_reduce") == 85);
         assert(count_issued(b, v[1].get(), "add") == 0);
         assert(count_issued(b, v[1].get(), "add_rmsnorm") == 48);
-        assert(count_issued(b, v[1].get(), "ktqi_nt_prep") == 37);
+        assert(count_issued(b, v[1].get(), "ktqi_nt_prep") == 39);
 
         assert(count_issued(b, v[2].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[2].get(), "all_reduce") == 85);
@@ -1121,7 +1121,7 @@ void test_tp2_prime_and_tp4_optimizations() {
             assert(count_issued(b, v[0].get(), "all_reduce") == 125);
             assert(count_issued(b, v[0].get(), "add") == 0);
             assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
-            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
+            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 39);
         }
     }
 
@@ -1191,7 +1191,7 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "all_reduce") == 85);
         assert(count_issued(b, v[0].get(), "add") == 0);
         assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
-        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 39);
         assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[1].get(), "all_reduce") == 3);
     }
@@ -1275,7 +1275,7 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "all_reduce") == 85);
         assert(count_issued(b, v[0].get(), "add") == 0);
         assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
-        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 39);
         assert(count_issued(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
         assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 0);
         assert(count_issued(b, v[0].get(), "gemm_nt_f32") == 0);
@@ -1300,7 +1300,7 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "fill") == 1);
         assert(count_issued(b, v[0].get(), "add") == 0);
         assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
-        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 39);
         assert(count_issued(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
         assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 0);
         assert(count_issued(b, v[0].get(), "gemm_nt_f32") == 0);
@@ -2021,7 +2021,7 @@ void test_control_vector() {
             assert(count_issued(b, v[0].get(), "all_reduce") == 2);
         } else {
             assert(count_issued(b, v[0].get(), "add_rmsnorm") == 48);
-            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 37);
+            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 39);
         }
         assert(count_issued(b, v[4].get(), "all_reduce") == (world == 4 ? 3 : world == 2 ? 1 : 0));
     }
@@ -3436,7 +3436,7 @@ void test_issue_255_router_f16_adaptive_mla() {
             assert(cnt_op(b2, v2[0].get(), "ktqi_actq") == 0);
             assert(cnt_op(b2, v2[1].get(), "ktqi_actq") == 40);
             assert(cnt_op(b2, v2[1].get(), "add_rmsnorm") == 8);
-            assert(cnt_op(b2, v2[1].get(), "ktqi_nt_prep") == 37);
+            assert(cnt_op(b2, v2[1].get(), "ktqi_nt_prep") == 39);
             assert(cnt_op(b2, v2[2].get(), "ktqi_actq") == 1);
             assert(cnt_op(b2, v2[3].get(), "ar_rmsnorm") == 2);
             assert(cnt_op(b2, v2[3].get(), "ktqi_actq") == 0);
@@ -3860,7 +3860,7 @@ void test_v2130_ntprep_aq_f16_opts_calib() {
         MetaBuild mb;
         RadModelMeta* m = mb.finish(42, false, false);
 
-        /* 2a. TP1 Unfused KDA (35) + MlpKTQ (2) + MoeQKTQ shared (40) = 77 ktqi_nt_prep ops. */
+        /* 2a. TP1 Unfused KDA (35) + MlpKTQ in+down (4) + MoeQKTQ shared (40) = 79 ktqi_nt_prep ops. */
         {
             RadBuilder b{};
             undeclare_decomp(b);
@@ -3880,10 +3880,10 @@ void test_v2130_ntprep_aq_f16_opts_calib() {
                                           { dc1.get(), ver4.get(), pf32.get() }, 0, 1);
             CHECK_PASSES(b, v);
             for (int pi : { 0, 1, 2 })
-                assert(count_issued(b, v[(size_t)pi].get(), "ktqi_nt_prep") == 77);
+                assert(count_issued(b, v[(size_t)pi].get(), "ktqi_nt_prep") == 79);
         }
 
-        /* 2b. TP2 exact wire keeps 85 ar_rmsnorm at T=4 and issues prep_in.issue_plain (77). */
+        /* 2b. TP2 exact wire keeps 85 ar_rmsnorm at T=4 and issues prep_in/prep_down (79). */
         {
             RadBuilder b{};
             undeclare_decomp(b);
@@ -3895,9 +3895,9 @@ void test_v2130_ntprep_aq_f16_opts_calib() {
             auto v = rad_fake::run_passes(b, bailing_ktq::step, { dc1.get(), ver4.get() }, 0, 2);
             CHECK_PASSES(b, v);
             assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 85);
-            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 77);
+            assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 79);
             assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 85);
-            assert(count_issued(b, v[1].get(), "ktqi_nt_prep") == 77);
+            assert(count_issued(b, v[1].get(), "ktqi_nt_prep") == 79);
         }
 
         /* 2c. nt_prep_off test pin disables ktqi_nt_prep cleanly. */
@@ -3984,12 +3984,12 @@ void test_v2130_ntprep_aq_f16_opts_calib() {
                                       { dc1.get(), ver4.get(), ver32.get() }, 0, 2);
         CHECK_PASSES(b, v);
         assert(count_issued(b, v[0].get(), "ktqi_actq") == 42);
-        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 2);
+        assert(count_issued(b, v[0].get(), "ktqi_nt_prep") == 4);
         assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 85);
-        assert(count_issued(b, v[1].get(), "ktqi_nt_prep") == 37);
+        assert(count_issued(b, v[1].get(), "ktqi_nt_prep") == 39);
         assert(count_issued(b, v[1].get(), "ktqi_actq") == 0);
         assert(count_issued(b, v[2].get(), "ktqi_actq") == 42);
-        assert(count_issued(b, v[2].get(), "ktqi_nt_prep") == 2);
+        assert(count_issued(b, v[2].get(), "ktqi_nt_prep") == 4);
     }
 
     /* 3. form="f16" AQ on TP1/TP4 (a8g128 + fp8g128/i8g128 + q_lora=256) and aq_f16_off pin. */

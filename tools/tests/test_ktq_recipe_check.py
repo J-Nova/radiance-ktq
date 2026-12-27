@@ -2462,6 +2462,180 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertEqual(res_m3.returncode, 0, res_m3.stderr + res_m3.stdout)
             self.assertIn("layout:     ministral3\n", res_m3.stdout)
 
+    def test_deepseek41_layout_and_recipe_strict(self):
+        ds41_recipe = RECIPES_DIR / "deepseek-v4.1-flash-ktq.recipe"
+        self.assertTrue(ds41_recipe.is_file(), f"missing recipe: {ds41_recipe}")
+
+        self.assertEqual(
+            ktq_recipe_check.detect_layout(
+                [], ["layers.0.hc_attn_fn", "layers.39.attn.wo_a.weight", "mtp.0.main_proj.weight"]
+            ),
+            ("deepseek41", 40),
+        )
+        self.assertEqual(
+            ktq_recipe_check.detect_layout(
+                [], ["blk.0.hc_attn_base.weight", "dspark.fc.weight", "per_layer_token_embd.weight"]
+            ),
+            ("deepseek41", None),
+        )
+        self.assertEqual(
+            ktq_recipe_check.detect_layout([], [], arch="deepseek41"),
+            ("deepseek41", None),
+        )
+
+        # 1. Release checkpoint + release-named level directory (40 trunk + 3 DSpark stages).
+        rel_level_bases = [
+            f"layers.{li}.ffn.experts.0.{p}"
+            for li in range(40)
+            for p in ("w1", "w3", "w2")
+        ]
+        rel_level = [t for b in rel_level_bases for t in _roles(b)]
+        rel_ckpt = [
+            "embed.weight",
+            "head.weight",
+            "norm.weight",
+            "vision.blocks.0.norm1.weight",
+            "vision.blocks.0.norm2.weight",
+            "vision.norm.weight",
+            "mtp.0.main_norm.weight",
+            "mtp.0.main_proj.weight",
+            "mtp.2.norm.weight",
+            "mtp.2.markov_head.embed.weight",
+            "mtp.2.markov_head.head.weight",
+        ]
+        for li in range(40):
+            pre = f"layers.{li}"
+            rel_ckpt.extend([
+                f"{pre}.attn_norm.weight",
+                f"{pre}.ffn_norm.weight",
+                f"{pre}.hc_attn_base",
+                f"{pre}.hc_attn_fn",
+                f"{pre}.hc_attn_scale",
+                f"{pre}.hc_ffn_base",
+                f"{pre}.hc_ffn_fn",
+                f"{pre}.hc_ffn_scale",
+                f"{pre}.attn.attn_sink",
+                f"{pre}.attn.wq_a.weight",
+                f"{pre}.attn.q_norm.weight",
+                f"{pre}.attn.wq_b.weight",
+                f"{pre}.attn.wkv.weight",
+                f"{pre}.attn.kv_norm.weight",
+                f"{pre}.attn.wo_a.weight",
+                f"{pre}.attn.wo_b.weight",
+                f"{pre}.ffn.gate.weight",
+                f"{pre}.ffn.gate.bias",
+                f"{pre}.ffn.gate.bias_vl",
+                f"{pre}.ffn.shared_experts.w1.weight",
+                f"{pre}.ffn.shared_experts.w3.weight",
+                f"{pre}.ffn.shared_experts.w2.weight",
+            ])
+        for li in (0, 2):
+            pre = f"layers.{li}"
+            rel_ckpt.extend([
+                f"{pre}.attn.compressor.wkv.weight",
+                f"{pre}.attn.compressor.wgate.weight",
+                f"{pre}.attn.compressor.norm.weight",
+                f"{pre}.attn.indexer.wk.weight",
+                f"{pre}.attn.indexer.k_norm.weight",
+                f"{pre}.attn.indexer.wq_b.weight",
+                f"{pre}.attn.indexer.weights_proj.weight",
+                f"{pre}.engram.embed.weight",
+                f"{pre}.engram.q_weight",
+                f"{pre}.engram.k_weight",
+                f"{pre}.engram.wkv.weight",
+            ])
+        for st in range(3):
+            pre = f"mtp.{st}"
+            rel_ckpt.extend([
+                f"{pre}.attn_norm.weight",
+                f"{pre}.ffn_norm.weight",
+                f"{pre}.attn.wkv.weight",
+                f"{pre}.attn.wo_a.weight",
+                f"{pre}.attn.wo_b.weight",
+                f"{pre}.attn.wq_a.weight",
+                f"{pre}.attn.wq_b.weight",
+                f"{pre}.ffn.shared_experts.w1.weight",
+                f"{pre}.ffn.shared_experts.w3.weight",
+                f"{pre}.ffn.shared_experts.w2.weight",
+            ])
+
+        # 2. GGUF checkpoint + GGUF-named level directory.
+        gguf_level_bases = [
+            f"blk.{li}.{p}.0"
+            for li in range(40)
+            for p in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")
+        ]
+        gguf_level = [t for b in gguf_level_bases for t in _roles(b)]
+        gguf_ckpt = [
+            "per_layer_token_embd.weight",
+            "token_embd.weight",
+            "output.weight",
+            "output_norm.weight",
+            "v.blk.0.n1.weight",
+            "v.blk.0.n2.weight",
+            "v.post.weight",
+            "dspark.enc.output_norm.weight",
+            "dspark.output_norm.weight",
+            "dspark.fc.weight",
+            "dspark.markov_w1.weight",
+            "dspark.markov_w2.weight",
+            "blk.0.attn_kv.weight",
+            "blk.0.attn_output_a.g0.weight",
+            "blk.0.attn_output_b.weight",
+            "blk.0.attn_q_a.weight",
+            "blk.0.attn_q_b.weight",
+            "blk.0.ffn_down_shexp.weight",
+            "blk.0.ffn_gate_shexp.weight",
+            "blk.0.ffn_up_shexp.weight",
+            "blk.0.attn_compressor_kv.weight",
+            "blk.0.attn_compressor_gate.weight",
+            "blk.0.attn_compressor_norm.weight",
+            "blk.0.indexer.attn_k.weight",
+            "blk.0.indexer.attn_q_b.weight",
+            "blk.0.indexer.proj.weight",
+            "blk.0.indexer.k_norm.weight",
+            "blk.0.engram_gate.weight",
+            "blk.0.engram_kv.weight",
+            "blk.0.attn_norm.weight",
+            "blk.0.ffn_norm.weight",
+            "blk.0.attn_sinks.weight",
+            "blk.0.glm_router.weight",
+            "blk.0.glm_router.correction",
+            "blk.40.attn_kv.weight",
+            "blk.40.attn_output_a.g0.weight",
+            "blk.40.attn_output_b.weight",
+            "blk.40.attn_q_a.weight",
+            "blk.40.attn_q_b.weight",
+            "blk.40.ffn_down_shexp.weight",
+            "blk.40.ffn_gate_shexp.weight",
+            "blk.40.ffn_up_shexp.weight",
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d_rel = Path(tmp) / "rel"
+            d_rel.mkdir()
+            lvl_rel, ckpt_rel = _write_pair(d_rel, rel_level, rel_ckpt)
+            res_rel = _run_cli("--strict", "--json", "--recipe", str(ds41_recipe), lvl_rel, ckpt_rel)
+            self.assertEqual(res_rel.returncode, 0, res_rel.stderr + res_rel.stdout)
+            data_rel = json.loads(res_rel.stdout)
+            self.assertEqual(data_rel["layout"], "deepseek41")
+            self.assertEqual(data_rel["mtp_layer"], 40)
+            self.assertTrue(data_rel["ok"], data_rel)
+            self.assertEqual(data_rel["untaken_level"], [])
+            self.assertEqual(data_rel["untaken_ckpt"], [])
+
+            d_gguf = Path(tmp) / "gguf"
+            d_gguf.mkdir()
+            lvl_gguf, ckpt_gguf = _write_pair(d_gguf, gguf_level, gguf_ckpt)
+            res_gguf = _run_cli("--strict", "--json", "--recipe", str(ds41_recipe), lvl_gguf, ckpt_gguf)
+            self.assertEqual(res_gguf.returncode, 0, res_gguf.stderr + res_gguf.stdout)
+            data_gguf = json.loads(res_gguf.stdout)
+            self.assertEqual(data_gguf["layout"], "deepseek41")
+            self.assertIsNone(data_gguf["mtp_layer"])
+            self.assertTrue(data_gguf["ok"], data_gguf)
+            self.assertEqual(data_gguf["untaken_level"], [])
+            self.assertEqual(data_gguf["untaken_ckpt"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

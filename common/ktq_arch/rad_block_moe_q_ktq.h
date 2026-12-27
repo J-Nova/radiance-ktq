@@ -382,8 +382,9 @@ struct MoeQKTQ {
          * It taps the quantiser's output, the operand the expert GEMM contracts; under
          * `expert_rot` that is rotated, the same basis the packer quantises in. */
         int     calib        = 0;
-        /* Where the tap writes and after how many tokens: RadBuildCtx::calib_dir and calib_tokens.
-         * Empty and 0 fall back to RADIANCE_CALIB_DIR and RADIANCE_CALIB_TOKENS. */
+        /* Where the tap writes and after how many tokens: the plugin's --calib-dir and the
+         * --calib-corpus token count (RadBuildCtx::calib_dir, calib_tokens). Empty and 0 fall
+         * back to RADIANCE_CALIB_DIR and RADIANCE_CALIB_TOKENS (calib_dir(), calib_target()). */
         std::string calib_out;
         long long   calib_rows_target = 0;
         const char* calib_out_dir() const {
@@ -531,7 +532,7 @@ struct MoeQKTQ {
     KtqNtPrep       prep_sh_gu{};
     KtqI8In         i8_sh_gu{}, i8_sh_dn{};
     rad_op          op_sh_gu = 0, op_sh_dn = 0;
-    bool            sh_gu_ktq = false, sh_dn_ktq = false;
+    bool            sh_gu_ktq = false, sh_dn_ktq = false, sh_gu_uses_aq_in = false;
     rad_op op_router = 0, op_topk = 0, op_scatter = 0;
     /* `op_scatter` is moe_scatter_inv and `op_gather` moe_gather_inv: the sort writes `w.inv` and
      * the gather reads it (Wire::inv). `gather_q8` is true when `op_gather` resolves to
@@ -705,7 +706,15 @@ struct MoeQKTQ {
     rad_op  op_gram_dne = 0;
     mutable CalibExperts calib_dne;
     mutable bool         calib_dne_failed = false;
-    void calib_experts_pass(RadCtx* c_, int64_t slots) const;
+    void calib_experts_pass(RadCtx* c_, const std::vector<int32_t>& off) const;
+    bool calib_read_offsets(RadCtx* c_, int64_t slots, std::vector<int32_t>* off) const;
+    mutable bool calib_rows_failed = false;
+    /* RADIANCE_CALIB_ROWS (rad_calib_rows.h): row samples of the same inputs. */
+    mutable CalibRows rows_gu, rows_dn;
+    mutable std::vector<CalibRows> rows_e_gu, rows_e_dn;
+    void calib_rows_pass(RadCtx* c_, int64_t r0, int64_t rows, int64_t live) const;
+    void calib_rows_experts(RadCtx* c_, const std::vector<int32_t>& off, int64_t r0) const;
+    bool calib_rows_write(const char* dir, int rank) const;
     rad_op op_sgate = 0;
     bool   has_shared = false;
     rad_op op_combine = 0; /* BF16 inputs, FP32 addition, one BF16 rounding */
@@ -873,6 +882,7 @@ struct MoeQKTQ {
     void issue_ktqi(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in, RadOperand out) const;
     /* bf16, GGUF-block, KTQ and Ragged-KTQ experts all read the bf16 activation, whole on their rank. */
     bool act_bf16() const { return c.expert_bf16 || c.expert_ggml || c.expert_ktqi || c.expert_ragged; }
+    bool calib_bf16() const { return act_bf16() || c.expert_mx != 0; }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                  const Wire& wire, const Src& src, bool fold = false, bool add_out = true,
@@ -2029,9 +2039,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * (rad_linear.h: GateQuant). */
         Geom gx = g;
         gx.w_bf16 = true;
-#ifdef RAD_ML5_RELU2_ROUND
         gq_exp.relu2_round = c.relu2_round != 0;
-#endif
         RAD_ARCH_TRY(gq_exp.declare(b, gx, w.egu, w.eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                     true, false, act_limit, c.swiglu_step != 0));
         op_dn = rw(b, grouped(1, g.n_embd, c.n_ff_exp, "sorted", w_dn.data()),
@@ -2155,7 +2163,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     for (const Cohort& co : cohorts) {
         if ((!a8 && gin_g != RAD_SCALE_GROUP && co.s[0].f != 8) ||
             (dn_g != RAD_SCALE_GROUP && co.s[1].f != 8) ||
-            (c.calib && (gin_g != RAD_SCALE_GROUP || dn_g != RAD_SCALE_GROUP))) {
+            (c.calib && !calib_bf16() && (gin_g != RAD_SCALE_GROUP || dn_g != RAD_SCALE_GROUP))) {
             fprintf(stderr, "radiance: layer %d's routed activations are quantised at one scale a "
                             "%lld (gate_up) and %lld (down) of K, which only MXFP4 experts read, "
                             "outside calibration\n", l, (long long)gin_g, (long long)dn_g);
@@ -2220,9 +2228,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (down_codebook_fp8) down_eff.q8_fed = down_eff.q8_rot = false;
     Geom g_exp = g;
     if (!act_bf16()) g_exp.w_bf16 = false;
-#ifdef RAD_ML5_RELU2_ROUND
     gq_exp.relu2_round = c.relu2_round != 0;
-#endif
     op_exp_relu2_fp8 = 0;
     op_up_relu2_fp8 = 0;
     up_relu2_min_rows = 1;
@@ -2496,9 +2502,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         Geom gx = g;
         gx.w_bf16 = true;
         const char* const pgact = (!c.ungated && c.glu && *c.glu) ? c.glu : gact;
-#ifdef RAD_ML5_RELU2_ROUND
         gq_prot.relu2_round = c.relu2_round != 0;
-#endif
         RAD_ARCH_TRY(gq_prot.declare(b, gx, b_pgu, pff, wp, pgact, c.rows * c.top_k, true,
                                      false, act_limit, c.swiglu_step != 0));
         op_pdn = rw(b, rad_decl_op(b, "moe_gemm",
@@ -2543,7 +2547,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         /* bf16 experts read the model's activation and the tap sums that; quantised ones read
          * codes, rotated when the plane is; the files record which. */
         gram_domain = rot ? (uint32_t)RAD_SCALE_GROUP : 0u;
-        if (act_bf16()) {
+        if (calib_bf16()) {
             op_gram_gu = rw(b, RAD_OP(b, "gram_accum",
                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
                                           RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16")),
@@ -2584,7 +2588,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         if (want_dne) {
             b_gram_dne = decl_b(b, nm.f("blk.%d.gram_dn_experts", l), RAD_F32,
                                 {c.n_expert * c.n_ff_exp, c.n_ff_exp});
-            if (act_bf16())
+            if (calib_bf16())
                 op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
                                     RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
                                                RAD_INT("n", c.n_ff_exp),
@@ -2733,9 +2737,17 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             RAD_ARCH_TRY(decl_ktq_weight_span(b, gu_wn, 2 * c.n_ff_shared, g.n_embd,
                                                RAD_SHARD_ROW, grp_layer(l), 2, sh_parts, &wt_sh_gu,
                                                g.world, sh_lo, sh_hi, sh_tot));
-            if (w.nt_prep && wt_sh_gu.is_ktqi && wt_sh_gu.w_suh1 && !w.aq_in) {
+            const bool aq_serves_sh_gu = w.aq_in && w.aq_in->any() && wt_sh_gu.is_ktqi &&
+                                         w.aq_in_plane >= 0 &&
+                                         w.aq_in_plane + 1 < w.aq_in->planes &&
+                                         w.aq_in->s[w.aq_in_plane] == wt_sh_gu.w_suh &&
+                                         w.aq_in->s[w.aq_in_plane + 1] == wt_sh_gu.w_suh1;
+            const KtqAq* sh_aq_site = aq_serves_sh_gu ? w.aq_in : nullptr;
+            sh_gu_uses_aq_in = sh_aq_site != nullptr;
+            if (w.nt_prep && wt_sh_gu.is_ktqi && wt_sh_gu.w_suh1 &&
+                (!sh_aq_site || sh_aq_site->planes == 2)) {
                 RAD_ARCH_TRY(prep_sh_gu.declare(b, c.rows, g.n_embd, g.act_dtype,
-                                                { &wt_sh_gu }, w.nt_prep, w.h.x, nullptr));
+                                                { &wt_sh_gu }, w.nt_prep, w.h.x, sh_aq_site));
                 if (prep_sh_gu.buf) RAD_ARCH_TRY(rad_buf_concurrent(b, prep_sh_gu.buf));
             }
             RAD_ARCH_TRY(i8_sh_gu.declare(b, nm.f("blk.%d.ffn_gate_up_shexp_in", l), g.max_tok,
@@ -2743,7 +2755,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             if (i8_sh_gu.q8) RAD_ARCH_TRY(rad_buf_concurrent(b, i8_sh_gu.q8));
             if (i8_sh_gu.s8) RAD_ARCH_TRY(rad_buf_concurrent(b, i8_sh_gu.s8));
             op_sh_gu = decl_ktq_proj(b, c.rows, 2 * c.n_ff_shared, g.n_embd, g.dtype,
-                                      wt_sh_gu, w.h.x, w.sgu, w.aq_in, w.aq_in_plane,
+                                      wt_sh_gu, w.h.x, w.sgu, sh_aq_site,
+                                      sh_aq_site ? w.aq_in_plane : 0,
                                       prep_sh_gu.op ? &prep_sh_gu : nullptr);
             if (!op_sh_gu) return RAD_E_INVAL;
         } else {
@@ -3575,8 +3588,8 @@ inline void MoeQKTQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
                     gq_sh.want_x ? brow_slice(w.sff.x, r0, rows, c.n_ff_shared) : RAD_NONE);
     else if (sh_gu_ktq) {
         /* w.aq_in stores step-wide rows from offset 0, so only a single-pass step can read it here. */
-        const KtqAq* aq_gu = (r0 == 0 && rows == T && w.aq_in && w.aq_in->any() &&
-                              wt_sh_gu.is_ktqi && w.aq_in->takes(rows)) ? w.aq_in : nullptr;
+        const KtqAq* aq_gu = (r0 == 0 && rows == T && sh_gu_uses_aq_in && w.aq_in &&
+                              w.aq_in->takes(rows)) ? w.aq_in : nullptr;
         const KtqNtPrep* prep_gu = aq_gu ? nullptr : prep_sh_gu.issue_rows(c_, r0, rows);
         i8_sh_gu.issue_rows(c_, r0, rows);
         issue_ktq_proj_rows(c_, op_sh_gu, rows, r0, wt_sh_gu, w.h.x, g.n_embd, w.sgu,
@@ -3954,7 +3967,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
             rad_memset_async(rad_buf_ptr(c_, b_gram_dn), 0,
                              c.n_ff_exp * c.n_ff_exp * 4, rad_stream(c_));
         }
-        if (act_bf16()) {
+        if (calib_bf16()) {
             RAD_ISSUE_N(c_, op_gram_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE,
                         brows(b_gram_gu, g.n_embd));
             RAD_ISSUE_N(c_, op_gram_dn, rows * k, brows(w.eff.x, rows * k), RAD_NONE,
@@ -3969,7 +3982,24 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
                     brows(w.eff.q, rows * k), brows(w.eff.s, rows * k),
                     brows(b_gram_dn, c.n_ff_exp));
         }
-        if (op_gram_dne && b_gram_dne) calib_experts_pass(c_, rows * k);
+        {
+            const bool rows_on = calib_rows_cap() > 0 && !calib_rows_failed;
+            const bool dne_on = op_gram_dne && b_gram_dne && !calib_dne_failed;
+            std::vector<int32_t> off;
+            const bool off_ok = (!rows_on && !dne_on) || calib_read_offsets(c_, rows * k, &off);
+            if (rows_on) {
+                if (off_ok) {
+                    calib_rows_pass(c_, r0, rows, off[(size_t)c.n_expert]);
+                    if (calib_rows_expert_cap() > 0) calib_rows_experts(c_, off, r0);
+                } else {
+                    calib_rows_failed = true;
+                }
+            }
+            if (dne_on) {
+                if (off_ok) calib_experts_pass(c_, off);
+                else calib_dne_failed = true;
+            }
+        }
         calib_rows += rows;
         if (calib_rows >= c.calib_rows_goal()) {
             const char* dir = c.calib_out_dir();
@@ -3984,6 +4014,8 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
             /* Written: the host sums are done with (a layer's can be gigabytes). */
             calib_dne.acc = {};
             calib_dne.rows = {};
+            if (calib_rows_cap() > 0 && !calib_rows_write(dir, rad_rank(c_)))
+                std::fprintf(stderr, "radiance: layer %d's calibration rows were not all written\n", layer);
             calib_done = true;
             if (layer == 0)
                 std::fprintf(stderr, "radiance: calibration wrote layer Hessians after %lld "
@@ -4047,22 +4079,29 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
  * into its square, and the scratch is copied back and added on the host. Both syncs are on the
  * block's stream with nothing issued after the tap, so the transient scratch never overlaps a live
  * buffer's use. */
-inline void MoeQKTQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
+inline bool MoeQKTQ::calib_read_offsets(RadCtx* c_, int64_t slots, std::vector<int32_t>* off) const {
+    const int64_t ne = c.n_expert;
+    const RadStream s = rad_stream(c_);
+    off->assign((size_t)(ne + 1), 0);
+    if (rad_memcpy_async(off->data(), rad_buf_ptr(c_, w.eoff), (ne + 1) * 4, s) < 0 || rad_stream_sync(s) < 0) {
+        std::fprintf(stderr, "radiance: layer %d's expert offsets could not be read; the per-expert "
+                             "calibration and the row samples stop\n", layer);
+        return false;
+    }
+    if ((*off)[0] != 0 || (*off)[(size_t)ne] < 0 || (*off)[(size_t)ne] > slots) {
+        std::fprintf(stderr, "radiance: layer %d's expert offsets end at %d of %lld sorted rows; "
+                             "the per-expert calibration and the row samples stop\n",
+                     layer, (*off)[(size_t)ne], (long long)slots);
+        return false;
+    }
+    return true;
+}
+
+inline void MoeQKTQ::calib_experts_pass(RadCtx* c_, const std::vector<int32_t>& off) const {
     if (calib_dne_failed || !op_gram_dne || !b_gram_dne) return;
     const int64_t ne = c.n_expert, K = c.n_ff_exp;
     const RadStream s = rad_stream(c_);
     if (calib_dne.ne == 0) calib_dne.init(ne, K);
-
-    std::vector<int32_t> off((size_t)(ne + 1));
-    rad_memcpy_async(off.data(), rad_buf_ptr(c_, w.eoff), (ne + 1) * 4, s);
-    rad_stream_sync(s);
-    if (off[0] != 0 || off[(size_t)ne] < 0 || off[(size_t)ne] > slots) {
-        std::fprintf(stderr, "radiance: layer %d's expert offsets end at %d of %lld sorted rows; "
-                             "the per-expert calibration stops\n",
-                     layer, off[(size_t)ne], (long long)slots);
-        calib_dne_failed = true;
-        return;
-    }
 
     const int64_t bytes = ne * K * K * 4;
     float* staging = calib_staging(c_, bytes);
@@ -4072,7 +4111,7 @@ inline void MoeQKTQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
     for (int64_t e = 0; e < ne; ++e) {
         const int64_t r0 = off[(size_t)e], n = off[(size_t)e + 1] - r0;
         if (n <= 0) continue;
-        if (act_bf16())
+        if (calib_bf16())
             RAD_ISSUE_N(c_, op_gram_dne, n, brow_slice(w.eff.x, r0, n, K), RAD_NONE,
                         brow_slice(b_gram_dne, e * K, K, K));
         else
@@ -4081,9 +4120,88 @@ inline void MoeQKTQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
                         brow_slice(b_gram_dne, e * K, K, K));
         calib_dne.rows[(size_t)e] += n;
     }
-    rad_memcpy_async(staging, scratch, bytes, s);
-    rad_stream_sync(s);
+    if (rad_memcpy_async(staging, scratch, bytes, s) < 0 || rad_stream_sync(s) < 0) {
+        std::fprintf(stderr, "radiance: layer %d's per-expert calibration copy failed; "
+                             "the per-expert calibration stops\n", layer);
+        calib_dne_failed = true;
+        return;
+    }
     calib_dne.add(staging);
+}
+
+inline void MoeQKTQ::calib_rows_pass(RadCtx* c_, int64_t r0, int64_t rows, int64_t live) const {
+    const int64_t E = g.n_embd, K = c.n_ff_exp;
+    if (calib_bf16()) {
+        rows_gu.offer_bf16(c_, w.h.x, r0, rows, E, E);
+        rows_dn.offer_bf16(c_, w.eff.x, 0, live, K, K);
+    } else {
+        const ActQ& hq = c.expert_rot ? w.hr : w.h;
+        rows_gu.offer_q8(c_, hq.q, hq.s, rows, E, RAD_SCALE_GROUP, RowCodes::FP8E4M3, r0);
+        rows_dn.offer_q8(c_, w.eff.q, w.eff.s, live, K, RAD_SCALE_GROUP, RowCodes::FP8E4M3, 0);
+    }
+}
+
+inline void MoeQKTQ::calib_rows_experts(RadCtx* c_, const std::vector<int32_t>& off, int64_t r0) const {
+    const int64_t ne = c.n_expert, k = c.top_k, E = g.n_embd, K = c.n_ff_exp, slots = off[(size_t)ne];
+    if ((int64_t)rows_e_dn.size() != ne) {
+        rows_e_dn.assign((size_t)ne, CalibRows{});
+        rows_e_gu.assign((size_t)ne, CalibRows{});
+        for (CalibRows& r : rows_e_dn) r.cap = calib_rows_expert_cap();
+        for (CalibRows& r : rows_e_gu) r.cap = calib_rows_expert_cap();
+    }
+    if (slots <= 0) return;
+    const RadStream s = rad_stream(c_);
+    std::vector<int32_t> tok((size_t)slots);
+    if (rad_memcpy_async(tok.data(), rad_buf_ptr(c_, w.sorted), slots * 4, s) < 0 || rad_stream_sync(s) < 0) {
+        std::fprintf(stderr, "radiance: layer %d: reading the sorted rows failed; the per-expert row samples stop\n", layer);
+        for (CalibRows& r : rows_e_dn) r.failed = true;
+        for (CalibRows& r : rows_e_gu) r.failed = true;
+        return;
+    }
+    const bool bf16 = calib_bf16();
+    const uint8_t* hx = bf16 ? static_cast<const uint8_t*>(rad_buf_ptr(c_, w.h.x)) : nullptr;
+    const uint8_t* ex = bf16 ? static_cast<const uint8_t*>(rad_buf_ptr(c_, w.eff.x)) : nullptr;
+    const ActQ& hq = c.expert_rot ? w.hr : w.h;
+    const int8_t* hqq = bf16 ? nullptr : static_cast<const int8_t*>(rad_buf_ptr(c_, hq.q));
+    const uint8_t* hqs = bf16 ? nullptr : static_cast<const uint8_t*>(rad_buf_ptr(c_, hq.s));
+    const int8_t* eq = bf16 ? nullptr : static_cast<const int8_t*>(rad_buf_ptr(c_, w.eff.q));
+    const uint8_t* es = bf16 ? nullptr : static_cast<const uint8_t*>(rad_buf_ptr(c_, w.eff.s));
+    RowStager st(c_);
+    std::vector<int64_t> src;
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t first = off[(size_t)e], n = off[(size_t)e + 1] - first;
+        if (n <= 0) continue;
+        src.resize((size_t)n);
+        for (int64_t j = 0; j < n; ++j) src[(size_t)j] = r0 + tok[(size_t)(first + j)] / k;
+        if (bf16) {
+            st.bf16(rows_e_dn[(size_t)e], ex, first, n, K, K);
+            st.bf16(rows_e_gu[(size_t)e], hx, 0, n, E, E, src.data());
+        } else {
+            st.q8(rows_e_dn[(size_t)e], eq, es, first, n, K, RAD_SCALE_GROUP, RowCodes::FP8E4M3);
+            st.q8(rows_e_gu[(size_t)e], hqq, hqs, 0, n, E, RAD_SCALE_GROUP, RowCodes::FP8E4M3, src.data());
+        }
+    }
+    st.flush();
+}
+
+inline bool MoeQKTQ::calib_rows_write(const char* dir, int rank) const {
+    bool ok = !calib_rows_failed;
+    if (ok) {
+        ok = rows_gu.write(dir, gram_gu_stem, rank, gram_domain);
+        ok = rows_dn.write(dir, gram_dn_stem, rank, gram_domain) && ok;
+        for (size_t e = 0; e < rows_e_dn.size(); ++e) {
+            char what[256];
+            std::snprintf(what, sizeof what, "%s.%lld", gram_dn_stem, (long long)(c.expert_base + (int64_t)e));
+            ok = rows_e_dn[e].write(dir, what, rank, gram_domain) && ok;
+            std::snprintf(what, sizeof what, "%s.%lld", gram_gu_stem, (long long)(c.expert_base + (int64_t)e));
+            ok = rows_e_gu[e].write(dir, what, rank, gram_domain) && ok;
+        }
+    }
+    rows_gu = CalibRows{};
+    rows_dn = CalibRows{};
+    rows_e_gu.clear();
+    rows_e_dn.clear();
+    return ok;
 }
 
 inline void MoeQKTQ::step(RadCtx* c_, const RadBatch* batch, const Beside* beside,

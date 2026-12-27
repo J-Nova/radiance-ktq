@@ -849,7 +849,8 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     if (sh) {
         if (sh->rank < 2 || sh->stride[sh->rank - 1] != 1 || sg->rank < 1 || sg->stride[sg->rank - 1] != 1)
             return RAD_E_STRIDE;
-        if (rad_tensor_rows(sh) < M || rad_tensor_lastdim(sh) != g.y_cols || rad_tensor_rows(sg) < M) return RAD_E_SHAPE;
+        const int64_t sg_rows = sg->rank >= 2 ? rad_tensor_rows(sg) : sg->shape[0];
+        if (rad_tensor_rows(sh) < M || rad_tensor_lastdim(sh) != g.y_cols || sg_rows < M) return RAD_E_SHAPE;
         shp = rad_tensor_row_pitch(sh);
         sgp = sg->rank >= 2 ? rad_tensor_row_pitch(sg) : 1;
         if (!rad_ptr_aligned(sh->data, 16) || (shp * 2) % 16) return RAD_E_ALIGN;
@@ -1308,7 +1309,8 @@ static int fill_dnrkg(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     }
     if (sg) {
         if (sg->rank < 1 || sg->stride[sg->rank - 1] != 1) return RAD_E_STRIDE;
-        if (rad_tensor_rows(sg) < M) return RAD_E_SHAPE;
+        const int64_t sg_rows = sg->rank >= 2 ? rad_tensor_rows(sg) : sg->shape[0];
+        if (sg_rows < M) return RAD_E_SHAPE;
         sgp = sg->rank >= 2 ? rad_tensor_row_pitch(sg) : 1;
     }
     if (inj) {

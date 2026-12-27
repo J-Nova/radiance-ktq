@@ -2064,6 +2064,56 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return calib_layer_on((int)l);
     };
 
+    /* Reserve full token capacity in the shared nt_prep pool before the layer loop if any
+     * f16 dense/shared/KDA weight needs it above M=16, so an earlier a8g128 layer cannot
+     * shrink the pool to 16 rows and clip later f16 layers. */
+    if (ktq_nt_prep_enabled() && rad_op_declared(b, kKtqiNtPrepOp) && T > 16) {
+        auto is_f16_ktqi = [&](const char* name, const char* ckpt_name) -> int {
+            RadEncoding e{};
+            const char* qname = weight_enc(b, name, &e) ? name
+                              : (ckpt_name && weight_enc(b, ckpt_name, &e) ? ckpt_name : nullptr);
+            if (!qname || !ktqi_encoding_is(&e)) return 0;
+            int mb = 0, cb = 0, st = 0, r16 = 0;
+            int64_t er = 0, ec = 0;
+            if (ktqi_encoding_read_r16(&e, &mb, &cb, &st, &er, &ec, &r16) != RAD_OK || r16)
+                return 0;
+            char act[KTQ_ACT_STR] = "";
+            if (ktq_act_of(name, act) != RAD_OK) return 0;
+            if (!ktq_grid_cb(cb) && !ktq_act_is_twopass_prefill_str(act))
+                std::snprintf(act, sizeof act, "f16");
+            return std::strcmp(act, "f16") == 0 ? (st ? 2 : 1) : 0;
+        };
+        bool need_full_nt_prep = false;
+        for (int64_t l = 0; l < s.n_layer && !need_full_nt_prep; ++l) {
+            const Layer& lay = m.layers[(size_t)l];
+            const char* pre = nm.ckpt("model.layers.%d", (int)l);
+            const char* ap = nm.ckpt("%s.attention", pre);
+            if (!lay.mla && lay.kda.mode != LingKdaKtq::Mode::QkvFg) {
+                int kda_p = is_f16_ktqi(nm.f("blk.%d.attn_qkv.weight", (int)l),
+                                        nm.ckpt("%s.query_key_value.weight", ap));
+                if (lay.kda.mode == LingKdaKtq::Mode::Fg) {
+                    kda_p += is_f16_ktqi(nm.f("blk.%d.attn_fg.weight", (int)l), nullptr);
+                } else {
+                    kda_p += is_f16_ktqi(nm.f("blk.%d.attn_forget.weight", (int)l),
+                                         nm.ckpt("%s.f_proj.weight", ap));
+                    kda_p += is_f16_ktqi(nm.f("blk.%d.attn_gate.weight", (int)l),
+                                         nm.ckpt("%s.g_proj.weight", ap));
+                }
+                if (kda_p >= 2) need_full_nt_prep = true;
+            }
+            if (lay.dense) {
+                if (is_f16_ktqi(nm.f("blk.%d.ffn_gate_up.weight", (int)l), nullptr) >= 2 ||
+                    is_f16_ktqi(nm.f("blk.%d.ffn_down.weight", (int)l),
+                                nm.ckpt("%s.mlp.down_proj.weight", pre)) >= 1)
+                    need_full_nt_prep = true;
+            } else if (mc.n_ff_shared > 0) {
+                if (is_f16_ktqi(nm.f("blk.%d.ffn_gate_up_shexp.weight", (int)l), nullptr) >= 2)
+                    need_full_nt_prep = true;
+            }
+        }
+        if (need_full_nt_prep) m.nt_prep.get(b, T);
+    }
+
     for (int64_t l = 0; l < s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         const bool prev_ok = l > 0 && !is_steered((int)(l - 1));
