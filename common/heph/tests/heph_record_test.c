@@ -86,7 +86,25 @@ static void test_seg(void) {
       CHECK(heph_encoding_make(12, 2, 128, 1792, &e) == RAD_OK && !strcmp(e.scheme, HEPH_SCHEME_FULL) && e.plane[2].extent[1] == 15 && heph_encoding_read(&e, &h, &why) == RAD_OK && h.seg == 2048, "legacy 1792");
       CHECK(heph_encoding_make_seg(12, 2, 128, 1792, 512, &e) == RAD_OK && !strcmp(e.scheme, "heph.d1/mxfp4/e2s512") && e.plane[2].extent[1] == 18 && heph_encoding_read(&e, &h, &why) == RAD_OK && h.seg == 512, "explicit 512");
       CHECK(heph_encoding_make_seg(12, 2, 128, 1792, 96, &e) != RAD_OK, "bad seg"); }
-    printf("segment geometry + e2s128..2048 round-trips + 7168 TP4 slices\n");
+    /* Bank/rows consistency: decl row bytes for (F_full, seg) and dev sub-seg slices from a
+     * non-2048 source decode identically. 7168@1024 -> 63B, 3584@512 -> 35B, 1792@256 -> 21B. */
+    CHECK(heph_exp_bytes_seg(7168, 1024) == 63 && heph_exp_bytes_seg(3584, 512) == 35 && heph_exp_bytes_seg(1792, 256) == 21 && heph_exp_bytes_seg(2048, 2048) == 17, "bank decl bytes");
+    enum { W2 = 3584 };
+    static uint8_t e8b[2 * W2 / 32], exb[2 * 35], wb[2 * W2 / 32], sb[2 * W2 / 2];
+    static uint32_t wwb[2 * W2 / 128 * 12], swb[2 * 1792 / 128 * 12];
+    static uint8_t sxb[2 * 21], scb[2 * 1792 / 32], cb[2 * 1792 / 2];
+    for (i = 0; i < 2 * W2 / 32; ++i) e8b[i] = (uint8_t)(100 + rnd() % 4);
+    for (i = 0; i < 2 * W2 / 128 * 12; ++i) wwb[i] = rnd();
+    CHECK(heph_pack_exps_seg(2, W2, 512, e8b, exb) == 0 && heph_decode_seg(c, 1, 2, W2, 512, wwb, exb, sb, wb) == 0, "3584@512 pack/decode");
+    int wrong2 = 0;
+    for (int c0 = 0; c0 < W2; c0 += 1792) {
+        for (r = 0; r < 2; ++r) memcpy(swb + r * (1792 / 128 * 12), wwb + r * (W2 / 128 * 12) + c0 / 128 * 12, (size_t)(1792 / 128 * 12) * 4);
+        CHECK(heph_exps_subseg_slice_seg(2, W2, 512, c0, 1792, exb, sxb) == 0, "subseg from 512 at %d", c0);
+        CHECK(heph_decode_seg(c, 1, 2, 1792, 256, swb, sxb, cb, scb) == 0, "subseg decode %d", c0);
+        for (r = 0; r < 2; ++r) wrong2 += memcmp(cb + r * 1792 / 2, sb + r * W2 / 2 + c0 / 2, 1792 / 2) || memcmp(scb + r * 1792 / 32, wb + r * W2 / 32 + c0 / 32, 1792 / 32);
+    }
+    CHECK(!wrong2, "%d subseg-from-512 slices differ", wrong2);
+    printf("segment geometry + e2s128..2048 round-trips + 7168 TP4 slices + bank/rows seg consistency\n");
 }
 
 int main(void) { test_seg();

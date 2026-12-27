@@ -36,7 +36,10 @@ int table(const RadTensor* t, uint32_t dtype, long n, long rows, long cols, cons
  * rows of the whole segment's bytes, and what the pointers lead to are rows of heph_exp_bytes(K) bytes without a gap. */
 int exps_table(const RadTensor* t, long n, long rows, long K, const void** p, int* step, int* row) {
     if (!t || t->rank != 3 || t->shape[2] == heph_exp_bytes(K)) return table(t, RAD_U8, n, rows, heph_exp_bytes(K), p, step, row);
-    const int64_t src_cols = heph_exp_src_cols(t->shape[2]);
+    /* Source record of any segment (e2s128..e2s2048): first seg (2048 down) whose row byte
+     * count inverts to a wider source width. heph_exp_bytes(K) above covers the common case. */
+    int64_t src_cols = 0;
+    for (int64_t seg = HEPH_SEG; seg >= HEPH_SEG_MIN && !src_cols; seg >>= 1) src_cols = heph_exp_src_cols_seg(t->shape[2], seg);
     if (src_cols <= 0 || K >= src_cols || (HEPH_SEG % K != 0 && heph_dev_seg(K) == HEPH_SEG)) return RAD_E_SHAPE;
     const int rc = table(t, RAD_U8, n, rows, t->shape[2], p, step, row);
     if (rc == RAD_OK && *step) return RAD_E_STRIDE;      /* stored pieces are found by pointers only */
@@ -178,16 +181,17 @@ int shape_down(const RadParam* p, int n, int i, RadOpdDesc* out) {
 }
 
 /* ---- stored weights: as the file has them, but for the exponents of a piece narrower than their segment or straddling 2048-column segments */
-bool cut_exps(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel, const RadTensor* planes, int n_planes, int64_t* K, int64_t* col, int64_t* src_cols) {
+bool cut_exps(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel, const RadTensor* planes, int n_planes, int64_t* K, int64_t* col, int64_t* src_cols, int64_t* seg) {
     if (operand < HEPH_DN_W0 || operand >= HEPH_DN_Y || (operand - HEPH_DN_W0) % 2 == 0 || !enc || !sel || !planes || n_planes != 1 || std::strcmp(enc->plane[sel[0]].role, "exps")) return false;
     *K = rad_param_getdim(p, n_p, "K", 0); *col = rad_param_getdim(p, n_p, "col", 0);
-    if (*K <= 0 || !heph_down_k_ok(*K) || planes[0].rank != 2 || planes[0].dtype != RAD_U8) return false;
-    *src_cols = heph_exp_src_cols(planes[0].shape[1]);
-    return *src_cols > *K && (HEPH_SEG % *K == 0 || heph_dev_seg(*K) < HEPH_SEG);
+    *seg = rad_param_getdim(p, n_p, "seg", HEPH_SEG);   /* source record's segment; default e2s2048 */
+    if (*K <= 0 || !heph_down_k_ok(*K) || !heph_seg_ok(*seg) || planes[0].rank != 2 || planes[0].dtype != RAD_U8) return false;
+    *src_cols = heph_exp_src_cols_seg(planes[0].shape[1], *seg);
+    return *src_cols > *K && (*src_cols % *seg == 0 || heph_exp_bytes_seg(*src_cols, *seg) == planes[0].shape[1]) && (HEPH_SEG % *K == 0 || heph_dev_seg(*K) < HEPH_SEG);
 }
 int layout_down(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel, const RadTensor* planes, int n_planes, RadLayout* out) {
-    int64_t K, col, src_cols;
-    if (!cut_exps(p, n_p, operand, enc, sel, planes, n_planes, &K, &col, &src_cols)) return RAD_E_UNSUPPORTED;      /* as it is */
+    int64_t K, col, src_cols, seg;
+    if (!cut_exps(p, n_p, operand, enc, sel, planes, n_planes, &K, &col, &src_cols, &seg)) return RAD_E_UNSUPPORTED;      /* as it is */
     if (col < 0 || col % K || col + K > src_cols || !out) return RAD_E_SHAPE;
     const int64_t row_b = HEPH_SEG % K == 0 ? heph_exp_bytes(K) : heph_dev_exp_bytes(K);
     *out = RadLayout{};
@@ -197,14 +201,15 @@ int layout_down(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
     return RAD_OK;
 }
 int relayout_down(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel, const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes) {
-    int64_t K, col, src_cols;
-    if (!cut_exps(p, n_p, operand, enc, sel, planes, n_planes, &K, &col, &src_cols)) return RAD_E_UNSUPPORTED;
+    int64_t K, col, src_cols, seg;
+    if (!cut_exps(p, n_p, operand, enc, sel, planes, n_planes, &K, &col, &src_cols, &seg)) return RAD_E_UNSUPPORTED;
     if (col < 0 || col % K || col + K > src_cols) return RAD_E_SHAPE;
     const int64_t row_b = HEPH_SEG % K == 0 ? heph_exp_bytes(K) : heph_dev_exp_bytes(K);
     if (!dst || !planes[0].data || dst_bytes < planes[0].shape[0] * row_b) return RAD_E_INVAL;
+    /* Device layout is always e2s2048 (or dev sub-seg); any source seg converts here. */
     const int rc = HEPH_SEG % K == 0
-                       ? heph_exps_slice(planes[0].shape[0], src_cols, col, K, (const uint8_t*)planes[0].data, (uint8_t*)dst)
-                       : heph_exps_subseg_slice(planes[0].shape[0], src_cols, col, K, (const uint8_t*)planes[0].data, (uint8_t*)dst);
+                       ? heph_exps_slice_seg(planes[0].shape[0], src_cols, seg, col, K, (const uint8_t*)planes[0].data, (uint8_t*)dst)
+                       : heph_exps_subseg_slice_seg(planes[0].shape[0], src_cols, seg, col, K, (const uint8_t*)planes[0].data, (uint8_t*)dst);
     return rc ? RAD_E_SHAPE : RAD_OK;
 }
 
@@ -215,7 +220,7 @@ int relayout_down(const RadParam* p, int n_p, int operand, const RadEncoding* en
 #define TABLE(t) { "labels" t, RAD_OPD_WTAB, 0 }, { "exps" t, RAD_OPD_WTAB, 0 }
 #define WEIGHTS TABLE(""), TABLE(".1"), TABLE(".2"), TABLE(".3"), TABLE(".4"), TABLE(".5"), TABLE(".6"), TABLE(".7")
 const RadParamSpec pUp[] = { COMMON, { "limit", RAD_P_F64, RAD_REQUIRED }, { "round", RAD_P_INT, RAD_OPTIONAL } };
-const RadParamSpec pDown[] = { COMMON, { "col", RAD_P_INT, RAD_OPTIONAL } };
+const RadParamSpec pDown[] = { COMMON, { "col", RAD_P_INT, RAD_OPTIONAL }, { "seg", RAD_P_INT, RAD_OPTIONAL } };
 const RadOperandSpec oUp[] = { { "x", RAD_OPD_IN, 1 }, { "a", RAD_OPD_IN, 1 }, { "a_scale", RAD_OPD_IN, 1 }, { "sorted", RAD_OPD_IN, 0 }, { "offset", RAD_OPD_IN, 0 }, WEIGHTS, { "q", RAD_OPD_OUT, 0 }, { "scale", RAD_OPD_OUT, 0 } };
 const RadOperandSpec oDown[] = { { "a", RAD_OPD_IN, 0 }, { "a_scale", RAD_OPD_IN, 0 }, { "sorted", RAD_OPD_IN, 0 }, { "offset", RAD_OPD_IN, 0 }, WEIGHTS, { "y", RAD_OPD_OUT, 0 } };
 #define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))

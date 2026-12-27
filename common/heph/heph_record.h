@@ -252,29 +252,36 @@ HEPH_CX int64_t heph_exp_src_cols(int64_t eb) { return heph_exp_src_cols_seg(eb,
 /* Lossless device-side exps slice for non-1024-multiple pieces (896, 1792, 3584 out of 7168) across 2048 boundaries.
  * Rebases each sub-segment to its own maximum group E8M0 byte (src[0] - min_d) so every group's byte is unchanged and
  * B_sub == 255 holds iff at least one group inside the sub-segment itself has E8M0 == 255 (NaN). */
-static inline int heph_exps_subseg_slice(int64_t rows, int64_t cols, int64_t c0, int64_t n, const uint8_t* exps, uint8_t* out) {
-    const int64_t eb = heph_exp_bytes(cols), seg = heph_dev_seg(n), f = seg / 128;
-    int64_t r, s, i;
-    if (cols % 128 || c0 % seg || n % seg || HEPH_SEG % seg || c0 < 0 || n <= 0 || c0 + n > cols) return -1;
+/* Device sub-segment slice from a source record of segment `src_seg` (HEPH_SEG for e2s2048):
+ * repacks [c0, c0+n) into dev sub-segments of heph_dev_seg(n), rebasing each through absolute
+ * E8M0 values so source-segment boundaries (any seg) never lose precision. */
+static inline int heph_exps_subseg_slice_seg(int64_t rows, int64_t cols, int64_t src_seg, int64_t c0, int64_t n, const uint8_t* exps, uint8_t* out) {
+    const int64_t eb = heph_exp_bytes_seg(cols, src_seg), seg = heph_dev_seg(n), f = seg / 128;
+    int64_t r, s, k;
+    if (!heph_seg_ok(src_seg) || cols % 128 || c0 % seg || n % seg || c0 < 0 || n <= 0 || c0 + n > cols) return -1;
     for (r = 0; r < rows; ++r)
         for (s = 0; s < n; s += seg) {
-            const int64_t col = c0 + s;
-            const uint8_t* src = exps + r * eb + (col / HEPH_SEG) * (1 + HEPH_SEG / 128);
-            const uint8_t* fld = src + 1 + (col % HEPH_SEG) / 128;
-            int min_d = 3, j;
-            for (i = 0; i < f; ++i)
-                for (j = 0; j < 4; ++j) {
-                    const int d = (fld[i] >> (2 * j)) & 3;
-                    if (d < min_d) min_d = d;
-                }
-            *out++ = (uint8_t)(src[0] - min_d);
-            for (i = 0; i < f; ++i) {
+            int max_abs = -1;
+            for (k = 0; k < f; ++k) {
+                const int64_t col = c0 + s + k * 128;
+                const uint8_t* src = exps + r * eb + col / src_seg * (1 + src_seg / 128);
+                const int fb = src[1 + col % src_seg / 128];
+                for (int jj = 0; jj < 4; ++jj) { const int a = src[0] - (fb >> 2 * jj & 3); if (a > max_abs) max_abs = a; }
+            }
+            *out++ = (uint8_t)max_abs;
+            for (k = 0; k < f; ++k) {
+                const int64_t col = c0 + s + k * 128;
+                const uint8_t* src = exps + r * eb + col / src_seg * (1 + src_seg / 128);
+                const int fb = src[1 + col % src_seg / 128];
                 int v = 0;
-                for (j = 0; j < 4; ++j) v |= (((fld[i] >> (2 * j)) & 3) - min_d) << (2 * j);
+                for (int jj = 0; jj < 4; ++jj) v |= (max_abs - (src[0] - (fb >> 2 * jj & 3))) << 2 * jj;
                 *out++ = (uint8_t)v;
             }
         }
     return 0;
+}
+static inline int heph_exps_subseg_slice(int64_t rows, int64_t cols, int64_t c0, int64_t n, const uint8_t* exps, uint8_t* out) {
+    return heph_exps_subseg_slice_seg(rows, cols, HEPH_SEG, c0, n, exps, out);
 }
 
 /* The reference decoder. MXFP4 as a container holds it: codes [rows][cols / 2] (low nibble first), scales [rows][cols / 32] E8M0 bytes. c: null for raw. */

@@ -79,7 +79,18 @@ struct HephMoeBank {
         }
         s = shape;
         launches.clear();
-        const bool slice = s.F != s.F_full, piece = slice && s.F % HEPH_SEG != 0;      /* piece: of a segment of the down exponents */
+        /* Source record segments, read from the first expert of each projection: the down
+         * decls and span below are in the record's own segment (e2s256 for a 1792 shard),
+         * and `seg` is handed to the down op so its layout hook converts to device layout. */
+        int64_t seg[2] = { HEPH_SEG, HEPH_SEG };
+        if (!runs.empty()) {
+            RadEncoding e{}; HephWeight w{}; const char* why = nullptr;
+            for (int p = 0; p < 2; ++p)   /* seg only: shapes are shard-dependent, checked elsewhere */
+                if (rad_weight_encoding(b, nm.f("blk.%d.%s.%lld.weight", l, p ? "ffn_down_exps" : "ffn_up_exps", (long long)gid(runs[0].base)), &e, nullptr, nullptr) == RAD_OK &&
+                    heph_encoding_read(&e, &w, &why) == RAD_OK)
+                    seg[p] = w.seg;
+        }
+        const bool slice = s.F != s.F_full, piece = slice && s.F % seg[1] != 0;      /* piece: of a segment of the down exponents */
         int ring[2] = { 1, 1 };      /* of the runs with a code; raw ones have none and take any */
         for (const Run& r : runs) {
             const int rc = check_slice(l, s, r);
@@ -94,15 +105,15 @@ struct HephMoeBank {
             }
         }
         static const char* const stem[2] = { "ffn_up_exps", "ffn_down_exps" };
-        const bool one_seg = piece && (HEPH_SEG % s.F == 0);
+        const bool one_seg = piece && (seg[1] % s.F == 0);
         for (int p = 0; p < 2; ++p) {
             const int64_t R = p ? s.D : s.F, C = p ? s.F : s.D;
             const int shard = !slice ? RAD_SHARD_NONE : p ? RAD_SHARD_COL : RAD_SHARD_ROW;
             for (int plane = 0; plane < 2; ++plane) {
                 const bool cut = piece && p && plane;
-                const int64_t seg = heph_exp_bytes(HEPH_SEG), at = s.F_at / HEPH_SEG * seg;
-                const int64_t decl_c = cut ? (one_seg ? seg : heph_exp_bytes(s.F_full))
-                                           : (plane ? heph_exp_bytes(C) : 0);
+                const int64_t seg_bytes = heph_exp_bytes_seg(seg[1], seg[1]), at = s.F_at / seg[1] * seg_bytes;
+                const int64_t decl_c = cut ? (one_seg ? seg_bytes : heph_exp_bytes_seg(s.F_full, seg[1]))
+                                           : (plane ? heph_exp_bytes_seg(C, seg[p]) : 0);
                 const int w_shard = (cut && !one_seg) ? RAD_SHARD_NONE : shard;
                 std::vector<rad_weight>& v = *(plane ? exps : labels)[p];
                 v.clear();
@@ -116,7 +127,7 @@ struct HephMoeBank {
                             { R, plane ? decl_c : heph_row_words(C, r.r4[p]) }, RAD_ACCESS_CONDITIONAL, w_shard,
                             rad::arch::grp_expert_slot(l, (int)j, p));
                         if (!h) return RAD_E_INVAL;
-                        if (cut && one_seg) RAD_ARCH_TRY(rad_weight_shard_span(b, h, at, at + seg));
+                        if (cut && one_seg) RAD_ARCH_TRY(rad_weight_shard_span(b, h, at, at + seg_bytes));
                         v.push_back(h);
                     }
             }
@@ -143,7 +154,7 @@ struct HephMoeBank {
                         if (at >= r.base && at < r.base + r.len) ps.push_back(RAD_INT(r4_key[t], r.r4[p]));
                 }
                 if (!p) { ps.push_back(RAD_F64("limit", s.limit)); ps.push_back(RAD_INT("round", s.round)); }
-                else if (piece) ps.push_back(RAD_INT("col", one_seg ? (s.F_at % HEPH_SEG) : s.F_at));
+                else if (piece) { ps.push_back(RAD_INT("col", one_seg ? (s.F_at % seg[1]) : s.F_at)); if (seg[1] != HEPH_SEG) ps.push_back(RAD_INT("seg", seg[1])); }
                 const rad_op h = rad_decl_op(b, p ? HEPH_OP_DOWN : HEPH_OP_UP, ps.data(), (int)ps.size(), tab.data(), (int)tab.size());
                 a.op[p] = p ? rad::arch::rw(b, h, { mid[0], mid[1], sorted, eoff }, { out }) : rad::arch::rw(b, h, { in_x, in[0], in[1], sorted, eoff }, { mid[0], mid[1] });
                 if (!a.op[p]) return RAD_E_INVAL;
