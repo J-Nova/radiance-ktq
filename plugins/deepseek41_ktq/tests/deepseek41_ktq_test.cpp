@@ -2226,6 +2226,173 @@ static void test_query_norm_pairs_and_reuse_dedup() {
     std::printf("  -> query_norm_pair + plan_query_pairs (reuse_kv/reuse_context) + lint_step OK\n");
 }
 
+static void test_long_ctx_dsa_and_tp_prefetch() {
+    unsetenv("RADIANCE_DS41_ETP");
+    unsetenv("RADIANCE_DS41_ENGRAM_SPLIT");
+    unsetenv("RADIANCE_DS41_E2");
+    unsetenv("RADIANCE_DS41_ROUTER1");
+    unsetenv("RADIANCE_KTQ_PREFETCH_KB");
+    unsetenv("KTQI_PLAIN_DEC");
+    unsetenv("RADIANCE_KTQ_PREFETCH_CUB");
+    unsetenv("RADIANCE_KTQ_PREFETCH_MAD");
+    unsetenv("RADIANCE_KTQ_PREFETCH_KTQ");
+
+    /* 1. Long-context (> 256K, 1M) DSA indexer bounds, shape_probe, and step() parity. */
+    {
+        MetaPack mp = make_meta(false);
+        mp.m.n_ctx_train = 1048576;
+        mp.kv("deepseek41.ple.layers", "");
+        mp.kv("deepseek41.attention.output_group_count", "8");
+        mp.kv("deepseek41.attention.compress_ratios", "1,0");
+        mp.kv("deepseek41.attention.kv_source_layers", "0");
+        mp.kv("deepseek41.attention.indexer.source_layers", "0");
+        mp.kv("deepseek41.attention.indexer.top_k", "512");
+        mp.kv("deepseek41.attention.indexer.candidate_source_layer", "0");
+        mp.kv("deepseek41.attention.indexer.candidate_top_k_blocks", "16");
+        mp.kv("deepseek41.attention.indexer.candidate_block_size", "64");
+        const RadModelMeta* meta = mp.build();
+
+        RadEncoding ktq_gu{}, ktq_dn{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
+
+        RadBuilder fb{};
+        fb.encs = {
+            { "blk.0.ffn_gate_up_exps.", ktq_gu }, { "blk.0.ffn_down_exps.", ktq_dn },
+            { "blk.1.ffn_gate_up_exps.", ktq_gu }, { "blk.1.ffn_down_exps.", ktq_dn },
+        };
+        RadBuildCtx bctx{};
+        bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = 8;
+        bctx.max_tok = 1024; bctx.max_seqs = 4; bctx.max_ctx = 1048576;
+        assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+
+        const deepseek41::Model* m = deepseek41::models[0].get();
+        assert(m != nullptr && m->cmax == 1048577);
+        assert(m->irows == 256 && m->iparts >= 4 && m->idx_split);
+        assert(m->layers[0].i_score != 0 && m->layers[0].i_cand != 0 && m->layers[0].i_topk != 0);
+
+        RadBuilder pb{};
+        pb.encs = fb.encs;
+        RadBuildCtx pctx = bctx;
+        pctx.shape_probe = 1;
+        pctx.max_tok = 48;
+        assert(deepseek41::declare(&pb, meta, &pctx) == RAD_OK);
+        assert(pb.ops.size() == fb.ops.size());
+        const deepseek41::Model* pm = deepseek41::models[0].get();
+        assert(pm != nullptr && pm->cmax == 1048577 && pm->irows == 48);
+
+        std::vector<int32_t> tok(512, 1), pos(512), seq(512, 0), out_ids(512), slots(512), bt(65536, 0);
+        for (int i = 0; i < 512; ++i) { pos[i] = 524288 + i; out_ids[i] = i; slots[i] = i; }
+        int32_t cu[2] = { 0, 1 }, q_len[1] = { 1 }, ctx_len[1] = { 524289 }, st_idx[1] = { 0 };
+        std::vector<RadKVGroupBatch> kvs;
+        init_kv_batches(fb, slots.data(), bt.data(), 65536, ctx_len, st_idx, &kvs);
+
+        auto run = [&](int phase, int64_t T, int32_t ctx_m) {
+            RadCtx fc{};
+            fc.b = &fb; fc.slot_base = 0; fc.rank = 0; fc.world = 8;
+            cu[1] = (int32_t)T; q_len[0] = (int32_t)T; ctx_len[0] = ctx_m;
+            RadBatch b{};
+            b.n_seq = 1; b.n_tok = T; b.max_q_len = T; b.max_ctx_len = ctx_m;
+            b.n_out = 1; b.phase = phase; b.draft_pass = 0;
+            b.token_ids = tok.data(); b.positions = pos.data(); b.seq_ids = seq.data();
+            b.cu_seqlens = cu; b.q_lens = q_len; b.ctx_lens = ctx_len; b.out_ids = out_ids.data();
+            b.n_kv_groups = (int)kvs.size(); b.kv = kvs.data();
+            deepseek41::step(&fc, &b);
+            assert(fc.step_fail.empty());
+            assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc })) == 0);
+        };
+        run(RAD_PHASE_DECODE, 1, 524289);
+        run(RAD_PHASE_DECODE, 6, 1048570);
+        run(RAD_PHASE_PREFILL, 64, 524288);
+        run(RAD_PHASE_PREFILL, 512, 1048576);
+    }
+
+    /* 2. TP8 weight prefetch: default 16 MiB on temporal weights, weight_prefetch_off=1, KTQ gating, decode vs prefill. */
+    {
+        setenv("RADIANCE_DS41_AR8", "1", 1);
+        setenv("RADIANCE_DS41_ATTN_PCN", "1", 1);
+        MetaPack mp = make_meta(false);
+        mp.kv("deepseek41.ple.layers", "");
+        mp.kv("deepseek41.attention.output_group_count", "8");
+        const RadModelMeta* meta = mp.build();
+
+        RadEncoding ktq_gu{}, ktq_dn{}, cub_qa{}, cub_head{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
+        assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kQLora, kEmbd, &cub_qa) == RAD_OK);
+        assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kVocab, kEmbd, &cub_head) == RAD_OK);
+
+        auto decl_run = [&](int world, int wp_off, bool ktq_dense) {
+            RadBuilder fb{};
+            fb.encs = {
+                { "blk.0.ffn_gate_up_exps.", ktq_gu }, { "blk.0.ffn_down_exps.", ktq_dn },
+                { "blk.1.ffn_gate_up_exps.", ktq_gu }, { "blk.1.ffn_down_exps.", ktq_dn },
+            };
+            if (ktq_dense) {
+                fb.encs.push_back({ "blk.1.attn_q_a.weight", cub_qa });
+                fb.encs.push_back({ "output.weight", cub_head });
+            }
+            RadBuildCtx bctx{};
+            bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = world;
+            bctx.max_tok = 64; bctx.max_seqs = 4; bctx.max_ctx = 256;
+            bctx.weight_prefetch_off = wp_off;
+            assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+
+            int n_decl_pf = 0;
+            for (const auto& o : fb.ops) if (o.op == "prefetch") ++n_decl_pf;
+            if (world <= 1 || wp_off) assert(n_decl_pf == 0);
+            else if (!ktq_dense)      assert(n_decl_pf == 4); /* 2 layers * (sh_gate_up + next/head) */
+            else                      assert(n_decl_pf == 2); /* sh_gate_up only when KTQI_PLAIN_DEC=0 */
+
+            std::vector<int32_t> tok(64, 1), pos(64), seq(64, 0), out_ids(64), slots(64), bt(64, 0);
+            for (int i = 0; i < 64; ++i) { pos[i] = i; out_ids[i] = i; slots[i] = i; }
+            int32_t cu[2] = { 0, 1 }, q_len[1] = { 1 }, ctx_len[1] = { 8 }, st_idx[1] = { 0 };
+            std::vector<RadKVGroupBatch> kvs;
+            init_kv_batches(fb, slots.data(), bt.data(), 64, ctx_len, st_idx, &kvs);
+
+            auto step_n = [&](int phase, int64_t T) {
+                RadCtx fc{};
+                fc.b = &fb; fc.slot_base = 0; fc.rank = 0; fc.world = world;
+                cu[1] = (int32_t)T; q_len[0] = (int32_t)T;
+                RadBatch b{};
+                b.n_seq = 1; b.n_tok = T; b.max_q_len = T; b.max_ctx_len = 8;
+                b.n_out = 1; b.phase = phase; b.draft_pass = 0;
+                b.token_ids = tok.data(); b.positions = pos.data(); b.seq_ids = seq.data();
+                b.cu_seqlens = cu; b.q_lens = q_len; b.ctx_lens = ctx_len; b.out_ids = out_ids.data();
+                b.n_kv_groups = (int)kvs.size(); b.kv = kvs.data();
+                deepseek41::step(&fc, &b);
+                assert(fc.step_fail.empty());
+                assert(rad_fake::report_lint(rad_fake::lint_step(fb, { &fc })) == 0);
+                return count_issued(fc, "prefetch");
+            };
+
+            const int dec1  = step_n(RAD_PHASE_DECODE, 1);
+            const int dec32 = step_n(RAD_PHASE_DECODE, 32);
+            const int dec33 = step_n(RAD_PHASE_DECODE, 33);
+            const int pf8   = step_n(RAD_PHASE_PREFILL, 8);
+            if (world <= 1 || wp_off) {
+                assert(dec1 == 0 && dec32 == 0 && dec33 == 0 && pf8 == 0);
+            } else if (!ktq_dense) {
+                assert(dec1 == 4 && dec32 == 4 && dec33 == 0 && pf8 == 0);
+            } else {
+                assert(dec1 == 2 && dec32 == 2 && dec33 == 0 && pf8 == 0);
+            }
+        };
+
+        decl_run(1, 0, false);
+        decl_run(8, 1, false);
+        decl_run(8, 0, false);
+        decl_run(8, 0, true);
+        setenv("RADIANCE_KTQ_PREFETCH_KTQ", "1", 1);
+        decl_run(8, 0, true);
+        unsetenv("RADIANCE_KTQ_PREFETCH_KTQ");
+        unsetenv("RADIANCE_DS41_AR8");
+        unsetenv("RADIANCE_DS41_ATTN_PCN");
+    }
+
+    std::printf("  -> long-ctx (> 256K / 1M) DSA indexer + TP8 weight prefetch (16 MiB, weight_prefetch_off, KTQ gating) OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -2245,6 +2412,7 @@ int main() {
     test_glp_control_vector_and_dspark_coupling();
     test_expert_rates_custom_order_and_ktq_host_table();
     test_query_norm_pairs_and_reuse_dedup();
+    test_long_ctx_dsa_and_tp_prefetch();
     std::printf("ALL deepseek41_ktq_test CHECKS PASSED\n");
     return 0;
 }
