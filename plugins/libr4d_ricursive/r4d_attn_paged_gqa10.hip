@@ -100,13 +100,6 @@ __device__ __forceinline__ float readlane(float v, int l) {
 }
 __device__ __forceinline__ float wave_max(float v) { return ::r4d_wave_max(v); }
 __device__ __forceinline__ float wave_sum(float v) { return ::r4d_wave_sum(v); }
-__device__ __forceinline__ float ex2(float x) {
-#if __has_builtin(__builtin_amdgcn_exp2f)
-    return __builtin_amdgcn_exp2f(x);   /* v_exp_f32: exp2(-inf) = 0 */
-#else
-    return exp2f(x);
-#endif
-}
 __device__ __forceinline__ int imin(int a, int b) { return a < b ? a : b; }
 __device__ __forceinline__ int imax(int a, int b) { return a > b ? a : b; }
 
