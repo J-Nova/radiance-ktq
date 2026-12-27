@@ -98,8 +98,9 @@ struct G4Linear {
      * `codes=u5 zero=u8 group=128 scale=f16`), ParoQuant int5's grid with no rotation. Read by
      * w5a8i8 and w5a16 where a4 reads w4a8i8_asym and w4a16_asym, over the same activations. */
     bool       w5 = false;
-    /* true: stock rotated int8 (i8a8h / IQ8R via ktq_i8_encoding, fwht128 + per-group scale),
-     * served per tensor beside ktqi weights via had_quant_act_i8g + gemm_nt_q("i8a8h"). */
+    /* true: stock rotated int8 / IQR (i8a8h via linear_is_w8h: I8/IQ8R, Signed, Zero, Table,
+     * Grid, and Trellis under fwht128), served per tensor beside ktqi weights via
+     * had_quant_act_i8g + gemm_nt_q("i8a8h"). */
     bool       i8h = false;
     int64_t    i8h_group = RAD_SCALE_GROUP;
     bool       grouped() const { return i8g || a4; }
@@ -201,6 +202,124 @@ static bool g4_grid_w4(const RadEncoding& enc) {
            sc && sc->dtype == RAD_F16 && sc->block[0] == 1 && sc->block[1] == 128;
 }
 
+/* Declare views and span checks for W8hForm encodings outside ktq_i8_encoding() (Signed, Zero,
+ * Table, Grid), matching common/ktq_arch/ktq_dense_op.h's decl_ktq_weight_span() for I8/Trellis. */
+static int g4_decl_w8h_weight_span(RadBuilder* b, const char* name, const RadEncoding& enc,
+                                   int64_t rows, int64_t cols, int shard, RadWeightGroup grp,
+                                   int n_parts, const int64_t* parts, rad::ktq::KtqDenseWeight* out,
+                                   int world, int64_t span_lo, int64_t span_hi,
+                                   int64_t span_total) {
+    if (!b || !name || !out || rows <= 0 || cols <= 0 || world < 1 || span_total < 0 ||
+        n_parts < 0 || n_parts > RAD_MAX_ROW_PARTS || (n_parts > 0 && !parts))
+        return RAD_E_INVAL;
+    if (n_parts > 0 && span_total > INT64_MAX / n_parts) return RAD_E_INVAL;
+    const bool spanned = span_total > 0;
+    if (!spanned && shard == RAD_SHARD_ROW && rows > INT64_MAX / world) return RAD_E_INVAL;
+    if (!spanned && shard == RAD_SHARD_COL && cols > INT64_MAX / world) return RAD_E_INVAL;
+    if (spanned) {
+        if (world == 1 || (shard != RAD_SHARD_ROW && shard != RAD_SHARD_COL)) return RAD_E_INVAL;
+        if (shard == RAD_SHARD_COL && n_parts > 0) return RAD_E_INVAL;
+        if (span_lo < 0 || span_lo >= span_hi || span_hi > span_total) return RAD_E_INVAL;
+        const int64_t span_w = span_hi - span_lo;
+        if (shard == RAD_SHARD_ROW && n_parts > 0) {
+            int64_t sum = 0;
+            for (int i = 0; i < n_parts; ++i) {
+                if (parts[i] != span_w || sum > INT64_MAX - parts[i]) return RAD_E_INVAL;
+                sum += parts[i];
+            }
+            if (sum != rows) return RAD_E_INVAL;
+        } else if (span_w != (shard == RAD_SHARD_ROW ? rows : cols)) {
+            return RAD_E_INVAL;
+        }
+    }
+    *out = rad::ktq::KtqDenseWeight{};
+
+    RadEncoding probed{};
+    int64_t logical_shape[RAD_MAX_RANK] = {0};
+    uint32_t rank = 0;
+    const int status = rad_weight_encoding(b, name, &probed, logical_shape, &rank);
+    if (status != RAD_OK) return status;
+    const int64_t erw = (spanned && shard == RAD_SHARD_ROW)
+                            ? (n_parts > 0 ? span_total * n_parts : span_total)
+                            : ((shard == RAD_SHARD_ROW) ? rows * world : rows);
+    const int64_t ecw = (spanned && shard == RAD_SHARD_COL)
+                            ? span_total : ((shard == RAD_SHARD_COL) ? cols * world : cols);
+    if (rank != 0 && (rank != 2 || logical_shape[0] != erw || logical_shape[1] != ecw)) {
+        fprintf(stderr, "radiance: gemma4_ktq: '%s' is a rotated weight [%lld, %lld] declared as "
+                        "[%lld, %lld] at %d rank(s)\n",
+                name, (long long)logical_shape[0], (long long)logical_shape[1],
+                (long long)rows, (long long)cols, world);
+        return RAD_E_SHAPE;
+    }
+
+    const int64_t wg = linear_w8h_group(enc);
+    const int64_t row_align = 16;
+    const int64_t col_align = wg;
+    bool parts_ok = true;
+    for (int i = 0; i < n_parts; ++i)
+        if (parts[i] % row_align != 0) parts_ok = false;
+    if (rows % row_align || cols % col_align || !parts_ok ||
+        (spanned && shard == RAD_SHARD_ROW && (span_lo % row_align || span_hi % row_align)) ||
+        (spanned && shard == RAD_SHARD_COL && (span_lo % col_align || span_hi % col_align))) {
+        fprintf(stderr, "radiance: gemma4_ktq: '%s' is an i8a8h weight of [%lld, %lld] on this "
+                        "rank: it takes rows in %lld-row blocks and K in whole %lld-column "
+                        "blocks\n",
+                name, (long long)rows, (long long)cols, (long long)row_align, (long long)col_align);
+        return RAD_E_SHAPE;
+    }
+
+    RowParts rp;
+    for (int i = 0; i < n_parts; ++i) rp.w[i] = rp.s[i] = parts[i];
+    rp.n = n_parts;
+    std::string base(name);
+    if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0)
+        base.resize(base.size() - 7);
+    const char* sn = rad::ktq::ktq_name(base + ".scale");
+    bool two = false;
+    int64_t w_rb = 0;
+    RAD_ARCH_TRY(decl_w8h_views(b, name, sn, enc, rows, cols, wg, /*asym=*/false,
+                                RAD_ACCESS_PER_TOKEN, shard, grp, rp,
+                                &out->w_i8, &out->w_i8_scale, &two, &w_rb));
+    if (spanned && world > 1) {
+        if (shard == RAD_SHARD_ROW) {
+            auto span_row = [&](rad_weight hw) -> int {
+                if (n_parts >= 2) {
+                    int64_t lo[RAD_MAX_ROW_PARTS], hi[RAD_MAX_ROW_PARTS], tot[RAD_MAX_ROW_PARTS];
+                    for (int i = 0; i < n_parts; ++i) {
+                        lo[i] = span_lo; hi[i] = span_hi; tot[i] = span_total;
+                    }
+                    return rad_weight_shard_span_parts(b, hw, lo, hi, tot, n_parts) == RAD_OK
+                               ? RAD_OK : RAD_E_SHAPE;
+                }
+                return rad_weight_shard_span(b, hw, span_lo, span_hi) == RAD_OK
+                           ? RAD_OK : RAD_E_SHAPE;
+            };
+            RAD_ARCH_TRY(span_row(out->w_i8));
+            RAD_ARCH_TRY(span_row(out->w_i8_scale));
+        } else {
+            if (rad_weight_shard_span(b, out->w_i8, span_lo, span_hi) != RAD_OK)
+                return RAD_E_SHAPE;
+            const bool by_group = !two;
+            if (rad_weight_shard_span(b, out->w_i8_scale, by_group ? span_lo / wg : span_lo,
+                                      by_group ? span_hi / wg : span_hi) != RAD_OK)
+                return RAD_E_SHAPE;
+        }
+    }
+    out->is_i8 = true;
+    out->i8_group = wg;
+    out->i8_w_rb = w_rb;
+    out->rows = rows;
+    out->name = rad::ktq::ktq_name(name);
+    const int bpw = (enc.n_planes > 0 && rad_dtype_bits(enc.plane[0].dtype) > 0)
+                        ? (int)rad_dtype_bits(enc.plane[0].dtype) : 8;
+    const int64_t vec_cols = (enc.n_planes > 0 && enc.plane[0].block[1] > 1)
+                                 ? enc.plane[0].block[1] : 1;
+    out->bits = bpw;
+    std::snprintf(out->rate, sizeof out->rate, "i%d", bpw);
+    out->codes_bytes = (rows * cols * (int64_t)bpw / vec_cols + 7) / 8;
+    return RAD_OK;
+}
+
 /* An empty `src` means the caller made the weight's name map (a probe asked it first). */
 inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char* base,
                             std::initializer_list<const char*> src,
@@ -239,11 +358,20 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
         return op ? RAD_OK : RAD_E_INVAL;
     }
 
-    if (known && rad::ktq::ktq_i8_encoding(enc)) {
-        RAD_ARCH_TRY(rad::ktq::decl_ktq_weight_span(
-            b, wn, N, K, whole_rows ? RAD_SHARD_NONE : shard, grp, np,
-            np ? parts : nullptr, &xw, g.world,
-            whole_rows ? 0 : span_lo, whole_rows ? 0 : span_hi, whole_rows ? 0 : span_total));
+    if (known && (rad::ktq::ktq_i8_encoding(enc) || rad::arch::linear_is_w8h(enc))) {
+        const int eff_shard = whole_rows ? RAD_SHARD_NONE : shard;
+        const int64_t eff_lo = whole_rows ? 0 : span_lo;
+        const int64_t eff_hi = whole_rows ? 0 : span_hi;
+        const int64_t eff_tot = whole_rows ? 0 : span_total;
+        if (rad::ktq::ktq_i8_encoding(enc)) {
+            RAD_ARCH_TRY(rad::ktq::decl_ktq_weight_span(
+                b, wn, N, K, eff_shard, grp, np, np ? parts : nullptr, &xw, g.world,
+                eff_lo, eff_hi, eff_tot));
+        } else {
+            RAD_ARCH_TRY(g4_decl_w8h_weight_span(
+                b, wn, enc, N, K, eff_shard, grp, np, np ? parts : nullptr, &xw, g.world,
+                eff_lo, eff_hi, eff_tot));
+        }
         i8h = true;
         i8h_group = xw.i8_group;
         w = xw.w_i8;
@@ -712,13 +840,13 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
          * attn_q is stored separately. */
         RadEncoding qe{};
         const bool q_sep = weight_enc(b, nm.f("blk.%d.attn_q.weight", l), &qe) &&
-                            (ktqi_encoding_is(&qe) || rad::ktq::ktq_i8_encoding(qe));
+                            (ktqi_encoding_is(&qe) || rad::arch::linear_is_w8h(qe));
         if (!q_sep) {
             if (cls.has_v) RAD_ARCH_TRY(map_concat(b, qkv_wn, { q_src, k_src, v_src }));
             else           RAD_ARCH_TRY(map_concat(b, qkv_wn, { q_src, k_src }));
             RadEncoding e{};
             fused = weight_enc(b, qkv_wn, &e) && (g4_grid_w4(e) || linear_is_w8(e) ||
-                                                  rad::ktq::ktq_i8_encoding(e) ||
+                                                  rad::arch::linear_is_w8h(e) ||
                                                   (rad_enc_is(&e, "affine") && e.n_planes == 3 &&
                                                    (e.plane[0].dtype == RAD_U4 ||
                                                     e.plane[0].dtype == RAD_U5)));
@@ -1155,16 +1283,21 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
      * (zero overhead at T=1..16) while reserving xb width so sandwich ktqi_actq and int8_verify /
      * prefill actq serve KV-shared layers on E2B/E4B. */
     if (w.aq && ln_q.ktq) {
+        const bool prev_f16w = w.aq->allow_f16_weights;
+        w.aq->allow_f16_weights = true;
+        int rc_aqq = RAD_OK;
         if (w.aq_norm_pre) {
-            RAD_ARCH_TRY(aq_qkv.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
-                                        { &ln_q.xw }, w.aq, w.x, 0, w_norm, 0));
+            rc_aqq = aq_qkv.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
+                                    { &ln_q.xw }, w.aq, w.x, 0, w_norm, 0);
         } else {
-            RAD_ARCH_TRY(aq_qkv.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
-                                        { &ln_q.xw }, w.aq, w.h, 0, 0, 0,
-                                        /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true));
+            rc_aqq = aq_qkv.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
+                                    { &ln_q.xw }, w.aq, w.h, 0, 0, 0,
+                                    /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true);
         }
+        w.aq->allow_f16_weights = prev_f16w;
+        RAD_ARCH_TRY(rc_aqq);
     }
-    RAD_ARCH_TRY(ln_q.finalize_ktq_proj(b, g, w.h, w.q, aq_qkv.op ? &aq_qkv : nullptr, 0));
+    RAD_ARCH_TRY(ln_q.finalize_ktq_proj(b, g, w.h, w.q, aq_qkv.any() ? &aq_qkv : nullptr, 0));
     RAD_ARCH_TRY(ln_o.declare(b, nm, g, nm.f("blk.%d.attn_o", l),
                               { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
                               g.n_embd, qd, RAD_SHARD_COL, grp_layer(l), w.attn, w.h,
@@ -2041,12 +2174,18 @@ static int64_t g4_wht6_exact_floor_bytes(const Geom& g) {
 
 /* Whether the exact fused AR+junction kernel can absorb the all-reduce at T rows:
  * always on --tp-wire exact, and under lossy wires (e.g. wht6) whenever the message sits below
- * the TP2 fused crossover floor (or TP4 exact wire threshold / untiled). */
-static bool g4_junc_ar_exact(const Geom& g, int64_t T) {
+ * the TP2 fused crossover floor (or TP4 exact wire threshold / untiled). During RAD_PHASE_DECODE
+ * (c=1..8 speculative verify up to T=64 rows = 672 KiB on 31B), lift the default floor to 768 KiB
+ * so c=3..8 verify never breaks 120 AQL chains onto 240 unchained wht6 launches. */
+static bool g4_junc_ar_exact(const Geom& g, int64_t T, int phase = RAD_PHASE_PREFILL) {
     if (g.world == 2) {
         if (ar_wire_is_exact(g, T)) return true;
         const int64_t numel = T * g.n_embd;
-        return numel > 0 && numel * 2 < g4_wht6_exact_floor_bytes(g);
+        int64_t floor_b = g4_wht6_exact_floor_bytes(g);
+        const char* env = std::getenv("RADIANCE_G4_WHT6_EXACT_KB");
+        if (phase == RAD_PHASE_DECODE && !(env && *env))
+            floor_b = std::max<int64_t>(floor_b, (int64_t)786432);
+        return numel > 0 && numel * 2 < floor_b;
     }
     if (g.world == 4) {
         const int64_t numel = T * g.n_embd;
@@ -3110,7 +3249,7 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
     {
         RadEncoding lm_enc{};
         const bool lm_known = weight_enc(b, nm.f("mtp.output.weight"), &lm_enc);
-        if (lm_known && rad::ktq::ktq_i8_encoding(lm_enc)) {
+        if (lm_known && rad::arch::linear_is_w8h(lm_enc)) {
             fprintf(stderr, "radiance: gemma4_ktq: 'mtp.output.weight' is a rotated int8 weight; "
                             "the head is served as a ktqi, bf16, or plain int8/fp8 weight\n");
             return RAD_E_FORMAT;
@@ -3328,7 +3467,7 @@ void Gemma4Head::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_ecopy, T, brows(b_e, T), bcol(b_c, 0, n_trunk, T));
     ln_pre.step(c, pre_in, b_x, T);
 
-    const bool far = fuse_ar && T <= ar_rows && g4_junc_ar_exact(hg, T);
+    const bool far = fuse_ar && T <= ar_rows && g4_junc_ar_exact(hg, T, batch->phase);
     const rad::ktq::KtqAq*     aq_q_in   = nullptr;
     const rad::ktq::KtqNtPrep* prep_q_in = nullptr;
     bool l0_norm_done = false;
@@ -3852,10 +3991,15 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                                  { nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, ll) },
                                  E, g.n_ff, RAD_SHARD_COL, grp_layer(l), w.ffn, w.ff2,
                                  {}, nullptr, true));
-    if (w.aq && ln_down.ktq)
-        RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "gelu_mul", 0.0, 0.0, g.act_dtype,
-                                     { &ln_down.xw }, w.aq, w.gu, 0, 0, 0));
-    RAD_ARCH_TRY(ln_down.finalize_ktq_proj(b, g, w.ffn, w.ff2, aq_down.op ? &aq_down : nullptr, 0));
+    if (w.aq && ln_down.ktq) {
+        const bool prev_f16w = w.aq->allow_f16_weights;
+        w.aq->allow_f16_weights = true;
+        const int rc_aqd = aq_down.declare(b, g.max_tok, g.n_ff, "gelu_mul", 0.0, 0.0, g.act_dtype,
+                                           { &ln_down.xw }, w.aq, w.gu, 0, 0, 0);
+        w.aq->allow_f16_weights = prev_f16w;
+        RAD_ARCH_TRY(rc_aqd);
+    }
+    RAD_ARCH_TRY(ln_down.finalize_ktq_proj(b, g, w.ffn, w.ff2, aq_down.any() ? &aq_down : nullptr, 0));
     /* Non-KTQ dense-arm scratch buffers used inside SideOps must not alias routed transients. */
     for (rad_buf sb : { ln_gu.q8, ln_gu.s8, ln_gu.a16, ln_down.q8, ln_down.s8, ln_down.a16 })
         if (sb) RAD_ARCH_TRY(rad_buf_concurrent(b, sb));
@@ -4107,6 +4251,7 @@ struct Layer {
     /* Per-layer embeddings (Gemma 4 E2B/E4B), after the feed-forward's residual add and before the
      * scalar: x += norm(proj(gelu(gate(x)) * pli[l])). `ple_post` is the norm's gain. */
     G4Linear   ln_pg{}, ln_pp{};
+    rad::ktq::KtqAq aq_pg{}, aq_pp{};
     rad_weight w_ple_post = 0;
     rad_op     op_ple_act = 0, op_ple_post = 0, op_ple_add = 0;
     /* The fused junctions (see "Residual junctions" above): attention -> this layer's
@@ -4186,6 +4331,7 @@ struct Model {
     rad_op       op_ple_copy = 0;
     G4EmbedScale ple_esc{};
     G4Linear   ln_ple_proj{};
+    rad::ktq::KtqAq aq_ple_proj{};
     rad_buf    b_ple = 0, b_ple_tok = 0, b_pg = 0;
     rad_op     op_ple_tok = 0, op_ple_ar = 0, op_ple_norm = 0, op_ple_add = 0;
     /* An image's placeholder positions take the token-identity row of pad_token_id, as the
@@ -4261,17 +4407,6 @@ struct Model {
 
 static Model g_model[MAX_SLOTS];
 
-/* A DFlash2 drafter's config key, from vLLM's speculators layout (the speculator's keys at the
- * top of `draft.`) or z-lab's (under `draft.dflash_config.`), whichever the checkpoint has. */
-static long long df2_geti(const RadModelMeta* meta, const char* key, long long dflt) {
-    char k[160];
-    std::snprintf(k, sizeof k, "draft.%s", key);
-    const long long v = rad_meta_geti(meta, k, LLONG_MIN);
-    if (v != LLONG_MIN) return v;
-    std::snprintf(k, sizeof k, "draft.dflash_config.%s", key);
-    return rad_meta_geti(meta, k, dflt);
-}
-
 /* The DFlash2 drafter: RedHatAI/gemma-4-31B-it-speculator.dflash2, a speculators-format DFlash2
  * (z-lab's architecture, trained by Red Hat on gemma-4-31B-it's outputs) in place of z-lab's
  * DFlash. rad_block_dflash2.h is the block; this reads its config and wires it to the trunk.
@@ -4310,7 +4445,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                 act);
         return RAD_E_UNSUPPORTED;
     }
-    if (df2_geti(meta, "sample_from_anchor", 0)) {
+    if (dflash_meta_geti(meta, "sample_from_anchor", 0, true)) {
         fprintf(stderr, "radiance: gemma4: this DFlash2 drafter samples from its anchor row; the "
                         "block's anchor predicts nothing\n");
         return RAD_E_UNSUPPORTED;
@@ -4326,10 +4461,10 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         dc.block      = dflash_block(meta);
         dc.tree_nodes = ctx->max_spec;
     }
-    dc.taps     = df2_geti(meta, "conv_kernel_size", 2);
-    dc.group    = df2_geti(meta, "conv_group_size", 16);
-    dc.sel_rank = df2_geti(meta, "selector_rank", 0);
-    dc.sel_topk = df2_geti(meta, "selector_top_k", 0);
+    dc.taps     = dflash_meta_geti(meta, "conv_kernel_size", 2, true);
+    dc.group    = dflash_meta_geti(meta, "conv_group_size", 16, true);
+    dc.sel_rank = dflash_meta_geti(meta, "selector_rank", 0, true);
+    dc.sel_topk = dflash_meta_geti(meta, "selector_top_k", 0, true);
     dc.prefetch = (dg.world > 1 && !ctx->weight_prefetch_off) ? gemma4::kPrefetchBytes : 0;
     if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
         fprintf(stderr, "radiance: gemma4: the DFlash2 drafter states no selector geometry (rank "
@@ -4356,7 +4491,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         const long long win = rad_meta_geti(meta, key, 0);
         std::snprintf(key, sizeof key, "%suse_sliding_window", lp);
         if (any_slide || rad_meta_geti(meta, key, 0))
-            dc.window = df2_geti(meta, "swa_window_size", win);
+            dc.window = dflash_meta_geti(meta, "swa_window_size", win, true);
         const long long nc = rad_meta_geti(meta, "draft.sliding_window_non_causal", -1);
         dc.causal = nc >= 0 ? (nc ? 0 : 1) : (rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0);
     }
@@ -4534,7 +4669,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     drf.proposal       = dw.tokens;
     drf.proposal_pitch = nodes;
     drf.window         = dc.window;
-    drf.mask_token     = (int32_t)df2_geti(meta, "mask_token_id", -1);
+    drf.mask_token     = (int32_t)dflash_meta_geti(meta, "mask_token_id", -1, true);
     if (drf.mask_token < 0) {
         fprintf(stderr, "radiance: gemma4: this DFlash2 checkpoint declares no mask_token_id, and "
                         "every drafted position embeds it\n");
@@ -4814,7 +4949,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   nm.ckpt("model.language_model.embed_tokens.weight")));
         RadEncoding lm_enc{};
         const bool lm_known = weight_enc(b, nm.f("output.weight"), &lm_enc);
-        if (lm_known && rad::ktq::ktq_i8_encoding(lm_enc)) {
+        if (lm_known && rad::arch::linear_is_w8h(lm_enc)) {
             fprintf(stderr, "radiance: gemma4_ktq: 'output.weight' is a rotated int8 weight; "
                             "the head is served as a ktqi, bf16, or plain int8/fp8 weight\n");
             return RAD_E_FORMAT;
@@ -4924,6 +5059,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    /* ---- shared KTQ AQ and NT-prep buffers (allocated lazily only if sites turn on). */
+    {
+        const int64_t ff_max = wide_mlp ? n_ff_wide : g.n_ff;
+        const int64_t qd_max = std::max(m.cs.q_dim(), m.cg.q_dim());
+        m.aq.name     = nm.f("ktq_aq");
+        m.aq.rows     = g.max_tok;
+        m.aq.width    = rad::ktq::ktq_aq_row_width({ { g.n_embd, 3 }, { ff_max, 1 }, { qd_max, 1 } });
+        m.aq.name_xb  = nm.f("ktq_aq_xb");
+        m.aq.rows_xb  = std::min<int64_t>(g.max_tok, KTQI_AQ_XB_ISSUE_ROWS);
+        m.aq.width_xb = rad::ktq::ktq_aq_xb_row_width({ { g.n_embd, 3 }, { ff_max, 1 } });
+        m.aq.name_f16  = nm.f("ktq_aq_f16");
+        m.aq.rows_f16  = std::min<int64_t>(g.max_tok, (int64_t)(KTQI_AQ_MIN_ROWS - 1));
+        m.aq.width_f16 = rad::ktq::ktq_aq_f16_row_width({ { g.n_embd, 3 }, { ff_max, 1 }, { qd_max, 1 } });
+        m.nt_prep.name  = nm.f("ktq_nt_prep");
+        m.nt_prep.rows  = g.max_tok;
+        m.nt_prep.width = rad::ktq::ktq_nt_prep_row_width({ { g.n_embd, 3 } });
+    }
+    if (m.moe) { moew.aq = &m.aq; moew.nt_prep = &m.nt_prep; }
+
     /* ---- per-layer embeddings (transformers' get_per_layer_inputs / project_per_layer_inputs):
      *   tok = embed_tokens_per_layer[id] * sqrt(n_ple)                      (bf16, sqrt(256) = 16)
      *   ctx = rmsnorm( (e @ W_proj^T) * n_embd^-0.5 ) per (token, layer)   over n_ple, gain w_norm
@@ -4987,7 +5141,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(m.ln_ple_proj.declare(b, nm, g, nm.f("ple_model_proj"),
                                            { nm.ckpt("model.language_model.per_layer_model_projection.weight") },
-                                           P, g.n_embd, RAD_SHARD_NONE, grp_model(), m.b_x, m.b_ple));
+                                           P, g.n_embd, RAD_SHARD_NONE, grp_model(), m.b_x, m.b_ple,
+                                           {}, nullptr, /*defer_ktq_proj=*/true));
+        if (m.ln_ple_proj.ktq) {
+            RAD_ARCH_TRY(m.aq_ple_proj.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0,
+                                               g.act_dtype, { &m.ln_ple_proj.xw }, &m.aq,
+                                               m.b_x, 0, 0, 0, /*allow_xb=*/false));
+        }
+        RAD_ARCH_TRY(m.ln_ple_proj.finalize_ktq_proj(b, g, m.b_x, m.b_ple,
+                                                     m.aq_ple_proj.any() ? &m.aq_ple_proj : nullptr, 0));
         m.op_ple_norm = rw(b, RAD_OP(b, "rmsnorm",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_layer), RAD_INT("n", m.n_ple),
                                       RAD_F64("eps", (double)g.eps * (double)g.n_embd),
@@ -5027,27 +5189,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (!m.op_ple_pfill || !m.op_ple_pmul || !m.op_ple_pscat) return RAD_E_INVAL;
         }
     }
-
-    /* ---- shared KTQ AQ and NT-prep buffers (allocated lazily only if sites turn on). */
-    {
-        const int64_t ff_max = wide_mlp ? n_ff_wide : g.n_ff;
-        const int64_t qd_max = std::max(m.cs.q_dim(), m.cg.q_dim());
-        m.aq.name     = nm.f("ktq_aq");
-        m.aq.rows     = g.max_tok;
-        m.aq.width    = rad::ktq::ktq_aq_row_width({ { g.n_embd, 3 }, { ff_max, 1 }, { qd_max, 1 } });
-        m.aq.name_xb  = nm.f("ktq_aq_xb");
-        m.aq.rows_xb  = std::min<int64_t>(g.max_tok, KTQI_AQ_XB_ISSUE_ROWS);
-        m.aq.width_xb = rad::ktq::ktq_aq_xb_row_width({ { g.n_embd, 3 }, { ff_max, 1 } });
-#ifdef KTQI_AQ_HAS_FORM_F16
-        m.aq.name_f16  = nm.f("ktq_aq_f16");
-        m.aq.rows_f16  = std::min<int64_t>(g.max_tok, (int64_t)(KTQI_AQ_MIN_ROWS - 1));
-        m.aq.width_f16 = rad::ktq::ktq_aq_f16_row_width({ { g.n_embd, 3 }, { ff_max, 1 }, { qd_max, 1 } });
-#endif
-        m.nt_prep.name  = nm.f("ktq_nt_prep");
-        m.nt_prep.rows  = g.max_tok;
-        m.nt_prep.width = rad::ktq::ktq_nt_prep_row_width({ { g.n_embd, 3 } });
-    }
-    if (m.moe) { moew.aq = &m.aq; moew.nt_prep = &m.nt_prep; }
 
     /* ---- the layers. */
     const bool has_join_a = m.moe && rad_op_declared(b, "norm_add_norm") != 0;
@@ -5124,20 +5265,43 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.ln_pg.declare(b, nm, g, nm.f("blk.%d.ple_gate", (int)l),
                                            { nm.ckpt("%s.%lld.per_layer_input_gate.weight", pre, (long long)l) },
                                            m.n_ple, g.n_embd, RAD_SHARD_NONE, grp_layer((int)l),
-                                           m.b_x, m.b_pg));
-            RAD_ARCH_TRY(lay.ln_pp.declare(b, nm, g, nm.f("blk.%d.ple_proj", (int)l),
-                                           { nm.ckpt("%s.%lld.per_layer_projection.weight", pre, (long long)l) },
-                                           g.n_embd, m.n_ple, RAD_SHARD_NONE, grp_layer((int)l),
-                                           m.b_pg, m.b_h));
-            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ple_post_norm.weight", (int)l),
-                                  nm.ckpt("%s.%lld.post_per_layer_input_norm.weight", pre, (long long)l)));
-            lay.w_ple_post = decl_w(b, nm.f("blk.%d.ple_post_norm.weight", (int)l), RAD_BF16, {g.n_embd},
-                                    RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer((int)l));
+                                           m.b_x, m.b_pg, {}, nullptr, /*defer_ktq_proj=*/true));
+            if (lay.ln_pg.ktq) {
+                RAD_ARCH_TRY(lay.aq_pg.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0,
+                                               g.act_dtype, { &lay.ln_pg.xw }, &m.aq,
+                                               m.b_x, 0, 0, 0, /*allow_xb=*/false));
+            }
+            RAD_ARCH_TRY(lay.ln_pg.finalize_ktq_proj(b, g, m.b_x, m.b_pg,
+                                                     lay.aq_pg.any() ? &lay.aq_pg : nullptr, 0));
             lay.op_ple_act = rw(b, RAD_OP(b, "act_mul",
                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", m.n_ple),
                                                RAD_STR("act", "gelu_tanh"), RAD_STR("dtype", g.dtype)),
                                     RAD_NOWEIGHTS),
                                 {m.b_pg, m.b_ple}, {m.b_pg});
+            RAD_ARCH_TRY(lay.ln_pp.declare(b, nm, g, nm.f("blk.%d.ple_proj", (int)l),
+                                           { nm.ckpt("%s.%lld.per_layer_projection.weight", pre, (long long)l) },
+                                           g.n_embd, m.n_ple, RAD_SHARD_NONE, grp_layer((int)l),
+                                           m.b_pg, m.b_h, {}, nullptr, /*defer_ktq_proj=*/true));
+            if (lay.ln_pp.ktq) {
+                if (!m.aq.buf)
+                    m.aq.width = std::max(m.aq.width, rad::ktq::ktq_aq_row_width({ { m.n_ple, 1 } }));
+                if (!m.aq.buf_xb)
+                    m.aq.width_xb = std::max(m.aq.width_xb, rad::ktq::ktq_aq_xb_row_width({ { m.n_ple, 1 } }));
+                if (!m.aq.buf_f16)
+                    m.aq.width_f16 = std::max(m.aq.width_f16, rad::ktq::ktq_aq_f16_row_width({ { m.n_ple, 1 } }));
+                if (m.aq.width >= ktqi_aq_row_bytes(m.n_ple, 1) &&
+                    m.aq.width_f16 >= ktqi_aq_f16_row_elems(m.n_ple, 1)) {
+                    RAD_ARCH_TRY(lay.aq_pp.declare(b, g.max_tok, m.n_ple, "none", 0.0, 0.0,
+                                                   g.act_dtype, { &lay.ln_pp.xw }, &m.aq,
+                                                   m.b_pg, 0, 0, 0, /*allow_xb=*/false));
+                }
+            }
+            RAD_ARCH_TRY(lay.ln_pp.finalize_ktq_proj(b, g, m.b_pg, m.b_h,
+                                                     lay.aq_pp.any() ? &lay.aq_pp : nullptr, 0));
+            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ple_post_norm.weight", (int)l),
+                                  nm.ckpt("%s.%lld.post_per_layer_input_norm.weight", pre, (long long)l)));
+            lay.w_ple_post = decl_w(b, nm.f("blk.%d.ple_post_norm.weight", (int)l), RAD_BF16, {g.n_embd},
+                                    RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer((int)l));
             lay.op_ple_post = rw(b, RAD_OP(b, "rmsnorm",
                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                                 RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
@@ -5173,9 +5337,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.moe) {
         if (m.aq.buf)      RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf));
         if (m.aq.buf_xb)   RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_xb));
-#ifdef KTQI_AQ_HAS_FORM_F16
         if (m.aq.buf_f16)  RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_f16));
-#endif
         if (m.nt_prep.buf) RAD_ARCH_TRY(rad_buf_concurrent(b, m.nt_prep.buf));
     }
 
@@ -6198,7 +6360,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 RAD_ISSUE_N(c, m.op_ple_pscat, nm_rows, brows(m.b_ple_pad, nm_rows),
                             praw(batch->mm_rows, RAD_I32, nm_rows), brows(m.b_ple_tok, T));
             }
-            m.ln_ple_proj.step(c, m.b_x, m.b_ple, T);
+            const rad::ktq::KtqAq* ple_aq = m.aq_ple_proj.issue(c, T);
+            m.ln_ple_proj.step(c, m.b_x, m.b_ple, T, ple_aq);
             /* [T, n_layer * n_ple] read as [T * n_layer, n_ple]: one norm row per (token, layer). */
             RAD_ISSUE_N(c, m.op_ple_norm, T * m.g.n_layer, brows(m.b_ple, T), RAD_W(m.w_ple_norm),
                         brows(m.b_ple, T));
@@ -6214,7 +6377,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (cut > 0) final_done = trunk_overlap(c, m, batch, cut, fv);
     else if (m.fuse && m.j0.active()) j0_i8_ready = m.j0.step(c, T);
     /* the junctions carry the reductions in front of them when the exact wire runs */
-    const bool far = m.fuse_ar && T <= m.ar_rows && g4_junc_ar_exact(m.g, T);
+    const bool far = m.fuse_ar && T <= m.ar_rows && g4_junc_ar_exact(m.g, T, batch->phase);
     const bool use_jlast = m.fuse && m.j_last.op != 0;
     const int64_t lo = 0;
     const int64_t hi = (int64_t)m.layers.size();
@@ -6273,10 +6436,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         else       l.mlp.step(c, batch, moe_entry_done, mlp_tail_fused, far, mlp_aq, mlp_i8_ready,
                               mlp_prep);
         if (ple) {
-            l.ln_pg.step(c, m.b_x, m.b_pg, T);
+            const rad::ktq::KtqAq* pg_aq = l.aq_pg.issue(c, T);
+            l.ln_pg.step(c, m.b_x, m.b_pg, T, pg_aq);
             RAD_ISSUE(c, l.op_ple_act, brows(m.b_pg, T),
                       bcol(m.b_ple, li * m.n_ple, m.n_ple, T), brows(m.b_pg, T));
-            l.ln_pp.step(c, m.b_pg, m.b_h, T);
+            const rad::ktq::KtqAq* pp_aq = l.aq_pp.issue(c, T);
+            l.ln_pp.step(c, m.b_pg, m.b_h, T, pp_aq);
             if (!(m.fuse && (!last || use_jlast))) {
                 RAD_ISSUE(c, l.op_ple_post, brows(m.b_h, T), RAD_W(l.w_ple_post), brows(m.b_h, T));
                 RAD_ISSUE(c, l.op_ple_add, brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
@@ -6348,7 +6513,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.b_fv_attn, R));
         RAD_ISSUE_N(c, m.op_fv_cx, R, brows(m.b_fv_x, R), brows(m.b_x, R));
         RAD_ISSUE_N(c, m.op_fv_ca, R, brows(m.b_fv_attn, R), brows(l.attn.w.attn, R));
-        const bool far_r = m.fuse_ar && R <= m.ar_rows && g4_junc_ar_exact(m.g, R);
+        const bool far_r = m.fuse_ar && R <= m.ar_rows && g4_junc_ar_exact(m.g, R, batch->phase);
         l.attn.step_back(c, batch, R, m.fuse, far_r);
         const rad::ktq::KtqAq* mlp_aq_r =
             (m.fuse && !far_r && l.mlp.aq_gu.sandwich_at(R))

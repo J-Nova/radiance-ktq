@@ -5054,23 +5054,28 @@ void test_int8_records() {
             batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
             batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
             qwen35_ktq::step(&c, &batch);
-            int iq = 0, ig = 0;
+            int iq = 0, ig = 0, ig_multi = 0, igq_dense = 0;
             std::vector<rad_buf> written;
             for (const auto& is : c.issues) {
                 const auto* d = b.op_of(is.op);
                 if (!d) continue;
                 if (d->op == "had_quant_act_i8g") { ++iq; written.push_back(d->writes[0]); }
+                if (d->op == "attn_paged_gate_had_quant") { ++igq_dense; written.push_back(d->writes[1]); }
                 if (d->op == "gemm_nt_q") {
                     ++ig;
                     assert(std::find(written.begin(), written.end(), d->reads[0]) != written.end());   /* pair first */
                 }
+                if (d->op == "gemm_nt_q_multi") {
+                    ++ig_multi;
+                    assert(std::find(written.begin(), written.end(), d->reads[0]) != written.end());
+                }
             }
-            assert(iq == 6 && ig == 9);
+            assert(iq == 5 && igq_dense == 1 && ig_multi == (T <= 16 ? 1 : 0) && ig == (T <= 16 ? 6 : 9));
             assert(report_lint(lint_step(b, { &c })) == 0);
         }
     }
-    printf("  -> OK (6 int8 groups: one had_quant_act_i8g each, 9 gemm_nt_q i8a8h over its pair, views at the rank's "
-           "extents; 1 / 16 / 1024 rows at TP1 and TP2, lint clean)\n");
+    printf("  -> OK (6 int8 groups: had_quant_act_i8g + attn_paged_gate_had_quant, gemm_nt_q + gemm_nt_q_multi at "
+           "i8a8h over their pairs; 1 / 16 / 1024 rows at TP1 and TP2, lint clean)\n");
     {   /* the engine's arena probe declares at several step sizes on parallel threads (shape_probe): the int8 views' names come
          * from one shared pool (ktq_name), which must hold under that. Every thread declares the same container 8 times. */
         std::atomic<int> bad{0};
@@ -5476,7 +5481,7 @@ void test_v2130_parity_and_fixes() {
     };
     auto has_op = [](const RadBuilder& b, const char* op) {
         int n = 0;
-        for (const auto& o : b.ops) if (o.op == op) ++n;
+        for (const auto& o : b.ops) if (o.op == op && o.resolved) ++n;
         return n;
     };
     auto pstr_op = [](const RecOp& op, const char* k) -> std::string {
@@ -5772,6 +5777,357 @@ void test_v2130_parity_and_fixes() {
            "MoE xp_next + shared ktqi aq/nt_prep, GDN max_spec/head guards)\n");
 }
 
+void test_attngated_gdn_v2130_parity() {
+    printf("[TEST] Checking GdnKTQ and AttnGatedKTQ v2.13.0 parity (max_spec>15, ab_lane/first_gdn, "
+           "cr_had/_tree, op_attn_gq_dense, op_qkv_multi, non-KTQ prefetch)...\n");
+
+    auto has_op = [](const RadBuilder& b, const char* op) {
+        int n = 0;
+        for (const auto& o : b.ops) if (o.op == op && o.resolved) ++n;
+        return n;
+    };
+    auto count_issued = [](const RadBuilder& b, const RadCtx& c, const char* op) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (o && o->op == op) ++n;
+        }
+        return n;
+    };
+    auto count_issued_handle = [](const RadCtx& c, rad_op op) {
+        int n = 0;
+        for (const auto& is : c.issues) if (is.op == op) ++n;
+        return n;
+    };
+    auto setup_df2_meta = [](MetaKV& mk) {
+        mk.set("draft.architectures", "DFlash2DraftModel")
+          .set("draft.num_hidden_layers", "2").set("draft.head_dim", "128")
+          .set("draft.num_attention_heads", "16").set("draft.num_key_value_heads", "4")
+          .set("draft.intermediate_size", "1536").set("draft.rms_norm_eps", "1e-06")
+          .set("draft.rope_theta", "10000000").set("draft.vocab_size", "248320")
+          .set("draft.dflash_config.target_layer_ids", "1 3")
+          .set("draft.dflash_config.block_size", "8")
+          .set("draft.dflash_config.mask_token_id", "248070")
+          .set("draft.dflash_config.selector_rank", "64")
+          .set("draft.dflash_config.selector_top_k", "8")
+          .set("draft.dflash_config.conv_kernel_size", "2")
+          .set("draft.dflash_config.conv_group_size", "16");
+    };
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+
+    /* 1. GdnKTQ max_spec > 15 anchor-mode refusal vs max_spec == 15 acceptance. */
+    {
+        RadModelMeta m = make_qwen35_meta(4);
+        reg_all_ktqi(m, true);
+        RadBuilder b16{};
+        RadBuildCtx c16 = make_ctx(0, 1, 128, 262144);
+        c16.max_spec = 16;
+        const int rc16 = stderr_of_rc([&]() { return qwen35_ktq::declare(&b16, &m, &c16); });
+        assert(rc16 == RAD_E_UNSUPPORTED);
+
+        RadBuilder b15{};
+        RadBuildCtx c15 = make_ctx(0, 1, 128, 262144);
+        c15.max_spec = 15;
+        assert(qwen35_ktq::declare(&b15, &m, &c15) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+    }
+
+    /* 2. Untouched ktqi baseline vs DenseQ rotated i8 on GDN out (gdn_conv_recurrent_update_had / _tree)
+     * and AttnGated (gemm_nt_q_multi, attn_paged_gate_had_quant), plus optional refusal & LoRA guards. */
+    {
+        MetaKV mk(make_qwen35_meta(4));
+        setup_df2_meta(mk);
+        reg_all_ktqi(*mk.meta(), true);
+
+        RadBuilder bk{};
+        bk.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 1, 1024, 262144);
+        ctx.max_seqs = 2;
+        ctx.max_spec = 15;
+        ctx.draft_tree = 1;
+        assert(qwen35_ktq::declare(&bk, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(has_op(bk, "gdn_conv_recurrent_update") == 3);
+        assert(has_op(bk, "gdn_conv_recurrent_update_tree") == 3);
+        assert(has_op(bk, "gdn_conv_recurrent_update_had") == 0);
+        assert(has_op(bk, "gdn_conv_recurrent_update_had_tree") == 0);
+        assert(has_op(bk, "gemm_nt_q_multi") == 0);
+        assert(has_op(bk, "attn_paged_gate_had_quant") == 0);
+        assert(!qwen35_ktq::g_model[0].layers[0].gdn.cr_codes);
+        assert(qwen35_ktq::g_model[0].layers[0].gdn.pf_out_weight() == 0);
+        assert(qwen35_ktq::g_model[0].layers[3].attn.op_qkv_multi == 0);
+        assert(qwen35_ktq::g_model[0].layers[3].attn.op_attn_gq_dense == 0);
+        assert(qwen35_ktq::g_model[0].layers[3].attn.pf_o_weight() == 0);
+
+        auto mark_dense_q = [&]() {
+            reg_all_ktqi(*mk.meta(), true);
+            for (V3Weight& w : V3_ALL) {
+                if (!std::strcmp(w.name, "blk.0.ssm_out.weight") ||
+                    !std::strcmp(w.name, "blk.3.attn_qg.weight") ||
+                    !std::strcmp(w.name, "blk.3.attn_k.weight") ||
+                    !std::strcmp(w.name, "blk.3.attn_v.weight") ||
+                    !std::strcmp(w.name, "blk.3.attn_output.weight")) {
+                    w.i8 = 1;
+                }
+            }
+        };
+
+        mark_dense_q();
+        RadBuilder b{};
+        b.encs = bk.encs;
+        assert(qwen35_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        assert(has_op(b, "gdn_conv_recurrent_update_had") == 1);
+        assert(has_op(b, "gdn_conv_recurrent_update_had_tree") == 1);
+        assert(has_op(b, "gdn_conv_recurrent_update") == 2);
+        assert(has_op(b, "gdn_conv_recurrent_update_tree") == 2);
+        assert(has_op(b, "gemm_nt_q_multi") == 1);
+        assert(has_op(b, "attn_paged_gate_had_quant") == 1);
+        assert(qwen35_ktq::g_model[0].layers[0].gdn.cr_codes);
+        assert(qwen35_ktq::g_model[0].layers[0].gdn.pf_out_weight() != 0);
+        assert(qwen35_ktq::g_model[0].layers[0].gdn.pf_out_bytes(4096) > 0);
+        assert(!qwen35_ktq::g_model[0].layers[1].gdn.cr_codes);
+        assert(qwen35_ktq::g_model[0].layers[1].gdn.pf_out_weight() == 0);
+        assert(qwen35_ktq::g_model[0].layers[3].attn.op_qkv_multi != 0);
+        assert(qwen35_ktq::g_model[0].layers[3].attn.op_attn_gq_dense != 0);
+        assert(qwen35_ktq::g_model[0].layers[3].attn.pf_o_weight() != 0);
+        assert(qwen35_ktq::g_model[0].layers[3].attn.pf_o_bytes(4096) > 0);
+
+        /* Decode T=1: fused cr_had (skips had_quant_act_i8g on ssm_out), gemm_nt_q_multi,
+         * and attn_paged_gate_had_quant (skips had_quant_act_i8g on attn_o). */
+        {
+            const auto dec = kit(b, { 1 }, {});
+            const auto vd = run_passes(b, qwen35_ktq::step, { dec.get() });
+            assert(steps_ok(vd) && report_lint(lint_step(b, view(vd))) == 0);
+            assert(count_issued(b, *vd[0], "gdn_conv_recurrent_update_had") == 1);
+            assert(count_issued(b, *vd[0], "gdn_conv_recurrent_update") == 2);
+            assert(count_issued(b, *vd[0], "gemm_nt_q_multi") == 1);
+            assert(count_issued(b, *vd[0], "attn_paged_gate_had_quant") == 1);
+            assert(count_issued(b, *vd[0], "had_quant_act_i8g") == 1);
+        }
+
+        /* Tree verify T=8: gdn_conv_recurrent_update_had_tree + gemm_nt_q_multi + attn_paged_tree
+         * (tree step skips op_attn_gq_dense and falls through to i8_o quantization). */
+        {
+            const auto ver = kit(b, { 8 }, {});
+            std::vector<int32_t> parents(8, -1);
+            for (int i = 1; i < 8; ++i) parents[(size_t)i] = i - 1;
+            ver->b.spec_parent = parents.data();
+            const auto cx = context_pass(b, *ver);
+            const auto qp = query_pass(b, 1, 8, 7);
+            const auto vv = run_passes(b, qwen35_ktq::step, { ver.get(), cx.get(), qp.get() });
+            assert(steps_ok(vv) && report_lint(lint_step(b, view(vv))) == 0);
+            assert(count_issued(b, *vv[0], "gdn_conv_recurrent_update_had_tree") == 1);
+            assert(count_issued(b, *vv[0], "gdn_conv_recurrent_update_tree") == 2);
+            assert(count_issued(b, *vv[0], "gemm_nt_q_multi") == 1);
+            assert(count_issued(b, *vv[0], "attn_paged_tree") == 1);
+            assert(count_issued(b, *vv[0], "attn_paged_gate_had_quant") == 0);
+            assert(count_issued(b, *vv[0], "had_quant_act_i8g") == 2);
+        }
+
+        /* Mixed step (D=1 decode + P=1 prefill of 32 tokens, T=33 > kMultiMaxM):
+         * layer 0 decode row uses cr_had while prefill rows [1, 33) quantize via i8_out (n=32);
+         * layer 3 uses separate gemm_nt_q for qg/k/v and 2x attn_paged_gate_had_quant. */
+        {
+            const auto mix = kit(b, { 1 }, { 32 });
+            const auto vm = run_passes(b, qwen35_ktq::step, { mix.get() });
+            assert(steps_ok(vm) && report_lint(lint_step(b, view(vm))) == 0);
+            assert(count_issued(b, *vm[0], "gdn_conv_recurrent_update_had") == 1);
+            assert(count_issued(b, *vm[0], "gemm_nt_q_multi") == 0);
+            assert(count_issued(b, *vm[0], "attn_paged_gate_had_quant") == 2);
+            int ssm_out_q_rows = 0;
+            for (const auto& is : vm[0]->issues) {
+                const RecOp* d = b.op_of(is.op);
+                if (!d || d->op != "had_quant_act_i8g") continue;
+                const std::string& wname = b.bufs[(size_t)(d->writes[0] - 1)].name;
+                if (wname == "blk.0.ssm_out_in.q8") ssm_out_q_rows += (int)is.n;
+            }
+            assert(ssm_out_q_rows == 32);
+        }
+
+        /* Non-KTQ AttnGatedKTQ op_pf_o / op_pf_o_v prefetch parity on i8 vs ktqi. */
+        {
+            qwen35_ktq::AttnGatedKTQ& attn = qwen35_ktq::g_model[0].layers[3].attn;
+            attn.op_pf_o = rad::arch::decl_prefetch(&b, attn.pf_o_weight(), attn.pf_o_bytes(4096));
+            attn.op_pf_o_v = rad::arch::decl_prefetch(&b, attn.pf_o_weight(), attn.pf_o_bytes(4096), 32);
+            attn.pf_o_v_rows = 4;
+            assert(attn.op_pf_o != 0 && attn.op_pf_o_v != 0);
+
+            const auto dec1 = kit(b, { 1 }, {});
+            const auto v1 = run_passes(b, qwen35_ktq::step, { dec1.get() });
+            assert(steps_ok(v1) && report_lint(lint_step(b, view(v1))) == 0);
+            assert(count_issued_handle(*v1[0], attn.op_pf_o) == 1);
+            assert(count_issued_handle(*v1[0], attn.op_pf_o_v) == 0);
+
+            const auto ver4 = kit(b, { 4 }, {});
+            const auto v4 = run_passes(b, qwen35_ktq::step, { ver4.get() });
+            assert(steps_ok(v4) && report_lint(lint_step(b, view(v4))) == 0);
+            assert(count_issued_handle(*v4[0], attn.op_pf_o) == 0);
+            assert(count_issued_handle(*v4[0], attn.op_pf_o_v) == 1);
+        }
+
+        /* Optional probe refusals fall back cleanly without failing declare or step. */
+        {
+            mark_dense_q();
+            RadBuilder br{};
+            br.encs = bk.encs;
+            br.refuse = { "gdn_conv_recurrent_update_had", "gdn_conv_recurrent_update_had_tree",
+                          "attn_paged_gate_had_quant", "gemm_nt_q_multi" };
+            assert(qwen35_ktq::declare(&br, mk.meta(), &ctx) == RAD_OK);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            assert(has_op(br, "gdn_conv_recurrent_update_had") == 0);
+            assert(has_op(br, "gdn_conv_recurrent_update_had_tree") == 0);
+            assert(has_op(br, "attn_paged_gate_had_quant") == 0);
+            assert(has_op(br, "gemm_nt_q_multi") == 0);
+
+            const auto dec = kit(br, { 1 }, {});
+            const auto vr = run_passes(br, qwen35_ktq::step, { dec.get() });
+            assert(steps_ok(vr) && report_lint(lint_step(br, view(vr))) == 0);
+            assert(count_issued(br, *vr[0], "gdn_conv_update") == 1);
+            assert(count_issued(br, *vr[0], "gdn_recurrent_update") == 1);
+            assert(count_issued(br, *vr[0], "gdn_conv_recurrent_update") == 2);
+            assert(count_issued(br, *vr[0], "had_quant_act_i8g") == 3);
+            assert(count_issued(br, *vr[0], "gemm_nt_q") == 5);
+        }
+
+        /* LoRA targeting q_proj suppresses op_qkv_multi while keeping op_attn_gq_dense. */
+        {
+            mark_dense_q();
+            RadBuilder blora{};
+            blora.encs = bk.encs;
+            blora.lora_targets = { "q_proj" };
+            assert(qwen35_ktq::declare(&blora, mk.meta(), &ctx) == RAD_OK);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            assert(has_op(blora, "gemm_nt_q_multi") == 0);
+            assert(has_op(blora, "attn_paged_gate_had_quant") == 1);
+            const auto dec = kit(blora, { 1 }, {});
+            const auto vl = run_passes(blora, qwen35_ktq::step, { dec.get() });
+            assert(steps_ok(vl) && report_lint(lint_step(blora, view(vl))) == 0);
+            assert(count_issued(blora, *vl[0], "gemm_nt_q") == 5);
+        }
+    }
+
+    /* 3. Standalone GdnKTQ: ab_lane + rad_buf_concurrent + first_gdn empty lane-1 join under
+     * rad_chain_on() + non-KTQ op_pf_out / op_pf_out_v vs untouched ktqi. */
+    {
+        RadModelMeta m = make_qwen35_meta(4);
+        reg_all_ktqi(m, true);
+        for (V3Weight& w : V3_ALL) {
+            if (!std::strcmp(w.name, "blk.0.ssm_out.weight")) w.i8 = 1;
+        }
+        RadBuilder bl{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        rad::arch::Geom g{};
+        assert(rad::arch::geom_from(g, &m, &ctx, "bf16", RAD_BF16) == RAD_OK);
+        g.max_spec = 0;
+
+        RadKVGroupDecl sd{};
+        sd.kind = RAD_KV_LINEAR; sd.dtype = RAD_F32;
+        sd.n_head_kv = 48; sd.state_dim[0] = 128; sd.state_dim[1] = 128;
+        const rad_kvgroup kvs = rad_decl_kv_group(&bl, "kv_gdn_state", &sd);
+        RadKVGroupDecl cd{};
+        cd.kind = RAD_KV_CONV; cd.dtype = RAD_BF16;
+        cd.n_head_kv = 2 * 16 + 48; cd.head_dim = 128; cd.conv_width = 4;
+        const rad_kvgroup kvc = rad_decl_kv_group(&bl, "kv_gdn_conv", &cd);
+        assert(kvs && kvc);
+        assert(rad_bind_layer_kv(&bl, 0, kvs) == RAD_OK);
+        assert(rad_bind_layer_kv(&bl, 0, kvc) == RAD_OK);
+
+        qwen35_ktq::GdnKTQ::Config gc{};
+        gc.n_head_k = 16; gc.head_k = 128; gc.n_head_v = 48; gc.n_head_v_all = 48;
+        gc.head_v = 128; gc.conv_width = 4; gc.chunk = 64; gc.a_rows = 48; gc.b_rows = 48;
+
+        qwen35_ktq::GdnKTQ::Wire gw{};
+        gw.x    = rad::arch::decl_b(&bl, "g_x",    RAD_BF16, {g.max_tok, g.n_embd}, RAD_BUF_PERSIST);
+        gw.h    = rad::arch::decl_b(&bl, "g_h",    RAD_BF16, {g.max_tok, g.n_embd});
+        gw.in   = rad::arch::decl_b(&bl, "g_in",   RAD_BF16, {g.max_tok, gc.conv_dim()});
+        gw.a    = rad::arch::decl_b(&bl, "g_a",    RAD_BF16, {g.max_tok, gc.a_rows});
+        gw.b    = rad::arch::decl_b(&bl, "g_b",    RAD_BF16, {g.max_tok, gc.b_rows});
+        gw.z    = rad::arch::decl_b(&bl, "g_z",    RAD_BF16, {g.max_tok, gc.v_dim()});
+        gw.q    = rad::arch::decl_b(&bl, "g_q",    RAD_BF16, {g.max_tok, gc.k_dim()});
+        gw.k    = rad::arch::decl_b(&bl, "g_k",    RAD_BF16, {g.max_tok, gc.k_dim()});
+        gw.v    = rad::arch::decl_b(&bl, "g_v",    RAD_BF16, {g.max_tok, gc.v_dim()});
+        gw.gdec = rad::arch::decl_b(&bl, "g_gdec", RAD_F32,  {g.max_tok, gc.n_head_v});
+        gw.beta = rad::arch::decl_b(&bl, "g_beta", RAD_F32,  {g.max_tok, gc.n_head_v});
+        gw.kkt  = rad::arch::decl_b(&bl, "g_kkt",  RAD_F32,  {g.max_tok, gc.n_head_v, gc.chunk});
+        gw.o    = rad::arch::decl_b(&bl, "g_o",    RAD_BF16, {g.max_tok, gc.v_dim()});
+
+        qwen35_ktq::GdnKTQ::Src gs{};
+        gs.norm     = "model.layers.0.input_layernorm.weight";
+        gs.in_qkv   = "model.layers.0.linear_attn.in_proj_qkv.weight";
+        gs.in_z     = "model.layers.0.linear_attn.in_proj_z.weight";
+        gs.conv1d   = "model.layers.0.linear_attn.conv1d.weight";
+        gs.a_log    = "model.layers.0.linear_attn.A_log";
+        gs.dt_bias  = "model.layers.0.linear_attn.dt_bias";
+        gs.out_norm = "model.layers.0.linear_attn.norm.weight";
+        gs.out      = "model.layers.0.linear_attn.out_proj.weight";
+
+        qwen35_ktq::Names nm("");
+        qwen35_ktq::GdnKTQ gdn{};
+        gdn.ab_lane = true;
+        gdn.first_gdn = true;
+        assert(gdn.declare(&bl, nm, g, gc, 0, kvs, kvc, gw, gs) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        auto is_conc = [&](rad_buf buf) {
+            return std::find(bl.concurrent.begin(), bl.concurrent.end(), buf) != bl.concurrent.end();
+        };
+        assert(is_conc(gw.h) && is_conc(gw.a) && is_conc(gw.b));
+        assert(gdn.cr_codes && gdn.pf_out_weight() != 0);
+
+        gdn.op_pf_out = rad::arch::decl_prefetch(&bl, gdn.pf_out_weight(), gdn.pf_out_bytes(4096));
+        gdn.op_pf_out_v = rad::arch::decl_prefetch(&bl, gdn.pf_out_weight(), gdn.pf_out_bytes(4096), 32);
+        gdn.pf_out_rows = 8;
+        gdn.pf_out_seqs = 4;
+        gdn.pf_out_v_rows = 4;
+        assert(gdn.op_pf_out != 0 && gdn.op_pf_out_v != 0);
+
+        const auto dec1 = kit(bl, { 1 }, {});
+        {
+            ChainOn ch0(0);
+            RadCtx c0{};
+            c0.b = &bl; c0.batch = &dec1->b; c0.world = 1;
+            gdn.step(&c0, &dec1->b);
+            assert(c0.step_fail.empty() && report_lint(lint_step(bl, { &c0 })) == 0);
+            int a_lane = -1, b_lane = -1, in_lane = -1;
+            for (const auto& is : c0.issues) {
+                if (is.op == gdn.op_a) a_lane = is.lane;
+                if (is.op == gdn.op_b) b_lane = is.lane;
+                if (is.op == gdn.op_in) in_lane = is.lane;
+            }
+            assert(a_lane == 1 && b_lane == 1 && in_lane == 0);
+            assert(count_issued_handle(c0, gdn.op_pf_out) == 1);
+            assert(count_issued_handle(c0, gdn.op_pf_out_v) == 0);
+        }
+        {
+            ChainOn ch1(1);
+            RadCtx c1{};
+            c1.b = &bl; c1.batch = &dec1->b; c1.world = 1;
+            gdn.step(&c1, &dec1->b);
+            assert(c1.step_fail.empty() && report_lint(lint_step(bl, { &c1 })) == 0);
+            for (const auto& is : c1.issues) assert(is.lane == 0);
+            assert(c1.joins.size() >= 2 &&
+                   c1.joins[0].from == 0 && c1.joins[0].to == 1 &&
+                   c1.joins[1].from == 1 && c1.joins[1].to == 0 &&
+                   c1.joins[0].at == c1.joins[1].at);
+            assert(count_issued_handle(c1, gdn.op_pf_out) == 1);
+            assert(count_issued_handle(c1, gdn.op_pf_out_v) == 0);
+
+            const auto ver4 = kit(bl, { 4 }, {});
+            RadCtx c4{};
+            c4.b = &bl; c4.batch = &ver4->b; c4.world = 1;
+            gdn.step(&c4, &ver4->b);
+            assert(c4.step_fail.empty() && report_lint(lint_step(bl, { &c4 })) == 0);
+            assert(count_issued_handle(c4, gdn.op_pf_out) == 0);
+            assert(count_issued_handle(c4, gdn.op_pf_out_v) == 1);
+        }
+    }
+
+    printf("  -> OK (GdnKTQ max_spec>15, ab_lane/first_gdn, cr_had/_tree, AttnGatedKTQ "
+           "op_attn_gq_dense/op_qkv_multi, optional/LoRA guards, non-KTQ prefetch parity)\n");
+}
+
 int main() {
     qwen35_ktq::fv_test_off() = true;   /* the tests below count the step's issues with every row through
                                                   * the last layer; test_fv has FV-A3 on */
@@ -5807,6 +6163,7 @@ int main() {
     test_relay_after_layer();
     test_nt_prep_f16_and_mixed();
     test_v2130_parity_and_fixes();
+    test_attngated_gdn_v2130_parity();
     qwen35_ktq::fv_test_off() = false;
     test_fv();
     printf("ALL TESTS PASSED.\n");

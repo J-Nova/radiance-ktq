@@ -270,16 +270,20 @@ int main(int argc, char** argv) {
         const RadConstraint* cm = find_constraint(ar4, "M");
         assert(cm != nullptr);
 
-        /* Windowed h256 rows require window >= 1 (disjoint from stock window=0 decode). */
+        /* Windowed h256 decode + prefill rows require window >= 1 with uncapped q_len >= 1. */
         for (const char* nm : { "g4_attn_paged_h256_gqa4w_bf16", "g4_attn_qrow_h256_gqa4w_i8",
                                 "g4_attn_paged_h256_gqa8w_bf16", "g4_attn_qrow_h256_gqa8w_i8" }) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && k->priority == R4D_PRIO_G4_ATTN_DEC);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
+            int n_qlen_c = 0;
+            for (int ci = 0; ci < k->n_constraints; ++ci)
+                if (std::strcmp(k->constraints[ci].key, "q_len") == 0) ++n_qlen_c;
+            assert(n_qlen_c == 1);
         }
 
-        /* h512 decode/verify rows sit at priority 65 with q_len 1..64 so stock serves q_len > 64 prefill. */
+        /* h512 decode + 32-wave R=128 FlashAttention prefill rows sit at priority 65 with uncapped q_len >= 1. */
         for (const char* nm : { "g4_attn_qrow_h512_gqa16_i8", "g4_attn_qrow_h512_gqa8_bf16",
                                 "g4_attn_qrow_h512_gqa8_i8", "g4_attn_qrow_h512_gqa4_bf16",
                                 "g4_attn_qrow_h512_gqa4_i8", "g4_attn_qrow_h512_gqa2_bf16",
@@ -291,7 +295,7 @@ int main(int argc, char** argv) {
             int n_qlen_c = 0;
             for (int ci = 0; ci < k->n_constraints; ++ci)
                 if (std::strcmp(k->constraints[ci].key, "q_len") == 0) ++n_qlen_c;
-            assert(n_qlen_c == 2);
+            assert(n_qlen_c == 1);
         }
         const RadKernelInfo* h512 = by_name["g4_attn_qrow_h512_gqa16_i8"];
         RadParam pa[] = {

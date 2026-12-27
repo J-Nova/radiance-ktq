@@ -878,3 +878,8 @@ extern "C" void r4d_cfg_topk(const RadArgs* a, R4dTopkCfg* out) {
     out->nch = TUNE(a, tTopk, "nch");
     out->pt1 = TUNE(a, tTopk, "pt1");
 }
+
+/* Dispatch log globals referenced by common/r4d/r4d_emit.h. */
+const void** r4d_dispatch_log = nullptr;
+int          r4d_dispatch_cap = 0;
+int          r4d_dispatch_n   = 0;

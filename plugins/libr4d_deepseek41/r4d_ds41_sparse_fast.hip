@@ -9,9 +9,10 @@
  *      row_part. Keeps 8 dots in flight per lane and streams 8 key elements at a time instead of
  *      holding 128 floats/lane (3.6x-4.56x faster, bit-exact with stock).
  *   2. `index_topk` (topk=512, M <= 48, ratio=1..2):
- *      register-held 8-key/thread radix select (PR #1378) for C in (2048, 131072], with stock
- *      LDS-cached radix select for C <= 2048 and split-chunk fallback for C > 131072 so every
- *      runtime C <= width succeeds cleanly without ever returning RAD_E_SHAPE. */
+ *      register-held 8-key/thread radix select (PR #1378) for C in (2048, 8192] (single launch)
+ *      and for STAGE 1 of all C > 8192 (up to 1M+); STAGE 2 uses register-held merge for
+ *      C <= 131072 and cacheless SpSelShared (8.15 KiB LDS) for C > 131072, while C <= 2048
+ *      uses 16.15 KiB LDS so every path stays strictly < 32 KiB LDS on gfx1201. */
 
 #include <hip/hip_runtime.h>
 #include <climits>
@@ -34,7 +35,7 @@ namespace {
 constexpr float kSpInf      = __builtin_huge_valf();
 constexpr int   kSpIdxScOff = 128;
 constexpr int   kSpSelThr   = 1024;
-constexpr int   kSpCache    = 8192;
+constexpr int   kSpCache    = 2048;
 constexpr int   kSpChunk    = 8192;
 
 __device__ __forceinline__ int sp_seq_of_row(const int* cu, long cs, int S, long row) {
@@ -343,18 +344,18 @@ __global__ __launch_bounds__(NT) void ds41_topk_select_512_kernel(SpSplitArgs a)
     constexpr int U = kSpChunk / NT;
     const unsigned m = blockIdx.y, t = threadIdx.x, c = blockIdx.x;
     const long off = ((long)m * a.nch + (long)c) * 512L;
-    const uint32_t base = c * 8192u;
+    const long base = (long)c * (long)kSpChunk;
     __shared__ SpTopkHist<REP> s;
     unsigned key[U];
     if constexpr (STAGE < 2) {
         const long reach = sp_topk_reach(a.t, (long)m);
         const SpTopkKey get{ a.t.sc + (long)m * a.t.sr,
                              a.t.keep ? a.t.keep + (long)m * a.t.kr : nullptr,
-                             a.t.scs, a.t.kcs, (long)base, a.t.block, a.t.bshift };
+                             a.t.scs, a.t.kcs, base, a.t.block, a.t.bshift };
 #pragma unroll
         for (int i = 0; i < U; ++i) {
             const unsigned j = (unsigned)i * (unsigned)NT + t;
-            key[i] = ((long)base + (long)j < reach) ? get(j) : 0u;
+            key[i] = (base + (long)j < reach) ? get(j) : 0u;
         }
     } else {
         const unsigned n = (unsigned)a.nch * 512u;
@@ -368,7 +369,7 @@ __global__ __launch_bounds__(NT) void ds41_topk_select_512_kernel(SpSplitArgs a)
     sp_topk_pick<NT, REP>(key, &s);
     if constexpr (STAGE == 1) {
         const unsigned n = sp_topk_emit_keys<NT, REP>(key, &s, [&](unsigned j, unsigned rank, unsigned k) {
-            a.cand[off + rank] = ((unsigned long long)k << 32) | (unsigned long long)(base + j);
+            a.cand[off + rank] = ((unsigned long long)k << 32) | (unsigned long long)(uint32_t)(base + (long)j);
         });
         if (!t) a.cnt[(long)m * a.nch + (long)c] = (int)n;
     } else {
@@ -382,7 +383,7 @@ __global__ __launch_bounds__(NT) void ds41_topk_select_512_kernel(SpSplitArgs a)
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* ---- Stock radix select fallback for C <= 2048 or C > 131072 or absent scratch ---- */
+/* ---- Stock radix select fallback for C <= 2048, STAGE 2 > 131072, or absent scratch (< 32 KiB LDS) ---- */
 struct SpSelShared {
     uint32_t hist[2048];
     uint32_t ws[33];
@@ -538,46 +539,20 @@ __global__ __launch_bounds__(kSpSelThr) void ds41_topk_single_kernel(SpTopkArgs 
 }
 
 template <class CH>
-__global__ __launch_bounds__(kSpSelThr) void ds41_topk_split1_kernel(SpSplitArgs a) {
-    if constexpr (CH::on) r4d_chain_wait();
-    __shared__ SpSelShared s;
-    __shared__ uint32_t cache[kSpCache];
-    const uint32_t c = blockIdx.x;
-    const long m = (long)blockIdx.y;
-    const long j0 = (long)c * (long)a.chunk;
-    long n = sp_topk_reach(a.t, m) - j0;
-    n = n < 0 ? 0 : (n > a.chunk ? a.chunk : n);
-    const SpTopkKey get{ a.t.sc + m * a.t.sr, a.t.keep ? a.t.keep + m * a.t.kr : nullptr,
-                         a.t.scs, a.t.kcs, j0, a.t.block, a.t.bshift };
-    sp_select(get, (uint32_t)n, (uint32_t)a.t.K, cache, &s);
-    unsigned long long* out = a.cand + (m * (long)a.nch + (long)c) * (long)a.t.K;
-    int* cnt = a.cnt + m * (long)a.nch + (long)c;
-    sp_emit(get, (uint32_t)n, cache, &s,
-            [&](uint32_t i, bool take, uint32_t o) {
-                if (take) out[o] = ((unsigned long long)cache[i] << 32) |
-                                   (unsigned long long)(uint32_t)(j0 + (long)i);
-            },
-            [&](uint32_t tot) { if (threadIdx.x == 0) *cnt = (int)tot; });
-    if constexpr (CH::on) r4d_chain_done();
-}
-
-template <class CH>
 __global__ __launch_bounds__(kSpSelThr) void ds41_topk_split2_kernel(SpSplitArgs a) {
     if constexpr (CH::on) r4d_chain_wait();
     __shared__ SpSelShared s;
-    __shared__ uint32_t cache[kSpCache];
     const uint32_t uM = a.t.M > 0 ? (uint32_t)a.t.M : 0u;
     for (uint32_t m = blockIdx.x; m < uM; m += gridDim.x) {
         const long ml = (long)m;
-        const unsigned long long* cr = a.cand + ml * a.nch * (long)a.t.K;
+        const unsigned long long* cr = a.cand + ml * (long)a.nch * (long)a.t.K;
         const uint32_t n = (uint32_t)a.nch * (uint32_t)a.t.K;
         const SpCandKey get{ cr, a.cnt + ml * a.nch, (uint32_t)a.t.K };
-        uint32_t* c = n <= (uint32_t)kSpCache ? cache : nullptr;
-        sp_select(get, n, (uint32_t)a.t.K, c, &s);
+        sp_select(get, n, (uint32_t)a.t.K, nullptr, &s);
         int* srow = a.t.sel + ml * a.t.selr;
         const long selc = a.t.selc;
         const int K = a.t.K;
-        sp_emit(get, n, c, &s,
+        sp_emit(get, n, nullptr, &s,
                 [&](uint32_t i, bool take, uint32_t out) {
                     if (take) srow[(long)out * selc] = (int)(uint32_t)(cr[i] & 0xffffffffull);
                 },
@@ -754,8 +729,7 @@ extern "C" int r4d_rad_ds41_index_topk_512(const RadArgs* a, RadStream stream) {
      * AQL chain_room() actually drops barriers on 64-CU gfx1201 (lifted when
      * RADIANCE_CHAIN_UNBOUNDED=1). */
     const bool chain_1s = want_chain && (unb || t.M <= 12);
-    const bool reg = t.C > 2048 && t.C <= 16 * kSpChunk;
-    if (reg && t.C <= kSpChunk) {
+    if (t.C > 2048 && t.C <= kSpChunk) {
         SpSplitArgs sp{ t, nullptr, nullptr, 1, kSpChunk };
         return R4D_CH_EMIT(chain_1s, stream, (ds41_topk_select_512_kernel<1024, 4, 0, CH>),
                            dim3(1, (unsigned)t.M), dim3(1024), 0, sp);
@@ -770,18 +744,16 @@ extern "C" int r4d_rad_ds41_index_topk_512(const RadArgs* a, RadStream stream) {
         sp.cand  = (unsigned long long*)a->scratch;
         sp.cnt   = (int*)((unsigned char*)a->scratch + (int64_t)t.M * sp.nch * t.K * 8);
         const bool chain_2s = want_chain && (unb || ((long long)(sp.nch + 1) * (long long)t.M <= 12LL));
-        if (reg) {
-            const dim3 g1((unsigned)sp.nch, (unsigned)t.M), g2(1u, (unsigned)t.M);
-            const int rc = R4D_CH_EMIT(chain_2s, stream, (ds41_topk_select_512_kernel<1024, 4, 1, CH>),
-                                       g1, dim3(1024), 0, sp);
-            if (rc != RAD_OK) return rc;
+        const dim3 g1((unsigned)sp.nch, (unsigned)t.M);
+        const int rc = R4D_CH_EMIT(chain_2s, stream, (ds41_topk_select_512_kernel<1024, 4, 1, CH>),
+                                   g1, dim3(1024), 0, sp);
+        if (rc != RAD_OK) return rc;
+        if (sp.nch <= 16) {
+            const dim3 g2(1u, (unsigned)t.M);
             return R4D_CH_EMIT(chain_2s, stream, (ds41_topk_select_512_kernel<1024, 4, 2, CH>),
                                g2, dim3(1024), 0, sp);
         }
-        const dim3 g1((unsigned)sp.nch, (unsigned)t.M), g2((unsigned)t.M);
-        const int rc = R4D_CH_EMIT(chain_2s, stream, (ds41_topk_split1_kernel<CH>),
-                                   g1, dim3(kSpSelThr), 0, sp);
-        if (rc != RAD_OK) return rc;
+        const dim3 g2((unsigned)t.M);
         return R4D_CH_EMIT(chain_2s, stream, (ds41_topk_split2_kernel<CH>),
                            g2, dim3(kSpSelThr), 0, sp);
     }

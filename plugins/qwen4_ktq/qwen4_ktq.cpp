@@ -376,17 +376,6 @@ static const char* meta_val(const RadModelMeta* m, const char* key) {
     return nullptr;
 }
 
-static bool dflash2_named(const RadModelMeta* meta) {
-    const char* da = rad_meta_gets(meta, "draft.architectures", "");
-    return da && std::strstr(da, "DFlash2");
-}
-
-static long long dflash_block(const RadModelMeta* meta) {
-    long long bs = rad_meta_geti(meta, "draft.block_size", 0);
-    if (bs <= 0) bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 0);
-    return bs > 0 ? bs : 0;
-}
-
 static bool dflash2_meta_problem(const RadModelMeta* meta, char* why, size_t n) {
     const int64_t n_layer = meta->n_layers;
     const char* aux = rad_meta_gets(meta, "draft.aux_hidden_state_layer_ids", nullptr);
@@ -1508,7 +1497,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (max_spec > 0, draft_head_off == 0) still maps drafter weights. */
     const bool draft_on = rad_ctx_draft_head(ctx) != 0;
     char df_why[320];
-    if (draft_on && dflash2_named(meta) && !dflash2_meta_problem(meta, df_why, sizeof df_why)) {
+    if (draft_on && dflash_kind(meta) == 2 && !dflash2_meta_problem(meta, df_why, sizeof df_why)) {
         const char* aux = rad_meta_gets(meta, "draft.aux_hidden_state_layer_ids", nullptr);
         if (aux) {
             int raw[Model::MAX_TAPS];
@@ -3807,7 +3796,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
         if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
-    if (dflash2_named(meta)) {
+    if (dflash_kind(meta) == 2) {
         const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
         if (!bs_val) bs_val = meta_val(meta, "draft.block_size");
         const long long bs = dflash_block(meta);

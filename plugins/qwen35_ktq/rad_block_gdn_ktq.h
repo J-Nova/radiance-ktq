@@ -116,6 +116,12 @@ struct GdnKTQ {
     int64_t pf_out_rows = 0, pf_out_seqs = 0, pf_out_v_rows = 0;
     bool    ab_lane = false;
     bool    first_gdn = false;
+    bool    cr_codes = false;
+
+    rad_weight pf_out_weight() const { return wt_out.is_ktqi ? 0 : wt_out.pf_weight(); }
+    int64_t pf_out_bytes(int64_t max_bytes) const {
+        return wt_out.is_ktqi ? 0 : wt_out.pf_bytes(max_bytes);
+    }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s,
@@ -156,6 +162,9 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                 (long long)cfg.n_head_v, (long long)cfg.n_head_k);
         return RAD_E_INVAL;
     }
+    /* Anchor-mode GDN recurrence stores per-token replay factors in a fixed 16-token block
+     * (1 anchor + up to 15 speculative tokens). Refuse wider verify windows at startup rather
+     * than silently skipping recurrent updates on the GPU. */
     if (g.max_spec > 15) {
         fprintf(stderr, "radiance: gdn: speculative window of %d exceeds the 15-token limit of "
                         "gated-delta-net anchor state (lower --num-speculative-tokens, "
@@ -281,6 +290,11 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                        RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                             RAD_WEIGHTS(w_b)),
                      {w.h}, {w.b});
+        if (ab_lane) {
+            RAD_ARCH_TRY(rad_buf_concurrent(b, w.h));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, w.a));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, w.b));
+        }
         op_z  = decl_ktq_proj(b, g.max_tok, v_dim, g.n_embd, g.dtype, wt_z,  w.h, w.z, &aq_in,
                                KtqAq::plane_of({&wt_in, &wt_z}, &wt_z), prepi);
     }
@@ -333,46 +347,75 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                         : std::initializer_list<rad_buf>{w.q, w.k, w.v, w.a, w.b, w.z},
                   {w.o});
 
+    /* out_proj has a single consumer with no fusable pre-op: skip KtqAq so T=1 decode keeps
+     * ktqi_dense's single-launch nt_pass DOT above K2 and prefill uses built-in actq. */
+    RAD_ARCH_TRY(i8_out.declare(b, nm.f("blk.%d.ssm_out_in", l), g.max_tok, v_dim, w.o, {&wt_out}));
+    const bool out_i8 = !wt_out.is_ktqi && wt_out.is_i8 && i8_out.active();
+    const bool cr_wide = out_i8 && wt_out.i8_group == RAD_I8_GROUP_WIDE && cfg.n_head_v % 2 == 0;
+    cr_codes = out_i8 && (wt_out.i8_group == RAD_SCALE_GROUP || cr_wide);
+
     /* ktq_fuse.h gdn: the pair above as one launch, the convolution in the recurrent update's prologue (q, k, v never
      * reach memory). Its window is a register preload: eight tokens a sequence at most. Optional: the pair otherwise. */
-    if (ktq_fuse_on(KTQ_FUSE_GDN) && rad_op_declared(b, "gdn_conv_recurrent_update")) {
+    {
         const int64_t hi = g.max_tok < 8 ? g.max_tok : 8;
-        const rad_op o = RAD_OP(b, "gdn_conv_recurrent_update",
-                                RAD_PARAMS(RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
-                                           RAD_INT("head_v", cfg.head_v), RAD_INT("conv_width", cfg.conv_width),
-                                           RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
-                                           RAD_F64("eps", g.eps), RAD_STR("act", "silu"),
-                                           RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate")),
-                                RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias, w_out_norm));
-        if (o && rad_op_resolved(b, o)) {
-            op_cr = rw(b, o, fused ? std::initializer_list<rad_buf>{w.in, w.ab, w.z}
-                                   : std::initializer_list<rad_buf>{w.in, w.a, w.b, w.z},
-                       {w.o});
-            cr_rows = hi;
+        const char* cr_name = cr_codes ? "gdn_conv_recurrent_update_had" : "gdn_conv_recurrent_update";
+        if (ktq_fuse_on(KTQ_FUSE_GDN) && rad_op_declared(b, cr_name)) {
+            const RadParam cp[] = {
+                RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                RAD_INT("head_v", cfg.head_v), RAD_INT("conv_width", cfg.conv_width),
+                RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                RAD_F64("eps", g.eps), RAD_STR("act", "silu"),
+                RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                RAD_INT("group", RAD_I8_GROUP_WIDE),
+            };
+            const rad_weight cw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
+            const int n_cp = (int)(sizeof cp / sizeof *cp) - (cr_wide && cr_codes ? 0 : 1);
+            const rad_op o = cr_codes
+                ? rad_decl_op_optional(b, cr_name, cp, n_cp, cw, 4)
+                : rad_decl_op(b, cr_name, cp, n_cp, cw, 4);
+            if (o && rad_op_resolved(b, o)) {
+                op_cr = rw(b, o, fused ? std::initializer_list<rad_buf>{w.in, w.ab, w.z}
+                                       : std::initializer_list<rad_buf>{w.in, w.a, w.b, w.z},
+                           {w.o});
+                if (op_cr && cr_codes) {
+                    const rad_buf oq[2] = { i8_out.q8, i8_out.s8 };
+                    RAD_ARCH_TRY(rad_op_writes(b, op_cr, oq, 2));
+                }
+                cr_rows = hi;
+            }
         }
     }
-    if (tree && g.max_spec > 0 && rad_op_declared(b, "gdn_conv_recurrent_update_tree")) {
+    if (tree && g.max_spec > 0) {
         const int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
-        if (g.max_spec + 1 <= hi) {
-            const rad_op o = RAD_OP(b, "gdn_conv_recurrent_update_tree",
-                                    RAD_PARAMS(RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
-                                               RAD_INT("head_v", cfg.head_v), RAD_INT("conv_width", cfg.conv_width),
-                                               RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
-                                               RAD_F64("eps", g.eps), RAD_STR("act", "silu"),
-                                               RAD_STR("state_form", "anchor")),
-                                    RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias, w_out_norm));
+        const char* name = cr_codes ? "gdn_conv_recurrent_update_had_tree"
+                                    : "gdn_conv_recurrent_update_tree";
+        if (g.max_spec + 1 <= hi && rad_op_declared(b, name)) {
+            const RadParam tp[] = {
+                RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                RAD_INT("head_v", cfg.head_v), RAD_INT("conv_width", cfg.conv_width),
+                RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                RAD_F64("eps", g.eps), RAD_STR("act", "silu"),
+                RAD_STR("state_form", "anchor"),
+                RAD_INT("group", RAD_I8_GROUP_WIDE),
+            };
+            const rad_weight tw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
+            const int n_tp = (int)(sizeof tp / sizeof *tp) - (cr_wide && cr_codes ? 0 : 1);
+            const rad_op o = cr_codes
+                ? rad_decl_op_optional(b, name, tp, n_tp, tw, 4)
+                : rad_decl_op(b, name, tp, n_tp, tw, 4);
             if (o && rad_op_resolved(b, o)) {
                 op_cr_tree = rw(b, o, fused ? std::initializer_list<rad_buf>{w.in, w.ab, w.z}
                                             : std::initializer_list<rad_buf>{w.in, w.a, w.b, w.z},
                                 {w.o});
+                if (op_cr_tree && cr_codes) {
+                    const rad_buf oq[2] = { i8_out.q8, i8_out.s8 };
+                    RAD_ARCH_TRY(rad_op_writes(b, op_cr_tree, oq, 2));
+                }
                 cr_tree_rows = hi;
             }
         }
     }
 
-    /* out_proj has a single consumer with no fusable pre-op: skip KtqAq so T=1 decode keeps
-     * ktqi_dense's single-launch nt_pass DOT above K2 and prefill uses built-in actq. */
-    RAD_ARCH_TRY(i8_out.declare(b, nm.f("blk.%d.ssm_out_in", l), g.max_tok, v_dim, w.o, {&wt_out}));
     op_out = decl_ktq_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o, w.h);
 
     if (g.world > 1) {
@@ -426,6 +469,11 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
     i8_in.issue(c, T);
     const bool fused = cfg.ab_rows > 0;
     if (fused) {
+        if (first_gdn && ab_lane && rad_chain_on() && T <= 64 &&
+            rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+            rad_lane(c, 0);
+            rad_lane_join(c, 1, 0);
+        }
         issue_ktq_proj(c, op_in, T, wt_in, w.h, w.in, aqi, prepi);
         issue_ktq_proj(c, op_ab, T, wt_ab, w.h, w.ab, aqi, prepi);
     } else if (ab_lane && !rad_chain_on() && T <= 64 &&
@@ -436,6 +484,11 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
         issue_ktq_proj(c, op_in, T, wt_in, w.h, w.in, aqi, prepi);
         rad_lane_join(c, 1, 0);
     } else {
+        if (first_gdn && ab_lane && rad_chain_on() && T <= 64 &&
+            rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+            rad_lane(c, 0);
+            rad_lane_join(c, 1, 0);
+        }
         issue_ktq_proj(c, op_in, T, wt_in, w.h, w.in, aqi, prepi);
         RAD_ISSUE(c, op_a, brows(w.h, T), RAD_W(w_a), brows(w.a, T));
         RAD_ISSUE(c, op_b, brows(w.h, T), RAD_W(w_b), brows(w.b, T));
@@ -455,7 +508,7 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
     const int64_t PT = T - DT;
     const int64_t v_dim = cfg.v_dim();
 
-    if (op_pf_out && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
+    if (!wt_out.is_ktqi && op_pf_out && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
         const rad_op pf = op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out;
         if (prefetch_lane0()) {
             RAD_ISSUE(c, pf, RAD_W(wt_out.pf_weight()));
@@ -476,8 +529,10 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
                     brows(w.z, DT), RAD_W(w_out_norm), brows(w.o, DT),
-                    RAD_NONE, RAD_NONE,
+                    cr_codes ? brows(i8_out.q8, DT) : RAD_NONE,
+                    cr_codes ? brows(i8_out.s8, DT) : RAD_NONE,
                     praw(batch->spec_parent, RAD_I32, DT));
+        if (!cr_codes) i8_out.issue_rows(c, 0, DT);
     } else if (D > 0 && op_cr && qd <= cr_rows) {
         RAD_ISSUE_N(c, op_cr, qd,
                     brows(w.in, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
@@ -487,7 +542,9 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
                     brows(w.z, DT), RAD_W(w_out_norm), brows(w.o, DT),
-                    RAD_NONE, RAD_NONE);
+                    cr_codes ? brows(i8_out.q8, DT) : RAD_NONE,
+                    cr_codes ? brows(i8_out.s8, DT) : RAD_NONE);
+        if (!cr_codes) i8_out.issue_rows(c, 0, DT);
     } else if (D > 0) {
         RAD_ISSUE_N(c, op_conv_update, qd,
                     brows(w.in, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
@@ -502,6 +559,7 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
                     brows(w.z, DT), RAD_W(w_out_norm), brows(w.o, DT),
                     RAD_NONE, RAD_NONE);
+        i8_out.issue_rows(c, 0, DT);
     }
 
     if (P > 0) {
@@ -555,9 +613,9 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
         RAD_ISSUE_N(c, op_gnorm, PT,
                     brow_slice(w.o, DT, PT, v_dim), brow_slice(w.z, DT, PT, v_dim),
                     RAD_W(w_out_norm), brow_slice(w.o, DT, PT, v_dim));
+        i8_out.issue_rows(c, DT, PT);
     }
 
-    i8_out.issue(c, T);
     issue_ktq_proj(c, op_out, T, wt_out, w.o, w.h);
     const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
     /* a fold the caller chose without ar_out (skip_ar: the dense trunk's next op_arn) keeps the prefetch beside the

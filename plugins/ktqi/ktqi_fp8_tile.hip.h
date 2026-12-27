@@ -161,6 +161,7 @@ struct Tile {
     uint32_t mats;
     uint32_t y_pitch;
     uint32_t y_dt;       // 0 bf16, 1 f32, 2 f16
+    uint32_t group_m;    // activation-tile swizzle group height (0 -> kGroupM)
     float C;             // 1 / sqrt(128)
 };
 
@@ -196,20 +197,34 @@ __device__ __forceinline__ void ktq_store_sv(const Tile& p, uint32_t m, uint32_t
     }
 }
 
-__device__ __forceinline__ void raster(uint32_t bx, uint32_t by, uint32_t& bm, uint32_t& bn, uint32_t gn) {
+// Choose activation-tile swizzle group height so active A rows (<= 28 MiB) plus active decoded
+// weight tiles stay inside RDNA 4's 64 MiB Infinity Cache without re-streaming 120+ MiB planes.
+static __host__ __device__ __forceinline__ uint32_t fp8_group_m(uint32_t K, uint32_t mats) {
+    const uint64_t row_b = (uint64_t)(mats > 0u ? mats : 1u) * (uint64_t)(K > 0u ? K : 1u);
+    const uint64_t max_rows = (28ull << 20) / row_b;
+    const uint32_t gm = (uint32_t)(max_rows / kPBM);
+    return gm < kGroupM ? kGroupM : (gm > 32u ? 32u : gm);
+}
+
+__device__ __forceinline__ void raster(uint32_t bx, uint32_t by, uint32_t& bm, uint32_t& bn,
+                                       uint32_t gn, uint32_t group_m = kGroupM) {
+    const uint32_t gm_cap = __builtin_amdgcn_readfirstlane(group_m >= 1u ? group_m : kGroupM);
     bm = bx;
     bn = by;
-    if (gridDim.x > kGroupM) {
-        const uint32_t per = kGroupM * gn;
+    if (gridDim.x > gm_cap) {
+        const uint32_t per = gm_cap * gn;
         const uint32_t lin = by * gridDim.x + bx;
-        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
-        const uint32_t gm = min(gridDim.x - first, kGroupM);
+        const uint32_t first = (lin / per) * gm_cap, r = lin % per;
+        const uint32_t gm = min(gridDim.x - first, gm_cap);
         bm = first + r % gm;
         bn = r / gm;
     }
     bm = __builtin_amdgcn_readfirstlane(bm);
     bn = __builtin_amdgcn_readfirstlane(bn);
 }
+
+template <uint32_t V>
+struct PrefillHalf { static constexpr uint32_t value = V; };
 
 template <uint32_t PWA = kPWA, bool I8 = false>
 __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint32_t bn) {
@@ -222,27 +237,51 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
     __shared__ __attribute__((aligned(16))) float s_ws[2][kPBN];
     static_assert(kPWaves_ * kPTW * kWave * 8u * 4u <= sizeof(s_a), "the epilogue's exchange in the staging LDS");
 
-    const uint32_t tid = threadIdx.x, lane = tid % kWave;
-    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
-    const uint32_t ww = wave % kPWW, wa = wave / kPWW;
     const uint32_t M = p.M, K = p.K, nc = p.nc;
     const uint32_t m0 = bm * kPBM_, n0 = bn * kPBN, nabs = p.c0 + n0;
     if (m0 >= M) return;
+
+    const uint32_t tid = threadIdx.x, lane = tid % kWave;
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+    const uint32_t ww = wave % kPWW, wa = wave / kPWW;
     const uint32_t ksuper = K / kSuperK, nkb = K / kBlock;
     const uint32_t mat = (p.mats == 2u && nabs >= p.N / 2u) ? 1u : 0u;
     const uint8_t* const A = p.A + (size_t)mat * p.a_ms;
     const float* const Sa = p.Sa + (size_t)mat * p.sa_ms;
+    const size_t a_ld = p.a_ld, sa_ld = p.sa_ld;
 
     const uint32_t sr = tid / 2u, sc = (tid % 2u) * 32u;
-    const uint32_t a_ld32 = (uint32_t)p.a_ld, sa_ld32 = (uint32_t)p.sa_ld;
-    const uint8_t* const a_blk = A + (size_t)m0 * p.a_ld;
-    const uint8_t* const asrc = a_blk + (min(m0 + sr, M - 1u) - m0) * a_ld32 + sc;
-    const float* const s_blk = Sa + (size_t)m0 * p.sa_ld;
-    const float* const ssrc = s_blk + (min(m0 + (tid < kPBM_ ? tid : 0u), M - 1u) - m0) * sa_ld32;
-    const float* const wssrc = p.Ws + n0 + (tid < kPBN ? tid : 0u);
+    const uint8_t* const a_blk = A + (size_t)m0 * a_ld;
+    const uint32_t a_off = (uint32_t)((min(m0 + sr, M - 1u) - m0) * a_ld) + sc;
+    const float* const s_blk = Sa + (size_t)m0 * sa_ld;
+    const uint32_t s_off = (uint32_t)((min(m0 + (tid % kPBM_), M - 1u) - m0) * sa_ld) * (uint32_t)sizeof(float);
+    const float* const ws_blk = p.Ws + n0;
+    const uint32_t ws_tid = tid % kPBN;
     const uint32_t wt0 = n0 / 16u + ww * kPTW;
-    const uint8_t* const wsrc = p.W + (size_t)wt0 * ksuper * kTileBytes + lane * kLaneBytes;
+    const uint8_t* w_wave[kPTW];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i)
+        w_wave[i] = p.W + (size_t)(wt0 + i) * ksuper * kTileBytes;
+    const uint32_t w_lane_off = lane * kLaneBytes;
     const uint32_t arow = wa * kPTA * 16u;
+    const uint32_t st_off = sr * P + sc;
+    const uint32_t b_off = (arow + frag_c(lane)) * P + frag_k0(lane);
+
+    auto st_a = [&](uint8_t* __restrict__ lds, Stage8 r) {
+        const uint4 v = r.v, w = r.w;
+        uint8_t* const dst = lds + st_off;
+        *(uint2*)(dst +  0u) = make_uint2(v.x, v.y);
+        *(uint2*)(dst +  8u) = make_uint2(v.z, v.w);
+        *(uint2*)(dst + 16u) = make_uint2(w.x, w.y);
+        *(uint2*)(dst + 24u) = make_uint2(w.z, w.w);
+    };
+    auto ld_b = [&](const uint8_t* __restrict__ lds, uint32_t j, uint32_t ks) -> i2v {
+        const uint2 v = *(const uint2*)(lds + b_off + j * (16u * P) + ks * kK);
+        i2v f;
+        f[0] = (int)v.x;
+        f[1] = (int)v.y;
+        return f;
+    };
 
     f8v raw[kPTW][kPTA], out[kPTW][kPTA];
 #pragma unroll
@@ -253,87 +292,147 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
             raw[i][j] = acc_zero();
         }
 
-    Stage8 pa = stage8_load(asrc, true);
+    Stage8 pa = stage8_load(a_blk + a_off, true);
     Stage8 w0[kPTW], w1[kPTW];
 #pragma unroll
-    for (uint32_t i = 0; i < kPTW; ++i) w0[i] = stage8_load(wsrc + (size_t)i * ksuper * kTileBytes, true);
-    float scn = 0.0f;
-    if (tid < kPBM_) {
-        s_as[0][tid] = ssrc[0];
-        scn = ssrc[min(1u, nkb - 1u)];
-    }
-    float wsn = 0.0f;
-    if (tid < kPBN) {
-        s_ws[0][tid] = wssrc[0];
-        wsn = wssrc[(size_t)min(1u, nkb - 1u) * nc];
-    }
+    for (uint32_t i = 0; i < kPTW; ++i) w0[i] = stage8_load(w_wave[i] + w_lane_off, true);
+    s_as[0][tid % kPBM_] = *(const float*)((const uint8_t*)s_blk + s_off);
+    s_ws[0][ws_tid] = ws_blk[ws_tid];
+    float scn = *(const float*)((const uint8_t*)(s_blk + min(1u, nkb - 1u)) + s_off);
+    float wsn = ws_blk[(size_t)min(1u, nkb - 1u) * nc + ws_tid];
+    st_a(s_a[0], pa);
+    float asv[kPTA];
 
-    auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
-        stage8_store<kPFK>(s_a[half], sr, sc, pa);
-        if (half == 1u) {
-            if (tid < kPBM_) s_as[(kb + 1u) % 2u][tid] = scn;
-            if (tid < kPBN) s_ws[(kb + 1u) % 2u][tid] = wsn;
-        }
+    auto tile = [&](uint32_t kb, auto half_c, auto do_pf_c, auto wr_scales_c,
+                    Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
+        constexpr uint32_t H = decltype(half_c)::value;
+        constexpr bool kPf = decltype(do_pf_c)::value;
+        constexpr bool kWrScales = decltype(wr_scales_c)::value;
+        constexpr bool kStageNext = (H == 0u);
         lds_barrier();
-        const uint32_t c1 = min(kb * kBlock + (half + 1u) * kPFK, K - kPFK);
-        pa = stage8_load(asrc + c1, true);
+        if constexpr (kPf) {
+            const uint32_t c1 = kb * kBlock + (H + 1u) * kPFK;
+            pa = stage8_load((a_blk + c1) + a_off, true);
 #pragma unroll
-        for (uint32_t i = 0; i < kPTW; ++i)
-            nxt[i] = stage8_load(wsrc + ((size_t)i * ksuper + c1 / kSuperK) * kTileBytes, true);
-        if (half == 1u) {
-            const uint32_t kb2 = min(kb + 2u, nkb - 1u);
-            if (tid < kPBM_) scn = ssrc[kb2];
-            if (tid < kPBN) wsn = wssrc[(size_t)kb2 * nc];
+            for (uint32_t i = 0; i < kPTW; ++i)
+                nxt[i] = stage8_load((w_wave[i] + (size_t)(c1 / kSuperK) * kTileBytes) + w_lane_off, true);
+            if constexpr (H == 1u) {
+                const uint32_t kb2 = min(kb + 2u, nkb - 1u);
+                scn = *(const float*)((const uint8_t*)(s_blk + kb2) + s_off);
+                wsn = ws_blk[(size_t)kb2 * nc + ws_tid];
+            }
         }
 #pragma unroll
-        for (uint32_t ks = 0; ks < kPFK / kK; ++ks) {
+        for (uint32_t ks = 0; ks < kPFK / kK - 1u; ++ks) {
             i2v bf[kPTA];
 #pragma unroll
-            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = frag<kPFK>(s_a[half], arow + j * 16u, ks * kK, lane);
+            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = ld_b(s_a[H], j, ks);
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i) {
                 const i2v af = frag_of(cur[i], ks);
 #pragma unroll
                 for (uint32_t j = 0; j < kPTA; ++j) {
-                    if constexpr (I8) {
-                        const f8v acc_in = (half == 0u && ks == 0u) ? acc_i8_bias() : raw[i][j];
-                        raw[i][j] = mma_i8(af, bf[j], acc_in);
-                    } else {
-                        const f8v acc_in = (half == 0u && ks == 0u) ? acc_zero() : raw[i][j];
-                        raw[i][j] = mma_fp8(af, bf[j], acc_in);
-                    }
+                    const f8v acc_in = (H == 0u && ks == 0u) ? acc_zero() : raw[i][j];
+                    if constexpr (I8) raw[i][j] = mma_i8(af, bf[j], acc_in);
+                    else              raw[i][j] = mma_fp8(af, bf[j], acc_in);
                 }
             }
         }
+        {
+            constexpr uint32_t ks = kPFK / kK - 1u;
+            i2v bf[kPTA];
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = ld_b(s_a[H], j, ks);
+            if constexpr (I8) raw[0][0] = mma_i8(frag_of(cur[0], ks), bf[0], raw[0][0]);
+            else              raw[0][0] = mma_fp8(frag_of(cur[0], ks), bf[0], raw[0][0]);
+            if constexpr (kStageNext) {
+                st_a(s_a[1], pa);
+                if constexpr (kWrScales) {
+                    s_as[(kb + 1u) % 2u][tid % kPBM_] = scn;
+                    s_ws[(kb + 1u) % 2u][ws_tid] = wsn;
+                }
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                const i2v af = frag_of(cur[i], ks);
+#pragma unroll
+                for (uint32_t j = 0; j < kPTA; ++j)
+                    if (i != 0u || j != 0u) {
+                        if constexpr (I8) raw[i][j] = mma_i8(af, bf[j], raw[i][j]);
+                        else              raw[i][j] = mma_fp8(af, bf[j], raw[i][j]);
+                    }
+            }
+        }
+        if constexpr (H == 1u) {
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j)
+                asv[j] = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
+        }
+#ifdef __HIP_DEVICE_COMPILE__
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);              /* ks=0 DS */
+        if constexpr (kPf)
+            __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);          /* pa VMEM */
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);              /* ks=1 DS */
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);              /* ks=0 WMMA */
+        if constexpr (kPf)
+            __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);          /* nxt[0] VMEM */
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);              /* ks=2 DS */
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);              /* ks=1 WMMA */
+        if constexpr (kPf) {
+            constexpr int kVmemLast = (H == 1u) ? 4 : 2;
+            __builtin_amdgcn_sched_group_barrier(0x020, kVmemLast, 0);  /* nxt[1] (+ scn, wsn) VMEM */
+        }
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);              /* ks=3 DS */
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);              /* ks=2 WMMA */
+        if constexpr (kStageNext) {
+            __builtin_amdgcn_sched_group_barrier(0x008, 1, 0);          /* drain ks=3 DS */
+            __builtin_amdgcn_sched_group_barrier(0x200, kWrScales ? 6 : 4, 0); /* s_a (+ s_as, s_ws) */
+            __builtin_amdgcn_sched_group_barrier(0x008, 7, 0);          /* ks=3 WMMA tail */
+        } else {
+            __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);          /* asv DS */
+            __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);          /* ks=3 WMMA */
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#endif
     };
 
-    for (uint32_t kb = 0; kb < nkb; ++kb) {
-        tile(kb, 0u, w0, w1);
-        tile(kb, 1u, w1, w0);
+    auto run_block = [&](uint32_t kb, auto has_next_c) {
+        constexpr bool kHasNext = decltype(has_next_c)::value;
+        tile(kb, PrefillHalf<0u>{}, std::true_type{}, has_next_c, w0, w1);
+        tile(kb, PrefillHalf<1u>{}, has_next_c, std::false_type{}, w1, w0);
         const float* const ws_kb = &s_ws[kb % 2u][ww * kPTW * 16u + (lane >> 4) * 8u];
-        const float* const as_kb = &s_as[kb % 2u][arow + frag_c(lane)];
-        float as_v[kPTA];
-#pragma unroll
-        for (uint32_t j = 0; j < kPTA; ++j) as_v[j] = as_kb[j * 16u];
 #pragma unroll
         for (uint32_t i = 0; i < kPTW; ++i) {
             const f4v ws0 = *(const f4v*)(ws_kb + i * 16u);
             const f4v ws1 = *(const f4v*)(ws_kb + i * 16u + 4u);
 #pragma unroll
             for (uint32_t j = 0; j < kPTA; ++j) {
-                const float as = as_v[j];
+                const float as = asv[j];
                 const float s0[4] = { as * ws0[0], as * ws0[1], as * ws0[2], as * ws0[3] };
                 const float s1[4] = { as * ws1[0], as * ws1[1], as * ws1[2], as * ws1[3] };
+                if constexpr (I8) {
+                    const i8v ri = __builtin_bit_cast(i8v, raw[i][j]);
 #pragma unroll
-                for (uint32_t t = 0; t < 4; ++t) {
-                    const float r0 = I8 ? (raw[i][j][t] - kI8BiasF) : raw[i][j][t];
-                    const float r1 = I8 ? (raw[i][j][4u + t] - kI8BiasF) : raw[i][j][4u + t];
-                    out[i][j][t] = __builtin_fmaf(r0, s0[t], out[i][j][t]);
-                    out[i][j][4u + t] = __builtin_fmaf(r1, s1[t], out[i][j][4u + t]);
+                    for (uint32_t t = 0; t < 4; ++t) {
+                        out[i][j][t] = __builtin_fmaf((float)ri[t], s0[t], out[i][j][t]);
+                        out[i][j][4u + t] = __builtin_fmaf((float)ri[4u + t], s1[t], out[i][j][4u + t]);
+                    }
+                } else {
+#pragma unroll
+                    for (uint32_t t = 0; t < 4; ++t) {
+                        out[i][j][t] = __builtin_fmaf(raw[i][j][t], s0[t], out[i][j][t]);
+                        out[i][j][4u + t] = __builtin_fmaf(raw[i][j][4u + t], s1[t], out[i][j][4u + t]);
+                    }
                 }
             }
+            if constexpr (kHasNext) {
+                if (i == 0u) st_a(s_a[0], pa);
+            }
         }
-    }
+    };
+
+    for (uint32_t kb = 0; kb + 1u < nkb; ++kb) run_block(kb, std::true_type{});
+    run_block(nkb - 1u, std::false_type{});
 
     uint32_t e_lane = lane;
     asm("" : "+v"(e_lane));
@@ -405,7 +504,7 @@ __device__ __forceinline__ void ktq_fp8_body(const Tile& p) {
 #endif
     if (by >= p.gn) return;
     uint32_t bm, bn;
-    raster(bx, by, bm, bn, p.gn);
+    raster(bx, by, bm, bn, p.gn, p.group_m);
     ktq_fp8_body_at<PWA, I8>(p, bm, bn);
 }
 

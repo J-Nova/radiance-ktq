@@ -106,21 +106,10 @@ static double nh_getf(const RadModelMeta* m, const char* key, double fallback) {
     return fallback;
 }
 
-static int check_not_ktqi(RadBuilder* b, const char* name) {
-    RadEncoding enc{};
-    if (rad_weight_encoding(b, name, &enc, nullptr, nullptr) == RAD_OK &&
-        ktqi_encoding_is(&enc)) {
-        fprintf(stderr, "radiance: nemotronh_ktq: '%s' must remain BF16/F32, not ktqi\n", name);
-        return RAD_E_DTYPE;
-    }
-    return RAD_OK;
-}
-
 static void slice_of(int64_t blocks, int world, int rank, int first, int64_t* lo, int64_t* hi) {
-    const int p = ((rank - first) % world + world) % world;
-    const int64_t base = blocks / world, extra = blocks % world;
-    *lo = p * base + std::min<int64_t>(p, extra);
-    *hi = *lo + base + (p < extra ? 1 : 0);
+    const Span s = split_span(blocks, world, ((rank - first) % world + world) % world);
+    *lo = s.first;
+    *hi = s.first + s.count;
 }
 
 static rad_op decl_ar(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false) {
@@ -221,7 +210,7 @@ struct MambaKTQ {
         if (wt_in_z.is_ktq && wt_in_xbc.is_ktq)
             RAD_ARCH_TRY(ktq_act_same("mamba ssm_in_z / ssm_in_xbc", l, { &wt_in_z, &wt_in_xbc }));
 
-        RAD_ARCH_TRY(check_not_ktqi(b, nm.f("blk.%d.ssm_dt.weight", l)));
+        RAD_ARCH_TRY(ktq_check_not_ktqi(b, nm.f("blk.%d.ssm_dt.weight", l), "nemotronh_ktq"));
         w_dt = decl_w(b, nm.f("blk.%d.ssm_dt.weight", l), RAD_BF16, { H, g.n_embd },
                       RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp);
         if (!w_dt) return RAD_E_INVAL;
@@ -1450,9 +1439,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (s.ff_shared > 0) {
         const int64_t sb = s.ff_shared / sg;
         if (sb % world) {
-            slice_of(sb, world, g.rank, 0, &sh_lo, &sh_hi);
-            sh_lo *= sg;
-            sh_hi *= sg;
+            const Span sh = split_span(sb, world, g.rank);
+            sh_lo = sh.first * sg;
+            sh_hi = (sh.first + sh.count) * sg;
             sh_w = sh_hi - sh_lo;
         }
     }
@@ -1585,7 +1574,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy_alt(b, nm.f("token_embd.weight"),
                               nm.ckpt("%s.embeddings.weight", m.bb_pre),
                               nm.ckpt("%s.embeddings.weight", alt_bb)));
-    RAD_ARCH_TRY(check_not_ktqi(b, nm.f("token_embd.weight")));
+    RAD_ARCH_TRY(ktq_check_not_ktqi(b, nm.f("token_embd.weight"), "nemotronh_ktq"));
     RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("%s", m.head_ckpt),
                               nm.ckpt("%s", alt_hd)));
     RAD_ARCH_TRY(map_copy_alt(b, nm.f("output_norm.weight"),
