@@ -607,12 +607,68 @@ void test_ktq_nt_prep_fused_and_mixed() {
     std::printf("  -> OK\n");
 }
 
+void test_ktq_aq_hybrid_cub_i8g128_mad_a8g128() {
+    std::printf("[TEST] Hybrid cub(i8g128) + mad(a8g128) shared-input KtqAq + RADIANCE_KTQ_PREFILL override...\n");
+    const int64_t K = 6656, qd = 2048, kvd = 128, max_tok = 2048;
+
+    RadEncoding enc_cub_q{}, enc_mad_kv{};
+    assert(ktqi_encoding_make(96, KTQI_CB_CUB, 0, qd, K, &enc_cub_q) == RAD_OK);
+    assert(ktqi_encoding_make(64, KTQI_CB_MAD, 0, kvd, K, &enc_mad_kv) == RAD_OK);
+
+    RadBuilder b{};
+    b.encs.push_back({ "blk.0.attn_q.weight", enc_cub_q });
+    b.encs.push_back({ "blk.0.attn_gate.weight", enc_cub_q });
+    b.encs.push_back({ "blk.0.attn_k.weight", enc_mad_kv });
+    b.encs.push_back({ "blk.0.attn_v.weight", enc_mad_kv });
+
+    rad_fake::MetaKV mkv(RadModelMeta{});
+    mkv.set("ktq.act.*", "a8g128");
+    setenv("RADIANCE_KTQ_PREFILL", "i8g128", 1);
+    KtqActScope act_scope(mkv.meta(), "test");
+
+    rad::ktq::KtqKernelOpts kopt{};
+    kopt.int8_verify = 1;
+    rad::ktq::KtqKernelOptsScope kopt_scope(&kopt);
+
+    KtqDenseWeight wq{}, wgate{}, wk{}, wv{};
+    assert(decl_ktq_weight(&b, "blk.0.attn_q.weight",    qd,  K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wq) == RAD_OK);
+    assert(decl_ktq_weight(&b, "blk.0.attn_gate.weight", qd,  K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wgate) == RAD_OK);
+    assert(decl_ktq_weight(&b, "blk.0.attn_k.weight",    kvd, K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wk) == RAD_OK);
+    assert(decl_ktq_weight(&b, "blk.0.attn_v.weight",    kvd, K, RAD_SHARD_NONE, rad::arch::grp_layer(0), 0, nullptr, &wv) == RAD_OK);
+
+    assert(std::strcmp(wq.act, "i8g128") == 0 && std::strcmp(wgate.act, "i8g128") == 0);
+    assert(std::strcmp(wk.act, "a8g128") == 0 && std::strcmp(wv.act, "a8g128") == 0);
+    assert(rad::ktq::ktq_act_same("attn", 0, { &wq, &wgate, &wk, &wv }) == RAD_OK);
+
+    const rad_weight w_g = rad::arch::decl_w(&b, "g", RAD_BF16, { K }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_layer(0));
+    const rad_weight w_post = rad::arch::decl_w(&b, "p", RAD_BF16, { K }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_layer(0));
+    const rad_buf b_x = rad::arch::decl_b(&b, "x", RAD_BF16, { max_tok, K });
+    const rad_buf b_res = rad::arch::decl_b(&b, "res", RAD_BF16, { max_tok, K });
+    const rad_buf b_h = rad::arch::decl_b(&b, "h", RAD_BF16, { max_tok, K });
+
+    KtqAqBuf abuf{ "aq", max_tok, ktq_aq_row_width({ { K, 4 } }), 0,
+                   "aq_xb", KTQI_AQ_XB_ISSUE_ROWS, ktq_aq_xb_row_width({ { K, 4 } }), 0,
+                   "aq_f16", 128, ktq_aq_f16_row_width({ { K, 4 } }), 0 };
+    KtqAq aq{};
+    assert(aq.declare(&b, max_tok, K, "rmsnorm", 1e-6, 1.0, RAD_BF16,
+                      { &wq, &wgate, &wk, &wv }, &abuf, b_x, 0, w_g, b_h) == RAD_OK);
+    assert(aq.op != 0 && aq.op_xb == 0 && aq.op_f16 != 0 && !aq.all_mad);
+    assert(aq.min_rows == 129 && aq.f16_min_rows == 1 && aq.f16_max_rows == 128);
+    aq.declare_sandwich(&b, &abuf, b_x, b_res, w_g, w_post, 0, 1e-6, 1.0, true, 1e-8);
+    assert(aq.op_sw != 0 && aq.op_xb_sw == 0 && aq.op_f16_sw != 0);
+    assert(aq.buf_at(1) == aq.aq_f16 && aq.buf_at(32) == aq.aq_f16 && aq.buf_at(129) == aq.aq);
+
+    unsetenv("RADIANCE_KTQ_PREFILL");
+    std::printf("  -> OK\n");
+}
+
 int main() {
     test_ktq_nt_prep_f16_and_env();
     test_ktq_nt_prep_fused_and_mixed();
     test_ktq_aq_and_nt_prep_coexistence();
     test_ktq_aq_form_f16();
     test_dflash2_fc_i8_sharding_hardening();
+    test_ktq_aq_hybrid_cub_i8g128_mad_a8g128();
     std::printf("ALL KTQI NT_PREP & DFLASH2 HARDENING ARCH TESTS PASSED\n");
     return 0;
 }
