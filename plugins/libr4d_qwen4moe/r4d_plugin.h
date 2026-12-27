@@ -12,7 +12,8 @@
 #include "r4d_args.h"
 
 enum {
-    R4D_PRIO_ONLY = 50,
+    R4D_PRIO_ONLY  = 50,
+    R4D_PRIO_QWEN4 = 600,
 };
 
 extern "C" {

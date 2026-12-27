@@ -218,29 +218,6 @@ extern "C" int r4d_shape_ds41_index_topk(const RadParam* p, int n_p, int opd, Ra
     }
 }
 
-extern "C" int r4d_shape_ds41_dspark_walk_step(const RadParam* p, int n_p, int opd, RadOpdDesc* out) {
-    const int64_t M     = sh_pint(p, n_p, "M");
-    const int64_t steps = sh_pint(p, n_p, "steps");
-    const int64_t R     = sh_pint(p, n_p, "rank");
-    const int64_t V     = sh_pint(p, n_p, "n_vocab");
-    const int64_t N     = sh_pint(p, n_p, "N");
-    const int64_t world = sh_pint(p, n_p, "world", 1);
-    const int64_t sh    = sh_pint(p, n_p, "succ_sharded", 0);
-    if (M <= 0 || steps <= 0 || R <= 0 || V <= 0 || world <= 0) return RAD_E_SHAPE;
-    switch (opd) {
-        case 0: set2d(out, RAD_F32,  M * steps, N); return RAD_OK;
-        case 1: set1d(out, RAD_I32,  M); return RAD_OK;
-        case 2: set2d(out, RAD_F32,  M, 4 * world); return RAD_OK;
-        case 3: set2d(out, RAD_BF16, V, R); return RAD_OK;
-        case 4: set2d(out, RAD_BF16, sh ? N : V, R); return RAD_OK;
-        case 5: set2d(out, RAD_F32,  M, 4); return RAD_OK;
-        case 6: set2d(out, RAD_I32,  M, steps); return RAD_OK;
-        case 7: set1d(out, RAD_F32,  4); return RAD_OK;
-        case 8: set1d(out, RAD_F32,  4); return RAD_OK;
-        default: return RAD_E_SHAPE;
-    }
-}
-
 extern "C" int r4d_shape_ds41_moe_gemm_q(const RadParam* p, int n_p, int opd, RadOpdDesc* out) {
     const int64_t M     = sh_pint(p, n_p, "M");
     const int64_t N     = sh_pint(p, n_p, "N");
@@ -268,33 +245,6 @@ extern "C" int r4d_shape_ds41_moe_gemm_q(const RadParam* p, int n_p, int opd, Ra
         case 7: set3d(out, RAD_U8,      ne / 2, n_odd, k_odd / 32); return RAD_OK;
         case 8: set2d(out, RAD_BF16,   T, maxN); return RAD_OK;
         case 9: set1d(out, RAD_I32,    1); return RAD_OK;
-        default: return RAD_E_SHAPE;
-    }
-}
-
-extern "C" int r4d_shape_ds41_swiglu_clamped_quant_fp8(const RadParam* p, int n_p, int opd,
-                                                       RadOpdDesc* out) {
-    const int64_t M = sh_pint(p, n_p, "M"), n = sh_pint(p, n_p, "n");
-    if (M <= 0 || n <= 0) return RAD_E_SHAPE;
-    switch (opd) {
-        case 0: set2d(out, RAD_BF16,   M, 2 * n); return RAD_OK;
-        case 1: set2d(out, RAD_F8E4M3, M, n); return RAD_OK;
-        case 2: set2d(out, RAD_F32,    M, (n + 127) / 128); return RAD_OK;
-        case 3: set2d(out, RAD_BF16,   M, n); return RAD_OK;
-        default: return RAD_E_SHAPE;
-    }
-}
-
-extern "C" int r4d_shape_ds41_rope_rt(const RadParam* p, int n_p, int opd, RadOpdDesc* out) {
-    const int64_t M   = sh_pint(p, n_p, "M");
-    const int64_t nh  = sh_pint(p, n_p, "n_head");
-    const int64_t hd  = sh_pint(p, n_p, "head_dim");
-    const int64_t rot = sh_pint(p, n_p, "rot");
-    if (M <= 0 || nh <= 0 || hd <= 0 || rot <= 0) return RAD_E_SHAPE;
-    switch (opd) {
-        case 0: set2d(out, RAD_BF16, M, nh * hd); return RAD_OK;
-        case 1: set2d(out, RAD_F32,  M, rot); return RAD_OK;
-        case 2: set1d(out, RAD_I32,  M); return RAD_OK;
         default: return RAD_E_SHAPE;
     }
 }

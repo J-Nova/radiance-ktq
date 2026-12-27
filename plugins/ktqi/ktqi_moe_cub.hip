@@ -16,7 +16,8 @@ template <class R>
 int ktqi_moe_launch_cub_f16(const KtqiMoe* a, void* stream) {
   const Ktqr4dGemm& g = a->q.g;
   const bool gate_up = a->gate_up != 0, up = a->up != 0, decode = a->rw == 16;
-  if (a->moe_mode != KTQI_MOE_MODE_F16 || ktqi_moe_acc_gather(a)) return RAD_E_UNSUPPORTED;
+  const bool acc_gather = ktqi_moe_acc_gather(a);
+  if (a->moe_mode != KTQI_MOE_MODE_F16 || (acc_gather && (gate_up || up))) return RAD_E_UNSUPPORTED;
   const int64_t m_est = ((int64_t)g.T + g.top_k - 1) / g.top_k;
   const bool use_chain = a->chain != 0 && m_est <= KTQI_MOE_CHAIN_MAX_M;
   if (gate_up && up) return RAD_E_INVAL;
@@ -47,20 +48,22 @@ int ktqi_moe_launch_cub_f16(const KtqiMoe* a, void* stream) {
   KtqiMoe q;
   std::memcpy(&q, a, sizeof q);
   if (rk_compact) q.q.g.rk.cb_step = 1;
-  q.ew_pitch = 0;
-  if (!q.ew) q.ew_f32 = 0;
+  if (!acc_gather) {
+    q.ew_pitch = 0;
+    if (!q.ew) q.ew_f32 = 0;
+  }
   const int prc = ktqi_moe_units_prep_go_ssuh(&q, stream);
   if (prc != RAD_OK) return prc;
 
   const int nkb = is_rk ? (((g.n_class == -1) ? g.rk.fixed_dim : g.rk.max_W) / 128)
                         : (min_cols / 128);
   int dng = 1;
-  if (!gate_up && !up && decode && !rk_compact && ncb >= 16) {
+  if (!gate_up && !up && decode && !acc_gather && !rk_compact && ncb >= 16) {
     const int64_t total_wgs = (int64_t)ncb * q.max_units;
     if (total_wgs >= 1024) dng = 4;
     else if (total_wgs >= 512) dng = 2;
   }
-  bool ks = decode && (gate_up || up || dng == 1) &&
+  bool ks = decode && !acc_gather && (gate_up || up || dng == 1) &&
             q.q.ksn > 1 && q.q.ksn <= nkb && q.q.part &&
             (int64_t)ncb * q.max_units <= KTQI_MOE_KCTR_N;
   if (ks && !(q.q.kctr = ktqi_kctr_for_shared(stream, g.y))) ks = false;
@@ -95,6 +98,12 @@ int ktqi_moe_launch_cub_f16(const KtqiMoe* a, void* stream) {
     return dim3(n_wg, 1u, 1u);
   };
 
+  if (acc_gather) {
+    const dim3 gr_acc = rk_compact ? rk_grid((uint64_t)(uint32_t)q.max_units * gx1) : grid1;
+    return hipLaunchKernel(moe_f16_acc_fn<R>(decode), gr_acc, block, args, smem, st) == hipSuccess
+               ? RAD_OK
+               : RAD_E_DEVICE;
+  }
   const dim3 gr_f16 = rk_compact
       ? rk_grid((uint64_t)(uint32_t)q.max_units * gx1 * (ks ? gzks : 1u))
       : (ks ? grid_ks : (dng > 1 ? grid_dn : grid1));

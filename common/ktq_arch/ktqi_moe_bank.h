@@ -595,7 +595,7 @@ struct KtqiMoeBank {
     }
 
     /* Optional fused down + deterministic int32 fixed-point gather + shared/HyperConn write op
-     * (`moe_ktq_down_gather`). Single-cohort parity-ordered `dn[0..2]` tables only. */
+     * (`moe_ktq_down_gather`). Single-cohort parity-ordered `dn[0..2]` tables only (`mad` or `cub`). */
     rad_op declare_down_gather(RadBuilder* b, int64_t n_local, int64_t top_k, int64_t rows,
                                int64_t D, int64_t F, int64_t hc, bool sig,
                                rad_buf buf_h, rad_buf buf_sorted, rad_buf buf_eoff,
@@ -603,9 +603,11 @@ struct KtqiMoeBank {
                                rad_buf buf_inj, rad_buf buf_hc_h) const {
         const char* env = std::getenv("RADIANCE_KTQ_DOWN_GATHER");
         if (env && env[0] == '0' && !env[1]) return 0;
-        if (cohorts.size() > 1) return 0;
-        if (!cb[0] || !cb[1] || std::strcmp(cb[0], "mad") != 0 || std::strcmp(cb[1], "mad") != 0)
-            return 0;
+        if (cohorts.size() != 1) return 0;
+        auto cb_ok = [](const char* s) {
+            return s && (std::strcmp(s, "mad") == 0 || std::strcmp(s, "cub") == 0);
+        };
+        if (!cb_ok(cb[0]) || !cb_ok(cb[1])) return 0;
         if (ncls != 2 || !rad_op_declared(b, KTQI_OP_MOE_DNG) || n_local < 2 || n_local % 2) return 0;
         if (dn[0].empty() || dn[1].empty() || dn[2].empty()) return 0;
         const int64_t half = n_local / 2;
@@ -619,11 +621,11 @@ struct KtqiMoeBank {
             RAD_RANGE("M", 1, rows), RAD_INT("N", D), RAD_INT("K", F),
             RAD_INT("n_expert", n_local), RAD_INT("top_k", top_k),
             RAD_STR("dtype", rate[1]), RAD_STR("codebook", cb[1]),
-            RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", 1),
+            RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", cohorts[0].h_rot),
             RAD_INT("hc", hc), RAD_STR("act", sig ? "sigmoid" : "none"),
         };
-        const rad_op op = rad_decl_op(b, KTQI_OP_MOE_DNG, dp.data(), (int)dp.size(),
-                                      tab.data(), (int)tab.size());
+        const rad_op op = rad_decl_op_optional(b, KTQI_OP_MOE_DNG, dp.data(), (int)dp.size(),
+                                               tab.data(), (int)tab.size());
         if (!op || !rad_op_resolved(b, op)) return 0;
         std::vector<rad_buf> rd = { buf_h, buf_sorted, buf_eoff, buf_ew };
         if (buf_sh && buf_sg) { rd.push_back(buf_sh); rd.push_back(buf_sg); }

@@ -8,7 +8,7 @@
  * Computes rank keys on the fly from rank[OWN] + kept bitmask instead of holding a 64-bit
  * key[OWN] array in VGPRs so 512-expert (OWN=16) 1024-thread workgroups stay at 0 spills.
  */
-#include "r4d_chain.h"
+#include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"

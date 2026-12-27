@@ -60,22 +60,12 @@ int     r4d_rad_ds41_index_topk_512(const RadArgs* a, RadStream s);
 int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs* a);
 int     r4d_shape_ds41_index_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Chained DSpark full-vocabulary Markov walk step. */
-int r4d_rad_ds41_dspark_walk_step(const RadArgs* a, RadStream s);
-int r4d_shape_ds41_dspark_walk_step(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
-
-/* Chained persistent direct-dot MXFP4 MoE decode and clamped SwiGLU FP8 quant. */
+/* Chained persistent direct-dot MXFP4 MoE decode. */
 int r4d_rad_ds41_moe_mxfp4_decode(const RadArgs* a, RadStream s);
 int r4d_shape_ds41_moe_gemm_q(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_ds41_layout_moe_mxfp4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                               const int* sel, const RadTensor* planes, int n_planes,
                               RadLayout* out);
-int r4d_rad_ds41_swiglu_clamped_quant_fp8(const RadArgs* a, RadStream s);
-int r4d_shape_ds41_swiglu_clamped_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
-
-/* Prefill fast path: vectorized rope_rows_roundtrip. */
-int r4d_rad_ds41_rope_rt_prefill(const RadArgs* a, RadStream s);
-int r4d_shape_ds41_rope_rt(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* Host-safe all-gather dtype helpers shared between shapes and launcher (r4d_ar_dtype_code lives
  * in common/r4d/r4d_args.h). */

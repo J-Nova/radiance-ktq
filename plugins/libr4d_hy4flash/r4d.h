@@ -20,6 +20,13 @@ int r4d_ar_ihc_junction_2rank(long peer_scratch, long my_scratch, long peer_flag
                               long jparts, const void* jv, long stream, int nblocks,
                               int drain, int acq, long stage, int chain, int coded);
 
+// 4-rank exact one-shot all-reduce fused with rmsnorm_ihc_junction (r4d_ar_ihc_junction.hip).
+int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                              long peer_flags0, long peer_flags1, long peer_flags2,
+                              long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                              const void* jv, int rank, long stream, int nblocks, int drain,
+                              int acq, int pub, int chain, long gate, long gate_ctr, int host);
+
 #ifdef __cplusplus
 }
 #endif

@@ -433,6 +433,10 @@ static int64_t scratch_bytes(const KtqiMoeGeom* g, int64_t T, const KtqiMoeInst*
         ? ktqi_moe_rk_unit_bytes(T, g->n_expert, 16 * pre_mt, g->y_cols / 128)
         : ktqi_moe_unit_bytes(T, g->n_expert, 16 * pre_mt);
     if (g->op == KTQI_MOE_DOWN_GATHER || g->op == KTQI_MOE_DN_RKG) {
+        if (g->cb == KTQI_CB_CUB) {
+            const int64_t reg_b = region_bytes(g, T, KTQI_MOE_MODE_F16);
+            return (u16 > upre ? u16 : upre) + reg_b + ktqi_moe_acc_bytes(g->M, g->y_cols) + ktqi_moe_ovf_bytes();
+        }
         int64_t reg_b = region_bytes(g, T, KTQI_MOE_MODE_I8);
         if (g->h_rot && opt->h_a8) {
             const int64_t t_dec = down_decode_max_T(g, T);
@@ -845,7 +849,8 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     if (sh) {
         if (sh->rank < 2 || sh->stride[sh->rank - 1] != 1 || sg->rank < 1 || sg->stride[sg->rank - 1] != 1)
             return RAD_E_STRIDE;
-        if (rad_tensor_rows(sh) < M || rad_tensor_lastdim(sh) != g.y_cols || rad_tensor_rows(sg) < M) return RAD_E_SHAPE;
+        const int64_t sg_rows = sg->rank >= 2 ? rad_tensor_rows(sg) : sg->shape[0];
+        if (rad_tensor_rows(sh) < M || rad_tensor_lastdim(sh) != g.y_cols || sg_rows < M) return RAD_E_SHAPE;
         shp = rad_tensor_row_pitch(sh);
         sgp = sg->rank >= 2 ? rad_tensor_row_pitch(sg) : 1;
         if (!rad_ptr_aligned(sh->data, 16) || (shp * 2) % 16) return RAD_E_ALIGN;
@@ -883,9 +888,12 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
 
     KtqiMoeInst opt;
     moe_resolve_opts(a, &opt);
+    const int is_cub = g.cb == KTQI_CB_CUB;
+    if (is_cub && (opt.mode == KTQI_MOE_MODE_DOT || opt.mode == KTQI_MOE_MODE_I8))
+        return RAD_E_UNSUPPORTED;
     int rw = form_rw(T, g.top_k, g.n_expert, 0);
     const int is_prefill = rw != 16;
-    if (is_prefill && opt.i8_wide_mult > 0 && T >= (int64_t)opt.i8_wide_mult * g.n_expert) {
+    if (!is_cub && is_prefill && opt.i8_wide_mult > 0 && T >= (int64_t)opt.i8_wide_mult * g.n_expert) {
         rw = ktqi_moe_rw_i8(0);
         if (g.K >= 768 && opt.bm128_mult > 0 && g.n_expert > 0 &&
             T >= (int64_t)opt.bm128_mult * g.n_expert)
@@ -895,12 +903,14 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     /* Match fill()'s producer mode resolution: gate_up / up only wrote compact a8g128 into h
      * during I8 prefill (never on decode, F16, or DOT). */
     const int raw_mode = opt.mode;
-    const int prod_mode = raw_mode == KTQI_MOE_MODE_AUTO
-        ? moe_auto_pick(g.K, g.y_cols, T, g.n_expert, is_prefill)
-        : raw_mode;
-    const int down_h_a8 = opt.h_a8 && g.h_rot && is_prefill && prod_mode == KTQI_MOE_MODE_I8;
+    const int prod_mode = is_cub ? KTQI_MOE_MODE_F16
+                        : (raw_mode == KTQI_MOE_MODE_AUTO
+                               ? moe_auto_pick(g.K, g.y_cols, T, g.n_expert, is_prefill)
+                               : raw_mode);
+    const int down_h_a8 = !is_cub && opt.h_a8 && g.h_rot && is_prefill && prod_mode == KTQI_MOE_MODE_I8;
+    const int dng_mode = is_cub ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
     const int64_t ub = ktqi_moe_unit_bytes(T, g.n_expert, rw);
-    const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, KTQI_MOE_MODE_I8);
+    const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, dng_mode);
     const int64_t acc_b = ktqi_moe_acc_bytes(M, g.y_cols);
     const int64_t ovf_b = ktqi_moe_ovf_bytes();
     const int64_t need = ub + reg_b + acc_b + ovf_b;
@@ -917,7 +927,7 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     q->max_units = (int32_t)max_u;
     q->rot = !g.h_rot;
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) + (uint32_t)g.top_k - 1u) / (uint32_t)g.top_k) : 0u;
-    q->moe_mode = KTQI_MOE_MODE_I8;
+    q->moe_mode = dng_mode;
     q->h_a8 = down_h_a8;
 
     d->x = x->data;
@@ -926,7 +936,22 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     d->off = (const int32_t*)to->data;
     d->x_pitch = xp;
     d->y_pitch = y ? yp : g.y_cols;
-    if (down_h_a8) {
+    if (is_cub) {
+        if (q->rot) {
+            const int64_t xrs = g.K * 2;
+            if (xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
+            q->xr_stride = (uint32_t)xrs;
+            d->xr = (char*)a->scratch + ub;
+            d->xr_pitch = g.K;
+            if ((int64_t)T * d->xr_pitch * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;
+        } else {
+            const int64_t xrs = xp * 2;
+            q->xr_stride = xrs <= 0xFFFFFFFFLL ? (uint32_t)xrs : 0u;
+            d->xr = (void*)x->data;
+            d->xr_pitch = xp;
+            if ((int64_t)T * d->xr_pitch * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;
+        }
+    } else if (down_h_a8) {
         if (!rad_ptr_aligned(x->data, 16) || (xp * 2) % 16) return RAD_E_ALIGN;
         const int64_t xrs = xp * 2;
         if (xrs <= 0 || xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
@@ -1284,7 +1309,8 @@ static int fill_dnrkg(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     }
     if (sg) {
         if (sg->rank < 1 || sg->stride[sg->rank - 1] != 1) return RAD_E_STRIDE;
-        if (rad_tensor_rows(sg) < M) return RAD_E_SHAPE;
+        const int64_t sg_rows = sg->rank >= 2 ? rad_tensor_rows(sg) : sg->shape[0];
+        if (sg_rows < M) return RAD_E_SHAPE;
         sgp = sg->rank >= 2 ? rad_tensor_row_pitch(sg) : 1;
     }
     if (inj) {
@@ -1446,8 +1472,9 @@ int ktqi_moe_dng_launch(const RadArgs* a, RadStream s) {
     KtqiMoeFinalize fin;
     const int rc = fill_dng(a, &q, &fin);
     if (rc != RAD_OK) return rc;
-    if (q.q.cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
-    const int lrc = ktqi_launch_moe_mad(&q, s);
+    int lrc = RAD_E_UNSUPPORTED;
+    if (q.q.cb == KTQI_CB_MAD) lrc = ktqi_launch_moe_mad(&q, s);
+    else if (q.q.cb == KTQI_CB_CUB) lrc = ktqi_launch_moe_cub(&q, s);
     if (lrc != RAD_OK) return lrc;
     return ktqi_launch_moe_finalize(&fin, s);
 }
@@ -1456,8 +1483,9 @@ int ktqi_moe_dnrkg_launch(const RadArgs* a, RadStream s) {
     KtqiMoeFinalize fin;
     const int rc = fill_dnrkg(a, &q, &fin);
     if (rc != RAD_OK) return rc;
-    if (q.q.cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
-    const int lrc = ktqi_launch_moe_mad(&q, s);
+    int lrc = RAD_E_UNSUPPORTED;
+    if (q.q.cb == KTQI_CB_MAD) lrc = ktqi_launch_moe_mad(&q, s);
+    else if (q.q.cb == KTQI_CB_CUB) lrc = ktqi_launch_moe_cub(&q, s);
     if (lrc != RAD_OK) return lrc;
     return ktqi_launch_moe_finalize(&fin, s);
 }

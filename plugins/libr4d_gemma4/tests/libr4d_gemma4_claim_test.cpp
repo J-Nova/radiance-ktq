@@ -105,8 +105,8 @@ int main(int argc, char** argv) {
 
     const int ns = sc_count();
     const int nk = k_count();
-    assert(ns == 12);
-    assert(nk == 40);  /* 35 base + 5 _host twins */
+    assert(ns == 13);
+    assert(nk == 56);  /* 51 base + 5 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
         }
     }
     assert(n_coll == 10);
-    assert(n_attn_scratch == 20);
+    assert(n_attn_scratch == 36);
     assert(p2p_ar.size() == 5 && host_ar.size() == 5);
     for (const auto& kv : p2p_ar) {
         const auto it = host_ar.find(kv.first + "_host");
@@ -234,6 +234,15 @@ int main(int argc, char** argv) {
 
         const RadKernelInfo* gm = by_name["g4_gemm_bf16_mvm"];
         assert(gm && gm->priority == R4D_PRIO_G4 && gm->layout == nullptr);
+        const RadConstraint* cn = find_constraint(gm, "N");
+        assert(cn != nullptr);
+        int has_n_le_1024 = 0;
+        for (int ci = 0; ci < gm->n_constraints; ++ci) {
+            if (std::strcmp(gm->constraints[ci].key, "N") == 0 &&
+                gm->constraints[ci].op == RAD_C_LE && gm->constraints[ci].ival == 1024)
+                ++has_n_le_1024;
+        }
+        assert(has_n_le_1024 == 1);
         RadParam pgm[] = {
             RAD_INT("M", 8), RAD_INT("N", 1024), RAD_INT("K", 5376), RAD_STR("dtype", "bf16"),
         };
@@ -270,12 +279,19 @@ int main(int argc, char** argv) {
             assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
         }
 
-        /* h512 decode rows sit at priority 55 (above WINDOW=50, below PREFILL=60). */
+        /* h512 decode/verify rows sit at priority 65 with q_len 1..64 so stock serves q_len > 64 prefill. */
         for (const char* nm : { "g4_attn_qrow_h512_gqa16_i8", "g4_attn_qrow_h512_gqa8_bf16",
                                 "g4_attn_qrow_h512_gqa8_i8", "g4_attn_qrow_h512_gqa4_bf16",
-                                "g4_attn_qrow_h512_gqa4_i8" }) {
+                                "g4_attn_qrow_h512_gqa4_i8", "g4_attn_qrow_h512_gqa2_bf16",
+                                "g4_attn_qrow_h512_gqa2_i8" }) {
             const RadKernelInfo* k = by_name[nm];
-            assert(k != nullptr && k->priority == R4D_PRIO_G4_ATTN_H512);
+            assert(k != nullptr && k->priority == R4D_PRIO_G4_ATTN_H512 && k->priority > 60);
+            const RadConstraint* cq = find_constraint(k, "q_len");
+            assert(cq != nullptr && cq->op == RAD_C_GE && cq->ival == 1);
+            int n_qlen_c = 0;
+            for (int ci = 0; ci < k->n_constraints; ++ci)
+                if (std::strcmp(k->constraints[ci].key, "q_len") == 0) ++n_qlen_c;
+            assert(n_qlen_c == 2);
         }
         const RadKernelInfo* h512 = by_name["g4_attn_qrow_h512_gqa16_i8"];
         RadParam pa[] = {
@@ -288,6 +304,44 @@ int main(int argc, char** argv) {
         assert(h512->opd_shape(pa, 11, 0, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 8192);
         assert(h512->opd_shape(pa, 11, 1, &d) == RAD_OK && d.dtype == RAD_I8 && d.shape[3] == 1028);
         assert(h512->opd_shape(pa, 11, 7, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 8192);
+
+        /* Tree verify rows (attn_paged_qrow_tree) sit above stock scalar fallback with q_len 1..64. */
+        for (const char* nm : { "g4_attn_qrow_tree_h256_gqa4w_bf16", "g4_attn_qrow_tree_h256_gqa4w_i8",
+                                "g4_attn_qrow_tree_h256_gqa8w_bf16", "g4_attn_qrow_tree_h256_gqa8w_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && std::strcmp(k->op, "attn_paged_qrow_tree") == 0);
+            assert(k->priority == R4D_PRIO_G4_ATTN_DEC);
+            const RadConstraint* cw = find_constraint(k, "window");
+            assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
+            int n_qlen_c = 0;
+            bool has_le64 = false;
+            for (int ci = 0; ci < k->n_constraints; ++ci) {
+                if (std::strcmp(k->constraints[ci].key, "q_len") == 0) {
+                    ++n_qlen_c;
+                    if (k->constraints[ci].op == RAD_C_LE && k->constraints[ci].ival == 64) has_le64 = true;
+                }
+            }
+            assert(n_qlen_c == 2 && has_le64);
+        }
+        for (const char* nm : { "g4_attn_qrow_tree_h512_gqa16_bf16", "g4_attn_qrow_tree_h512_gqa16_i8",
+                                "g4_attn_qrow_tree_h512_gqa8_bf16",  "g4_attn_qrow_tree_h512_gqa8_i8",
+                                "g4_attn_qrow_tree_h512_gqa4_bf16",  "g4_attn_qrow_tree_h512_gqa4_i8",
+                                "g4_attn_qrow_tree_h512_gqa2_bf16",  "g4_attn_qrow_tree_h512_gqa2_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && std::strcmp(k->op, "attn_paged_qrow_tree") == 0);
+            assert(k->priority == R4D_PRIO_G4_ATTN_H512);
+            int n_qlen_c = 0;
+            bool has_le64 = false;
+            for (int ci = 0; ci < k->n_constraints; ++ci) {
+                if (std::strcmp(k->constraints[ci].key, "q_len") == 0) {
+                    ++n_qlen_c;
+                    if (k->constraints[ci].op == RAD_C_LE && k->constraints[ci].ival == 64) has_le64 = true;
+                }
+            }
+            assert(n_qlen_c == 2 && has_le64);
+        }
+        const RadKernelInfo* ht = by_name["g4_attn_qrow_tree_h512_gqa16_i8"];
+        assert(ht->opd_shape(pa, 11, 8, &d) == RAD_OK && d.dtype == RAD_I32 && d.rank == 1 && d.shape[0] == 8);
 
         /* Verify g4_ar_sandwich_rmsnorm_rot ktqi.f16.vec suh layout hooks and shapes. */
         const RadKernelInfo* ar_rot = by_name["g4_ar_sandwich_rmsnorm_rot_2rank_bf16"];
@@ -321,6 +375,6 @@ int main(int argc, char** argv) {
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_gemma4_claim_test (12 schemas, 40 chained kernels [35+5 host], 10 collectives [abi=2])\n");
+    std::printf("PASS libr4d_gemma4_claim_test (13 schemas, 56 chained kernels [51+5 host], 10 collectives [abi=2])\n");
     return 0;
 }

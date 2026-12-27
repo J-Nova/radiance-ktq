@@ -171,7 +171,7 @@ struct NemoLinKTQ : LinearQ {
         ktq_w.codebook = cb;
         ktq_w.cb_name = ktqi_codebook_name(cb);
         if (rad::ktq::ktq_act_of(wn, ktq_w.act) != RAD_OK) return RAD_E_FORMAT;
-        if (!rad::ktq::ktq_grid_cb(cb) && !rad::ktq::ktq_act_is_fp8_str(ktq_w.act)) {
+        if (!rad::ktq::ktq_grid_cb(cb) && !rad::ktq::ktq_act_is_twopass_prefill_str(ktq_w.act)) {
             std::snprintf(ktq_w.act, sizeof ktq_w.act, "f16");
         }
 

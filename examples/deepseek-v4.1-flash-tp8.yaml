@@ -5,8 +5,11 @@
 #   - BF16 Vision tower + Engram host/VRAM tables + DSpark native MXFP4 drafter (block size 5).
 #   - Places libr4d_deepseek41 ahead of stock libr4d so 8-rank chained P2P collectives, fused
 #     ar_gather_mhc_post_collapse_rmsnorm, Q8_0 paired q_a+kv_g WMMA, fused window KV store,
-#     streamed 8-key FP8 index_score, register-held top-512 index_topk, chained DSpark walk,
-#     chained MXFP4 MoE decode, and vectorized prefill kernels activate automatically.
+#     streamed 8-key FP8 index_score, register-held top-512 index_topk, and chained
+#     MXFP4 MoE decode kernels activate automatically (DSpark walk uses stock libr4d).
+#
+# Plugin options (set under plugin-options.deepseek41_ktq if needed):
+#   engram-placement: auto     (auto | disk | ram | vram for ktq_eblock Engram tables)
 #
 # Recommended environment variables for TP8 on 8x R9700:
 #   RADIANCE_DS41_ETP=1        (4-class _mod4 ETP for KTQ routed experts, 512 -> 64/card)

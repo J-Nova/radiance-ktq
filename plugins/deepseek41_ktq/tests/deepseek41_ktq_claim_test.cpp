@@ -39,8 +39,10 @@ void check_probe(void* h) {
 
     RadArchProbe p_text{};
     check(probe_fn(&base, &p_text) == RAD_OK && p_text.shape_probe_ok == 1 &&
-          p_text.chain_pays == RAD_CHAIN_ALWAYS,
-          "rad_arch_probe text-only succeeds with chain_pays=RAD_CHAIN_ALWAYS");
+          p_text.chain_pays == RAD_CHAIN_ALWAYS && p_text.kv_fp8_ok == 1 &&
+          p_text.ckpt_snap_ok == 1 && p_text.control_vector_ok == 1 &&
+          p_text.control_vector_glp && std::string(p_text.control_vector_glp) == "dsv41",
+          "rad_arch_probe text-only succeeds with chain_pays, kv_fp8_ok, ckpt_snap_ok, and GLP dsv41");
 }
 
 void verify_so(const std::string& so) {
@@ -83,6 +85,22 @@ void verify_so(const std::string& so) {
     check(multi_fn != nullptr && multi_fn() == 1, "rad_arch_multi_instance == 1");
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
+    const auto opt_cnt_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_plugin_option_count"));
+    const auto opt_at_fn = reinterpret_cast<const RadOptionSpec* (*)(int)>(
+        dlsym(h, "rad_plugin_option_at"));
+    check(opt_cnt_fn != nullptr && opt_at_fn != nullptr, "rad_plugin_option_{count,at} present");
+    if (opt_cnt_fn && opt_at_fn) {
+        check(opt_cnt_fn() == 1, "rad_plugin_option_count == 1");
+        const RadOptionSpec* o0 = opt_at_fn(0);
+        check(o0 != nullptr && o0->key && std::string(o0->key) == "engram-placement" &&
+              o0->type == RAD_OPT_ENUM && o0->deflt && std::string(o0->deflt) == "auto" &&
+              o0->n_values == 4 && o0->values &&
+              std::string(o0->values[0]) == "auto" && std::string(o0->values[1]) == "disk" &&
+              std::string(o0->values[2]) == "ram" && std::string(o0->values[3]) == "vram",
+              "option 0 is engram-placement enum {auto,disk,ram,vram} default auto");
+        check(opt_at_fn(-1) == nullptr && opt_at_fn(1) == nullptr,
+              "rad_plugin_option_at out-of-range == nullptr");
+    }
     check_probe(h);
     dlclose(h);
 }

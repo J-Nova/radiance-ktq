@@ -963,16 +963,19 @@ static void test_mad() {
         std::printf("M4 mad dispatch by rows: %d wrong\n", bad);
     }
     if (WCACHE_HITS && WCACHE_MISSES && WCACHE_RESET && FREED) {
-        // M5: top-of-scratch decoded plane cache across 2-slice interleaved gate_up + down (A8 and T2)
+        // M5: top-of-scratch decoded plane cache across 2-slice interleaved gate_up + down (A8, T2, FP8G, I8G)
         int bad = 0;
-        for (int mode = 0; mode < 2; ++mode) {
+        for (int mode = 0; mode < 4; ++mode) {
             const RadKernelInfo* row = mode == 0 ? RA : RF;
-            const char* ac = mode == 0 ? "a8g128" : "f16";
+            const char* ac = mode == 0 ? "a8g128" : mode == 1 ? "f16" : mode == 2 ? "fp8g128" : "i8g128";
+            const int cb_m5 = mode < 2 ? KTQI_CB_MAD : KTQI_CB_CUB;
+            const char* cb_s = mode < 2 ? "mad" : "cub";
+            const int m_gu = mode < 2 ? 58 : 88, m_dn = mode < 2 ? 64 : 112;
             const int M = 512, N_gu = 1024, K_gu = 512, N_dn = 512, K_dn = 512;
-            Weight w_gu = make_weight(58, KTQI_CB_MAD, N_gu, K_gu, true);
-            Weight w_dn = make_weight(64, KTQI_CB_MAD, N_dn, K_dn, false);
-            Params p_gu_ref(1024, N_gu, K_gu, rate_s(58).c_str(), "mad", ac);
-            Params p_dn_ref(1024, N_dn, K_dn, rate_s(64).c_str(), "mad", ac);
+            Weight w_gu = make_weight(m_gu, cb_m5, N_gu, K_gu, true);
+            Weight w_dn = make_weight(m_dn, cb_m5, N_dn, K_dn, false);
+            Params p_gu_ref(1024, N_gu, K_gu, rate_s(m_gu).c_str(), cb_s, ac);
+            Params p_dn_ref(1024, N_dn, K_dn, rate_s(m_dn).c_str(), cb_s, ac);
             Params p_gu_wc = p_gu_ref, p_dn_wc = p_dn_ref;
             p_gu_wc.p.push_back(RAD_INT("wcache", 1));
             p_dn_wc.p.push_back(RAD_INT("wcache", 1));
@@ -1026,7 +1029,7 @@ static void test_mad() {
             const auto wc_b_gu = run_shared(p_gu_wc, w_gu, d_gu, xb_gu);
             const auto wc_b_dn = run_shared(p_dn_wc, w_dn, d_dn, xb_dn);
             const uint64_t m_after_b = WCACHE_MISSES(), h_after_b = WCACHE_HITS();
-            FREED(d_gu.rec, (int64_t)(N_gu / 16) * ktqi_row_words(K_gu, 58) * 4);
+            FREED(d_gu.rec, (int64_t)(N_gu / 16) * ktqi_row_words(K_gu, m_gu) * 4);
             const auto wc_c_gu = run_shared(p_gu_wc, w_gu, d_gu, xa_gu);
             const uint64_t m_after_c = WCACHE_MISSES();
 
@@ -1260,6 +1263,98 @@ static void test_fp8() {
             ci.act = g.first; ci.group = g.second;
             ci.r = Run{300, RAD_BF16, RAD_F32, 0, false}; ci.planes = true; ci.exact = true;
             go(ci, std::string("F cub ") + g.first + " K 1024");
+        }
+        // Issue #554: producer-packed KTQI_OPD_AQ (ktqi_actq 3 planes -> cub i8g128 stacked mats=2 planes 1..2)
+        // matches standalone i8g128 byte for byte, plus KTQI_I8_MIN_ROWS=65 at M=64/65/96 with chain=1 parity.
+        {
+            const RadKernelInfo* RQ = nullptr;
+            auto cnt = (int (*)())dlsym(PH, "rad_kernel_count");
+            auto at = (const RadKernelInfo* (*)(int))dlsym(PH, "rad_kernel_at");
+            for (int i = 0; cnt && at && i < cnt(); ++i)
+                if (!std::strcmp(at(i)->name, "ktqi_actq")) RQ = at(i);
+            ++n;
+            if (!expect(RQ != nullptr, "F found ktqi_actq")) {
+                ++bad;
+            } else {
+                const int M = 300, N = 512, K = 512, m = 112;
+                Weight w0 = make_weight(96, KTQI_CB_CUB, 256, K, false);
+                Weight wgu = make_weight(m, KTQI_CB_CUB, N, K, true);
+                Params p0(512, 256, K, rate_s(96).c_str(), "cub", "i8g128");
+                Params pgu_ref(512, N, K, rate_s(m).c_str(), "cub", "i8g128");
+                Dev d0, dgu;
+                store_weight(RF, w0, p0, &d0);
+                store_weight(RF, wgu, pgu_ref, &dgu);
+                const Run run{M, RAD_BF16, RAD_BF16, 0, false};
+                Xin x;
+                make_x(run, K, &x);
+                Out o_ref = launch(RF, pgu_ref, wgu, dgu, run, x, false);
+
+                const int64_t rb = ktqi_aq_row_bytes(K, 3);
+                void* d_aq = nullptr;
+                HIPCHECK(hipMalloc(&d_aq, (size_t)M * rb));
+                RadTensor taq[KTQI_AQ_N_OPD]{};
+                taq[KTQI_AQ_X] = tensor(x.dev, RAD_BF16, M, K, x.pitch);
+                taq[KTQI_AQ_S0] = tensor(d0.suh, RAD_F16, 1, K);
+                taq[KTQI_AQ_S0 + 1] = tensor(dgu.suh, RAD_F16, 1, K);
+                taq[KTQI_AQ_S0 + 2] = tensor(dgu.suh1, RAD_F16, 1, K);
+                taq[KTQI_AQ_OUT] = tensor(d_aq, RAD_U8, M, rb, rb);
+                RadParam paq[3] = { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("planes", 3) };
+                RadArgs aaq{};
+                aaq.t = taq; aaq.n_t = KTQI_AQ_N_OPD; aaq.p = paq; aaq.n_p = 3; aaq.world_size = 1;
+                const int rc_aq = RQ->launch(&aaq, nullptr);
+
+                Params pgu_aq = pgu_ref;
+                pgu_aq.p.push_back(RAD_INT("aq_plane", 1));
+                pgu_aq.p.push_back(RAD_INT("aq_planes", 3));
+                RadTensor t7[7]{};
+                t7[0] = tensor(x.dev, RAD_BF16, M, K, x.pitch);
+                t7[1] = tensor(dgu.rec, KTQI_DT_TILES, N / 16, ktqi_row_words(K, m));
+                t7[2] = tensor(dgu.suh, RAD_F16, 1, K);
+                t7[3] = tensor(dgu.svh, RAD_F16, N, 1);
+                t7[4] = tensor(dgu.suh1, RAD_F16, 1, K);
+                void* dy = nullptr;
+                HIPCHECK(hipMalloc(&dy, (size_t)M * N * 2));
+                t7[5] = tensor(dy, RAD_BF16, M, N);
+                t7[6] = tensor(d_aq, RAD_U8, M, rb, rb);
+                RadArgs ag{};
+                ag.t = t7; ag.n_t = 7; ag.p = pgu_aq.p.data(); ag.n_p = (int)pgu_aq.p.size(); ag.world_size = 1;
+                const int64_t sb = RF->scratch(&ag);
+                void* sc = nullptr;
+                HIPCHECK(hipMalloc(&sc, (size_t)sb));
+                ag.scratch = sc; ag.scratch_bytes = sb;
+                const int rc_g = RF->launch(&ag, nullptr);
+                HIPCHECK(hipDeviceSynchronize());
+                std::vector<char> y_aq((size_t)M * N * 2);
+                HIPCHECK(hipMemcpy(y_aq.data(), dy, y_aq.size(), hipMemcpyDeviceToHost));
+                bad += !expect(rc_aq == RAD_OK && rc_g == RAD_OK && o_ref.rc == RAD_OK && y_aq == o_ref.y,
+                               "F cub i8g128 producer-packed 3-plane KTQI_OPD_AQ byte-exact vs standalone");
+                if (FREED) FREED(dy, (int64_t)M * N * 2);
+                dfree(dy); dfree(sc); dfree(d_aq);
+            }
+            if (ENV_RELOAD) {
+                setenv("KTQI_I8_MIN_ROWS", "65", 1);
+                ENV_RELOAD();
+                for (int M : { 65, 96 }) {
+                    Weight w65 = make_weight(112, KTQI_CB_CUB, 512, 512, true);
+                    Params p0(256, 512, 512, "7", "cub", "i8g128");
+                    Params p1 = p0;
+                    p1.p.push_back(RAD_INT("chain", 1));
+                    Dev d65;
+                    store_weight(RF, w65, p0, &d65);
+                    const Run r65{M, RAD_BF16, RAD_BF16, 0, false};
+                    Xin x65;
+                    make_x(r65, 512, &x65);
+                    Out o0 = launch(RF, p0, w65, d65, r65, x65, false);
+                    Out o1 = launch(RF, p1, w65, d65, r65, x65, false);
+                    const std::vector<double> ref = exact_ref(w65, x65, M);
+                    const Cmp e = compare(o0.y, RAD_BF16, ref, 0.20);
+                    ++n;
+                    bad += !expect(o0.rc == RAD_OK && o1.rc == RAD_OK && o0.y == o1.y && e.finite && e.rel < 0.03,
+                                   "F cub i8g128 KTQI_I8_MIN_ROWS=65 M " + std::to_string(M) + " chain=0/1 byte-exact");
+                }
+                unsetenv("KTQI_I8_MIN_ROWS");
+                ENV_RELOAD();
+            }
         }
     }
     // Multi-chunk with 1 MiB chunk pin

@@ -100,6 +100,8 @@ int ktqi_moe_ref_down4(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_up4(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_up_rk(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_dn_rk(const RadArgs* a, RadStream s);
+int ktqi_moe_ref_dng(const RadArgs* a, RadStream s);
+int ktqi_moe_ref_dnrkg(const RadArgs* a, RadStream s);
 
 /* the device rows (moe.c) */
 void    ktqi_moe_env_init(void);

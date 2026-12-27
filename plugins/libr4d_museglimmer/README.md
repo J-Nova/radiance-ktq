@@ -20,7 +20,7 @@ Every kernel exports level-2 ABI kernel chaining (`r4dchain_` wrappers) and buil
 10. `muse_attn_paged_gate_tree_rot` (4 rows: `gqa=16/8`, `bf16`/`i8` KV): Runs `muse_attn_paged_gate_tree` fused with `suh` FWHT128 rotation into `aq_f16`.
 11. `attn_paged_qrow_tree` (4 rows: `gqa=16/8`, `bf16`/`i8` KV, stock ABI 53 schema, priority 75): Runs chained split-KV tree-verify attention (`q_len <= 64`) without output gating.
 12. `attn_paged` (14 rows, `q_len <= 32`, `bf16`/`i8` KV, stock ABI 53 schema): Runs chained split-KV and WMMA attention across three modes:
-    - `causal=1, window=0`: `gqa=16` (`q_len 17..32`) and `gqa=8` (`q_len 9..32`) at priority 65.
+    - `causal=1, window=0`: `gqa=16` (`q_len 17..32`) and `gqa=8` (`q_len 17..32`) at priority 65.
     - `causal=1, window >= 1`: `gqa=16` and `gqa=8` (`q_len 1..32`) at priority 75.
     - `causal=0` (DFlash-2 bidirectional): `gqa=16` and `gqa=4` at priority 75, plus `gqa=8` at priority 65 (`q_len 1..32`).
 13. `logit_softcap` (`f32`): Computes chained float4 vectorized `cap * tanh(x / cap)`.

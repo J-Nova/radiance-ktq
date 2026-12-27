@@ -483,14 +483,6 @@ __device__ __forceinline__ int4 g4_ar4_fold_word8(const int4* const src4[4], siz
     return *reinterpret_cast<const int4*>(&out);
 }
 
-__device__ __forceinline__ void g4_ar4_link_wake(const G4ArPeers4& peers, unsigned int nbw) {
-    if (threadIdx.x != 0u) return;
-#pragma unroll
-    for (int p = 0; p < 3; ++p)
-        __hip_atomic_store(&peers.flags[p][4u * nbw], blockIdx.x, __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_SYSTEM);
-}
-
 __device__ __forceinline__ void g4_ar4_handshake(const G4ArPeers4& peers, unsigned int* my_flags,
                                                  unsigned int b, int my_rank, unsigned int sq) {
     __threadfence_system();

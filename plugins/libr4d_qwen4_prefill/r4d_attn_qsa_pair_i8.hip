@@ -397,8 +397,8 @@ __device__ __forceinline__ void qsa_pair_epilogue(
  * Kernel 1: Zero-LDS BQ=2 paired-row sparse QSA prefill kernel (num_seqs >= 32)
  * Grid: (ceil(num_seqs / (2 * kPairWaves)), kv_heads, 1), Block: kPairWaves * 32
  * ============================================================================ */
-__global__ __launch_bounds__(kPairWaves * 32)
-void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
+__device__ __forceinline__
+void r4d_attn_qsa_pair_ghq_i8_body(const QsaAttnArgs a) {
     const int tid   = threadIdx.x;
     const int lane  = tid & 31;
     const int warp  = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -559,12 +559,20 @@ void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
     qsa_pair_epilogue(a, acc, l_i, tok, qhead, valid_row, h);
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kPairWaves * 32)
+void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
+    if constexpr (CH::on) r4d_chain_wait();
+    r4d_attn_qsa_pair_ghq_i8_body(a);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
 /* ============================================================================
  * Kernel 1b: Zero-LDS BQ=4 quad-row sparse QSA prefill kernel (gqa=4, num_seqs >= 32)
  * Grid: (ceil(ceil(num_seqs / 4) / kPairWaves), kv_heads, 1), Block: kPairWaves * 32
  * ============================================================================ */
-__global__ __launch_bounds__(kPairWaves * 32)
-void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
+__device__ __forceinline__
+void r4d_attn_qsa_quad_ghq_i8_body(const QsaAttnArgs a) {
     constexpr int kGqa4 = 4;
     const int tid   = threadIdx.x;
     const int lane  = tid & 31;
@@ -788,6 +796,14 @@ void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
     }
 
     qsa_pair_epilogue(a, acc, l_i, tok, qhead, valid_row, h);
+}
+
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kPairWaves * 32)
+void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
+    if constexpr (CH::on) r4d_chain_wait();
+    r4d_attn_qsa_quad_ghq_i8_body(a);
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* ============================================================================
@@ -1184,19 +1200,33 @@ extern "C" int r4d_rad_attn_qsa_pair_ghq_i8(const RadArgs* a, RadStream stream) 
     const int rc = parse_qsa_args(a, &r);
     if (rc != RAD_OK) return rc;
 
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+
     if (r.num_seqs >= kPairMinSeqs) {
         if (r.gqa == 4) {
             const unsigned quads = (unsigned)((r.num_seqs + 3) / 4);
             const unsigned gx    = (quads + kPairWaves - 1) / kPairWaves;
-            hipLaunchKernelGGL(r4d_attn_qsa_quad_ghq_i8_kernel,
-                               dim3(gx, (unsigned)r.kv_heads, 1),
-                               dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+            if (chain) {
+                hipLaunchKernelGGL((r4d_attn_qsa_quad_ghq_i8_kernel<r4dchain>),
+                                   dim3(gx, (unsigned)r.kv_heads, 1),
+                                   dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+            } else {
+                hipLaunchKernelGGL((r4d_attn_qsa_quad_ghq_i8_kernel<R4dUnchained>),
+                                   dim3(gx, (unsigned)r.kv_heads, 1),
+                                   dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+            }
         } else {
             const unsigned pairs = (unsigned)((r.num_seqs + 1) / 2);
             const unsigned gx    = (pairs + kPairWaves - 1) / kPairWaves;
-            hipLaunchKernelGGL(r4d_attn_qsa_pair_ghq_i8_kernel,
-                               dim3(gx, (unsigned)r.kv_heads, 1),
-                               dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+            if (chain) {
+                hipLaunchKernelGGL((r4d_attn_qsa_pair_ghq_i8_kernel<r4dchain>),
+                                   dim3(gx, (unsigned)r.kv_heads, 1),
+                                   dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+            } else {
+                hipLaunchKernelGGL((r4d_attn_qsa_pair_ghq_i8_kernel<R4dUnchained>),
+                                   dim3(gx, (unsigned)r.kv_heads, 1),
+                                   dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+            }
         }
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
@@ -1205,8 +1235,6 @@ extern "C" int r4d_rad_attn_qsa_pair_ghq_i8(const RadArgs* a, RadStream stream) 
     const int sp = qsa_decode_splits(r.num_seqs, r.kv_heads, r.max_ctx);
     const int64_t need = qsa_decode_scratch_bytes(r.num_seqs, r.q_heads, sp);
     if (!r.scratch || a->scratch_bytes < need) return RAD_E_SCRATCH;
-
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
 
     if (r.gqa == 4) {
         if (chain) {

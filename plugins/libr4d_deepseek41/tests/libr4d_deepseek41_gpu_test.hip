@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_deepseek41_gpu_test.hip -- end-to-end RDNA4 GPU verification for all 13 ops (25 rows)
+/* libr4d_deepseek41_gpu_test.hip -- end-to-end RDNA4 GPU verification for all 10 ops (21 rows)
  * in libr4d_deepseek41.so, covering both plain (chain=0) and chained (chain=1) instantiations
  * plus an 8-rank multi-thread host-mailbox collective test across available GPUs. */
 
@@ -303,9 +303,10 @@ float rng_f32(uint32_t& s, float lo = -1.0f, float hi = 1.0f) {
 void test_router(const Plugin& pl, hipStream_t stream) {
     const RadKernelInfo* k = pl.find("ds41_router_scored_topk_scatter");
     const char* modes[3] = { "sqrtsoftplus", "sigmoid", "softmax" };
-    for (int m_idx = 0; m_idx < 3; ++m_idx) {
-        for (int chain = 0; chain <= 1; ++chain) {
-            const int M = 12, ne = 64, nloc = 16, base = 16, topk = 8;
+    for (int topk : { 8, 32 }) {
+        for (int m_idx = 0; m_idx < 3; ++m_idx) {
+            for (int chain = 0; chain <= 1; ++chain) {
+                const int M = 12, ne = 64, nloc = 16, base = 16;
             const double rscale = 2.5;
             uint32_t seed = 1001u + (uint32_t)m_idx * 17u + (uint32_t)chain;
             std::vector<float> h_logits((size_t)M * ne), h_bias((size_t)ne);
@@ -417,7 +418,8 @@ void test_router(const Plugin& pl, hipStream_t stream) {
             check(ok, "router_scored_topk_scatter matches CPU");
         }
     }
-    std::printf("  [PASS] router_scored_topk_scatter (sqrtsoftplus/sigmoid/softmax, chain 0/1)\n");
+    }
+    std::printf("  [PASS] router_scored_topk_scatter (top_k=8/32, sqrtsoftplus/sigmoid/softmax, chain 0/1)\n");
 }
 
 /* ============================================================================ 2. Q8_0 paired GEMM */
@@ -957,227 +959,13 @@ void test_sparse(const Plugin& pl, hipStream_t stream) {
                   "33K index_topk bit-exact with CPU");
         }
         check(inf_ok && max_e < 0.05f, "33K index_score_fp8 boundary positions match CPU");
-        std::printf("  [PASS] 33K sparse indexer regression (C=33267, M=6, score+topk, chain=1)\n");
+    std::printf("  [PASS] 33K sparse indexer regression (C=33267, M=6, score+topk, chain=1)\n");
     }
 }
 
-/* ============================================================================ 5. DSpark walk */
-uint64_t h_walk_key(float score, int tok) {
-    uint32_t u = 0;
-    std::memcpy(&u, &score, 4);
-    const uint32_t ord = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-    return ((uint64_t)ord << 32) | (uint64_t)(~((uint32_t)tok));
-}
-
-void test_walk(const Plugin& pl, hipStream_t stream) {
-    const RadKernelInfo* k = pl.find("ds41_dspark_walk_step_chained");
-    const int M = 2, steps = 3, R = 64, V = 256, N = 128, voff = 64, world = 2;
-    uint32_t seed = 5005u;
-    std::vector<float> hlog((size_t)M * steps * N);
-    std::vector<int32_t> hanc((size_t)M * steps);
-    std::vector<uint16_t> hpred((size_t)V * R), hsucc((size_t)V * R);
-    for (float& v : hlog) v = rng_f32(seed, -4.0f, 4.0f);
-    for (int i = 0; i < M * steps; ++i) hanc[i] = (int)(rng_next(seed) % V);
-    for (uint16_t& v : hpred) v = h_f32_to_bf16(rng_f32(seed, -0.5f, 0.5f));
-    for (uint16_t& v : hsucc) v = h_f32_to_bf16(rng_f32(seed, -0.5f, 0.5f));
-
-    DevBuf<float>    dlog(hlog.size()), dprev((size_t)M * 4 * world), dkeys((size_t)M * 4);
-    DevBuf<int32_t>  danc(hanc.size()), dtok((size_t)M * steps);
-    DevBuf<uint16_t> dpred(hpred.size()), dsucc(hsucc.size());
-    dlog.upload(hlog); danc.upload(hanc); dpred.upload(hpred); dsucc.upload(hsucc);
-
-    for (int form = 0; form <= 1; ++form) {
-        for (int chain = 0; chain <= 1; ++chain) {
-            dkeys.zero(); dprev.zero(); dtok.zero();
-            /* Step 0: anchor -> keys */
-            RadTensor ts[7] = {
-                make_t2(dlog.ptr, RAD_F32, M * steps, N),
-                make_t1(danc.ptr, RAD_I32, M * steps),
-                make_t2(dprev.ptr, RAD_F32, M, 4 * world),
-                make_t2(dpred.ptr, RAD_BF16, V, R),
-                make_t2(dsucc.ptr, RAD_BF16, V, R),
-                make_t2(dkeys.ptr, RAD_F32, M, 4),
-                make_t2(dtok.ptr, RAD_I32, M, steps),
-            };
-            RadParam ps[] = {
-                RAD_INT("M", M), RAD_INT("step", 0), RAD_INT("steps", steps), RAD_INT("rank", R),
-                RAD_INT("n_vocab", V), RAD_INT("N", N), RAD_INT("vocab_off", voff),
-                RAD_INT("world", world), RAD_INT("anchor_stride", steps),
-                RAD_STR("dtype", "f32"), RAD_INT("form", form), RAD_INT("chain", chain),
-            };
-            RadArgs args{}; args.t = ts; args.n_t = 7; args.p = ps; args.n_p = 12;
-            check(k->launch(&args, stream) == RAD_OK, "dspark_walk step 0 launch ok");
-            HIP_OK(hipStreamSynchronize(stream));
-            auto got_keys_f = dkeys.download();
-
-            /* Verify step 0 keys bit-exact against CPU */
-            std::vector<uint64_t> ref_k(M, 0);
-            for (int m = 0; m < M; ++m) {
-                const int ptok = hanc[(size_t)m * steps];
-                uint64_t best = 0;
-                for (int c = 0; c < N; ++c) {
-                    const int tok = voff + c;
-                    float dot = 0.0f;
-                    for (int j = 0; j < R; ++j)
-                        dot = std::fmaf(h_bf16_to_f32(hpred[(size_t)ptok * R + j]),
-                                        h_bf16_to_f32(hsucc[(size_t)tok * R + j]), dot);
-                    const float sc = hlog[((size_t)m * steps + 0) * N + c] + dot;
-                    const uint64_t kk = h_walk_key(sc, tok);
-                    if (kk > best) best = kk;
-                }
-                ref_k[m] = best;
-                uint64_t gk = 0;
-                std::memcpy(&gk, &got_keys_f[(size_t)m * 4], 8);
-                check(gk == best, "dspark_walk step 0 key bit-exact");
-            }
-
-            /* Feed keys as world=2 prev and run step = steps (final token write) */
-            std::vector<float> hp((size_t)M * 4 * world, 0.0f);
-            for (int m = 0; m < M; ++m) {
-                std::memcpy(&hp[(size_t)m * 4 * world + 0], &ref_k[m], 8);
-                std::memcpy(&hp[(size_t)m * 4 * world + 4], &ref_k[m], 8);
-            }
-            dprev.upload(hp);
-            ps[1] = RAD_INT("step", steps);
-            check(k->launch(&args, stream) == RAD_OK, "dspark_walk final step launch ok");
-            HIP_OK(hipStreamSynchronize(stream));
-            auto got_tok = dtok.download();
-            for (int m = 0; m < M; ++m) {
-                const int want = (int)(~((uint32_t)(ref_k[m] & 0xffffffffull)));
-                check(got_tok[(size_t)m * steps + (steps - 1)] == want,
-                      "dspark_walk final token exact");
-            }
-        }
-    }
-    std::printf("  [PASS] dspark_walk_step (form 0/1, chain 0/1)\n");
-
-    /* 5b: TP8-scale vocab shard N=16160 (127 blocks > 64 chained cap -> 2x grid-stride loop). */
-    {
-        const int M2 = 2, steps2 = 2, R2 = 64, V2 = 16160, N2 = 16160, world2 = 1;
-        uint32_t seed2 = 5050u;
-        std::vector<float> hlog2((size_t)M2 * steps2 * N2);
-        std::vector<int32_t> hanc2((size_t)M2 * steps2);
-        std::vector<uint16_t> hpred2((size_t)V2 * R2), hsucc2((size_t)V2 * R2);
-        for (float& v : hlog2) v = rng_f32(seed2, -3.0f, 3.0f);
-        for (int i = 0; i < M2 * steps2; ++i) hanc2[i] = (int)(rng_next(seed2) % V2);
-        for (uint16_t& v : hpred2) v = h_f32_to_bf16(rng_f32(seed2, -0.25f, 0.25f));
-        for (uint16_t& v : hsucc2) v = h_f32_to_bf16(rng_f32(seed2, -0.25f, 0.25f));
-        /* Plant known peaks in the second grid-stride pass (c > 8192) to prove all iterations run. */
-        hlog2[(size_t)0 * N2 + 12345] = 42.0f;
-        hlog2[(size_t)(1 * steps2 + 0) * N2 + 15999] = 45.0f;
-
-        DevBuf<float>    dlog2(hlog2.size()), dprev2((size_t)M2 * 4), dkeys2((size_t)M2 * 4);
-        DevBuf<int32_t>  danc2(hanc2.size()), dtok2((size_t)M2 * steps2);
-        DevBuf<uint16_t> dpred2(hpred2.size()), dsucc2(hsucc2.size());
-        dlog2.upload(hlog2); danc2.upload(hanc2); dpred2.upload(hpred2); dsucc2.upload(hsucc2);
-
-        for (int form = 0; form <= 1; ++form) {
-            std::vector<uint64_t> keys_plain(M2, 0), keys_chain(M2, 0);
-            for (int chain = 0; chain <= 1; ++chain) {
-                dkeys2.zero(); dprev2.zero(); dtok2.zero();
-                RadTensor ts2[7] = {
-                    make_t2(dlog2.ptr, RAD_F32, M2 * steps2, N2),
-                    make_t1(danc2.ptr, RAD_I32, M2 * steps2),
-                    make_t2(dprev2.ptr, RAD_F32, M2, 4),
-                    make_t2(dpred2.ptr, RAD_BF16, V2, R2),
-                    make_t2(dsucc2.ptr, RAD_BF16, V2, R2),
-                    make_t2(dkeys2.ptr, RAD_F32, M2, 4),
-                    make_t2(dtok2.ptr, RAD_I32, M2, steps2),
-                };
-                RadParam ps2[] = {
-                    RAD_INT("M", M2), RAD_INT("step", 0), RAD_INT("steps", steps2), RAD_INT("rank", R2),
-                    RAD_INT("n_vocab", V2), RAD_INT("N", N2), RAD_INT("vocab_off", 0),
-                    RAD_INT("world", world2), RAD_INT("anchor_stride", steps2),
-                    RAD_STR("dtype", "f32"), RAD_INT("form", form), RAD_INT("chain", chain),
-                };
-                RadArgs a2{}; a2.t = ts2; a2.n_t = 7; a2.p = ps2; a2.n_p = 12;
-                check(k->launch(&a2, stream) == RAD_OK, "dspark_walk N=16160 launch ok");
-                HIP_OK(hipStreamSynchronize(stream));
-                auto gkf = dkeys2.download();
-                for (int m = 0; m < M2; ++m) {
-                    uint64_t kv = 0;
-                    std::memcpy(&kv, &gkf[(size_t)m * 4], 8);
-                    (chain ? keys_chain[m] : keys_plain[m]) = kv;
-                }
-            }
-            for (int m = 0; m < M2; ++m) {
-                check(keys_chain[m] == keys_plain[m], "dspark_walk N=16160 chain==plain bit-exact");
-                const int tok_got = (int)(~((uint32_t)(keys_chain[m] & 0xffffffffull)));
-                check(tok_got == (m == 0 ? 12345 : 15999), "dspark_walk N=16160 second-pass peak hit");
-            }
-        }
-        std::printf("  [PASS] dspark_walk_step N=16160 grid-stride chained parity (form 0/1)\n");
-    }
-}
-
-/* ============================================================================ 6. MXFP4 + SwiGLU */
-void test_mxfp4_and_swiglu(const Plugin& pl, hipStream_t stream) {
-    /* 6a: swiglu_clamped_quant_fp8 */
-    {
-        const RadKernelInfo* k = pl.find("ds41_swiglu_clamped_quant_fp8");
-        const int M = 8, n = 256, grp = 128;
-        const double limit = 7.0;
-        uint32_t seed = 6006u;
-        std::vector<uint16_t> hgu((size_t)M * 2 * n);
-        for (uint16_t& v : hgu) v = h_f32_to_bf16(rng_f32(seed, -9.0f, 9.0f));
-
-        std::vector<float> ref_act((size_t)M * n);
-        std::vector<float> ref_sc((size_t)M * (n / grp));
-        for (int m = 0; m < M; ++m) {
-            for (int j = 0; j < n; ++j) {
-                float g = std::min(h_bf16_to_f32(hgu[(size_t)m * 2 * n + j]), (float)limit);
-                float u = std::max(-(float)limit, std::min((float)limit, h_bf16_to_f32(hgu[(size_t)m * 2 * n + n + j])));
-                float silu = g / (1.0f + std::exp(-g));
-                ref_act[(size_t)m * n + j] = silu * u;
-            }
-            for (int b = 0; b < n / grp; ++b) {
-                float mx = 0.0f;
-                for (int j = 0; j < grp; ++j) mx = std::max(mx, std::fabs(ref_act[(size_t)m * n + b * grp + j]));
-                ref_sc[(size_t)m * (n / grp) + b] = mx > 0.0f ? mx / 448.0f : 1.0f;
-            }
-        }
-
-        DevBuf<uint16_t> dgu(hgu.size()), dbf((size_t)M * n);
-        DevBuf<uint8_t>  dq((size_t)M * n);
-        DevBuf<float>    dsc((size_t)M * (n / grp));
-        dgu.upload(hgu);
-        for (int chain = 0; chain <= 1; ++chain) {
-            dq.zero(); dsc.zero(); dbf.zero();
-            RadTensor ts[4] = {
-                make_t2(dgu.ptr, RAD_BF16, M, 2 * n),
-                make_t2(dq.ptr, RAD_F8E4M3, M, n),
-                make_t2(dsc.ptr, RAD_F32, M, n / grp),
-                make_t2(dbf.ptr, RAD_BF16, M, n),
-            };
-            RadParam ps[] = {
-                RAD_INT("M", M), RAD_INT("n", n), RAD_F64("limit", limit),
-                RAD_INT("group", grp), RAD_STR("dtype", "bf16"), RAD_INT("chain", chain),
-            };
-            RadArgs args{}; args.t = ts; args.n_t = 4; args.p = ps; args.n_p = 6;
-            check(k->launch(&args, stream) == RAD_OK, "swiglu_clamped_quant_fp8 launch ok");
-            HIP_OK(hipStreamSynchronize(stream));
-            auto gq = dq.download();
-            auto gbf = dbf.download();
-            auto gsc = dsc.download();
-            float max_e = 0.0f;
-            for (int m = 0; m < M; ++m) {
-                for (int j = 0; j < n; ++j) {
-                    const float sc = gsc[(size_t)m * (n / grp) + j / grp];
-                    const float deq = h_fp8_e4m3_to_f32(gq[(size_t)m * n + j]) * sc;
-                    const float ref = ref_act[(size_t)m * n + j];
-                    const float tol = std::max(0.08f, std::fabs(ref) * 0.08f);
-                    if (std::fabs(deq - ref) > tol) max_e = std::max(max_e, std::fabs(deq - ref));
-                    if (std::fabs(h_bf16_to_f32(gbf[(size_t)m * n + j]) - ref) >
-                        std::max(0.05f, std::fabs(ref) * 0.02f))
-                        max_e = 999.0f;
-                }
-            }
-            check(max_e == 0.0f, "swiglu_clamped_quant_fp8 matches CPU");
-        }
-        std::printf("  [PASS] swiglu_clamped_quant_fp8 (with out_bf16, chain 0/1)\n");
-    }
-
-    /* 6b: moe_gemm_q mxfp4a8 (parts=1 and parts=2, a_group=128 and 32, token/sorted) */
+/* ============================================================================ 5. MXFP4 decode */
+void test_mxfp4(const Plugin& pl, hipStream_t stream) {
+    /* 5: moe_gemm_q mxfp4a8 (parts=1 and parts=2, a_group=128 and 32, token/sorted) */
     {
         const RadKernelInfo* k = pl.find("ds41_moe_mxfp4_decode");
         const int M = 4, N = 64, K = 256, ne = 8, topk = 2, T = M * topk;
@@ -1331,155 +1119,7 @@ void test_mxfp4_and_swiglu(const Plugin& pl, hipStream_t stream) {
     }
 }
 
-/* ============================================================================ 7. Prefill ops */
-void test_prefill(const Plugin& pl, hipStream_t stream) {
-    /* 7a: rope_rows_roundtrip prefill (M=72, block=32, fp4_e2m1 and fp8_e4m3) */
-    {
-        const RadKernelInfo* k = pl.find("ds41_rope_rt_prefill");
-        const int M = 72, H = 4, D = 128, rot = 64, off = 64, blk = 32;
-        uint32_t seed = 7007u;
-        std::vector<uint16_t> hx0((size_t)M * H * D);
-        std::vector<float> hcs((size_t)M * rot);
-        std::vector<int32_t> hpos(M);
-        for (uint16_t& v : hx0) v = h_f32_to_bf16(rng_f32(seed, -2.0f, 2.0f));
-        for (int m = 0; m < M; ++m) {
-            hpos[m] = m;
-            for (int p = 0; p < rot / 2; ++p) {
-                float a = 0.03f * (float)(m + 1) * (float)(p + 1);
-                hcs[(size_t)m * rot + p] = std::cos(a);
-                hcs[(size_t)m * rot + rot / 2 + p] = std::sin(a);
-            }
-        }
-        DevBuf<uint16_t> dx(hx0.size());
-        DevBuf<float>    dcs(hcs.size());
-        DevBuf<int32_t>  dpos(hpos.size());
-        dcs.upload(hcs); dpos.upload(hpos);
-
-        for (int is_fp4 = 0; is_fp4 <= 1; ++is_fp4) {
-            std::vector<uint16_t> ref = hx0;
-            for (int m = 0; m < M; ++m) {
-                for (int h = 0; h < H; ++h) {
-                    float row[D];
-                    for (int d = 0; d < D; ++d) row[d] = h_bf16_to_f32(hx0[((size_t)m * H + h) * D + d]);
-                    for (int p = 0; p < rot / 2; ++p) {
-                        int i0 = off + 2 * p, i1 = i0 + 1;
-                        float c = hcs[(size_t)m * rot + p], s = hcs[(size_t)m * rot + rot / 2 + p];
-                        float x0 = row[i0], x1 = row[i1];
-                        row[i0] = h_bf16_to_f32(h_f32_to_bf16(x0 * c - x1 * s));
-                        row[i1] = h_bf16_to_f32(h_f32_to_bf16(x0 * s + x1 * c));
-                    }
-                    for (int b0 = 0; b0 < D; b0 += blk) {
-                        float mx = 0.0f;
-                        for (int j = 0; j < blk; ++j) mx = std::max(mx, std::fabs(row[b0 + j]));
-                        const float fmax_v = is_fp4 ? 6.0f : 448.0f;
-                        const float sc = mx > 0.0f ? h_ue8m0_to_f32(h_ue8m0_from_f32(mx / fmax_v)) : 1.0f;
-                        for (int j = 0; j < blk; ++j) {
-                            float qv = is_fp4 ? h_fp4_e2m1_to_f32(h_f32_to_fp4_e2m1(row[b0 + j] / sc))
-                                              : h_fp8_e4m3_to_f32(h_f32_to_fp8_e4m3(row[b0 + j] / sc));
-                            ref[((size_t)m * H + h) * D + b0 + j] = h_f32_to_bf16(qv * sc);
-                        }
-                    }
-                }
-            }
-            for (int chain = 0; chain <= 1; ++chain) {
-                dx.upload(hx0);
-                RadTensor ts[3] = {
-                    make_t2(dx.ptr, RAD_BF16, M, H * D),
-                    make_t2(dcs.ptr, RAD_F32, M, rot),
-                    make_t1(dpos.ptr, RAD_I32, M),
-                };
-                RadParam ps[] = {
-                    RAD_INT("M", M), RAD_INT("n_head", H), RAD_INT("head_dim", D),
-                    RAD_INT("rot", rot), RAD_INT("off", off), RAD_STR("mode", "gptj"),
-                    RAD_INT("inverse", 0), RAD_INT("block", blk),
-                    RAD_STR("format", is_fp4 ? "fp4_e2m1" : "fp8_e4m3"),
-                    RAD_STR("scale", "ue8m0"), RAD_STR("dtype", "bf16"), RAD_INT("chain", chain),
-                };
-                RadArgs args{}; args.t = ts; args.n_t = 3; args.p = ps; args.n_p = 12;
-                check(k->launch(&args, stream) == RAD_OK, "rope_rt_prefill launch ok");
-                HIP_OK(hipStreamSynchronize(stream));
-                auto got = dx.download();
-                int bad = 0;
-                for (size_t i = 0; i < ref.size(); ++i)
-                    if (std::fabs(h_bf16_to_f32(got[i]) - h_bf16_to_f32(ref[i])) > 0.05f) ++bad;
-                check(bad == 0, "rope_rt_prefill matches CPU");
-            }
-        }
-        std::printf("  [PASS] rope_rows_roundtrip prefill uint4 (fp8/fp4, chain 0/1)\n");
-    }
-
-    /* 7b: Full chunked-prefill width stress (M=2048 rope_rt at pos 31219..33266 and
-     * M=16384 swiglu_clamped_quant_fp8 with chain=1 requested). */
-    {
-        const RadKernelInfo* kr = pl.find("ds41_rope_rt_prefill");
-        const RadKernelInfo* ks = pl.find("ds41_swiglu_clamped_quant_fp8");
-
-        const int M = 2048, H = 4, D = 128, rot = 64, off = 64, blk = 32, tab_rows = 33267;
-        const int pos0 = tab_rows - M; /* 31219..33266 */
-        uint32_t seed = 733267u;
-        std::vector<uint16_t> hx((size_t)M * H * D);
-        std::vector<float> hcs((size_t)tab_rows * rot, 0.0f);
-        std::vector<int32_t> hpos(M);
-        for (uint16_t& v : hx) v = h_f32_to_bf16(rng_f32(seed, -1.5f, 1.5f));
-        for (int m = 0; m < M; ++m) {
-            hpos[m] = pos0 + m;
-            for (int p = 0; p < rot / 2; ++p) {
-                const float a = 0.017f * (float)(m + 1) * (float)(p + 1);
-                hcs[(size_t)(pos0 + m) * rot + p] = std::cos(a);
-                hcs[(size_t)(pos0 + m) * rot + rot / 2 + p] = std::sin(a);
-            }
-        }
-        DevBuf<uint16_t> dx(hx.size());
-        DevBuf<float>    dcs(hcs.size());
-        DevBuf<int32_t>  dpos(hpos.size());
-        dx.upload(hx); dcs.upload(hcs); dpos.upload(hpos);
-        RadTensor ts_r[3] = {
-            make_t2(dx.ptr, RAD_BF16, M, H * D),
-            make_t2(dcs.ptr, RAD_F32, tab_rows, rot),
-            make_t1(dpos.ptr, RAD_I32, M),
-        };
-        RadParam ps_r[] = {
-            RAD_INT("M", M), RAD_INT("n_head", H), RAD_INT("head_dim", D),
-            RAD_INT("rot", rot), RAD_INT("off", off), RAD_STR("mode", "gptj"),
-            RAD_INT("inverse", 0), RAD_INT("block", blk),
-            RAD_STR("format", "fp8_e4m3"), RAD_STR("scale", "ue8m0"),
-            RAD_STR("dtype", "bf16"), RAD_INT("chain", 1),
-        };
-        RadArgs args_r{}; args_r.t = ts_r; args_r.n_t = 3; args_r.p = ps_r; args_r.n_p = 12;
-        check(kr->launch(&args_r, stream) == RAD_OK, "2048-row rope_rt_prefill launch ok");
-
-        /* M_exp = 16384 (2048 * top_k=8) swiglu_clamped_quant_fp8 with chain=1 */
-        const int SM = 16384, SN = 1024, SNKB = SN / 128;
-        std::vector<uint16_t> sgu((size_t)SM * 2 * SN, h_f32_to_bf16(0.5f));
-        for (int c = 0; c < 2 * SN; ++c) {
-            sgu[c] = h_f32_to_bf16(rng_f32(seed, -3.0f, 3.0f));
-            sgu[(size_t)(SM - 1) * 2 * SN + c] = h_f32_to_bf16(rng_f32(seed, -3.0f, 3.0f));
-        }
-        DevBuf<uint16_t> dgu(sgu.size());
-        DevBuf<uint8_t>  dq8((size_t)SM * SN);
-        DevBuf<float>    dsc((size_t)SM * SNKB);
-        dgu.upload(sgu); dq8.zero(); dsc.zero();
-        RadTensor ts_s[3] = {
-            make_t2(dgu.ptr, RAD_BF16, SM, 2 * SN),
-            make_t2(dq8.ptr, RAD_F8E4M3, SM, SN),
-            make_t2(dsc.ptr, RAD_F32, SM, SNKB),
-        };
-        RadParam ps_s[] = {
-            RAD_INT("M", SM), RAD_INT("n", SN), RAD_INT("group", 128),
-            RAD_F64("limit", 7.0), RAD_STR("dtype", "bf16"), RAD_INT("chain", 1),
-        };
-        RadArgs args_s{}; args_s.t = ts_s; args_s.n_t = 3; args_s.p = ps_s; args_s.n_p = 6;
-        check(ks->launch(&args_s, stream) == RAD_OK, "16384-row swiglu_clamped_quant launch ok");
-
-        HIP_OK(hipStreamSynchronize(stream));
-        auto got_sc = dsc.download();
-        check(got_sc[0] > 0.0f && got_sc[(size_t)(SM - 1) * SNKB + (SNKB - 1)] > 0.0f,
-              "16384-row swiglu_clamped_quant scales valid");
-        std::printf("  [PASS] chunked-prefill width stress (M=2048 rope + M=16384 swiglu, chain=1)\n");
-    }
-}
-
-/* ============================================================================ 8. 8-rank collectives */
+/* ============================================================================ 6. 8-rank collectives */
 void run_mhc_pcn_cpu(int M, int n, int hc, float eps,
                      const std::vector<uint16_t>& x_sum, const std::vector<uint16_t>& h,
                      const std::vector<float>& post, const std::vector<float>& comb,
@@ -2311,9 +1951,7 @@ int main(int argc, char** argv) {
     test_ggml_pair(pl, stream);
     test_kv_fused(pl, stream);
     test_sparse(pl, stream);
-    test_walk(pl, stream);
-    test_mxfp4_and_swiglu(pl, stream);
-    test_prefill(pl, stream);
+    test_mxfp4(pl, stream);
     test_8rank_collectives(pl, ngpu);
 
     HIP_OK(hipStreamDestroy(stream));

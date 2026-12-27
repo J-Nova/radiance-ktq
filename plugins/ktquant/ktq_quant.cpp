@@ -4,9 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance quant/ and Hero422/rad-exl3-mix, modified for KTQ.
 /* ktq_quant.cpp -- `ktqi` quantiser: imports KTQ trellises (any rate m / 16 in 1/8 steps,
- * codebook mad) from an exllamav3-layout level directory (src=DIR) into the ktqi encoding
- * (ktqimport/include/ktqi_encoding.h) for all KTQ architecture plugins. Nothing is quantized
- * here: the KTQ quantizer writes the trellis beforehand.
+ * codebook mad or cub 4.5 .. 8) from an exllamav3-layout level directory (src=DIR) into the ktqi
+ * encoding (ktqimport/include/ktqi_encoding.h) for all KTQ architecture plugins. Nothing is
+ * quantized here: the KTQ quantizer writes the trellis beforehand.
  *
  * Unmapped weight names decline with RAD_E_UNSUPPORTED so the next recipe rule handles them.
  * See plugins/ktquant/README.md for the per-architecture tensor mapping tables.
@@ -51,7 +51,8 @@ struct Name {
     int layer = -1;
     long long expert = -1;
     bool stacked = false;
-    bool mtp_blk = false;  /* mtp.blk.<L>.* (Gemma 4 assistant MTP layers under draft.model.layers.<L>) */
+    bool mtp_blk = false;  /* mtp.blk.<L>.* (Gemma 4 / NemoChonk MTP block layers) */
+    bool dfly_blk = false; /* dfly.blk.<L>.* (Hy4 / Hy4.1 DFly block layers) */
     bool fused = false;    /* ssm_in: recognised, refused by name in front_i() */
     bool slice = false;    /* reading a row slice of a fused source tensor (e.g. in_proj) */
     bool qkvfg_split = false; /* 3-way KDA concat: qkv_proj (3u) + f_proj (u) + g_proj (u) */
@@ -66,58 +67,88 @@ struct DenseRule {
     const char* name;
     const char* part[2];
     bool stacked;
-    const char* alt[3];
+    const char* alt[5];
     int slice_kind;
 };
 
 const DenseRule kDense[] = {
-    { "attn_qg", { "self_attn.q_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
+    { "attn_qg", { "self_attn.q_proj", nullptr }, false, { nullptr }, 0 },
     { "attn_qkvfg", { "attention.qkvfg_proj", nullptr }, false,
-      { "attention.qkv_proj", "attention.f_proj", "attention.g_proj" }, 4 },                           /* ling 3-way fused kda */
-    { "attn_qkv", { "attention.qkv_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },          /* ling fused kda qkv */
-    { "attn_fg", { "attention.f_proj", "attention.g_proj" }, true, { nullptr, nullptr, nullptr }, 0 },   /* ling 2-way fused kda */
-    { "attn_q", { "self_attn.q_proj", nullptr }, false, { "attention.q_proj", "q_proj", nullptr }, 0 },   /* gemma4, ling, nemotronh */
-    { "attn_o", { "self_attn.o_proj", nullptr }, false, { "o_proj", nullptr, nullptr }, 0 },              /* gemma4 / nemotronh o_proj */
-    { "attn_k", { "self_attn.k_proj", nullptr }, false, { "attention.k_proj", "k_proj", nullptr }, 0 },
-    { "attn_v", { "self_attn.v_proj", nullptr }, false, { "attention.v_proj", "v_proj", nullptr }, 0 },
-    { "attn_out", { "self_attn.o_proj", nullptr }, false, { "o_proj", nullptr, nullptr }, 0 },
-    { "attn_output", { "self_attn.o_proj", nullptr }, false, { "attention.o_proj", "attention.dense", "o_proj" }, 0 },
-    { "attn_q_a", { "attention.q_a_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },          /* ling mla (q_lora > 0) */
-    { "attn_q_b", { "attention.q_b_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
-    { "attn_forget", { "attention.f_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },         /* ling kda */
+      { "attention.qkv_proj", "attention.f_proj", "attention.g_proj", nullptr, nullptr }, 4 },            /* ling 3-way fused kda */
+    { "attn_qkv", { "attention.qkv_proj", nullptr }, false,
+      { "self_attn.qkv_proj", "attn_qkv", nullptr, nullptr, nullptr }, 0 },                               /* ling kda, nemochonk sdsa */
+    { "attn_idx_wq_b", { "attention.indexer.wq_b", nullptr }, false,
+      { "self_attn.indexer.wq_b", "indexer.wq_b", nullptr, nullptr, nullptr }, 0 },                       /* nemochonk sdsa indexer */
+    { "gdp_in", { "attention.in_proj", nullptr }, false,
+      { "gdp_in", "self_attn.in_proj", nullptr, nullptr, nullptr }, 0 },                                  /* nemochonk gdp */
+    { "gdp_out", { "attention.wo", nullptr }, false,
+      { "gdp_out", "attention.out_proj", nullptr, nullptr, nullptr }, 0 },                                /* nemochonk gdp */
+    { "attn_fg", { "attention.f_proj", "attention.g_proj" }, true, { nullptr }, 0 },                      /* ling 2-way fused kda */
+    { "attn_q", { "self_attn.q_proj", nullptr }, false,
+      { "attention.q_proj", "q_proj", nullptr, nullptr, nullptr }, 0 },                                   /* gemma4, ling, nemotronh */
+    { "attn_o", { "self_attn.o_proj", nullptr }, false,
+      { "o_proj", nullptr, nullptr, nullptr, nullptr }, 0 },                                              /* gemma4 / nemotronh o_proj */
+    { "attn_k", { "self_attn.k_proj", nullptr }, false,
+      { "attention.k_proj", "k_proj", nullptr, nullptr, nullptr }, 0 },
+    { "attn_v", { "self_attn.v_proj", nullptr }, false,
+      { "attention.v_proj", "v_proj", nullptr, nullptr, nullptr }, 0 },
+    { "attn_out", { "self_attn.o_proj", nullptr }, false,
+      { "o_proj", nullptr, nullptr, nullptr, nullptr }, 0 },
+    { "attn_output", { "self_attn.o_proj", nullptr }, false,
+      { "attention.o_proj", "attention.dense", "attention.wo", "o_proj", nullptr }, 0 },
+    { "attn_q_a", { "attention.q_a_proj", nullptr }, false,
+      { "self_attn.q_a_proj", nullptr, nullptr, nullptr, nullptr }, 0 },                                  /* ling, hy4 mla */
+    { "attn_q_b", { "attention.q_b_proj", nullptr }, false,
+      { "self_attn.q_b_proj", nullptr, nullptr, nullptr, nullptr }, 0 },                                  /* ling, hy4 / dfly mla */
+    { "attn_q_nope", { "self_attn.q_nope_proj", nullptr }, false,
+      { "attention.q_nope_proj", nullptr, nullptr, nullptr, nullptr }, 0 },                               /* hy4 pre-split q_b */
+    { "attn_q_rope", { "self_attn.q_rope_proj", nullptr }, false,
+      { "attention.q_rope_proj", nullptr, nullptr, nullptr, nullptr }, 0 },
+    { "attn_kv_a", { "self_attn.kv_a_proj_with_mqa", nullptr }, false,
+      { nullptr }, 0 },                                                                                   /* hy4 / dfly mla */
+    { "attn_forget", { "attention.f_proj", nullptr }, false, { nullptr }, 0 },                            /* ling kda */
     { "attn_gate", { "self_attn.g_proj", nullptr }, false,
-      { "self_attn.gate_proj", "attention.g_proj", "g_proj" }, 0 },                                      /* ricursive, museglimmer, ling kda */
-    { "attn_g", { "self_attn.g_proj", nullptr }, false, { "g_proj", nullptr, nullptr }, 0 },               /* ricursive alias */
-    { "ffn_gate_up", { "mlp.gate_proj", "mlp.up_proj" }, true, { nullptr, nullptr, nullptr }, 0 },
-    { "ffn_gate", { "mlp.gate_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },               /* qwen35_ktq's name */
-    { "ffn_up", { "mlp.up_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
-    { "ffn_down", { "mlp.down_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
-    { "ffn_latent_in", { "fc1_latent_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },        /* nemotronh latent moe */
-    { "ffn_latent_out", { "fc2_latent_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
+      { "self_attn.gate_proj", "self_attn.linear_gate", "attention.g_proj", "g_proj", nullptr }, 0 },     /* ricursive, museglimmer, hy4, ling */
+    { "attn_g", { "self_attn.g_proj", nullptr }, false,
+      { "g_proj", nullptr, nullptr, nullptr, nullptr }, 0 },                                              /* ricursive alias */
+    { "index_key", { "self_attn.compressed_indexer.token_key_projection", nullptr }, false,
+      { nullptr }, 0 },                                                                                   /* hy4 compressed indexer */
+    { "ffn_gate_up", { "mlp.gate_proj", "mlp.up_proj" }, true, { nullptr }, 0 },
+    { "ffn_gate", { "mlp.gate_proj", nullptr }, false, { nullptr }, 0 },                                  /* qwen35_ktq's name */
+    { "ffn_up", { "mlp.up_proj", nullptr }, false,
+      { "ffn.ffn.w1", nullptr, nullptr, nullptr, nullptr }, 0 },
+    { "ffn_down", { "mlp.down_proj", nullptr }, false,
+      { "ffn.ffn.w2", nullptr, nullptr, nullptr, nullptr }, 0 },
+    { "ffn_latent_in", { "fc1_latent_proj", nullptr }, false,
+      { "mlp.routed_expert_down_proj", "routed_expert_down_proj", nullptr, nullptr, nullptr }, 0 },       /* nemotronh, hy4, nemochonk latent moe */
+    { "ffn_latent_out", { "fc2_latent_proj", nullptr }, false,
+      { "mlp.routed_expert_up_proj", "routed_expert_up_proj", nullptr, nullptr, nullptr }, 0 },
     { "ffn_gate_up_shexp", { "mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj" }, true,
-      { "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", nullptr }, 0 },
-    { "ffn_up_shexp", { "shared_experts.up_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
+      { "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", nullptr, nullptr, nullptr }, 0 },
+    { "ffn_up_shexp", { "shared_experts.up_proj", nullptr }, false,
+      { "mlp.shared_experts.up_proj", "mlp.shared_expert.up_proj", "shared_experts.w1", nullptr, nullptr }, 0 },
     { "ffn_down_shexp", { "shared_experts.down_proj", nullptr }, false,
-      { "mlp.shared_experts.down_proj", "mlp.shared_expert.down_proj", nullptr }, 0 },
-    { "ssm_qkv", { "linear_attn.in_proj_qkv", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
-    { "ssm_inz", { "linear_attn.in_proj_qkv", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },      /* legacy: qkv only */
-    { "ssm_z", { "linear_attn.in_proj_z", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
-    { "ssm_out", { "linear_attn.out_proj", nullptr }, false, { "out_proj", nullptr, nullptr }, 0 },
-    { "ssm_ab", { "linear_attn.in_proj_ab", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },        /* a | b | padding, one trellis */
-    { "ssm_in_z", { "in_proj_z", nullptr }, false, { nullptr, nullptr, nullptr }, 1 },                   /* nemotronh mamba-2 */
-    { "ssm_in_xbc", { "in_proj_xbc", nullptr }, false, { nullptr, nullptr, nullptr }, 2 },
-    { "ssm_dt", { "in_proj_dt", nullptr }, false, { nullptr, nullptr, nullptr }, 3 },
-    { "ple_gate", { "per_layer_input_gate", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },       /* gemma4 E-series PLE */
-    { "ple_proj", { "per_layer_projection", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
+      { "mlp.shared_experts.down_proj", "mlp.shared_expert.down_proj", "shared_experts.w2", nullptr, nullptr }, 0 },
+    { "ssm_qkv", { "linear_attn.in_proj_qkv", nullptr }, false, { nullptr }, 0 },
+    { "ssm_inz", { "linear_attn.in_proj_qkv", nullptr }, false, { nullptr }, 0 },                         /* legacy: qkv only */
+    { "ssm_z", { "linear_attn.in_proj_z", nullptr }, false, { nullptr }, 0 },
+    { "ssm_out", { "linear_attn.out_proj", nullptr }, false,
+      { "out_proj", nullptr, nullptr, nullptr, nullptr }, 0 },
+    { "ssm_ab", { "linear_attn.in_proj_ab", nullptr }, false, { nullptr }, 0 },                           /* a | b | padding, one trellis */
+    { "ssm_in_z", { "in_proj_z", nullptr }, false, { nullptr }, 1 },                                      /* nemotronh mamba-2 */
+    { "ssm_in_xbc", { "in_proj_xbc", nullptr }, false, { nullptr }, 2 },
+    { "ssm_dt", { "in_proj_dt", nullptr }, false, { nullptr }, 3 },
+    { "ple_gate", { "per_layer_input_gate", nullptr }, false, { nullptr }, 0 },                          /* gemma4 E-series PLE */
+    { "ple_proj", { "per_layer_projection", nullptr }, false, { nullptr }, 0 },
 };
 
 const DenseRule kMtpRules[] = {
-    { "mlp_gate_up", { "mlp.gate_proj", "mlp.up_proj" }, true, { nullptr, nullptr, nullptr }, 0 },
-    { "mlp_gate", { "mlp.gate_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
-    { "mlp_up", { "mlp.up_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
-    { "mlp_down", { "mlp.down_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
-    { "fc", { "fc", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
-    { "eh_proj", { "eh_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
+    { "mlp_gate_up", { "mlp.gate_proj", "mlp.up_proj" }, true, { nullptr }, 0 },
+    { "mlp_gate", { "mlp.gate_proj", nullptr }, false, { nullptr }, 0 },
+    { "mlp_up", { "mlp.up_proj", nullptr }, false, { nullptr }, 0 },
+    { "mlp_down", { "mlp.down_proj", nullptr }, false, { nullptr }, 0 },
+    { "fc", { "fc", nullptr }, false, { nullptr }, 0 },
+    { "eh_proj", { "eh_proj", nullptr }, false, { nullptr }, 0 },
 };
 
 void take(Name* out, Name::Kind kind, const DenseRule& r) {
@@ -126,11 +157,7 @@ void take(Name* out, Name::Kind kind, const DenseRule& r) {
     out->slice_kind = r.slice_kind;
     out->part[0] = r.part[0];
     out->part[1] = r.part[1];
-    out->alt[0] = r.alt[0];
-    out->alt[1] = r.alt[1];
-    out->alt[2] = r.alt[2];
-    out->alt[3] = nullptr;
-    out->alt[4] = nullptr;
+    for (int i = 0; i < 5; ++i) out->alt[i] = r.alt[i];
 }
 
 bool parse_name(const char* s, Name* out) {
@@ -143,6 +170,7 @@ bool parse_name(const char* s, Name* out) {
         out->alt[0] = "language_model.lm_head";
         out->alt[1] = "model.language_model.embed_tokens";
         out->alt[2] = "model.embed_tokens";
+        out->alt[3] = "output";
         return true;
     }
     if (std::strcmp(s, "mtp.output.weight") == 0) {
@@ -186,11 +214,54 @@ bool parse_name(const char* s, Name* out) {
         out->alt[0] = "model.per_layer_model_projection";
         return true;
     }
+    if (std::strcmp(s, "dfly.token_embd.weight") == 0) {
+        out->kind = Name::kEmbed;
+        out->part[0] = "model.dfly_layers.embed_tokens";
+        return true;
+    }
+    if (std::strcmp(s, "dfly.fusion.weight") == 0) {
+        out->kind = Name::kTop;
+        out->part[0] = "model.dfly_layers.mtp_fusion.eh_proj";
+        return true;
+    }
+    if (std::strcmp(s, "dfly.correct_gate.weight") == 0) {
+        out->kind = Name::kTop;
+        out->part[0] = "model.dfly_layers.logit_correction.gate_proj";
+        out->alt[0] = "model.dfly_layers.hidden_correction.gate_proj";
+        return true;
+    }
+    if (std::strcmp(s, "dfly.correct_up.weight") == 0) {
+        out->kind = Name::kTop;
+        out->part[0] = "model.dfly_layers.logit_correction.up_proj";
+        out->alt[0] = "model.dfly_layers.hidden_correction.up_proj";
+        return true;
+    }
+    if (std::strcmp(s, "dfly.correct_down.weight") == 0) {
+        out->kind = Name::kTop;
+        out->part[0] = "model.dfly_layers.logit_correction.down_proj";
+        out->alt[0] = "model.dfly_layers.hidden_correction.down_proj";
+        return true;
+    }
+    if (std::strcmp(s, "dfly.correct_out.weight") == 0) {
+        out->kind = Name::kTop;
+        out->part[0] = "model.dfly_layers.logit_correction.out_proj";
+        return true;
+    }
     if (std::sscanf(s, "blk.%d.ffn_gate_up_exps.%lld.weight%n", &out->layer, &out->expert,
                     &at) == 2 &&
         at > 0 && s[at] == 0) {
         out->kind = Name::kMoE;
         out->stacked = true;    /* stacked routed experts, gate rows first */
+        out->part[0] = "gate_proj";
+        out->part[1] = "up_proj";
+        return out->layer >= 0 && out->expert >= 0;
+    }
+    if (at = -1, std::sscanf(s, "mtp.blk.%d.ffn_gate_up_exps.%lld.weight%n", &out->layer,
+                             &out->expert, &at) == 2 &&
+        at > 0 && s[at] == 0) {
+        out->kind = Name::kMoE;
+        out->stacked = true;
+        out->mtp_blk = true;
         out->part[0] = "gate_proj";
         out->part[1] = "up_proj";
         return out->layer >= 0 && out->expert >= 0;
@@ -202,6 +273,7 @@ bool parse_name(const char* s, Name* out) {
         out->stacked = false;   /* ungated routed experts (Nemotron-H, NemoChonk): single up_proj */
         out->part[0] = "up_proj";
         out->part[1] = nullptr;
+        out->alt[0] = "w1";
         return out->layer >= 0 && out->expert >= 0;
     }
     if (at = -1, std::sscanf(s, "mtp.blk.%d.ffn_up_exps.%lld.weight%n", &out->layer, &out->expert,
@@ -209,8 +281,10 @@ bool parse_name(const char* s, Name* out) {
         at > 0 && s[at] == 0) {
         out->kind = Name::kMoE;
         out->stacked = false;   /* MTP ungated routed experts (NemoChonk): mtp.blk.72.ffn_up_exps.E */
+        out->mtp_blk = true;
         out->part[0] = "up_proj";
         out->part[1] = nullptr;
+        out->alt[0] = "w1";
         return out->layer >= 0 && out->expert >= 0;
     }
     if (at = -1, std::sscanf(s, "blk.%d.ffn_down_exps.%lld.weight%n", &out->layer, &out->expert,
@@ -218,13 +292,16 @@ bool parse_name(const char* s, Name* out) {
         at > 0 && s[at] == 0) {
         out->kind = Name::kMoE;
         out->part[0] = "down_proj";
+        out->alt[0] = "w2";
         return out->layer >= 0 && out->expert >= 0;
     }
     if (at = -1, std::sscanf(s, "mtp.blk.%d.ffn_down_exps.%lld.weight%n", &out->layer, &out->expert,
                              &at) == 2 &&
         at > 0 && s[at] == 0) {
         out->kind = Name::kMoE;
+        out->mtp_blk = true;
         out->part[0] = "down_proj";
+        out->alt[0] = "w2";
         return out->layer >= 0 && out->expert >= 0;
     }
     char part[4104];
@@ -244,6 +321,14 @@ bool parse_name(const char* s, Name* out) {
             if (std::strcmp(part, r.name)) continue;
             take(out, Name::kDense, r);
             out->mtp_blk = true;
+            return out->layer >= 0;
+        }
+    if (at = -1, std::sscanf(s, "dfly.blk.%d.%4095[^.\n\t]%n", &out->layer, part, &at) == 2 && at > 0 &&
+        std::strcmp(s + at, ".weight") == 0)
+        for (const auto& r : kDense) {
+            if (std::strcmp(part, r.name)) continue;
+            take(out, Name::kDense, r);
+            out->dfly_blk = true;
             return out->layer >= 0;
         }
     if (at = -1, std::sscanf(s, "mtp.%4095[^.\n\t]%n", part, &at) == 1 && at > 0 &&
@@ -280,56 +365,90 @@ int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_
     if (nm->kind == Name::kMtp) {
         if (std::strncmp(nm->part[0], "mlp.", 4) == 0)
             std::snprintf(prefix, n, "mtp.layers.0");
-        else if (std::strcmp(nm->part[0], "eh_proj") == 0)
+        else if (std::strcmp(nm->part[0], "eh_proj") == 0) {
+            if (has_trellis("mtp_linear")) {
+                prefix[0] = 0;
+                nm->part[0] = "mtp_linear";
+                return RAD_OK;
+            }
+            if (err) return err;
+            if (has_trellis("mtp.eh_proj")) {
+                prefix[0] = 0;
+                nm->part[0] = "mtp.eh_proj";
+                return RAD_OK;
+            }
+            if (err) return err;
             std::snprintf(prefix, n, "model.layers.%lld", (long long)s->n_layers());
-        else
+        } else
             std::snprintf(prefix, n, "mtp");
         return RAD_OK;
     }
     if (nm->kind == Name::kMoE) {   /* one expert's projections at the checkpoint's MoE path */
-        char p0[192], p1[192], g4[192] = {}, nh[192] = {}, nh2[192] = {};
-        if (nm->layer < s->n_layers()) {
+        char p0[192], p1[192], g4[192] = {}, nh[192] = {}, nh2[192] = {}, mg[192] = {};
+        if (nm->mtp_blk) {
+            std::snprintf(p0, sizeof p0, "mtp.layers.0.mlp.experts.%lld", nm->expert);
+            std::snprintf(p1, sizeof p1, "mtp_layers.0.experts.%lld", nm->expert);
+            std::snprintf(g4, sizeof g4, "draft.model.layers.%d.experts.%lld", nm->layer, nm->expert);
+            std::snprintf(nh, sizeof nh, "mtp.layers.%d.mlp.experts.%lld", nm->layer, nm->expert);
+            std::snprintf(nh2, sizeof nh2, "model.layers.%d.mlp.experts.%lld", nm->layer, nm->expert);
+            std::snprintf(mg, sizeof mg, "layers.%d.experts.%lld", nm->layer, nm->expert);
+        } else if (nm->layer < s->n_layers()) {
             std::snprintf(p0, sizeof p0, "model.language_model.layers.%d.mlp.experts.%lld",
                           nm->layer, nm->expert);
+            std::snprintf(p1, sizeof p1, "model.layers.%d.mlp.experts.%lld", nm->layer, nm->expert);
             std::snprintf(g4, sizeof g4, "model.language_model.layers.%d.experts.%lld",
                           nm->layer, nm->expert);
             std::snprintf(nh, sizeof nh, "language_model.backbone.layers.%d.mixer.experts.%lld",
                           nm->layer, nm->expert);
             std::snprintf(nh2, sizeof nh2, "backbone.layers.%d.mixer.experts.%lld",
                           nm->layer, nm->expert);
-        }
-        else if (nm->layer == s->n_layers()) {
+            std::snprintf(mg, sizeof mg, "layers.%d.experts.%lld", nm->layer, nm->expert);
+        } else if (nm->layer == s->n_layers()) {
             /* The MTP twin: the head's own routed experts ride the ordinary layer-parallel naming
              * at the source's layer count. The selection key stays the name, so a
              * container without an mtp.* block in it simply never carries the row. */
             std::snprintf(p0, sizeof p0, "mtp.layers.0.mlp.experts.%lld", nm->expert);
-        }
-        else {
+            std::snprintf(p1, sizeof p1, "model.layers.%d.mlp.experts.%lld", nm->layer, nm->expert);
+            std::snprintf(g4, sizeof g4, "mtp_layers.0.experts.%lld", nm->expert);
+            std::snprintf(mg, sizeof mg, "layers.%d.experts.%lld", nm->layer, nm->expert);
+        } else {
             say(weight, "layer " + std::to_string(nm->layer) + " is past the source's " +
                         std::to_string(s->n_layers()) + " layers and its MTP head (layer " +
                         std::to_string(s->n_layers()) + ")");
             return RAD_E_NOTFOUND;
         }
-        std::snprintf(p1, sizeof p1, "model.layers.%d.mlp.experts.%lld", nm->layer, nm->expert);
-        const char* prefs[5] = {
-            p0, p1, g4[0] ? g4 : nullptr, nh[0] ? nh : nullptr, nh2[0] ? nh2 : nullptr
+        const char* prefs[6] = {
+            p0, p1, g4[0] ? g4 : nullptr, nh[0] ? nh : nullptr, nh2[0] ? nh2 : nullptr,
+            mg[0] ? mg : nullptr
         };
+        const char* mparts[2] = { nm->part[0], !nm->stacked ? nm->alt[0] : nullptr };
         for (const char* pr : prefs) {
             if (!pr) continue;
-            if (has_trellis(std::string(pr) + "." + nm->part[0])) {
-                std::snprintf(prefix, n, "%s", pr);
-                return RAD_OK;
+            for (const char* pt : mparts) {
+                if (!pt) continue;
+                if (has_trellis(std::string(pr) + "." + pt)) {
+                    std::snprintf(prefix, n, "%s", pr);
+                    nm->part[0] = pt;
+                    return RAD_OK;
+                }
+                if (err) return err;
             }
-            if (err) return err;
         }
         std::snprintf(prefix, n, "%s", p0);
         return RAD_OK;
     }
-    char p0[192], p1[192], p2[192] = {}, p3[192] = {}, p4[192] = {}, p5[192] = {};
-    if (nm->mtp_blk) {
+    char p0[192], p1[192] = {}, p2[192] = {}, p3[192] = {}, p4[192] = {}, p5[192] = {},
+         p6[192] = {};
+    if (nm->dfly_blk) {
+        std::snprintf(p0, sizeof p0, "model.dfly_layers.%d", nm->layer);
+    } else if (nm->mtp_blk) {
         std::snprintf(p0, sizeof p0, "draft.model.layers.%d", nm->layer);
         std::snprintf(p1, sizeof p1, "draft.layers.%d", nm->layer);
         std::snprintf(p2, sizeof p2, "mtp.layers.%d", nm->layer);
+        std::snprintf(p3, sizeof p3, "mtp.layers.0");
+        std::snprintf(p4, sizeof p4, "mtp_layers.0");
+        std::snprintf(p5, sizeof p5, "mtp_layers.%d", nm->layer);
+        std::snprintf(p6, sizeof p6, "model.layers.%d", nm->layer);
     } else if (nm->layer < s->n_layers()) {
         std::snprintf(p0, sizeof p0, "model.language_model.layers.%d", nm->layer);
         std::snprintf(p1, sizeof p1, "model.layers.%d", nm->layer);
@@ -337,12 +456,15 @@ int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_
         std::snprintf(p3, sizeof p3, "language_model.backbone.layers.%d.mixer", nm->layer);
         std::snprintf(p4, sizeof p4, "backbone.layers.%d.mixer", nm->layer);
         std::snprintf(p5, sizeof p5, "language_model.model.layers.%d", nm->layer);
+        std::snprintf(p6, sizeof p6, "layers.%d", nm->layer);
     }
     else if (nm->layer == s->n_layers()) {
         /* The MTP virtual layer: the head's attention and feed-forward names ride the ordinary
          * naming at the source's layer count. */
         std::snprintf(p0, sizeof p0, "mtp.layers.0");
         std::snprintf(p1, sizeof p1, "model.layers.%d", nm->layer);
+        std::snprintf(p2, sizeof p2, "mtp_layers.0");
+        std::snprintf(p3, sizeof p3, "layers.%d", nm->layer);
     }
     else {
         say(weight, "layer " + std::to_string(nm->layer) + " is past the source's " +
@@ -350,16 +472,18 @@ int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_
                     std::to_string(s->n_layers()) + ")");
         return RAD_E_NOTFOUND;
     }
-    const char* prefs[6] = {
-        p0, p1, p2[0] ? p2 : nullptr, p3[0] ? p3 : nullptr, p4[0] ? p4 : nullptr,
-        p5[0] ? p5 : nullptr
+    const char* prefs[7] = {
+        p0, p1[0] ? p1 : nullptr, p2[0] ? p2 : nullptr, p3[0] ? p3 : nullptr,
+        p4[0] ? p4 : nullptr, p5[0] ? p5 : nullptr, p6[0] ? p6 : nullptr
     };
     const bool check_alts = !nm->stacked && nm->slice_kind != 4;
-    const char* parts[4] = {
+    const char* parts[6] = {
         nm->part[0],
         check_alts ? nm->alt[0] : nullptr,
         check_alts ? nm->alt[1] : nullptr,
         check_alts ? nm->alt[2] : nullptr,
+        check_alts ? nm->alt[3] : nullptr,
+        check_alts ? nm->alt[4] : nullptr,
     };
     for (const char* pr : prefs) {
         if (!pr) continue;
@@ -417,6 +541,10 @@ int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_
             }
             if (err) return err;
         }
+    }
+    if (nm->kind == Name::kDense && nm->part[0] &&
+        std::strcmp(nm->part[0], "self_attn.kv_a_proj_with_mqa") == 0) {
+        return RAD_E_UNSUPPORTED;
     }
     std::snprintf(prefix, n, "%s", p0);
     return RAD_OK;
@@ -910,10 +1038,6 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
         say(w->name, "rows=r16: the experts' rows are natural (the R16 order is the output head's)");
         return RAD_E_UNSUPPORTED;
     }
-    if (nm->kind == Name::kMoE && op->cb != KTQI_CB_MAD) {
-        say(w->name, "routed MoE experts require codebook=mad");
-        return RAD_E_UNSUPPORTED;
-    }
     if (w->rank != 2 || w->rows <= 0 || w->cols <= 0 || w->rows % KTQ_HAD ||
         w->cols % KTQ_HAD || (nm->stacked && w->rows % (2 * KTQ_HAD))) {
         say(w->name, "a [" + std::to_string(w->rows) + ", " + std::to_string(w->cols) +
@@ -1370,8 +1494,9 @@ int hpack_decode(const RadEncoding* e, const RadQuantWeight* w, const void* cons
 const RadQuantizerInfo kQuant[] = {
     {
         kNameI,
-        "imports KTQ trellises (any rate in 1/8 steps, mad) from src=DIR (an exllamav3-layout "
-        "level directory) into the ktqi encoding; decodes ktqi and legacy exl3i for the oracle",
+        "imports KTQ trellises (any rate in 1/8 steps, mad or cub 4.5 .. 8) from src=DIR (an "
+        "exllamav3-layout level directory) into the ktqi encoding; decodes ktqi and legacy exl3i "
+        "for the oracle",
         kOptionsI, (int)(sizeof kOptionsI / sizeof kOptionsI[0]),
         encoding_i, row_block, quantize_i, decode_i,
     },
@@ -1395,7 +1520,7 @@ const RadQuantizerInfo kQuant[] = {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_QUANT, "ktqquant", "0.4.0",
     "the ktqi quantiser: KTQ levels imported from an exllamav3-layout directory (any rate in "
-    "1/8 steps, codebook mad)", "host",
+    "1/8 steps, codebook mad or cub)", "host",
 };
 
 }  // namespace
