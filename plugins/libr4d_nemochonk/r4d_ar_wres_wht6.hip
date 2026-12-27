@@ -85,7 +85,7 @@ static long w6_link_gate(const RadArgs* a) {
 
 constexpr uint32_t kLatWht6MaxBlks     = 64;
 /* Workgroups of an all-reduce that runs beside other work (overlap = 1). The env overrides both. */
-constexpr uint32_t kWht6OverlapBlks    = 8;
+constexpr uint32_t kWht6OverlapBlks    = 32;
 constexpr uint32_t kLatWht6OverlapBlks = 32; /* 3 waves each: at 8 it outlived the shared expert */
 
 uint32_t w6_overlap_blocks(uint32_t dflt) {

@@ -1098,6 +1098,76 @@ void test_router_fused(const RadKernelInfo* ki) {
     }
 }
 
+/* 5b. The fused router's experts, their order and their weights against nemo_router_sigmoid_topk_f32 on the logits it
+ *     wrote, bit for bit, at every number of rows: plain logits, saturated ones (the sigmoid of many is 1 and the bias
+ *     decides), and ones with exact and near ties. `sorted` / `off` / `cnt` against a stable sort by expert. */
+void test_router_fused_order(const RadKernelInfo* ki, const RadKernelInfo* k_topk) {
+    const int K = 3072, E = 512, top_k = 10;
+    const float route_scale = 2.0f;
+    long rows = 0, off_ids = 0, off_ew = 0, off_table = 0;
+    for (int kind = 0; kind < 3; ++kind) {
+        std::vector<uint16_t> hw((size_t)E * K);
+        std::vector<float> hbias(E);
+        const float amp = kind == 1 ? 1.5f : 0.1f;
+        for (auto& v : hw) v = f2bf(rndf(-amp, amp));
+        for (int e = 0; e < E; ++e) hbias[e] = kind == 1 ? rndf(-1e-6f, 1e-6f) : kind == 2 ? 0.0f : rndf(-0.2f, 0.2f);
+        if (kind == 2)   /* groups of four experts: two alike, two a last place of one value apart */
+            for (int e = 0; e < E; ++e)
+                for (int k = 0; k < K; ++k) {
+                    uint16_t v = hw[(size_t)(e & ~3) * K + k];
+                    if ((e & 3) > 1 && k == (e & 3)) v ^= 1;
+                    hw[(size_t)e * K + k] = v;
+                }
+        DevBuf<uint16_t> dw(hw);
+        DevBuf<float> dbias(hbias);
+        for (int M = 1; M <= 64; ++M) {
+            std::vector<uint16_t> hx((size_t)M * K);
+            for (auto& v : hx) v = f2bf(rndf(-1.0f, 1.0f));
+            DevBuf<uint16_t> dx(hx);
+            DevBuf<float> dlg((size_t)M * E), dew((size_t)M * top_k), rew((size_t)M * top_k);
+            DevBuf<int32_t> did((size_t)M * top_k), rid((size_t)M * top_k), dsort((size_t)M * top_k), doff(E + 1), dcnt(E);
+            RadParam ps[] = { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("n_expert", E), RAD_INT("n_local", E),
+                              RAD_INT("top_k", top_k), RAD_INT("norm", 1), RAD_INT("expert_base", 0),
+                              RAD_F64("route_scale", route_scale), RAD_STR("dtype", "bf16"), RAD_INT("chain", 0) };
+            void* ws = nullptr;
+            if (ki->init) check(ki->init(ps, 9, 0, 1, &ws) == RAD_OK, "router init");
+            RadTensor ts[] = { mk_t(dx.ptr, RAD_BF16, {M, K}), mk_t(dw.ptr, RAD_BF16, {E, K}), mk_t(dbias.ptr, RAD_F32, {E}),
+                               mk_t(dlg.ptr, RAD_F32, {M, E}), mk_t(did.ptr, RAD_I32, {M, top_k}), mk_t(dew.ptr, RAD_F32, {M, top_k}),
+                               mk_t(dsort.ptr, RAD_I32, {M * top_k}), mk_t(doff.ptr, RAD_I32, {E + 1}), mk_t(dcnt.ptr, RAD_I32, {E}) };
+            RadArgs a{};
+            a.t = ts; a.n_t = 9; a.p = ps; a.n_p = 10; a.instance = ws;
+            check(ki->launch(&a, nullptr) == RAD_OK, "router launch");
+            RadTensor tr[] = { mk_t(dlg.ptr, RAD_F32, {M, E}), mk_t(dbias.ptr, RAD_F32, {E}),
+                               mk_t(rid.ptr, RAD_I32, {M, top_k}), mk_t(rew.ptr, RAD_F32, {M, top_k}) };
+            RadParam pr[] = { RAD_INT("M", M), RAD_INT("n_expert", E), RAD_INT("top_k", top_k), RAD_INT("norm", 1),
+                              RAD_INT("bias_logit", 0), RAD_F64("route_scale", route_scale), RAD_STR("dtype", "f32"), RAD_INT("chain", 0) };
+            RadArgs ar{ tr, 4, pr, 8, nullptr, 0 };
+            check(k_topk->launch(&ar, nullptr) == RAD_OK, "router_topk launch");
+            HIPCHECK(hipDeviceSynchronize());
+            if (ki->fini && ws) ki->fini(ws);
+            const auto gi = did.to_host(), ri = rid.to_host(), so = dsort.to_host(), of = doff.to_host(), cn = dcnt.to_host();
+            const auto gw = dew.to_host(), rw = rew.to_host();
+            for (int m = 0; m < M; ++m) {
+                ++rows;
+                off_ids += std::memcmp(&gi[(size_t)m * top_k], &ri[(size_t)m * top_k], top_k * 4) != 0;
+                off_ew += std::memcmp(&gw[(size_t)m * top_k], &rw[(size_t)m * top_k], top_k * 4) != 0;
+            }
+            std::vector<int32_t> want(M * top_k);
+            for (int i = 0; i < M * top_k; ++i) want[i] = i;
+            std::stable_sort(want.begin(), want.end(), [&](int l, int r) { return ri[l] < ri[r]; });
+            std::vector<int32_t> n(E, 0);
+            for (int32_t e : ri) ++n[e];
+            int32_t at = 0;
+            bool fine = so == want && cn == n;
+            for (int e = 0; e < E; ++e) { fine = fine && of[e] == at; at += n[e]; }
+            off_table += !(fine && of[E] == at);
+        }
+    }
+    std::printf("  %s router_sigmoid order: %ld rows, other experts or order %ld, other weights %ld, wrong tables %ld\n",
+                off_ids || off_ew || off_table ? "FAIL" : "ok", rows, off_ids, off_ew, off_table);
+    check(!off_ids && !off_ew && !off_table, "fused router against router_topk_f32");
+}
+
 /* 6. gdp_update row-split (M=3, heads=4, head_k=128, head_v=64, householder=3, chain=0/1) */
 void test_gdp_update_rsplit(const RadKernelInfo* ki) {
     const int M = 3, H = 4, K = 128, V = 64, N = 3;
@@ -7853,9 +7923,10 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
     const int K = 128, V = 64, HN = 3;
     const float scale = 1.0f / std::sqrt((float)K), l2_eps = 1e-6f, norm_eps = 1e-5f;
 
-    /* Part A: 22-operand fused nemo_gdp_update_rsplit at H=10, M in {1,4}, N in {1,2,4}, dlb=-20. */
-    {
-        const int H = 10, K_in = 256, cslen = 8, width = 6;
+    /* Part A: 22-operand fused nemo_gdp_update_rsplit against the CPU reference. H = 10: Flash-422B at TP4, split into slices of V by default. H = 12: Nano at TP2, whole heads by default, with a form of
+     * its own for one user's few rows (two memory trips) and one for several users; 3072 is its real width. */
+    for (const auto& shape : { std::pair<int, int>{ 10, 256 }, std::pair<int, int>{ 12, 256 }, std::pair<int, int>{ 12, 3072 } }) {
+        const int H = shape.first, K_in = shape.second, cslen = 8, width = 6;
         const int qd = H * K, kd = H * HN * K, vd = H * HN * V, conv_dim = qd + kd + vd;
         const int zd = H * V, in_w = conv_dim + zd, ng = zd / 128;
         const int R = 1 + HN * (K + V + 1);
@@ -7870,8 +7941,9 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
         ScopedEnv env_vsp("RADIANCE_NEMO_GDP_FUSED22_VSPLIT");
         env_vs.unset();
 
-        for (int M_seq : {1, 4}) {
-            for (int N : {1, 2, 4}) {
+        for (int M_seq : {1, 2, 3, 4, 5}) {
+            for (int N : {1, 2, 4, 8}) {
+                if (H == 10 && (M_seq == 2 || M_seq == 3 || M_seq == 5 || N == 8)) continue;
                 const int T = N * M_seq;
                 const int slots = 2 * N + 2, cslots = N + 2;
                 auto hin_raw = flash_rbf((size_t)T * in_w, -0.7f, 0.7f);
@@ -8051,12 +8123,17 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
                     std::vector<int8_t> oq;
                 };
                 F22Snap base_snap;
+                /* H = 12: the default, then slices of V asked for with RADIANCE_NEMO_GDP_VS */
                 const std::vector<const char*> vsp_modes =
-                    (N == 1) ? std::vector<const char*>{ "1", "0", "8" }
-                             : std::vector<const char*>{ "1", "0" };
+                    H == 12 ? (N <= 2 ? std::vector<const char*>{ "1", "vs1", "vs8" } : std::vector<const char*>{ "1", "vs1" })
+                    : (N == 1) ? std::vector<const char*>{ "1", "0", "8" }
+                               : std::vector<const char*>{ "1", "0" };
 
                 for (size_t mi = 0; mi < vsp_modes.size(); ++mi) {
-                    env_vsp.set(vsp_modes[mi]);
+                    const bool by_vs = vsp_modes[mi][0] == 'v';
+                    if (by_vs) env_vs.set(vsp_modes[mi] + 2);
+                    else       env_vs.unset();
+                    env_vsp.set(by_vs ? "1" : vsp_modes[mi]);
                     DevBuf<uint16_t> dcs0(hcs), dcs1(hcs), do0((size_t)T * zd), do1((size_t)T * zd);
                     DevBuf<float> dst0(hstate), dst1(hstate), dos0((size_t)T * ng), dos1((size_t)T * ng);
                     DevBuf<int8_t> doq0((size_t)T * zd), doq1((size_t)T * zd);
@@ -8125,12 +8202,15 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
                          * parity to 1 BF16 ULP (evo < 5e-4, md_vs <= 1, ms_vs < 1.5e-3f). */
                         vs_match = (gcs0 == base_snap.cs && evo < 5e-4 && evs < 1e-5 &&
                                     md_vs <= 1 && ms_vs < 1.5e-3f);
+                        if (vsp_modes[mi][0] == 'v' && vsp_modes[mi][2] == '1')      /* whole heads are what H = 12 runs by default */
+                            vs_match = vs_match && go0 == base_snap.o && gst0 == base_snap.st && goq0 == base_snap.oq && gos0 == base_snap.os;
+                        std::printf("     against the default: o %.2e state %.2e q8 %d scales %.2e\n", evo, evs, md_vs, ms_vs);
                     }
                     check(floored > 0 && unfloored > 0 && ch_eq && cs_eq && vs_match &&
                           eo < 6e-3 && es < 2e-3 && md_q <= 3 && ms_r < 5e-3f,
                           "flash gdp fused22 parity, vsplit & chain");
-                    std::printf("  ok flash_gdp_f22 (M=%d,N=%d,vsp=%s,flr=%2d) eo=%.2e es=%.2e cs=%d vs=%d qd=%d ch=%d\n",
-                                M_seq, N, vsp_modes[mi], floored, eo, es, (int)cs_eq, (int)vs_match, md_q, (int)ch_eq);
+                    std::printf("  ok gdp_f22 (H=%d,K_in=%d,M=%d,N=%d,vsp=%s,flr=%2d) eo=%.2e es=%.2e cs=%d vs=%d qd=%d ch=%d\n",
+                                H, K_in, M_seq, N, vsp_modes[mi], floored, eo, es, (int)cs_eq, (int)vs_match, md_q, (int)ch_eq);
                 }
             }
         }
@@ -11888,6 +11968,8 @@ int main(int argc, char** argv) {
             if (auto* kwro = find_kernel(n, ka, "nemo_wres_write_readout_rmsnorm"))
                 test_wres_write_read_local(kw1, kw2, kwro);
     if (auto* k = find_kernel(n, ka, "nemo_router_sigmoid_gemm_topk_scatter_f32")) test_router_fused(k);
+    if (auto* k = find_kernel(n, ka, "nemo_router_sigmoid_gemm_topk_scatter_f32"))
+        if (auto* t = find_kernel(n, ka, "nemo_router_sigmoid_topk_f32")) test_router_fused_order(k, t);
     if (auto* k = find_kernel(n, ka, "nemo_gdp_update_rsplit_k128")) test_gdp_update_rsplit(k);
     if (auto* k = find_kernel(n, ka, "nemo_layernorm_bf16")) test_layernorm_bf16(k);
     if (auto* k = find_kernel(n, ka, "nemo_draft_ids_remap_i32")) test_draft_ids_remap(k);

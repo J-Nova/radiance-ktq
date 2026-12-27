@@ -11,7 +11,9 @@
 #include <stdexcept>
 #include <string>
 
+#ifndef R4D_AR_SPIN_MAX
 #define R4D_AR_SPIN_MAX        100000000ULL
+#endif
 #define R4D_AR_WIDE_MAX_BLOCKS 64
 #define R4D_AR_NB_DESIGN       16
 #define R4D_AR_WIDE_MAX_PEERS  7
