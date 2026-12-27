@@ -4088,9 +4088,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             lay.op_pf_attn = decl_prefetch(b, lay.pf_attn_w, nb);
                         }
                     } else if (lay.moe.sh_gate_up.w) {
-                        const int64_t bpe = lay.moe.sh_gate_up.quant ? 1 : 2;
+                        const int64_t half_bpe = lay.moe.sh_gate_up.bf16 ? 4 : (lay.moe.sh_gate_up.w4 ? 1 : 2);
                         const int64_t nb =
-                            std::min<int64_t>(pf_cap, 2 * lay.moe.c.n_ff_shared * D * bpe);
+                            std::min<int64_t>(pf_cap, (lay.moe.sh_gate_up.N * lay.moe.sh_gate_up.K * half_bpe) / 2);
                         if (nb >= 16) {
                             lay.pf_attn_w = lay.moe.sh_gate_up.w;
                             lay.op_pf_attn = decl_prefetch(b, lay.pf_attn_w, nb);
