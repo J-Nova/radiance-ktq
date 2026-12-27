@@ -64,6 +64,8 @@
 
 #include "chat.h"
 
+#include <algorithm>
+#include <dlfcn.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -162,6 +164,38 @@ inline bool& pipe_said() {
  * tokens (the chat template included), and the probe reads the same count back. */
 constexpr int64_t kCvecTapRows = 192;
 
+/* The prefill_tail derivation's layout (abi/rad_runtime.h, RadBatch::prefill_tail_h):
+ * [rows, decode_rows, cu[S+1], prefill_cu[P+1], original_row[m], position[m],
+ * three rotary planes of m when the step carries rope_pos (an encoder is declared),
+ * ckpt_cu[3] when it carries ckpt_cut]. Both declare() and step() derive offsets from here. */
+struct TailLayout {
+    int64_t cu, pf_cu, ids, pos, rope, ckpt, end;
+    TailLayout(int64_t S, int64_t P, int64_t m, bool rope_planes)
+        : cu(2), pf_cu(cu + S + 1), ids(pf_cu + P + 1), pos(ids + m), rope(pos + m),
+          ckpt(rope + (rope_planes ? 3 * m : 0)), end(ckpt + 3) {}
+};
+
+#ifdef KTQ_TEST_HOOKS
+inline const void* (*&tail_host_ptr_hook())(RadCtx*, rad_buf) {
+    static const void* (*hook)(RadCtx*, rad_buf) = nullptr;
+    return hook;
+}
+#endif
+
+inline const void* tail_host_ptr(RadCtx* c, rad_buf buf) {
+#ifdef KTQ_TEST_HOOKS
+    if (auto fn = tail_host_ptr_hook()) return fn(c, buf);
+#endif
+    using HostPtrFn = const void* (*)(RadCtx*, rad_buf);
+    static const HostPtrFn sym = []() -> HostPtrFn {
+        void* self = dlopen(nullptr, RTLD_LAZY);
+        void* p = self ? dlsym(self, "rad_buf_host_ptr") : dlsym(RTLD_DEFAULT, "rad_buf_host_ptr");
+        if (self) dlclose(self);
+        return reinterpret_cast<HostPtrFn>(p);
+    }();
+    return sym ? sym(c, buf) : nullptr;
+}
+
 struct Layer {
     bool sliding = false;
     int engram = -1;      /* index into Model::engrams, -1 for none */
@@ -198,13 +232,14 @@ struct Model {
     MoeWire mw{};
     EngramWire ew{};
     rad_buf x0 = 0, dense_gu = 0, dense_ff = 0, dense_out = 0, final_hidden = 0, logit_input = 0,
-            logits = 0, logits_pad = 0;
+            logits = 0, logits_pad = 0, logits_span = 0, tail_meta = 0;
     rad_kvgroup kv_sparse = 0, kv_sliding = 0, kv_index = 0, kv_tail = 0, kv_engram = 0;
     rad_weight token = 0, head = 0, final_gain = 0;
     rad::ktq::KtqDenseWeight wt_head{};
-    int64_t head_rows = 0, head_col_off = 0, head_vocab = 0;
+    int64_t head_rows = 0, head_col_off = 0, head_vocab = 0, head_span_rows = 0;
     bool head_padded = false;
-    rad_op embed = 0, op_stream = 0, op_norm = 0, op_gather = 0, op_head = 0, op_logits_slice = 0;
+    rad_op embed = 0, op_stream = 0, op_norm = 0, op_gather = 0, op_head = 0, op_head_span = 0,
+           op_head_gather = 0, op_logits_slice = 0, pack_h = 0, pack_post = 0, unpack_hidden = 0;
     bool stream_hc_enter = false;
     Hyper hc_head{};
     std::vector<Layer> layers;
@@ -871,7 +906,7 @@ static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t 
     return rad_decl_kv_group(b, nm.f(sliding ? "kv_latent_sliding" : "kv_latent_sparse"), &d);
 }
 
-static int buffers(RadBuilder* b, Model& m) {
+static int buffers(RadBuilder* b, Model& m, const RadModelMeta* meta) {
     auto& s = m.s;
     auto& g = m.g;
     auto& nm = m.nm;
@@ -933,12 +968,12 @@ static int buffers(RadBuilder* b, Model& m) {
         if (!m.dense_gu || !m.dense_out) return RAD_E_INVAL;
     }
     m.ew.all = &m.eg_all;
-    if (!s.engram_layers.empty()) RAD_ARCH_TRY(m.ew.declare(b, nm, s, g));
+    if (!s.engram_layers.empty()) RAD_ARCH_TRY(m.ew.declare(b, nm, s, g, meta));
     return RAD_OK;
 }
 
 static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
-                       const RadControlVector* cvec) {
+                       const RadControlVector* cvec, const RadModelMeta* meta) {
     Names& nm = m.nm;
     const Shape& s = m.s;
     const Geom& g = m.g;
@@ -953,7 +988,8 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
         if (s.engram_layers[i] == l) {
             lay.engram = (int)i;
             Engram& eg = m.engrams[i];
-            RAD_ARCH_TRY(eg.declare(b, nm, s, g, l, s.engram_rows[i], m.ew, m.tr.h, m.kv_engram));
+            RAD_ARCH_TRY(eg.declare(b, nm, s, g, l, s.engram_rows[i], m.ew, m.tr.h, m.kv_engram,
+                                    meta));
         }
     RAD_ARCH_TRY(lay.t_stream_in.declare(b, nm, T, "stream_in", l, RAD_BF16, s.hc * E, m.tr.h));
 
@@ -1056,6 +1092,11 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     }
     RAD_ARCH_TRY(lay.attn.declare_core(b, nm, ap, lay.sliding ? 0 : m.iw.sel,
                                        lay.sliding ? 0 : m.iw.len, lay.sliding ? 0 : m.iw.nsel));
+    if (l + 1 == s.n_layer) {
+        m.pack_h = decl_copy(b, T, s.hc * E, RAD_BF16, m.tr.h, m.tr.h);
+        m.pack_post = decl_copy(b, T, s.hc, RAD_F32, m.tr.post, m.tr.post);
+        HY4_NEED(m.pack_h && m.pack_post, "cast (last layer streams and post)");
+    }
     RAD_ARCH_TRY(lay.hc_attn.declare_post(b, s, T, m.tr.h, m.tr.post, m.tr.y));
     RAD_ARCH_TRY(lay.t_mid.declare(b, nm, T, "resid_mid", l, RAD_BF16, s.hc * E, m.tr.h));
 
@@ -1223,8 +1264,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(split_ranks(s, ctx->world_size ? ctx->world_size : 1, ctx->rank));
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
     const rad::ktq::KtqActScope ktq_act_scope(meta, "hyv4flash_ktq");
-    const rad::ktq::KtqKernelOpts ktq_kopts =
-        rad::ktq::ktq_kernel_opts_build(b, "hyv4flash_ktq", /*note=*/false);
+    const int kopt_layers = (int)std::max<int64_t>(s.n_layer, s.dfly_layers);
+    const rad::ktq::KtqKernelOpts ktq_kopts = rad::ktq::ktq_kernel_opts_build(
+        b, "hyv4flash_ktq", kopt_layers,
+        { "blk.%d.attn_q_a.weight", "blk.%d.attn_q_nope.weight", "blk.%d.attn_q_rope.weight",
+          "blk.%d.attn_kv_a.weight", "blk.%d.attn_gate.weight", "blk.%d.attn_output.weight",
+          "blk.%d.ffn_gate_up.weight", "blk.%d.ffn_down.weight",
+          "blk.%d.ffn_latent_in.weight", "blk.%d.ffn_latent_out.weight",
+          "blk.%d.ffn_gate_up_shexp.weight", "blk.%d.ffn_down_shexp.weight",
+          "dfly.blk.%d.attn_q_a.weight", "dfly.blk.%d.attn_q_b.weight",
+          "dfly.blk.%d.attn_kv_a.weight", "dfly.blk.%d.attn_gate.weight",
+          "dfly.blk.%d.attn_output.weight", "dfly.blk.%d.ffn_gate_up.weight",
+          "dfly.blk.%d.ffn_down.weight" },
+        [&](const char* pat, int l) -> const char* {
+            if (std::strncmp(pat, "dfly.", 5) == 0)
+                return l < s.dfly_layers ? nm.f(pat, l) : nullptr;
+            return l < s.n_layer ? nm.f(pat, l) : nullptr;
+        },
+        !ctx->shape_probe && ctx->rank == 0);
     const rad::ktq::KtqKernelOptsScope ktq_kopts_scope(&ktq_kopts);
     m.df.configure(b, meta, s, ctx);   /* before the trunk: the snapshots follow its indexers */
     /* The producers write bf16 planes only: a bf16 trunk linear reads them, an int8 one quantises
@@ -1420,7 +1477,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         : nullptr;
     const bool vit = vit_weights && !why_not;
     s.mrope = vit;
-    RAD_ARCH_TRY(buffers(b, m));
+    RAD_ARCH_TRY(buffers(b, m, meta));
     m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.tgate_row_gates = HcProject::declare_row_gates(b, nm.f("tgate_row_gates"), g, ctx->cvec);
     const int64_t T = g.max_tok, E = s.n_embd;
@@ -1497,7 +1554,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * step adds its own half, and a library that serves no narrow reduction clears this below. */
     m.pipe_on = pipe_env_on() && g.world > 1 && !taps_on();
     for (int l = 0; l < (int)s.n_layer; ++l)
-        RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], ctx->cvec));
+        RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], ctx->cvec, meta));
+    /* Each routed layer predicts the next routed layer's experts at its router input (xp_next). */
+    for (int l = 0; l + 1 < (int)s.n_layer; ++l)
+        if (m.layers[(size_t)l].ffn.moe_layer && m.layers[(size_t)(l + 1)].ffn.moe_layer)
+            m.layers[(size_t)l].ffn.moe.xp_next = &m.layers[(size_t)(l + 1)].ffn.moe;
 
     /* The head: the streams' collapse, the final norm, the lm_head over the sampled rows. */
     RAD_ARCH_TRY(m.hc_head.declare(b, nm, s, T, nm.f("hc_head"), "model.hc_head.hc_head_fn",
@@ -1535,34 +1596,74 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
     }
     RAD_ARCH_TRY(m.t_final.declare(b, nm, T, "final_hidden", -1, RAD_BF16, E, m.final_hidden));
-    /* Prefetch the next block's first weight into the on-die cache beside each TP collective
-     * at decode/verify heights (rad_arch.h prefetch_beside; disabled by --no-weight-prefetch). */
+    m.unpack_hidden = decl_copy(b, T, E, RAD_BF16, m.final_hidden, m.final_hidden);
+    HY4_NEED(m.unpack_hidden, "cast (last layer hidden)");
+    /* Bounded leading-weight prefetch into the on-die cache beside TP decode collectives for
+     * temporal-load weights (cub under KTQI_PLAIN_DEC >= 1 / RADIANCE_KTQ_PREFETCH_CUB=1 /
+     * RADIANCE_KTQ_PREFETCH_KTQ=1, non-KTQ BF16/i8, or mad when KTQI_PLAIN_DEC >= 2 /
+     * RADIANCE_KTQ_PREFETCH_MAD=1; RADIANCE_KTQ_PREFETCH_KB=0 disables). */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
-        for (size_t l = 0; l < m.layers.size(); ++l) {
-            Layer& lay = m.layers[l];
-            const rad_weight ffn_w = lay.ffn.moe_layer
-                ? lay.ffn.lat_in.pf_weight()
-                : lay.ffn.mlp.gate_up.pf_weight();
-            const int64_t ffn_pf_b = lay.ffn.moe_layer
-                ? lay.ffn.lat_in.pf_bytes(kPrefetchBytes)
-                : lay.ffn.mlp.gate_up.pf_bytes(kPrefetchBytes);
-            const rad_op pf_mid = decl_prefetch(b, ffn_w, ffn_pf_b);
-            lay.attn.pf_w = ffn_w;
-            lay.attn.op_pf = pf_mid;
-            lay.j_mid.pf_w = ffn_w;
-            lay.j_mid.op_pf = pf_mid;
+        auto env_true = [](const char* k) -> bool {
+            const char* v = std::getenv(k);
+            return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 ||
+                         std::strcmp(v, "true") == 0);
+        };
+        int64_t pf_kb = kPrefetchBytes >> 10;
+        if (const char* pfe = std::getenv("RADIANCE_KTQ_PREFETCH_KB")) {
+            char* end = nullptr;
+            const long v = std::strtol(pfe, &end, 10);
+            if (end != pfe && *end == '\0' && v >= 0 && v <= 65536) pf_kb = (int64_t)v;
+        }
+        const int64_t pf_cap = pf_kb << 10;
+        const char* pde = std::getenv("KTQI_PLAIN_DEC");
+        const int pmode = (pde && *pde) ? std::atoi(pde) : 1;
+        const bool plain_cub = pf_cap > 0 && (pmode >= 1 || env_true("RADIANCE_KTQ_PREFETCH_CUB") ||
+                                              env_true("RADIANCE_KTQ_PREFETCH_KTQ"));
+        const bool plain_mad = pf_cap > 0 && (pmode >= 2 || env_true("RADIANCE_KTQ_PREFETCH_MAD"));
+        auto lin_pf = [&](const Lin& ln, rad_weight& w_out, int64_t& b_out) {
+            if (ln.is_ktq()) {
+                const bool allow = (ln.ktq.codebook == KTQI_CB_CUB) ? plain_cub : plain_mad;
+                w_out = allow ? ln.ktq.pf_weight() : (rad_weight)0;
+                b_out = allow ? ln.ktq.pf_bytes(pf_cap) : 0;
+                return;
+            }
+            w_out = ln.pf_weight();
+            b_out = ln.pf_bytes(pf_cap);
+        };
+        if (pf_cap > 0) {
+            for (size_t l = 0; l < m.layers.size(); ++l) {
+                Layer& lay = m.layers[l];
+                rad_weight ffn_w = 0;
+                int64_t ffn_pf_b = 0;
+                lin_pf(lay.ffn.moe_layer ? lay.ffn.lat_in : lay.ffn.mlp.gate_up, ffn_w, ffn_pf_b);
+                if (ffn_w && ffn_pf_b >= 16) {
+                    const rad_op pf_mid = decl_prefetch(b, ffn_w, ffn_pf_b);
+                    lay.attn.pf_w = ffn_w;
+                    lay.attn.op_pf = pf_mid;
+                    lay.j_mid.pf_w = ffn_w;
+                    lay.j_mid.op_pf = pf_mid;
+                }
 
-            const rad_weight next_w = (l + 1 < m.layers.size())
-                ? m.layers[l + 1].attn.q_a.pf_weight()
-                : (m.wt_head.is_ktqi ? m.wt_head.pf_weight() : m.head);
-            const int64_t next_pf_b = (l + 1 < m.layers.size())
-                ? m.layers[l + 1].attn.q_a.pf_bytes(kPrefetchBytes)
-                : (m.wt_head.is_ktqi ? m.wt_head.pf_bytes(kPrefetchBytes) : kPrefetchBytes);
-            const rad_op pf_end = decl_prefetch(b, next_w, next_pf_b);
-            lay.ffn.pf_w = next_w;
-            lay.ffn.op_pf = pf_end;
-            lay.j_end.pf_w = next_w;
-            lay.j_end.op_pf = pf_end;
+                rad_weight next_w = 0;
+                int64_t next_pf_b = 0;
+                if (l + 1 < m.layers.size()) {
+                    lin_pf(m.layers[l + 1].attn.q_a, next_w, next_pf_b);
+                } else if (m.wt_head.is_ktqi) {
+                    const bool allow = (m.wt_head.codebook == KTQI_CB_CUB) ? plain_cub : plain_mad;
+                    next_w = allow ? m.wt_head.pf_weight() : (rad_weight)0;
+                    next_pf_b = allow ? m.wt_head.pf_bytes(pf_cap) : 0;
+                } else {
+                    next_w = m.head;
+                    next_pf_b = pf_cap;
+                }
+                if (next_w && next_pf_b >= 16) {
+                    const rad_op pf_end = decl_prefetch(b, next_w, next_pf_b);
+                    lay.ffn.pf_w = next_w;
+                    lay.ffn.op_pf = pf_end;
+                    lay.j_end.pf_w = next_w;
+                    lay.j_end.op_pf = pf_end;
+                }
+            }
         }
     }
     m.op_gather = mk(b, "gather_rows",
@@ -1585,6 +1686,36 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.op_head = rad::ktq::decl_ktq_proj(b, g.max_logit_rows, logits_n, E, "bf16", m.wt_head,
                                             m.logit_input, logits_dst);
         if (m.op_head) RAD_ARCH_TRY(rad_op_reads(b, m.op_head, &m.final_hidden, 1));
+        if (m.wt_head.replicated && m.wt_head.r16 && g.world > 1 && rad_op_declared(b, "all_gather")) {
+            const int64_t V = m.head_padded ? m.head_rows : s.n_vocab;
+            const int64_t span_n = V / g.world;
+            if (V % (128 * g.world) == 0 && (span_n / 8) % 4 == 0) {
+                const int64_t span_rows = std::min<int64_t>(g.max_logit_rows, KTQI_SPAN_MAX_ROWS);
+                rad_buf bspan = decl_b(b, nm.f("logits_span"), RAD_F32, { span_rows, span_n });
+                const rad_op os = bspan
+                    ? rad::ktq::decl_ktq_proj_span(b, span_rows, span_n, E, m.wt_head,
+                                                   (int64_t)g.rank * span_n, V, m.logit_input,
+                                                   bspan)
+                    : 0;
+                if (os && rad_op_resolved(b, os)) {
+                    RAD_ARCH_TRY(rad_op_reads(b, os, &m.final_hidden, 1));
+                    const rad_op og = rw(b, RAD_OP(b, "all_gather",
+                                                   RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                              RAD_RANGE("numel", span_n,
+                                                                        span_rows * span_n),
+                                                              RAD_STR("dtype", "f32"),
+                                                              RAD_INT("row", span_n / 8)),
+                                                   RAD_NOWEIGHTS),
+                                         { bspan }, { logits_dst });
+                    if (og && rad_op_resolved(b, og)) {
+                        m.logits_span = bspan;
+                        m.op_head_span = os;
+                        m.op_head_gather = og;
+                        m.head_span_rows = span_rows;
+                    }
+                }
+            }
+        }
     } else {
         m.op_head = mk(b, "logits_gemm",
                        { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
@@ -1625,6 +1756,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (vit_weights) {
         RAD_ARCH_TRY(m.vision.declare(b, nm, s, ctx, (int)(s.n_layer + s.dfly_layers + 1), vit));
         if (why_not) rad_note(b, "the vision tower is declared and not served: %s", why_not);
+    }
+
+    if (!taps_on()) {
+        RadBufDecl d{};
+        d.dtype = RAD_I32;
+        d.rank = 1;
+        /* Largest tail: no decode sequences (P = max_seqs), every logit row kept, a checkpoint
+         * cut. The derivation writes rotary planes when the step carries rope_pos (an encoder is
+         * declared, i.e. s.mrope). */
+        d.shape[0] = TailLayout(g.max_seqs, g.max_seqs, g.max_logit_rows, s.mrope).end;
+        d.kind = RAD_BUF_DERIVED;
+        d.domain = RAD_DOMAIN_DEVICE;
+        d.derive = m.df.served ? "prefill_tail_anchors" : "prefill_tail";
+        m.tail_meta = rad_decl_buffer(b, nm.f("prefill_tail"), &d);
+        if (!m.tail_meta) return RAD_E_INVAL;
     }
 
     int64_t n_sparse = 0, n_moe = 0;
@@ -1703,6 +1849,30 @@ static StepPlan plan(const Model& m, const RadBatch* batch) {
  * the gather before the head is an identity copy; the head can read final_hidden directly. */
 static bool head_reads_all_rows(const RadBatch* batch, const StepPlan& p) {
     return batch->n_out == p.T && p.D == p.S && p.DT == p.T;
+}
+
+/* The compact pass reads its rows [0, DT) as the batch's decode rows: paged() hands them the
+ * batch's block table, seqused and decode bounds, and the stable instance. The derivation keeps
+ * every decode row; a tail whose kept rows do not start with exactly those runs the full pass
+ * instead. The kept rows ascend, so the last decode row in place means all are. */
+static bool tail_keeps_decode(const int32_t* meta, const TailLayout& tl, int64_t DT) {
+    if (DT == 0) return true;
+    return meta[0] >= DT && meta[1] == DT && meta[tl.ids + DT - 1] == DT - 1;
+}
+
+/* In-place row moves issue disjoint slices: kernels copy in parallel within a launch.
+ * Pack low to high, expand high to low, including when two spans overlap each other. */
+static void move_rows(RadCtx* c, rad_op op, rad_buf buf, int64_t width, int64_t src,
+                      int64_t dst, int64_t n) {
+    if (src == dst) return;
+    const int64_t gap = std::abs(dst - src);
+    for (int64_t done = 0; done < n;) {
+        const int64_t count = std::min(n - done, gap);
+        const int64_t at = dst < src ? done : n - done - count;
+        RAD_ISSUE_N(c, op, count, brow_slice(buf, src + at, count, width),
+                    brow_slice(buf, dst + at, count, width));
+        done += count;
+    }
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -1797,8 +1967,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     /* A junction runs the chain from a block's reduction to the next block's input norm
      * in one launch; the taps behind it read what the chain would have left. */
+    RadBatch compact{};
     const RadBatch* queries = batch;
-    const QueryRows rows{nullptr, T};
+    QueryRows rows{nullptr, T};
     bool entered = false;   /* the previous junction ran this layer's connection and input norm */
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const Layer& l = m.layers[i];
@@ -1815,6 +1986,34 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!entered_layer)
             RAD_ISSUE_N(c, l.op_attn_norm, T, brows(m.tr.x, T), RAD_W(l.attn_gain), brows(m.tr.xn, T));
         StepPlan lp = p;
+        const int32_t* meta = (i + 1 == m.layers.size() && m.tail_meta && p.P)
+            ? static_cast<const int32_t*>(tail_host_ptr(c, m.tail_meta))
+            : nullptr;
+        const TailLayout tl(p.S, p.P, meta ? meta[0] : 0, batch->rope_pos != nullptr);
+        if (i + 1 == m.layers.size() && m.tail_meta && meta && p.P && meta[0] < T &&
+            tail_keeps_decode(meta, tl, p.DT)) {
+            lp.T = meta[0];
+            rows.n = lp.T;
+            if (rows.n) {
+                lp.DT = meta[1];
+                const auto* device = static_cast<const int32_t*>(rad_buf_ptr(c, m.tail_meta));
+                rows.ids = meta + tl.ids;
+                rows.pf_cu = device + tl.pf_cu;
+                compact = *batch;
+                compact.n_tok = lp.T;
+                compact.n_tok_decode = lp.DT;
+                compact.cu_seqlens = device + tl.cu;
+                compact.positions = device + tl.pos;
+                compact.positions_h = meta + tl.pos;
+                if (batch->ckpt_cut) {
+                    const int ck_cut = meta[tl.ckpt + 1];
+                    compact.ckpt_cut = ck_cut > 0 && ck_cut < lp.T ? ck_cut : 0;
+                    compact.ckpt_cu = compact.ckpt_cut ? device + tl.ckpt : nullptr;
+                }
+                compact.rope_pos = batch->rope_pos ? device + tl.rope : nullptr;
+                queries = &compact;
+            }
+        }
         if (!l.attn.front(c, batch, queries, rows, lp)) return;
         /* A pass on a streamed group's ring attends through the selection at every context
          * (hyv4flash_attn.h); every sparse layer of a pass agrees, the view being the pass's. */
@@ -1859,7 +2058,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         direct ? so.nsel : m.iw.nsel, jm, queries, rows,
                         direct ? so.first : 0, direct ? so.first : 0);
         }
-        const bool pipe_tail = pipe && jm && je;
+        if (rows.ids)
+            rows.spans([&](int64_t src, int64_t dst, int64_t n) {
+                move_rows(c, m.pack_h, m.tr.h, s.hc * E, src, dst, n);
+                move_rows(c, m.pack_post, m.tr.post, s.hc, src, dst, n);
+            });
+        const bool pipe_tail = pipe && jm && je && !rows.ids;
         const int64_t pf_h = prefetch_height(batch);
         auto junction = [&](const Junction& j) {
             if (pipe_tail) {
@@ -1928,27 +2132,35 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (!entered)
         RAD_ISSUE_N(c, m.op_norm, rows.n, brows(m.tr.x, rows.n), RAD_W(m.final_gain), brows(m.final_hidden, rows.n));
     m.t_final.step(c, brows(m.final_hidden, rows.n), rows.n);
+    if (rows.ids) {
+        /* The sampler and the next draft pass both address the original trunk rows. */
+        for (int64_t end = rows.n; end > 0;) {
+            int64_t start = end - 1;
+            while (start && rows.ids[start - 1] + 1 == rows.ids[start]) --start;
+            move_rows(c, m.unpack_hidden, m.final_hidden, E, start, rows.ids[start], end - start);
+            end = start;
+        }
+    }
     if (batch->n_out > 0) {
         const rad_buf logits_dst = m.logits_pad ? m.logits_pad : m.logits;
-        if (head_reads_all_rows(batch, p)) {
-            /* P-08: every row outputs, so out_ids is 0..T-1 and the gather would copy
-             * final_hidden onto itself; the head reads final_hidden directly. */
-            if (m.wt_head.is_ktqi)
-                rad::ktq::issue_ktq_proj(c, m.op_head, batch->n_out, m.wt_head, m.final_hidden,
-                                         logits_dst);
-            else
-                RAD_ISSUE_N(c, m.op_head, batch->n_out, brows(m.final_hidden, T), RAD_W(m.head),
-                            brows(m.logits, batch->n_out));
-        } else {
+        const bool all_rows = head_reads_all_rows(batch, p);
+        const rad_buf head_in = all_rows ? m.final_hidden : m.logit_input;
+        if (!all_rows) {
             RAD_ISSUE_N(c, m.op_gather, batch->n_out, brows(m.final_hidden, T),
                         praw(batch->out_ids, RAD_I32, batch->n_out),
                         brows(m.logit_input, batch->n_out));
-            if (m.wt_head.is_ktqi)
-                rad::ktq::issue_ktq_proj(c, m.op_head, batch->n_out, m.wt_head, m.logit_input,
-                                         logits_dst);
-            else
-                RAD_ISSUE_N(c, m.op_head, batch->n_out, brows(m.logit_input, batch->n_out),
-                            RAD_W(m.head), brows(m.logits, batch->n_out));
+        }
+        if (m.op_head_span && batch->n_out <= m.head_span_rows) {
+            const int64_t span_n = (m.head_padded ? m.head_rows : s.n_vocab) / s.world;
+            rad::ktq::issue_ktq_proj(c, m.op_head_span, batch->n_out, m.wt_head, head_in,
+                                     m.logits_span);
+            RAD_ISSUE_N(c, m.op_head_gather, batch->n_out * span_n,
+                        brows(m.logits_span, batch->n_out), brows(logits_dst, batch->n_out));
+        } else if (m.wt_head.is_ktqi) {
+            rad::ktq::issue_ktq_proj(c, m.op_head, batch->n_out, m.wt_head, head_in, logits_dst);
+        } else {
+            RAD_ISSUE_N(c, m.op_head, batch->n_out, brows(head_in, batch->n_out), RAD_W(m.head),
+                        brows(m.logits, batch->n_out));
         }
         if (m.op_logits_slice)
             RAD_ISSUE_N(c, m.op_logits_slice, batch->n_out,
@@ -2010,14 +2222,31 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
      * dense-or-selecting choice on the card); the context pass issues none. */
     if (batch->draft_pass) return batch->draft_pass > 0 ? 9u : 17u;
     if (batch->phase != RAD_PHASE_DECODE) return 0;
-    const StepPlan p = plan(*models[slot], batch);
+    const Model& mdl = *models[slot];
+    const StepPlan p = plan(mdl, batch);
+    if (mdl.tail_meta && p.P > 0) return 0;
+    const bool span_head = mdl.op_head_span && batch->n_out <= mdl.head_span_rows;
     /* The gather-or-direct head choice (P-08) changes what the step issues; the key separates it. */
     return 1u | (p.select ? 2u : 0u) | (p.nonabs ? 4u : 0u) |
-           (head_reads_all_rows(batch, p) ? 8u : 0u);
+           (head_reads_all_rows(batch, p) ? 8u : 0u) | (span_head ? 16u : 0u);
 }
+
+static const char* const kPluginPlaceVals[] = { "auto", "disk", "ram", "vram" };
+static const RadOptionSpec kPluginOptions[] = {
+    { "engram-placement", RAD_OPT_ENUM, "auto", kPluginPlaceVals, 4,
+      "packed n-gram table (ktq_eblock): container mmap (disk), pinned RAM (ram), or VRAM (vram); "
+      "auto follows RADIANCE_KTQ_EBLOCK_PLACEMENT, default disk" },
+};
+static constexpr int kPluginOptionsCount = (int)(sizeof kPluginOptions / sizeof kPluginOptions[0]);
 } // namespace hyv4flash
 
 #ifndef RAD_ARCH_NO_EXPORTS
+extern "C" int rad_plugin_option_count(void) {
+    return hyv4flash::kPluginOptionsCount;
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return (i >= 0 && i < hyv4flash::kPluginOptionsCount) ? &hyv4flash::kPluginOptions[i] : nullptr;
+}
 /* The model's state is indexed by slot (rad_build_slot). */
 RAD_ARCH_PROBE(hyv4flash)
 RAD_ARCH_MULTI_INSTANCE()

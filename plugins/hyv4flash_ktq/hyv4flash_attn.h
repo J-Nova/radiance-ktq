@@ -157,8 +157,8 @@ struct Attn {
     rad_buf xa = 0, ya = 0;
     rad_kvgroup kv = 0;
     Lin q_a{}, q_nope{}, q_rope{}, kv_a{}, gate{}, out{};
-    rad::ktq::KtqAq aq_in{}, aq_q{};
-    rad::ktq::KtqNtPrep prep_in{}, prep_q{};
+    rad::ktq::KtqAq aq_in{}, aq_q{}, aq_out{};
+    rad::ktq::KtqNtPrep prep_in{}, prep_q{}, prep_out{};
     rad_weight qa_gain = 0, kv_gain = 0, post_gain = 0, kv_b = 0, sinks = 0;
     rad_op op_qa_norm = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0;
     /* The q residual's norm writes q_nope's and q_rope's rotated int8 codes in its pass
@@ -180,7 +180,7 @@ struct Attn {
     /* G-3c: the expansion, the gate and the rotated int8 codes attn_output reads, in one launch, for
      * decode-class steps (at most kFuseRows rows, every row absorbed); `out` then issues no quantiser. */
     rad_op op_expand_quant = 0;
-    static constexpr int64_t kFuseRows = 64;
+    static constexpr int64_t kFuseRows = 8192;
     Tap t_in_norm{}, t_q_resid{}, t_kv_latent{}, t_kv_rope{}, t_gate{}, t_o_proj{}, t_out{};
 
     /* G-3b: maps the three linears that read the attention norm's output (q_a, kv_a, the gate) and
@@ -410,13 +410,15 @@ struct Attn {
                          { RAD_RANGE("M", 1, T), RAD_INT("latent", L), RAD_INT("rope_dim", R),
                            RAD_F64("eps", s.eps), RAD_F64("theta", theta), RAD_F64("scale", 1.0),
                            RAD_STR("mode", "imrope_gptj"), RAD_STR("sections", sec),
-                           RAD_INT("block_size", bs), RAD_STR("dtype", "bf16") },
+                           RAD_INT("block_size", bs), RAD_STR("dtype", "bf16"),
+                           RAD_STR("kv_dtype", kq8 ? kv_dt : "bf16") },
                          { kv_gain }, { w.row }, { w.row })
                     : mk(b, "mla_row_norm_rope_store",
                          { RAD_RANGE("M", 1, T), RAD_INT("latent", L), RAD_INT("rope_dim", R),
                            RAD_F64("eps", s.eps), RAD_F64("theta", theta), RAD_F64("scale", 1.0),
                            RAD_STR("mode", "gptj"), RAD_INT("block_size", bs),
-                           RAD_STR("dtype", "bf16") },
+                           RAD_STR("dtype", "bf16"),
+                           RAD_STR("kv_dtype", kq8 ? kv_dt : "bf16") },
                          { kv_gain }, { w.row }, { w.row });
             op_row_front = optional_op(b, op_row_front);   /* else the three ops */
         }
@@ -620,7 +622,22 @@ struct Attn {
                      {}, { w.ao, w.gate }, { w.ag });
         HY4_NEED(op_gate, "gate_mul");
         /* o_proj reads the rank's heads (its columns) into a partial sum, reduced before the
-         * sandwich norm. */
+         * sandwich norm. When out is ktqi, fold gate_mul (w.ao * sigmoid(w.gate)) into KtqAq / KtqNtPrep. */
+        RAD_ARCH_TRY(out.declare_weight(b, nm, g, nm.f("blk.%d.attn_output", l), s.n_embd,
+                                        a.v_width(), RAD_SHARD_COL, grp,
+                                        { nm.ckpt("%s.o_proj.weight", ap) }));
+        if (out.is_ktq()) {
+            if (Codes* cs = codes_of(b)) {
+                RAD_ARCH_TRY(aq_out.declare(b, T, a.v_width(), "sigmoid_mul", 0.0, 0.0, RAD_BF16,
+                                            { &out.ktq }, &cs->ktq_aq, w.ao, w.gate, 0, 0));
+                RAD_ARCH_TRY(prep_out.declare(b, T, a.v_width(), RAD_BF16, { &out.ktq },
+                                              &cs->ktq_prep, w.ao, &aq_out, "sigmoid_mul", 0.0,
+                                              0.0, w.gate, 0, 0, /*allow_single=*/true));
+                out.ktq_aq = aq_out.any() ? &aq_out : nullptr;
+                out.ktq_aq_plane = 0;
+                out.ktq_prep = prep_out.op ? &prep_out : nullptr;
+            }
+        }
         RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.attn_output", l), s.n_embd, a.v_width(),
                                  RAD_SHARD_COL, grp, { nm.ckpt("%s.o_proj.weight", ap) },
                                  act(w.ag), w.o));
@@ -872,6 +889,9 @@ struct Attn {
         const int64_t abs_rows = selecting ? T : p.nonabs ? p.DT : T;
         /* G-3c: every row of a small step is absorbed, so one launch gives o_proj its codes. */
         const bool fused_q = op_expand_quant && abs_rows == T && T > 0 && T <= kFuseRows;
+        const bool use_aq_out = out.is_ktq() && aq_out.takes(T);
+        const bool use_prep_out = out.is_ktq() && !use_aq_out && prep_out.takes(T);
+        const bool skip_gate = use_aq_out || use_prep_out;
         if (abs_rows > 0) {
             RAD_ISSUE_N(c, op_absorb, abs_rows, brows(w.q_nope, abs_rows), RAD_W(kv_b),
                         brows(w.q_lat, abs_rows));
@@ -891,10 +911,10 @@ struct Attn {
                 selected(c, queries, p, sel, len, sel0);
             else
                 paged(c, queries, p, !p.nonabs, rows);
-            if (fused_q)
+            if (fused_q && !skip_gate)
                 RAD_ISSUE_N(c, op_expand_quant, T, brows(w.lat, T), RAD_W(kv_b), brows(w.gate, T),
                             brows(out.q8, T), brows(out.s8, T));
-            else if (op_expand_gate)
+            else if (op_expand_gate && !skip_gate)
                 RAD_ISSUE_N(c, op_expand_gate, abs_rows, brows(w.lat, abs_rows), RAD_W(kv_b),
                             brows(w.gate, abs_rows), brows(w.ag, abs_rows));
             else
@@ -903,13 +923,21 @@ struct Attn {
         }
         if (p.nonabs && !selecting && p.T > p.DT) dense(c, batch, rows, p);
         /* the rows the fused expansion has not gated already */
-        const int64_t g0 = op_expand_gate ? abs_rows : 0;
-        if (g0 < T) {
-            const int64_t vw = a.v_width();
-            RAD_ISSUE_N(c, op_gate, T - g0, brow_slice(w.ao, g0, T - g0, vw),
-                        brow_slice(w.gate, g0, T - g0, vw), brow_slice(w.ag, g0, T - g0, vw));
+        if (!skip_gate) {
+            const int64_t g0 = op_expand_gate ? abs_rows : 0;
+            if (g0 < T) {
+                const int64_t vw = a.v_width();
+                RAD_ISSUE_N(c, op_gate, T - g0, brow_slice(w.ao, g0, T - g0, vw),
+                            brow_slice(w.gate, g0, T - g0, vw), brow_slice(w.ag, g0, T - g0, vw));
+            }
         }
-        out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q);
+        if (out.is_ktq()) {
+            const rad::ktq::KtqAq* aqo = use_aq_out ? aq_out.issue(c, T) : nullptr;
+            const rad::ktq::KtqNtPrep* prepo = use_prep_out ? prep_out.issue(c, T) : nullptr;
+            out.step_ktq(c, w.ag, w.o, T, 0, T, -1, aqo, prepo);
+        } else {
+            out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q);
+        }
         if (fused_tail) return;
         prefetch_beside(c, op_pf, pf_w, prefetch_height(batch));
         issue_all_reduce(c, op_ar, w.o, T, s.n_embd);
@@ -964,6 +992,10 @@ struct Attn {
         auto rows_of = [&](rad_buf b, int64_t pitch) { return brow_slice(b, r0, n, pitch); };
         const RadOperand qcu = brow_slice(cut.buf, cut.base + (piece ? 2 : 0), 2, 1);
         const bool selecting = !sliding && p.select;
+        const bool use_aq_out = out.is_ktq() &&
+            ((!aq_out.op && aq_out.f16_at(n)) || (aq_out.op && n >= aq_out.min_rows));
+        const bool use_prep_out = out.is_ktq() && !use_aq_out && prep_out.takes(n);
+        const bool skip_gate = use_aq_out || use_prep_out;
         if (selecting || !p.nonabs) {
             RAD_ISSUE_N(c, op_absorb, n, rows_of(w.q_nope, H * N), RAD_W(kv_b), rows_of(w.q_lat, H * L));
             if (selecting) {
@@ -979,7 +1011,7 @@ struct Attn {
                             praw2(kb->block_table, RAD_I32, 1, kb->block_table_pitch), used, qcu,
                             RAD_W(sinks), rows_of(w.lat, H * L));
             }
-            if (op_expand_gate)
+            if (op_expand_gate && !skip_gate)
                 RAD_ISSUE_N(c, op_expand_gate, n, rows_of(w.lat, H * L), RAD_W(kv_b),
                             rows_of(w.gate, vw), rows_of(w.ag, vw));
             else
@@ -1007,9 +1039,15 @@ struct Attn {
                         piece ? brows(w.cu_p, 2) : brow_slice(cut.buf, cut.base, 2, 1), RAD_W(sinks),
                         rows_of(w.ao, vw));
         }
-        if (!(selecting || !p.nonabs) || !op_expand_gate)
+        if (!skip_gate && (!(selecting || !p.nonabs) || !op_expand_gate))
             RAD_ISSUE_N(c, op_gate, n, rows_of(w.ao, vw), rows_of(w.gate, vw), rows_of(w.ag, vw));
-        out.step(c, act(w.ag), w.o, p.T, r0, n);
+        if (out.is_ktq()) {
+            const rad::ktq::KtqAq* aqo = use_aq_out ? aq_out.issue_rows(c, r0, n) : nullptr;
+            const rad::ktq::KtqNtPrep* prepo = use_prep_out ? prep_out.issue_rows(c, r0, n) : nullptr;
+            out.step_ktq(c, w.ag, w.o, p.T, r0, n, -1, aqo, prepo);
+        } else {
+            out.step(c, act(w.ag), w.o, p.T, r0, n);
+        }
     }
 };
 

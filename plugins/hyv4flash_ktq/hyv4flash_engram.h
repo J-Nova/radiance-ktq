@@ -93,7 +93,8 @@ struct EngramWire {
     std::vector<bool> hashless_const;
     std::vector<bool> table_mapped;
     std::vector<Engram*>* all = nullptr;
-    int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g) {
+    int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g,
+                const RadModelMeta* meta = nullptr) {
         if (s.engram_pad < 0)
             return refuse("the config has Engram layers and no engram_pad_id");
         const int64_t T = g.max_tok, H = s.engram_heads, HD = s.engram_head_dim, W = H * HD;
@@ -156,7 +157,7 @@ struct EngramWire {
         }
         table_mapped.assign((size_t)K, false);
         bool all_eblock_dev = (K > 0) &&
-                              std::strcmp(rad::ktq::eblock_placement_env(), "disk") != 0;
+                              std::strcmp(rad::ktq::eblock_placement_from(meta), "disk") != 0;
         for (int64_t k = 0; k < K; ++k) {
             const int l = s.engram_layers[(size_t)k];
             const char* ep = nm.ckpt("model.layers.%d.engram_layer", l);
@@ -253,7 +254,8 @@ struct Engram {
 
     /* `rows` is the layer's table height (the sum of its head moduli). */
     int declare(RadBuilder* b, Names& nm, const Shape& shape, const Geom& geom, int l, int64_t rows,
-                EngramWire& wire, rad_buf streams, rad_kvgroup history) {
+                EngramWire& wire, rad_buf streams, rad_kvgroup history,
+                const RadModelMeta* meta = nullptr) {
         s = shape;
         g = geom;
         w = wire;
@@ -294,10 +296,10 @@ struct Engram {
         host_table = rad::ktq::KtqHostTable{};
         if (table_bf16) {
             table = decl_w(b, tn, RAD_BF16, { rows, HD }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
-        } else if (rad::ktq::KtqHostTable::probe(te, rows, HD)) {
+        } else if (rad::ktq::KtqHostTable::probe(te, rows, HD, nullptr, meta)) {
             RAD_ARCH_TRY(host_table.declare_weights(
                 b, nm, tn, nm.f("blk.%d.engram_table", l), rows, HD, te,
-                /*primary_name_is_src=*/true));
+                /*primary_name_is_src=*/true, meta));
             table = host_table.w0;
             table_scale = host_table.is_planes() ? host_table.w1 : host_table.w3;   /* 0: no scale */
         } else {
