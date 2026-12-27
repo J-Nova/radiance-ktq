@@ -126,6 +126,20 @@ inline bool ktq_is_head_or_score_weight(const char* name) {
            ends_with(name, "score.weight");
 }
 
+/* Refuse a ktqi-encoded weight where a plugin requires plain BF16/F32 (for example token_embd or ssm_dt). */
+inline int ktq_check_not_ktqi(RadBuilder* b, const char* name, const char* tag = nullptr,
+                              const char* reason = "BF16/F32") {
+    RadEncoding enc{};
+    if (b && name && rad_weight_encoding(b, name, &enc, nullptr, nullptr) == RAD_OK &&
+        ktqi_encoding_is(&enc)) {
+        std::fprintf(stderr, "radiance: %s: '%s' must remain %s, not ktqi\n",
+                     (tag && *tag) ? tag : ktq_log_tag(), name,
+                     (reason && *reason) ? reason : "BF16/F32");
+        return RAD_E_DTYPE;
+    }
+    return RAD_OK;
+}
+
 /* The mode of weight `name`: its key's value ("ktq.act.<name>", or legacy "exl3.act.<name>" until r0.9.0, issue #71),
  * "f16" when absent. When RADIANCE_KTQ_PREFILL (or compatibility alias RADIANCE_KTQ_FP8_PREFILL) is set to i8t, i8g<N>,
  * fp8t, or fp8g<N>, non-head weights whose container mode is "f16" upgrade to two-pass RDNA 4 INT8/FP8 prefill at
