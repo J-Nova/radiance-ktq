@@ -1358,11 +1358,10 @@ static int buffers(RadBuilder* b, Model& m) {
         m.nt_prep_route_buf.rows = T;
         m.nt_prep_route_buf.width = ((2 * E + 127) / 128) * 128;
         if (m.any_ktqi) {
-            const int64_t f16_cap = std::max<int64_t>({
+            const int64_t f16_cap = std::max<int64_t>(
                 rad::ktq::ktq_aq_f16_max_rows(),
-                (int64_t)(KTQI_FP8_MIN_ROWS - 1),
-                rad::ktq::ktq_i8_min_rows() - 1,
-            });
+                std::max<int64_t>((int64_t)(KTQI_FP8_MIN_ROWS - 1),
+                                  rad::ktq::ktq_twopass_min_rows("i8g128") - 1));
             m.aq.name = nm.f("ktq.aq");
             m.aq.rows = T;
             m.aq.width = rad::ktq::ktq_aq_row_width({ { max_k, 2 } });

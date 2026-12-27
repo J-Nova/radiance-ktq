@@ -311,7 +311,7 @@ struct NemoLinKTQ : LinearQ {
             const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
             if (aq_buf) {
                 RAD_ARCH_TRY(aq.declare(b, hi, K, "none", 0.0, 0.0, g.act_dtype,
-                                        { &ktq_w }, aq_buf, a.x));
+                                        { &ktq_w }, aq_buf, a.x, 0, 0, 0));
             }
             if (nt_prep_buf) {
                 RAD_ARCH_TRY(nt_prep.declare(b, hi, K, g.act_dtype, { &ktq_w }, nt_prep_buf, a.x,
