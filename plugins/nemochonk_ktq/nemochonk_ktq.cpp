@@ -422,6 +422,7 @@ struct Layer {
     MoeQKTQ::Src      moe_probed{};
     bool              moe_is_probed = false;
     int64_t           local_eff_w = 0;
+    WeightAhead       next_ahead{};   /* the next block's first GEMM, beside this block's last all-reduce */
 };
 
 struct Model {
@@ -472,6 +473,7 @@ struct Model {
     bool    need_dense_ff_x = true;
     bool    need_shared_ff_x = true;
     bool    dual_lane = false;
+    bool    route_marked = false;   /* the routing's buffers share no bytes with a mixer's */
     bool    tbo_enabled = false;
     rad_buf tbo_cu = 0;
     int32_t* tbo_cu_h = nullptr;
@@ -1284,6 +1286,19 @@ static int buffers(RadBuilder* b, Model& m) {
             (m.mtp_moe_is_probed && m.mtp_moe_probed.cfg.n_expert > 0)
                 ? m.mtp_moe_probed.cfg.n_expert
                 : NemoChonkMoe::local_experts(m.mtp_moe_shape, m.mtp_moe_cfg);
+        /* The model's routing table, a row a sublayer and one for the draft layer: every router
+         * writes its own row, so a report is no copy launch between the experts and their
+         * all-reduce (rad_route_table). Where a rank holds every expert (or a slice of each): its
+         * counts are then the model's. */
+        if (NemoChonkMoe::local_experts(m.moe_shape, m.moe_cfg) == s.moe.experts &&
+            (!m.want_mtp || (m.mtp_moe_shape.experts == s.moe.experts && mtp_ne == s.moe.experts))) {
+            const rad_buf rt = decl_b(b, nm.f("mistrallarge5_moe.route_table"), RAD_I32,
+                                      { s.n_sub + kMtpLayers, s.moe.experts }, RAD_BUF_PERSIST);
+            if (!rt) return RAD_E_INVAL;
+            RAD_ARCH_TRY(rad_route_table(b, rt));
+            m.moe_wire.moe.ecnt = m.mtp_moe_wire.moe.ecnt = rt;
+            m.moe_wire.moe.ecnt_pitch = m.mtp_moe_wire.moe.ecnt_pitch = s.moe.experts;
+        }
         m.mtp_same_wire =
             m.want_mtp && s.n_moe > 0 && m.ffn_in_g8 == m.trunk_g8 &&
             trunk_sff == mtp_sff &&
@@ -1429,6 +1444,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     w.act = m.act;
     w.route = m.mtp_shortcut_moe ? m.route : m.act;
     w.nt_prep = &m.nt_prep_buf;
+    m.mtp.ahead_off = ctx->weight_prefetch_off;
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
     /* A cache group holds one row format: when the MTP head keeps BF16 beside an FP8 trunk,
      * give it its own core group while sharing the FP8 indexer cache group. */
@@ -1470,6 +1486,8 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.mtp_moe_shape, mc, m.mtp_moe_wire,
                                    Ml5Mtp::kPre,
                                    m.mtp_moe_is_probed ? &m.mtp_moe_probed : nullptr));
+    m.mtp.join_ahead.declare(b, g, m.mtp_moe.fc1, m.mtp.ahead_off);
+    m.mtp_moe.fc2_ahead.declare(b, g, m.mtp_moe.fc2, m.mtp.ahead_off);
     const bool can_fuse_head_ar = (g.world > 1) && m.mtp_moe.shared.sharded;
     RAD_ARCH_TRY(m.mtp.declare_head(b, m.mtp_moe.fc2_sharded, can_fuse_head_ar));
     if (m.mtp.op_head_ar_fused) {
@@ -2149,6 +2167,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     if (lane1_win && !tbo_want) RAD_ARCH_TRY(rad_lane1_window_end(b));
+    for (size_t k = 0; k + 1 < m.layers.size(); ++k) {
+        const Layer& nx = m.layers[k + 1];
+        m.layers[k].next_ahead.declare(b, g, nx.bl.mixer == 'M' ? nx.gdp.in : nx.sdsa.qkv,
+                                       ctx->weight_prefetch_off);
+    }
     m.tbo_enabled = tbo_want && m.dual_lane && m.tbo_cu != 0;
     if (m.tbo_enabled) {
         for (size_t k = 0; k < m.layers.size(); ++k) {
@@ -2164,6 +2187,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
     }
+    m.route_marked = m.dual_lane && any_gdp_moe_ov;
     if (m.dual_lane) {
         /* Mark only buffers genuinely touched concurrently by lane 1 (Overlap #0 GDP route-ahead,
          * Overlap #1 mix_write/ffn_read, Overlap #2 lat AR/norm, plus opt-in TBO) to trim VRAM. */
@@ -2367,18 +2391,43 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     if (!m.mtp.w.calib) m.mtp.step_head(c, batch);
 }
 
-/* Issues a layer's routing on lane 1 (GdpQ::step's `beside`); `routed` says it did. */
+/* A decode step of up to so many rows issues a layer's routing beside the mixer. Measured on
+ * Nano, two ranks: one user (4 rows) 1.2 % a step shorter; at eight (17 to 24 rows) .4 % longer,
+ * the update then moves enough state that the two weight readers beside it slow it. */
+constexpr int64_t kRouteAheadDecodeRows = 8;
+
+/* Issues a layer's routing beside the mixer: beside the recurrence (GdpQ::step's `beside`), on
+ * lane 1 in a prefill and on the same lane in a decode step; on lane 0 beside the sparse
+ * attention's output exchange (Sdsa::step's); `routed` says it did. */
 struct RouteAhead {
     const Layer* l;
     const RadBatch* batch;
     bool routed;
+    bool input_done = false;
     static void issue(RadCtx* c, void* arg) {
         auto* self = static_cast<RouteAhead*>(arg);
+        if (self->batch->n_tok <= 64) {
+            self->l->moe.step_route(c, self->batch);
+            self->routed = true;
+            return;
+        }
         if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
             self->l->moe.step_route(c, self->batch);
             self->routed = true;
         }
         rad_lane(c, 0);
+    }
+    /* Sdsa::step's `mid` in a decode step: part 0 the routed arm's input matrix, part 1 the router. */
+    static void issue_part(RadCtx* c, void* arg, int part) {
+        auto* self = static_cast<RouteAhead*>(arg);
+        if (part == 1 && !self->input_done) self->l->moe.step_route_part(c, self->batch, 0);
+        self->l->moe.step_route_part(c, self->batch, part);
+        (part == 0 ? self->input_done : self->routed) = true;
+    }
+    static void issue_here(RadCtx* c, void* arg) {
+        auto* self = static_cast<RouteAhead*>(arg);
+        self->l->moe.step_route(c, self->batch);
+        self->routed = true;
     }
 };
 
@@ -2686,14 +2735,19 @@ static void step(RadCtx* c, const RadBatch* batch) {
                                 bcol(m.b_dfsrc, (int64_t)ti * E, E, T));
             }
         }
-        /* Overlap #0 (dual-lane prefill, GDP mixer): the routed arm's fc1 + router on lane 1 beside
-         * the mixer's gdp_chunk. Both read the block input; the scan fills a fraction of the card. */
+        /* Overlap #0: the routed arm's fc1 + router, which read the block input alone, beside the
+         * mixer: a prefill's on lane 1 beside gdp_chunk or on lane 0 beside the sparse attention's
+         * exchange, a small decode step's on lane 0 between the mixer's launches. */
         RouteAhead ra{ &l, batch, false };
-        const bool route_ahead = m.dual_lane && l.bl.ffn == 'E' && T > 64 && l.moe.can_overlap() &&
-                                 !l.moe.takes_pack_ar3840(T) && l.moe.can_route_ahead(T);
-        if (l.bl.mixer == 'M') l.gdp.step(c, batch, route_ahead ? &RouteAhead::issue : nullptr, &ra);
-        else                   l.sdsa.step(c, batch);
-        if (ra.routed) rad_lane_join(c, 1, 0);
+        const bool route_ahead = m.route_marked && l.bl.ffn == 'E' && l.moe.can_route_ahead(T) &&
+                                 (T <= kRouteAheadDecodeRows ||
+                                  (T > 64 && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)));
+        if (l.bl.mixer == 'M')
+            l.gdp.step(c, batch, route_ahead ? &RouteAhead::issue : nullptr, &ra);
+        else
+            l.sdsa.step(c, batch, route_ahead && T > 64 ? &RouteAhead::issue_here : nullptr, &ra,
+                        route_ahead && T <= kRouteAheadDecodeRows ? &RouteAhead::issue_part : nullptr);
+        if (ra.routed && T > 64 && l.bl.mixer == 'M') rad_lane_join(c, 1, 0);
         if (l.bl.ffn == 'E') {
             if (m.dual_lane && T > 64 && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)) {
                 /* Dual-lane prefill overlap (T > 64 only; decode stays 100% single-lane):
@@ -2726,19 +2780,22 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 l.ffn_write.step(c, T);
                 continue;
             }
-            l.moe.step_pre_ar(c, batch);
+            l.moe.step_pre_ar(c, batch, ra.routed);
             if (!l.moe.takes_pack_ar3840(T)) {
                 l.mix_write.step(c, T);
                 if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
             }
             l.moe.step_post_ar(c, batch);
+            l.next_ahead.step(c, T);
             l.ffn_write.step(c, T);
             continue;
         }
+        if (!l.bl.ffn) l.next_ahead.step(c, T);
         l.mix_write.step(c, T);
         if (!l.bl.ffn) continue;
         if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
         l.dense.step(c, batch);
+        l.next_ahead.step(c, T);
         l.ffn_write.step(c, T);
     }
     if (T > m.readout_fused_rows) m.readout.step(c, T);

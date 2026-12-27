@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
 /* r4d_gdp_update_rsplit.hip: Row-split chained GDP recurrent decode/verify kernel for gfx1201.
  *
  * Uses GVS=8 rows/WG x 16 lanes/row (128 threads/WG = 4 waves/WG), launching 96 WGs/seq at TP2
@@ -124,6 +125,7 @@ struct NemoGdpFusedArgs {
     int oq_g256;
     int vs_coop;
     int vs_T;
+    int seq_rows, pad_;      /* rows a sequence where all have the same */
 };
 static_assert(sizeof(NemoGdpFusedArgs) < RAD_CHAIN_KARG_OFF,
               "NemoGdpFusedArgs overlaps chain record");
@@ -1716,17 +1718,22 @@ __device__ __forceinline__ NemoGdpFusedKarg nemo_gdp_karg() {
     return p;
 }
 
+#include "r4d_gdp_fetch.h"
+#include "r4d_gdp_early.h"
+#include "r4d_gdp_meet.h"
+
 /* Shared FWHT128 + symmetric int8 quantizer over BF16 o for head pair (g=128) or quad (g=256). */
+template <bool CHECKED = false>
 __device__ __forceinline__ void nemo_gdp_fwht_quant_o(
     const NemoGdpFusedKarg k4, int h, int b0, int len, int w, int kWaves, int lane)
 {
-    if (!k4->oq_g256) {
+    if (CHECKED || !k4->oq_g256) {
         const int p = h >> 1;
         const long col0 = (long)p * 128 + (long)lane * 4;
         for (int t = b0 + w; t < b0 + len; t += kWaves) {
             const uint16_t* or_ = k4->o + (long)t * k4->op + col0;
             float v[4];
-            if (k4->o_aligned) {
+            if (CHECKED || k4->o_aligned) {
                 const uint2 raw = *(const uint2*)or_;
                 v[0] = bf16w_lo(raw.x);
                 v[1] = bf16w_hi(raw.x);
@@ -1745,7 +1752,7 @@ __device__ __forceinline__ void nemo_gdp_fwht_quant_o(
             if (lane == 0) k4->os[(long)t * k4->osp + p] = sc;
             const float isc = 1.0f / sc;
             const uint32_t pk = q8_pack4<true>(v[0], v[1], v[2], v[3], isc);
-            if (k4->o_aligned) {
+            if (CHECKED || k4->o_aligned) {
                 *(uint32_t*)(k4->oq + (long)t * k4->oqp + col0) = pk;
             } else {
                 int8_t* qr = k4->oq + (long)t * k4->oqp + col0;
@@ -1814,11 +1821,20 @@ __device__ __forceinline__ void nemo_gdp_fwht_quant_o(
     }
 }
 
-template <bool FUSE_CONV, bool FUSE_AB, bool FUSE_GATE, int THR, int HN>
+/* LEAN: the launcher has checked what a server's step for one user always is (gdp_step_lean below), so the ways for everything else are left out: with them the code is 47 KB,
+ * more than the instruction cache and than what a launch loads of it ahead (32 KB each), and the recurrence and the end of the step lie at the back. */
+/* CT (LEAN): the rows a sequence can have, 1 or a chunk */
+/* SERVED: the same for more users (256 or 128 lanes a head and user): the launcher has checked all but the rows of each sequence (gdp_step_served), so only the ways for unaligned operands, steps without
+ * records or window, and a transform of 256 are left out. */
+template <bool FUSE_CONV, bool FUSE_AB, bool FUSE_GATE, int THR, int HN, bool LEAN = false, int CT = 6, bool SERVED = false>
 __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) {
     (void)g_in;
     static_assert(THR == 128 || THR == 256 || THR == 512, "128, 256 or 512 threads");
     static_assert(HN == 0 || HN == 3, "generic or specialized HN=3");
+    static_assert(!LEAN || (FUSE_CONV && FUSE_AB && FUSE_GATE && THR == 512 && HN == 3), "one user, three reflections");
+    static_assert(!SERVED || (!LEAN && FUSE_CONV && FUSE_AB && FUSE_GATE && THR <= 256 && HN == 3), "more users, three reflections");
+    constexpr bool CHECKED = LEAN || SERVED;
+    constexpr bool PW = SERVED;      /* the window by whole channels (r4d_gdp_window.h): -1 to -3 % for eight and sixteen users, but +1 to +2 % for one, whose lean form asks for it early anyway */
     using Smem = NemoAnchorSmem<FUSE_CONV, FUSE_AB, THR, HN>;
     static_assert(sizeof(Smem) <= 32768, "NemoAnchorSmem exceeds 32 KiB LDS budget");
     constexpr int kRows      = Smem::kRows;
@@ -1838,6 +1854,7 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
     __shared__ Smem sm;
 
     const NemoGdpFusedKarg ki = nemo_gdp_karg();
+    gdp_args_ahead(ki);
     const int h = (int)blockIdx.x;
     const int s = (int)blockIdx.y;
     if (h >= ki->H || s >= ki->N) return;
@@ -1849,22 +1866,57 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
     const int kd   = tid & (kGkd - 1);
     const int kh   = w >> 2;
 
-    const int b0 = ki->cu[s], e0 = ki->cu[s + 1];
-    const int len = e0 - b0;
-    if (len <= 0 || ki->iw < (ki->anchor ? 4 : 1)) return;
-    const int rcol = (ki->verify && !ki->anchor && ki->acc) ? ki->acc[s] - 1 : 0;
-    if (rcol < 0 || rcol >= ki->iw) return;
-    const int anc   = ki->sidx[(long)s * ki->is0 + (long)rcol * ki->is1];
-    const int fac   = ki->anchor ? ki->sidx[(long)s * ki->is0 + 3L * ki->is1] : 0;
-    const int cslot = FUSE_CONV ? (ki->cidx ? ki->cidx[s] : s) : 0;
-    const bool dead = anc < 0 || (ki->anchor && fac < 0) || (FUSE_CONV && cslot < 0);
+    /* a chunk's rows, windows and weights: 128 lanes: a wave has a key or query and a value; 256: one of them; 512: a key or query, or half a value */
+    constexpr int kVC = THR == 512 ? 1 : 2;
+    constexpr int kIn = LEAN ? CT : kChunk;
+    static_assert(kIn <= kChunk && kIn <= kAbBatch, "a chunk of rows at most");
+    struct UpdIn { GdpQkIn<kIn, PW> q; GdpVIn<kIn, kVC, PW> v; };
+    /* LEAN: the layer's weights (gate projections, convolution, gain) need only the head, so they are asked for beside the sequence's integers and not a trip behind them */
+    [[maybe_unused]] UpdIn upl;
+    [[maybe_unused]] GdpAbIn<LEAN ? CT : kAbBatch, THR> abl;
+    [[maybe_unused]] float2 gw_l;
+    [[maybe_unused]] uint32_t z_l;
+    [[maybe_unused]] int col_l, ch_l, guess;      /* the lane's first column and channel; where the sequence's rows should start */
+    [[maybe_unused]] GdpTrip trip;
+    auto ask_weights = [&]() __attribute__((always_inline)) {      /* as many loads in every wave and no branch (what a wave has no use for is asked for at a clamped address): the wait for the integers can count them */
+        static_assert(!LEAN || GdpAbIn<kAbBatch, THR>::IT == 1, "a lane has 8 columns");
+        const int nl = HN, vl = min(max(w - (nl + 1), 0), 2 * nl - 1), isk = w < nl, isq = w == nl;
+        const long abp = ki->ab_wp, ld = ki->cw_ld;
+        const int col = (w * 256 < ki->K_in ? tid : lane) * 8;
+        const uint16_t *const wa = ki->ab_w + (long)h * abp + col, *const wb = ki->ab_w + (long)(ki->H + h * nl) * abp + col;
+        const int ch = isq ? h * kGkd + lane * 4 : isk ? (ki->H + h * nl + w) * kGkd + lane * 4 : ki->H * (1 + nl) * kGkd + (h * nl + (vl >> 1)) * 64 + (vl & 1) * 32 + lane;
+        const uint16_t* const cw = ki->cw + (long)ch * ld;
+        const long up = w <= nl ? ld : 0;
+        abl.w[0][0] = *(const r4d_u32x4*)wa;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) abl.w[0][1 + j] = *(const r4d_u32x4*)(wb + j * abp);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) upl.q.cw[i] = *(const uint2*)(cw + i * up);
+        upl.v.cw[0] = upl.q.cw[0];
+        gw_l = *(const float2*)(ki->o_norm_w + (long)h * 64 + lane * 2);
+        col_l = col; ch_l = ch;
+        if constexpr (LEAN) gdp_rows_ask<CT, THR>(abl, upl.q, upl.v, z_l, ki, guess, ki->seq_rows, HN, h, w, lane, col);
+    };
+    if constexpr (LEAN) { trip = gdp_trip_args(ki, h); guess = s * ki->seq_rows; }
+    GdpHead hd;
+    if constexpr (LEAN) hd = gdp_head_with(ki, h, s, ask_weights); else hd = gdp_head(ki, h, s);
+    const int b0 = hd.b0, e0 = hd.e0;
+    const int len = LEAN ? min(e0 - b0, CT) : e0 - b0;
+    if (len <= 0 || (!CHECKED && ki->iw < (ki->anchor ? 4 : 1))) return;
+    const int rcol = (!CHECKED && ki->verify && !ki->anchor && ki->acc) ? hd.acc - 1 : 0;
+    if (!CHECKED && (rcol < 0 || rcol >= ki->iw)) return;
+    const int anc   = rcol ? ki->sidx[(long)s * ki->is0 + (long)rcol * ki->is1] : hd.idx0;
+    const int fac   = (CHECKED || ki->anchor) ? hd.idx3 : 0;
+    const int cslot = FUSE_CONV ? hd.cslot : 0;
+    const bool dead = anc < 0 || ((CHECKED || ki->anchor) && fac < 0) || (FUSE_CONV && cslot < 0);
     [[maybe_unused]] int coff = 0;
     if (!dead) {
-        bool bad = anc >= ki->slots || (ki->anchor && fac >= ki->slots) ||
-                   (FUSE_CONV && cslot >= ki->cslots);
+        const int slots = LEAN ? trip.slots : ki->slots;
+        bool bad = anc >= slots || ((CHECKED || ki->anchor) && fac >= slots) ||
+                   (FUSE_CONV && cslot >= (LEAN ? trip.cslots : ki->cslots));
         if constexpr (FUSE_CONV) {
-            coff = ki->acc ? ki->acc[s] - 1 : 0;
-            bad = bad || coff < 0 || coff > ki->cslen - 3;
+            coff = hd.acc - 1;
+            bad = bad || coff < 0 || coff > (LEAN ? trip.cslen : ki->cslen) - 3;
         }
         if constexpr (FUSE_AB) {
             bad = bad || len > kMaxAbTok;
@@ -1876,27 +1928,28 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
         const NemoGdpFusedKarg kd0 = nemo_gdp_karg();
         for (int idx = tid; idx < len * 64; idx += THR)
             kd0->o[(long)(b0 + (idx >> 6)) * kd0->op + (long)h * 64 + (idx & 63)] = 0;
+        if constexpr (LEAN) gdp_meet_dead(kd0, h, b0, len, w, kWaves, lane);
     } else {
         const NemoGdpFusedKarg k0 = nemo_gdp_karg();
         const int n = (HN > 0) ? HN : k0->n;
         const int ct0 = len < kChunk ? len : kChunk;
-        const bool warm = !k0->init || k0->init[s] != 0;
+        const bool warm = HN > 0 ? hd.init != 0 : !k0->init || k0->init[s] != 0;
         const int R = 1 + n * (kGkd + 64 + 1);
         const int max_rec = (int)((long)64 * kGkd / R);
-        int na = k0->anchor ? (k0->acc ? k0->acc[s] : 1) : 0;
+        int na = (CHECKED || k0->anchor) ? hd.acc : 0;
         if (na < 0) na = 0;
         if (na > max_rec) na = max_rec;
-        const bool do_replay = k0->anchor && warm && na > 0;
+        const bool do_replay = (CHECKED || k0->anchor) && warm && na > 0;
         const int rc0 = do_replay ? (na < kRepChunk ? na : kRepChunk) : 0;
 
         float S[kCols];
         auto load_S = [&]() __attribute__((always_inline)) {
-            const NemoGdpFusedKarg ks = nemo_gdp_karg();
-            const float* arow = ks->state + (long)anc * ks->ss0 + (long)h * ks->ss1 + (long)e * kGkd;
+            const float* arow;
+            if constexpr (LEAN) arow = trip.state + (long)anc * trip.ss0 + (long)e * kGkd;
+            else { const NemoGdpFusedKarg ks = nemo_gdp_karg(); arow = ks->state + (long)anc * ks->ss0 + (long)h * ks->ss1 + (long)e * kGkd; }
 #pragma unroll
             for (int m = 0; m < kF4; ++m) {
-                const float4 x = warm ? *(const float4*)(arow + 4 * (part + kRowL * m))
-                                      : make_float4(0.f, 0.f, 0.f, 0.f);
+                const float4 x = *(const float4*)(arow + 4 * (part + kRowL * m));      /* a new sequence clears it below */
                 S[4 * m + 0] = x.x;
                 S[4 * m + 1] = x.y;
                 S[4 * m + 2] = x.z;
@@ -1904,10 +1957,53 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
             }
         };
 
-        if constexpr (THR == 512) load_S();
+        const int abn = len < kAbBatch ? len : kAbBatch;
+        constexpr int kAbAhead = THR == 128 ? 4 : kAbBatch;      /* rows whose gate projections are asked for in one go */
+        const bool ab_ahead = CHECKED || (HN == 3 && abn <= kAbAhead && gdp_ab_fits(k0));
+        typedef GdpRepIn<kRepChunk, kMaxNLoc, kRows, THR> RepIn;
+        RepIn repin;
+        auto fetch_rep = [&](int i0, int rc, RepIn& d) __attribute__((always_inline)) {
+            const NemoGdpFusedKarg krp = nemo_gdp_karg();
+            gdp_rep_fetch<HN>(d, krp->state + (long)fac * krp->ss0 + (long)h * krp->ss1, R, i0, rc, n, 0, tid);
+        };
+        const int uq = w, uv = THR == 128 ? w : THR == 256 ? w - (n + 1) : (w - (n + 1)) >> 1;      /* the wave's first ones */
+        const int uve = THR == 512 ? (((w - (n + 1)) & 1) << 5) | lane : lane * 2;
+        auto fetch_upd = [&](int t0, int ct, UpdIn& d) __attribute__((always_inline)) {
+            if (uq <= n) gdp_qk_fetch(d.q, nemo_gdp_karg(), uq, n, h, lane, cslot, coff, b0, t0, ct);
+            if (uv >= 0 && uv < n) gdp_v_fetch(d.v, nemo_gdp_karg(), uv, uve, n, h, cslot, coff, b0, t0, ct);
+        };
+        UpdIn upin;
+        if constexpr (LEAN) {      /* the second trip: the same loads in every wave (r4d_gdp_early.h), the state last because it is needed last */
+            const int nr = nemo_gdp_karg()->seq_rows;
+            if (__builtin_expect(b0 != guess || len > nr, 0)) gdp_rows_ask<CT, THR>(abl, upl.q, upl.v, z_l, nemo_gdp_karg(), b0, len, HN, h, w, lane, col_l);
+            gdp_window_ask(upl.q, upl.v, trip, cslot, coff, ch_l, w <= HN);
+            gdp_rep_fetch<HN>(repin, trip.state + (long)fac * trip.ss0, R, 0, max(rc0, 1), n, 0, tid);
+            load_S();
+            upin = upl;
+        }
+
+        /* All asked for before the first wait; 128 lanes hold too much state for that and ask for state and rows behind the gate projections. */
+        if constexpr (THR != 128 && !LEAN) load_S();
+        if constexpr (THR != 128 && !LEAN) { if (rc0 > 0) fetch_rep(0, rc0, repin); fetch_upd(0, ct0, upin); }
 
         /* Super-Phase 1a: FUSE_AB wave-dot pass for tokens [0, min(len, kAbBatch)). */
-        if constexpr (FUSE_AB) {
+        if constexpr (LEAN) {
+            gdp_ab_sum<CT, THR>(sm.ab_tmp, abl, nemo_gdp_karg()->K_in, abn, w, lane);
+        } else if constexpr (SERVED) {
+#pragma unroll
+            for (int b = 0; b < kAbBatch; b += kAbAhead)
+                if (b < abn) {
+                    GdpAbIn<kAbAhead, THR> abin;
+                    const int nb = min(abn - b, kAbAhead);
+                    gdp_ab_fetch<kAbAhead, THR>(abin, nemo_gdp_karg(), h, b0 + b, nb, w, tid);
+                    float (*const tmp)[1 + kMaxNLoc][kWaves] = &sm.ab_tmp[b];
+                    gdp_ab_sum<kAbAhead, THR>(tmp, abin, nemo_gdp_karg()->K_in, nb, w, lane);
+                }
+        } else if (ab_ahead) {
+            GdpAbIn<kAbAhead, THR> abin;
+            gdp_ab_fetch<kAbAhead, THR>(abin, nemo_gdp_karg(), h, b0, abn, w, tid);
+            gdp_ab_sum<kAbAhead, THR>(sm.ab_tmp, abin, nemo_gdp_karg()->K_in, abn, w, lane);
+        } else if constexpr (FUSE_AB) {
             const NemoGdpFusedKarg k1 = nemo_gdp_karg();
             const int ab0 = len < kAbBatch ? len : kAbBatch;
             const uint16_t* wa  = k1->ab_w + (long)h * k1->ab_wp;
@@ -2066,75 +2162,42 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
             }
         }
 
-        if constexpr (THR != 512) load_S();
+        if constexpr (THR == 128) { load_S(); if (rc0 > 0) fetch_rep(0, rc0, repin); if constexpr (HN > 0) fetch_upd(0, ct0, upin); }
 
-        /* Helper: stage replay records [i0, i0 + rc) into sm.rep. */
-        auto stage_rep = [&](int i0, int rc) __attribute__((always_inline)) {
-            const NemoGdpFusedKarg krp = nemo_gdp_karg();
-            const float* fb = krp->state + (long)fac * krp->ss0 + (long)h * krp->ss1;
-            const int total_k = rc * n;
-            for (int idx = kh; idx < total_k; idx += kKGrp) {
-                const int ci = gdp_divn<HN>(idx, n), j = idx - ci * n;
-                const float* kb = fb + (long)(i0 + ci) * R + 1 + (long)j * (kGkd + 64 + 1);
-                sm.rep.kn[ci][j][kd] = kb[kd];
-            }
-            const int total_vv = total_k * kRows;
-            for (int idx = tid; idx < total_vv; idx += THR) {
-                const int el = idx & (kRows - 1);
-                const int cj = idx >> kRowsShift;
-                const int ci = gdp_divn<HN>(cj, n), j = cj - ci * n;
-                const float* kb = fb + (long)(i0 + ci) * R + 1 + (long)j * (kGkd + 64 + 1);
-                sm.rep.vv[ci][j][el] = kb[kGkd + el];
-            }
-            if (tid < rc) sm.rep.alpha[tid] = gdp_expf(fb[(long)(i0 + tid) * R]);
-            if (tid < total_k) {
-                const int ci = gdp_divn<HN>(tid, n), j = tid - ci * n;
-                sm.rep.bt[ci][j] = fb[(long)(i0 + ci) * R + 1 + (long)j * (kGkd + 64 + 1) + kGkd + 64];
-            }
+        /* Helper: the fetched replay records into sm.rep. */
+        auto stage_rep = [&](int rc, const RepIn& d) __attribute__((always_inline)) {
+            gdp_rep_stage<HN>(sm.rep, d, rc, n, tid);
         };
 
         /* Helper: stage token chunk [t0, t0 + ct) into sm.upd (1-pass FUSE_CONV + L2 norm). */
-        auto stage_upd = [&](int t0, int ct) __attribute__((always_inline)) {
+        auto stage_upd = [&](int t0, int ct, UpdIn d) __attribute__((always_inline)) {
             if constexpr (FUSE_CONV) {
-                auto conv_qk_vec = [&](int v_idx) __attribute__((always_inline)) {
+                auto conv_qk_vec = [&](int v_idx, GdpQkIn<kIn, PW> in) __attribute__((always_inline)) {
                     const NemoGdpFusedKarg kq = nemo_gdp_karg();
-                    const bool has_acc = kq->acc != nullptr;
+                    const bool has_acc = CHECKED || kq->acc != nullptr;
                     const int q_dim = kq->H * kGkd;
                     const int d0 = lane * 4;
                     const int qk_ch0 = (v_idx < n ? (q_dim + (h * n + v_idx) * kGkd) : (h * kGkd)) + d0;
-                    const uint2 cw0 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 0) * kq->cw_ld);
-                    const uint2 cw1 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 1) * kq->cw_ld);
-                    const uint2 cw2 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 2) * kq->cw_ld);
-                    const uint2 cw3 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 3) * kq->cw_ld);
+                    const uint2 cw0 = in.cw[0], cw1 = in.cw[1], cw2 = in.cw[2], cw3 = in.cw[3];
                     uint16_t* cs0 = kq->cstate + (long)cslot * kq->cs0 + (long)qk_ch0 * kq->cs1;
                     const int cs1 = kq->cs1, cs2 = kq->cs2;
-                    const int qk_pitch = (v_idx < n) ? kq->kp : kq->qp;
-                    const uint16_t* qk_src =
-                        (v_idx < n ? kq->k + (long)(h * n + v_idx) * kGkd : kq->q + (long)h * kGkd) + d0;
-
-                    uint2 uh0 = make_uint2(0u, 0u), uh1 = make_uint2(0u, 0u), uh2 = make_uint2(0u, 0u);
-                    if (t0 == 0) {
-                        if (warm) {
-                            const long co0 = (long)coff * cs2;
-                            const long co1 = co0 + cs2, co2 = co0 + 2L * cs2;
-                            uint16_t* d_0 = cs0;
-                            uint16_t* d_1 = cs0 + cs1;
-                            uint16_t* d_2 = cs0 + 2L * cs1;
-                            uint16_t* d_3 = cs0 + 3L * cs1;
-                            uh0 = make_uint2(ldg_u16(d_0 + co0) | (ldg_u16(d_1 + co0) << 16),
-                                             ldg_u16(d_2 + co0) | (ldg_u16(d_3 + co0) << 16));
-                            uh1 = make_uint2(ldg_u16(d_0 + co1) | (ldg_u16(d_1 + co1) << 16),
-                                             ldg_u16(d_2 + co1) | (ldg_u16(d_3 + co1) << 16));
-                            uh2 = make_uint2(ldg_u16(d_0 + co2) | (ldg_u16(d_1 + co2) << 16),
-                                             ldg_u16(d_2 + co2) | (ldg_u16(d_3 + co2) << 16));
+                    gdp_qk_arrive(in, t0 == 0, t0 == 0 && !warm, coff, kq->cslen);
+                    uint2 uh0 = in.old[0], uh1 = in.old[1], uh2 = in.old[2];
+                    if constexpr (PW) {      /* the window's new rows: the two in front of the step (first chunk), then the chunk's */
+                        uint32_t rx[8], ry[8];
+                        const bool first = t0 == 0;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const uint2 a = i == 0 ? uh1 : i == 1 ? uh2 : in.tk[min(max(i - 2, 0), kIn - 1)], c = first ? a : in.tk[min(i, kIn - 1)];
+                            rx[i] = c.x; ry[i] = c.y;
                         }
-                    } else {
-                        uh0 = *(const uint2*)(qk_src + (long)(b0 + t0 - 3) * qk_pitch);
-                        uh1 = *(const uint2*)(qk_src + (long)(b0 + t0 - 2) * qk_pitch);
-                        uh2 = *(const uint2*)(qk_src + (long)(b0 + t0 - 1) * qk_pitch);
+                        const int at = first ? 0 : 2 + t0, put = min(first ? 2 + ct : ct, kq->cslen - at);
+                        if (put > 0) {
+                            gdp_win_put<false>(cs0 + at, rx, put); gdp_win_put<true>(cs0 + cs1 + at, rx, put);
+                            gdp_win_put<false>(cs0 + 2L * cs1 + at, ry, put); gdp_win_put<true>(cs0 + 3L * cs1 + at, ry, put);
+                        }
                     }
-                    uint2 cur = *(const uint2*)(qk_src + (long)(b0 + t0) * qk_pitch);
-                    if (t0 == 0 && has_acc) {
+                    if (!PW && t0 == 0 && has_acc) {
                         cs0[0]               = (uint16_t)(uh1.x & 0xffffu);
                         cs0[cs2]             = (uint16_t)(uh2.x & 0xffffu);
                         cs0[cs1]             = (uint16_t)(uh1.x >> 16);
@@ -2144,10 +2207,9 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                         cs0[3L * cs1]        = (uint16_t)(uh1.y >> 16);
                         cs0[3L * cs1 + cs2]  = (uint16_t)(uh2.y >> 16);
                     }
+#pragma nounroll
                     for (int ti = 0; ti < ct; ++ti) {
-                        const uint2 nxt =
-                            (ti + 1 < ct) ? *(const uint2*)(qk_src + (long)(b0 + t0 + ti + 1) * qk_pitch)
-                                          : make_uint2(0u, 0u);
+                        const uint2 cur = in.tk[0];
                         const float a0 = bf16w_lo(uh0.x) * bf16w_lo(cw0.x) + bf16w_lo(uh1.x) * bf16w_hi(cw0.x) +
                                          bf16w_lo(uh2.x) * bf16w_lo(cw0.y) + bf16w_lo(cur.x) * bf16w_hi(cw0.y);
                         const float a1 = bf16w_hi(uh0.x) * bf16w_lo(cw1.x) + bf16w_hi(uh1.x) * bf16w_hi(cw1.x) +
@@ -2166,14 +2228,16 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                         const float ss = r4d_wave_sum((f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3));
                         if (lane == 0)
                             sm.upd.r[ti][v_idx] = (v_idx < n ? 1.0f : kq->scale) * rsqrtf(ss + kq->eps);
-                        if (has_acc && (2 + t0 + ti) < kq->cslen) {
+                        if (!PW && has_acc && (2 + t0 + ti) < kq->cslen) {
                             const long wo = (long)(2 + t0 + ti) * cs2;
                             cs0[wo]            = (uint16_t)(cur.x & 0xffffu);
                             cs0[cs1 + wo]      = (uint16_t)(cur.x >> 16);
                             cs0[2L * cs1 + wo] = (uint16_t)(cur.y & 0xffffu);
                             cs0[3L * cs1 + wo] = (uint16_t)(cur.y >> 16);
                         }
-                        uh0 = uh1; uh1 = uh2; uh2 = cur; cur = nxt;
+                        uh0 = uh1; uh1 = uh2; uh2 = cur;
+#pragma unroll
+                        for (int i = 0; i + 1 < kIn; ++i) in.tk[i] = in.tk[i + 1];
                     }
                     if (!has_acc && t0 + ct == len) {
                         cs0[0]                      = (uint16_t)(uh0.x & 0xffffu);
@@ -2191,47 +2255,34 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                     }
                 };
 
-                auto conv_v_vec2 = [&](int vj_idx) __attribute__((always_inline)) {
+                auto conv_v_vec2 = [&](int vj_idx, GdpVIn<kIn, 2, PW> in) __attribute__((always_inline)) {
                     const NemoGdpFusedKarg kv = nemo_gdp_karg();
-                    const bool has_acc = kv->acc != nullptr;
+                    const bool has_acc = CHECKED || kv->acc != nullptr;
                     const int ve0 = lane * 2;
                     const int cs1 = kv->cs1, cs2 = kv->cs2;
                     const int cv_ch0 = kv->H * (1 + n) * kGkd + h * n * 64 + vj_idx * 64 + ve0;
-                    const uint2 cw0 = *(const uint2*)(kv->cw + (long)(cv_ch0 + 0) * kv->cw_ld);
-                    const uint2 cw1 = *(const uint2*)(kv->cw + (long)(cv_ch0 + 1) * kv->cw_ld);
+                    const uint2 cw0 = in.cw[0], cw1 = in.cw[1];
                     uint16_t* vd0 = kv->cstate + (long)cslot * kv->cs0 + (long)cv_ch0 * cs1;
-                    const uint16_t* v_src = kv->v + (long)(h * n + vj_idx) * 64 + ve0;
-                    uint32_t uh0 = 0u, uh1 = 0u, uh2 = 0u;
-                    if (t0 == 0) {
-                        if (warm) {
-                            const long co0 = (long)coff * cs2;
-                            const long co1 = co0 + cs2, co2 = co0 + 2L * cs2;
-                            uh0 = ldg_u16(vd0 + co0) | (ldg_u16(vd0 + cs1 + co0) << 16);
-                            uh1 = ldg_u16(vd0 + co1) | (ldg_u16(vd0 + cs1 + co1) << 16);
-                            uh2 = ldg_u16(vd0 + co2) | (ldg_u16(vd0 + cs1 + co2) << 16);
-                        }
-                    } else {
-                        const uint16_t* r0 = v_src + (long)(b0 + t0 - 3) * kv->vp;
-                        const uint16_t* r1 = v_src + (long)(b0 + t0 - 2) * kv->vp;
-                        const uint16_t* r2 = v_src + (long)(b0 + t0 - 1) * kv->vp;
-                        uh0 = ldg_u16(r0) | (ldg_u16(r0 + 1) << 16);
-                        uh1 = ldg_u16(r1) | (ldg_u16(r1 + 1) << 16);
-                        uh2 = ldg_u16(r2) | (ldg_u16(r2 + 1) << 16);
+                    const bool clear = t0 == 0 && !warm;
+                    gdp_v_arrive(in, t0 == 0, coff, kv->cslen);
+                    uint32_t uh0 = clear ? 0u : gdp_v_pack(in.old[0]), uh1 = clear ? 0u : gdp_v_pack(in.old[1]), uh2 = clear ? 0u : gdp_v_pack(in.old[2]);
+                    if constexpr (PW) {
+                        uint32_t rv[8];
+                        const bool first = t0 == 0;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) rv[i] = !first ? in.tk[min(i, kIn - 1)] : i == 0 ? uh1 : i == 1 ? uh2 : in.tk[min(max(i - 2, 0), kIn - 1)];
+                        const int at = first ? 0 : 2 + t0, put = min(first ? 2 + ct : ct, kv->cslen - at);
+                        if (put > 0) { gdp_win_put<false>(vd0 + at, rv, put); gdp_win_put<true>(vd0 + cs1 + at, rv, put); }
                     }
-                    const uint16_t* rc0_p = v_src + (long)(b0 + t0) * kv->vp;
-                    uint32_t cur = ldg_u16(rc0_p) | (ldg_u16(rc0_p + 1) << 16);
-                    if (t0 == 0 && has_acc) {
+                    if (!PW && t0 == 0 && has_acc) {
                         vd0[0]               = (uint16_t)(uh1 & 0xffffu);
                         vd0[cs2]             = (uint16_t)(uh2 & 0xffffu);
                         vd0[cs1]             = (uint16_t)(uh1 >> 16);
                         vd0[(long)cs1 + cs2] = (uint16_t)(uh2 >> 16);
                     }
+#pragma nounroll
                     for (int ti = 0; ti < ct; ++ti) {
-                        uint32_t nxt = 0u;
-                        if (ti + 1 < ct) {
-                            const uint16_t* np = v_src + (long)(b0 + t0 + ti + 1) * kv->vp;
-                            nxt = ldg_u16(np) | (ldg_u16(np + 1) << 16);
-                        }
+                        const uint32_t cur = in.tk[0];
                         const float a0 = bf16w_lo(uh0) * bf16w_lo(cw0.x) + bf16w_lo(uh1) * bf16w_hi(cw0.x) +
                                          bf16w_lo(uh2) * bf16w_lo(cw0.y) + bf16w_lo(cur) * bf16w_hi(cw0.y);
                         const float a1 = bf16w_hi(uh0) * bf16w_lo(cw1.x) + bf16w_hi(uh1) * bf16w_hi(cw1.x) +
@@ -2239,12 +2290,14 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                         const uint16_t ob0 = bf_rne(gdp_siluf(a0));
                         const uint16_t ob1 = bf_rne(gdp_siluf(a1));
                         *(uint32_t*)&sm.upd.vv[ti][vj_idx][ve0] = (uint32_t)ob0 | ((uint32_t)ob1 << 16);
-                        if (has_acc && (2 + t0 + ti) < kv->cslen) {
+                        if (!PW && has_acc && (2 + t0 + ti) < kv->cslen) {
                             const long wo = (long)(2 + t0 + ti) * cs2;
                             vd0[wo]       = (uint16_t)(cur & 0xffffu);
                             vd0[cs1 + wo] = (uint16_t)(cur >> 16);
                         }
-                        uh0 = uh1; uh1 = uh2; uh2 = cur; cur = nxt;
+                        uh0 = uh1; uh1 = uh2; uh2 = cur;
+#pragma unroll
+                        for (int i = 0; i + 1 < kIn; ++i) in.tk[i] = in.tk[i + 1];
                     }
                     if (!has_acc && t0 + ct == len) {
                         vd0[0]                    = (uint16_t)(uh0 & 0xffffu);
@@ -2258,50 +2311,51 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
 
                 if constexpr (THR == 128) {
                     /* 4 waves cover all (n+1) q/k vectors then all n v vectors (disjoint buffers). */
-                    for (int v_idx = w; v_idx <= n; v_idx += kWaves) conv_qk_vec(v_idx);
-                    for (int vj_idx = w; vj_idx < n; vj_idx += kWaves) conv_v_vec2(vj_idx);
+                    /* a later chunk: the state fills the registers, so one after the other */
+                    if (uq <= n) { if (HN == 0 || t0 > 0) gdp_qk_fetch(d.q, nemo_gdp_karg(), uq, n, h, lane, cslot, coff, b0, t0, ct); conv_qk_vec(uq, d.q); }
+                    if (uv < n) { if (HN == 0 || t0 > 0) gdp_v_fetch(d.v, nemo_gdp_karg(), uv, uve, n, h, cslot, coff, b0, t0, ct); conv_v_vec2(uv, d.v); }
+                    if constexpr (kMaxNLoc >= kWaves)
+                        for (int v_idx = w + kWaves; v_idx <= n; v_idx += kWaves) { gdp_qk_fetch(d.q, nemo_gdp_karg(), v_idx, n, h, lane, cslot, coff, b0, t0, ct); conv_qk_vec(v_idx, d.q); }
                 } else if (w <= n) {
-                    conv_qk_vec(w);
+                    conv_qk_vec(w, d.q);
                 } else if constexpr (THR == 512) {
                     const NemoGdpFusedKarg kv = nemo_gdp_karg();
-                    const bool has_acc = kv->acc != nullptr;
+                    const bool has_acc = CHECKED || kv->acc != nullptr;
                     const int vw = w - (n + 1);
                     if (vw < (n << 1)) {
                         const int vj_idx = vw >> 1;
                         const int ve = ((vw & 1) << 5) | lane;
                         const int cv_ch = kv->H * (1 + n) * kGkd + h * n * 64 + vj_idx * 64 + ve;
-                        const uint2 vw_c = *(const uint2*)(kv->cw + (long)cv_ch * kv->cw_ld);
+                        const uint2 vw_c = d.v.cw[0];
                         const float vw0 = bf16w_lo(vw_c.x), vw1 = bf16w_hi(vw_c.x);
                         const float vw2 = bf16w_lo(vw_c.y), vw3 = bf16w_hi(vw_c.y);
                         uint16_t* v_dst = kv->cstate + (long)cslot * kv->cs0 + (long)cv_ch * kv->cs1;
-                        const uint16_t* v_src = kv->v + (long)(h * n + vj_idx) * 64 + ve;
-                        uint32_t uh0 = 0u, uh1 = 0u, uh2 = 0u;
-                        if (t0 == 0) {
-                            if (warm) {
-                                const uint16_t* vh = v_dst + (long)coff * kv->cs2;
-                                uh0 = ldg_u16(vh);
-                                uh1 = ldg_u16(vh + kv->cs2);
-                                uh2 = ldg_u16(vh + 2L * kv->cs2);
-                            }
-                        } else {
-                            uh0 = ldg_u16(v_src + (long)(b0 + t0 - 3) * kv->vp);
-                            uh1 = ldg_u16(v_src + (long)(b0 + t0 - 2) * kv->vp);
-                            uh2 = ldg_u16(v_src + (long)(b0 + t0 - 1) * kv->vp);
+                        const bool clear = t0 == 0 && !warm;
+                        gdp_v_arrive(d.v, t0 == 0, coff, kv->cslen);
+                        uint32_t uh0 = clear ? 0u : gdp_v_pack(d.v.old[0]), uh1 = clear ? 0u : gdp_v_pack(d.v.old[1]), uh2 = clear ? 0u : gdp_v_pack(d.v.old[2]);
+                        if constexpr (PW) {
+                            uint32_t rv[8];
+                            const bool first = t0 == 0;
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) rv[i] = !first ? d.v.tk[min(i, kIn - 1)] : i == 0 ? uh1 : i == 1 ? uh2 : d.v.tk[min(max(i - 2, 0), kIn - 1)];
+                            const int at = first ? 0 : 2 + t0, put = min(first ? 2 + ct : ct, kv->cslen - at);
+                            if (put > 0) { gdp_win_put<false>(v_dst + at, rv, put); }
                         }
-                        uint32_t cur = ldg_u16(v_src + (long)(b0 + t0) * kv->vp);
-                        if (t0 == 0 && has_acc) {
+                        if (!PW && t0 == 0 && has_acc) {
                             v_dst[0]       = (uint16_t)uh1;
                             v_dst[kv->cs2] = (uint16_t)uh2;
                         }
+#pragma nounroll
                         for (int ti = 0; ti < ct; ++ti) {
-                            const uint32_t nxt =
-                                (ti + 1 < ct) ? ldg_u16(v_src + (long)(b0 + t0 + ti + 1) * kv->vp) : 0u;
+                            const uint32_t cur = d.v.tk[0];
                             const float acc = bf16w_lo(uh0) * vw0 + bf16w_lo(uh1) * vw1 +
                                               bf16w_lo(uh2) * vw2 + bf16w_lo(cur) * vw3;
                             sm.upd.vv[ti][vj_idx][ve] = bf_rne(gdp_siluf(acc));
-                            if (has_acc && (2 + t0 + ti) < kv->cslen)
+                            if (!PW && has_acc && (2 + t0 + ti) < kv->cslen)
                                 v_dst[(long)(2 + t0 + ti) * kv->cs2] = (uint16_t)cur;
-                            uh0 = uh1; uh1 = uh2; uh2 = cur; cur = nxt;
+                            uh0 = uh1; uh1 = uh2; uh2 = cur;
+#pragma unroll
+                            for (int i = 0; i + 1 < kIn; ++i) d.v.tk[i] = d.v.tk[i + 1];
                         }
                         if (!has_acc && t0 + ct == len) {
                             v_dst[0]            = (uint16_t)uh0;
@@ -2310,9 +2364,9 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                         }
                     }
                 } else {
-                    const int v_stride = kWaves - (n + 1);
-                    for (int vj_idx = w - (n + 1); vj_idx < n; vj_idx += v_stride)
-                        conv_v_vec2(vj_idx);
+                    if (uv < n) conv_v_vec2(uv, d.v);
+                    if constexpr (HN == 0)
+                        for (int vj_idx = uv + kWaves - (n + 1); vj_idx < n; vj_idx += kWaves - (n + 1)) { gdp_v_fetch(d.v, nemo_gdp_karg(), vj_idx, lane * 2, n, h, cslot, coff, b0, t0, ct); conv_v_vec2(vj_idx, d.v); }
                 }
             } else {
                 const NemoGdpFusedKarg ku = nemo_gdp_karg();
@@ -2362,15 +2416,15 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
         };
 
         /* Super-Phase 1b/1c: overlap first replay chunk and first token chunk ahead of Barrier #1. */
-        if (rc0 > 0) stage_rep(0, rc0);
-        stage_upd(0, ct0);
+        if (rc0 > 0) stage_rep(rc0, repin);
+        stage_upd(0, ct0, upin);
 
         lds_barrier();
 
         /* Super-Phase 2a: finalize FUSE_AB batch 0 and any tokens past kAbBatch. */
         if constexpr (FUSE_AB) {
             const NemoGdpFusedKarg k1r = nemo_gdp_karg();
-            const float neg_ea = -expf(k1r->alog[h]), dtb = k1r->dtb[h];
+            const float neg_ea = -expf(HN > 0 ? hd.alog : k1r->alog[h]), dtb = HN > 0 ? hd.dtb : k1r->dtb[h];
             const int ab0 = len < kAbBatch ? len : kAbBatch;
             const int rc_c = tid >> 3, rc_r = tid & 7;
             if (rc_c < ab0 && rc_r <= n) {
@@ -2392,7 +2446,7 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                     sm.s_bt[rc_c][rc_r - 1] = gdp_sigmoidf(ab_val);
                 }
             }
-            if (len > kAbBatch) {
+            if (!LEAN && __builtin_expect(len > kAbBatch, !SERVED)) {
                 const uint16_t* wa  = k1r->ab_w + (long)h * k1r->ab_wp;
                 const uint16_t* wb0 = k1r->ab_w + (long)(k1r->H + h * n) * k1r->ab_wp;
                 for (int ab_t = kAbBatch; ab_t < len; ++ab_t) {
@@ -2401,7 +2455,7 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                     float acc1[1 + kMaxNLoc];
 #pragma unroll
                     for (int r = 0; r <= kMaxNLoc; ++r) acc1[r] = 0.f;
-                    if (k1r->ab_aligned) {
+                    if (SERVED || k1r->ab_aligned) {
                         for (int k = tid * 8; k < k1r->K_in; k += THR * 8) {
                             const r4d_u32x4 xv = *(const r4d_u32x4*)(x_row + k);
                             r4d_u32x4 wv[1 + kMaxNLoc];
@@ -2491,19 +2545,27 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                 }
             }
         };
+        if (!warm) {
+#pragma unroll
+            for (int d = 0; d < kCols; ++d) S[d] = 0.f;
+        }
         if (do_replay) {
-            run_rep(rc0);
-            for (int i0 = kRepChunk; i0 < na; i0 += kRepChunk) {
+            if constexpr (!CHECKED) run_rep(rc0);
+            for (int i0 = CHECKED ? 0 : kRepChunk; i0 < na; i0 += kRepChunk) {      /* CHECKED: one copy of the replay */
                 const int rc = (na - i0) < kRepChunk ? (na - i0) : kRepChunk;
-                lds_barrier();
-                stage_rep(i0, rc);
-                lds_barrier();
+                if (!CHECKED || i0 > 0) {
+                    RepIn rin;
+                    fetch_rep(i0, rc, rin);
+                    lds_barrier();
+                    stage_rep(rc, rin);
+                    lds_barrier();
+                }
                 run_rep(rc);
             }
         }
         {
             const NemoGdpFusedKarg k2c = nemo_gdp_karg();
-            if (k2c->anchor && (!warm || na > 0)) {
+            if ((CHECKED || k2c->anchor) && (!warm || na > 0)) {
                 float* arow = k2c->state + (long)anc * k2c->ss0 + (long)h * k2c->ss1 + (long)e * kGkd;
 #pragma unroll
                 for (int m = 0; m < kF4; ++m)
@@ -2515,17 +2577,19 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
         if constexpr (FUSE_AB) lds_barrier();
 
         /* Super-Phase 3: Chunked factor writes + barrier-free recurrence + deferred gated norm. */
-        for (int t0 = 0; t0 < len; t0 += kChunk) {
+        for (int t0 = 0; t0 < (LEAN ? 1 : len); t0 += kChunk) {
             const int ct = (len - t0) < kChunk ? (len - t0) : kChunk;
-            if (t0 > 0) {
+            if (!LEAN && __builtin_expect(t0 > 0, !SERVED)) {
+                UpdIn upn;
+                if constexpr (THR != 128) fetch_upd(t0, ct, upn);
                 lds_barrier();
-                stage_upd(t0, ct);
+                stage_upd(t0, ct, upn);
                 lds_barrier();
             }
 
             {
                 const NemoGdpFusedKarg kf = nemo_gdp_karg();
-                if (kf->anchor) {
+                if (CHECKED || kf->anchor) {
                     const int ct_fac = (t0 < max_rec) ? ((max_rec - t0) < ct ? (max_rec - t0) : ct) : 0;
                     if (ct_fac > 0) {
                         float* fb = kf->state + (long)fac * kf->ss0 + (long)h * kf->ss1;
@@ -2553,6 +2617,18 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                         }
                     }
                 }
+            }
+
+            /* the gate's input and gain for the token this wave finishes first, asked for ahead of the recurrence */
+            const NemoGdpFusedKarg kga = nemo_gdp_karg();
+            const bool z_ahead = CHECKED ? w < ct : FUSE_GATE && HN > 0 && w < ct && ((uintptr_t)kga->z_gate & 3u) == 0u && (kga->zp & 1) == 0 && ((uintptr_t)kga->o_norm_w & 7u) == 0u;
+            uint32_t z_in; float2 gw_in;
+            if constexpr (LEAN) {
+                z_in = z_l;
+                gw_in = gw_l;
+            } else if (z_ahead) {
+                z_in = *(const uint32_t*)(kga->z_gate + (long)(b0 + t0 + w) * kga->zp + (long)h * 64 + lane * 2);
+                gw_in = *(const float2*)(kga->o_norm_w + (long)h * 64 + lane * 2);
             }
 
             {
@@ -2597,7 +2673,7 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                             }
                         }
                     }
-                    if (!kr->anchor && (kr->verify || (t0 + ti + 1 == len))) {
+                    if (!CHECKED && !kr->anchor && (kr->verify || (t0 + ti + 1 == len))) {
                         const int wcol = kr->verify ? (t0 + ti) : 0;
                         if (wcol < kr->iw) {
                             const int wr = kr->sidx[(long)s * kr->is0 + (long)wcol * kr->is1];
@@ -2624,7 +2700,10 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                     const float o0 = bf16w_lo(o01), o1 = bf16w_hi(o01);
                     const uint16_t* zp_row = kgn->z_gate + (long)t * kgn->zp + (long)h * 64 + c0;
                     float z0, z1;
-                    if ((((uintptr_t)kgn->z_gate & 3u) == 0u) && ((kgn->zp & 1) == 0)) {
+                    if (LEAN || (SERVED && kWaves >= kChunk) || (z_ahead && ti == w)) {
+                        z0 = bf16w_lo(z_in);
+                        z1 = bf16w_hi(z_in);
+                    } else if (SERVED || ((((uintptr_t)kgn->z_gate & 3u) == 0u) && ((kgn->zp & 1) == 0))) {
                         const uint32_t z01 = *(const uint32_t*)zp_row;
                         z0 = bf16w_lo(z01);
                         z1 = bf16w_hi(z01);
@@ -2638,7 +2717,10 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                     const float rs = rsqrtf(ss * (1.0f / 64.0f) + kgn->norm_eps);
                     const float* gw_p = kgn->o_norm_w + (long)h * 64 + c0;
                     float gw0, gw1;
-                    if (((uintptr_t)kgn->o_norm_w & 7u) == 0u) {
+                    if (LEAN || (SERVED && kWaves >= kChunk) || z_ahead) {
+                        gw0 = gw_in.x;
+                        gw1 = gw_in.y;
+                    } else if (((uintptr_t)kgn->o_norm_w & 7u) == 0u) {
                         const float2 gw = *(const float2*)gw_p;
                         gw0 = gw.x;
                         gw1 = gw.y;
@@ -2649,28 +2731,30 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
                     const uint16_t ho0 = bf_rne(u0 * rs * gw0);
                     const uint16_t ho1 = bf_rne(u1 * rs * gw1);
                     uint16_t* dst = kgn->o + (long)t * kgn->op + (long)h * 64 + c0;
-                    if (kgn->o_aligned) {
+                    if (CHECKED || kgn->o_aligned) {
                         *(uint32_t*)dst = (uint32_t)ho0 | ((uint32_t)ho1 << 16);
                     } else {
                         dst[0] = ho0;
                         dst[1] = ho1;
                     }
+                    if constexpr (LEAN) gdp_meet<true>(nemo_gdp_karg(), h, s, t, ti, lane, (uint32_t)ho0 | ((uint32_t)ho1 << 16));
                 }
             }
         }
     }
 
-    if constexpr (FUSE_GATE) {
+    if constexpr (FUSE_GATE && !LEAN) {
         const NemoGdpFusedKarg k4 = nemo_gdp_karg();
-        if (k4->oq && k4->os) {
+        if (CHECKED || (k4->oq && k4->os)) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 #ifdef __HIP_DEVICE_COMPILE__
             asm volatile("s_wait_storecnt 0x0" ::: "memory");
 #endif
             lds_barrier();
-            const int g_heads  = k4->oq_g256 ? 4 : 2;
-            const int grp      = k4->oq_g256 ? (h >> 2) : (h >> 1);
-            const int n_grps   = k4->oq_g256 ? (k4->H >> 2) : (k4->H >> 1);
+            const bool g256    = !CHECKED && k4->oq_g256;
+            const int g_heads  = g256 ? 4 : 2;
+            const int grp      = g256 ? (h >> 2) : (h >> 1);
+            const int n_grps   = g256 ? (k4->H >> 2) : (k4->H >> 1);
             const int pair_idx = s * n_grps + grp;
             if (tid == 0) {
                 const unsigned prev = __hip_atomic_fetch_add(
@@ -2684,17 +2768,17 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
             lds_barrier();
             if (sm.s_flag) {
                 __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-                nemo_gdp_fwht_quant_o(k4, h, b0, len, w, kWaves, lane);
+                nemo_gdp_fwht_quant_o<CHECKED>(k4, h, b0, len, w, kWaves, lane);
             }
         }
     }
 }
 
-template <bool FUSE_CONV, bool FUSE_AB, bool FUSE_GATE, int THR, int HN, class CH>
-__global__ __launch_bounds__(THR)
+template <bool FUSE_CONV, bool FUSE_AB, bool FUSE_GATE, int THR, int HN, class CH, bool LEAN = false, int CT = 6, bool SERVED = false>
+__global__ __attribute__((aligned(LEAN ? 32768 : 256))) __launch_bounds__(THR)      /* one user's, at most 25 KB: never over a 64 KB boundary, which makes a kernel that is loaded anew each layer slower */
 void nemo_gdp_anchor_v64_kernel(NemoGdpFusedArgs g) {
     if constexpr (CH::on) r4d_chain_wait();
-    nemo_gdp_anchor_v64_body<FUSE_CONV, FUSE_AB, FUSE_GATE, THR, HN>(g);
+    nemo_gdp_anchor_v64_body<FUSE_CONV, FUSE_AB, FUSE_GATE, THR, HN, LEAN, CT, SERVED>(g);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -4291,6 +4375,14 @@ extern "C" void r4d_rad_nemo_gdp_update_fini(void* inst) {
     delete p;
 }
 
+/* what the LEAN body takes for granted: a chunk of rows at most, a running or new sequence with records and a window, everything aligned, a transform of 128 at the end */
+static bool gdp_step_served(const NemoGdpFusedArgs& g) {
+    const auto al = [](const void* p, uintptr_t n) { return ((uintptr_t)p & (n - 1)) == 0; };
+    return g.n == 3 && g.cs2 == 1 && g.cslen >= 8 && g.anchor && g.acc && g.ab_aligned && g.K_in > 0 && g.K_in <= kGdpAbIn && (g.K_in & 255) == 0 &&
+           al(g.z_gate, 4) && (g.zp & 1) == 0 && al(g.o_norm_w, 8) && g.o_aligned && g.oq && g.os && !g.oq_g256;
+}
+static bool gdp_step_lean(const NemoGdpFusedArgs& g, long long T) { return T <= NemoAnchorSmem<true, true, 512, 3>::kChunk && g.seq_rows > 0 && gdp_step_served(g); }
+
 extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 13) return R4D_NO(RAD_E_INVAL);
     bool has_extra_opds = false;
@@ -4491,6 +4583,7 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         fg.o_aligned = (al_n(o->data, 8u) && (op % 4) == 0 &&
                         (!want_oq || (al_n(oq->data, 4u) && (oqp % 4) == 0))) ? 1 : 0;
         fg.oq_g256   = (want_oq && og8 == 256) ? 1 : 0;
+        fg.seq_rows  = (int)(T / N);
 
         if (fg.anchor && (fg.iw < 4 || 6 * (1 + n * (kGkd + V + 1)) > V * kGkd))
             return R4D_NO(RAD_E_SHAPE);
@@ -4500,7 +4593,7 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         if (want_oq) {
             const long long npairs = (long long)N * os_cols;
             if (npairs >= (1LL << 31)) return R4D_NO(RAD_E_SHAPE);
-            fg.pair_ctr = nemo_gdp_pair_ctr(inst, (int)npairs, stream);
+            fg.pair_ctr = nemo_gdp_pair_ctr(inst, (int)(gdp_step_lean(fg, T) ? gdp_meet_words(npairs) : npairs), stream);
             if (!fg.pair_ctr) return R4D_NO(RAD_E_DEVICE);
         } else {
             fg.pair_ctr = nullptr;
@@ -4515,6 +4608,8 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         int vs = 1;
         if (vs_env == 1 || vs_env == 4 || vs_env == 8) {
             vs = vs_env;
+        } else if (n == 3 && H == 12) {
+            /* Nano on two ranks: whole heads (gdp_step_lean, gdp_step_served) are quicker than slices. Other shapes keep the split below: not measured. */
         } else {
             const int vsp = gdp_fused22_vsplit_pref();
             if (vsp == 4 || vsp == 8) {
@@ -4566,7 +4661,7 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
             thr = 512;
         } else if (nh_tot <= 47) {
             thr = 256;
-        } else if (nh_tot <= 95) {
+        } else if (nh_tot <= 96) {      /* 96: three workgroups of 256 lanes a WGP, six waves of up to 256 registers a SIMD */
             thr = (ch_req && !ch_unb) ? 128 : 256;
         } else {
             thr = 128;
@@ -4574,23 +4669,34 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         }
         const dim3 fgrid((unsigned)H, (unsigned)N, 1u);
 
-        auto emit_f22 = [&](auto thr_c, auto hn_c) -> int {
+        auto emit_f22 = [&](auto thr_c, auto hn_c, auto lean_c, auto ct_c, auto served_c) -> int {
             constexpr int T_ = decltype(thr_c)::value;
             constexpr int N_ = decltype(hn_c)::value;
+            constexpr bool L_ = decltype(lean_c)::value;
+            constexpr int C_ = decltype(ct_c)::value;
+            constexpr bool S_ = decltype(served_c)::value;
             return use_ch
-                ? R4D_EMIT(stream, (nemo_gdp_anchor_v64_kernel<true, true, true, T_, N_, r4dchain>),
+                ? R4D_EMIT(stream, (nemo_gdp_anchor_v64_kernel<true, true, true, T_, N_, r4dchain, L_, C_, S_>),
                            fgrid, dim3((unsigned)T_), 0, fg)
-                : R4D_EMIT(stream, (nemo_gdp_anchor_v64_kernel<true, true, true, T_, N_, R4dUnchained>),
+                : R4D_EMIT(stream, (nemo_gdp_anchor_v64_kernel<true, true, true, T_, N_, R4dUnchained, L_, C_, S_>),
                            fgrid, dim3((unsigned)T_), 0, fg);
         };
+        const std::integral_constant<int, 6> k6{};
+        const std::false_type no{};
         if (n == 3) {
-            if (thr == 512) return emit_f22(std::integral_constant<int, 512>{}, std::integral_constant<int, 3>{});
-            if (thr == 256) return emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 3>{});
-            return emit_f22(std::integral_constant<int, 128>{}, std::integral_constant<int, 3>{});
+            if (thr == 512 && gdp_step_lean(fg, T))
+                return T == 1 ? emit_f22(std::integral_constant<int, 512>{}, std::integral_constant<int, 3>{}, std::true_type{}, std::integral_constant<int, 1>{}, no)
+                              : emit_f22(std::integral_constant<int, 512>{}, std::integral_constant<int, 3>{}, std::true_type{}, k6, no);
+            if (thr == 512) return emit_f22(std::integral_constant<int, 512>{}, std::integral_constant<int, 3>{}, std::false_type{}, k6, no);
+            if (thr <= 256 && gdp_step_served(fg))
+                return thr == 256 ? emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 3>{}, no, k6, std::true_type{})
+                                  : emit_f22(std::integral_constant<int, 128>{}, std::integral_constant<int, 3>{}, no, k6, std::true_type{});
+            if (thr == 256) return emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 3>{}, std::false_type{}, k6, no);
+            return emit_f22(std::integral_constant<int, 128>{}, std::integral_constant<int, 3>{}, std::false_type{}, k6, no);
         }
-        if (thr == 512) return emit_f22(std::integral_constant<int, 512>{}, std::integral_constant<int, 0>{});
-        if (thr == 256) return emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 0>{});
-        return emit_f22(std::integral_constant<int, 128>{}, std::integral_constant<int, 0>{});
+        if (thr == 512) return emit_f22(std::integral_constant<int, 512>{}, std::integral_constant<int, 0>{}, std::false_type{}, k6, no);
+        if (thr == 256) return emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 0>{}, std::false_type{}, k6, no);
+        return emit_f22(std::integral_constant<int, 128>{}, std::integral_constant<int, 0>{}, std::false_type{}, k6, no);
     }
 
     for (int i = 0; i < 10; ++i)

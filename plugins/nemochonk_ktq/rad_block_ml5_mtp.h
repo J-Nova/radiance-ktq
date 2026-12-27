@@ -27,6 +27,7 @@
 #include "ktq_dense_op.h"
 #include "ktq_host_table.h"
 #include "rad_nemo_trellis.h"
+#include "rad_weight_ahead.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -110,6 +111,8 @@ struct Ml5Mtp {
         return !(e && e[0] == '0' && !e[1]);
     }
     bool dh_mapped = false;
+    bool ahead_off = false;
+    WeightAhead eh_ahead{}, join_ahead{}, head_ahead{};   /* eh_proj, the MoE's fc1, the draft head */
     bool map_dh(RadBuilder* b) {
         if (dh_mapped) return true;
         if (!w.lm_ckpt || !*w.lm_ckpt) return false;
@@ -311,6 +314,7 @@ struct Ml5Mtp {
             RAD_ARCH_TRY(eh_lin.declare(b, nm, g, "eh_proj", E, 2 * E, RAD_SHARD_NONE, grp,
                                         { nm.ckpt("mtp_linear.weight") }, eh_act, x0));
         }
+        eh_ahead.declare(b, g, eh_lin, ahead_off);
         op_eh_fused = 0;
         op_eh_fused_prev = 0;
         op_eh_fused_final = 0;
@@ -648,6 +652,7 @@ struct Ml5Mtp {
                                                    nm.f("draft_head.scale"), hrows, E,
                                                    head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
                                                    grp_layer(layer), false, true));
+                head_ahead.declare(b, g, dhead.w_dh, RAD_U2, hrows * E, ahead_off);
                 /* Declare fused AR+add2+RMSNorm+quant_i8 after mtp_moe and before dhead.declare_gemm
                  * so liveness for w.sout, w.branch, dq, ds, dsum stays in exact execution order. */
                 op_head_ar_fused = 0;
@@ -956,11 +961,14 @@ struct Ml5Mtp {
             images.step(c, batch, T, E);
         }
         if (embed_needs_ar && eh_ar_op && T <= eh_ar_max_rows) {
+            eh_ahead.step(c, T);
             RAD_ISSUE_N(c, eh_ar_op, T, brows(embedding, T), brows(h_in, T),
                         RAD_W(en), RAD_W(hn), brows(eh_act.q8, T), brows(eh_act.s8, T));
         } else {
-            if (embed_needs_ar && op_embed_ar)
+            if (embed_needs_ar && op_embed_ar) {
+                eh_ahead.step(c, T);
                 RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
+            }
             if (eh_op) {
                 RAD_ISSUE_N(c, eh_op, T, brows(embedding, T), brows(h_in, T),
                             RAD_W(en), RAD_W(hn), brows(eh_act.q8, T), brows(eh_act.s8, T));
@@ -985,6 +993,7 @@ struct Ml5Mtp {
         const int64_t L = head_rows(batch, w.calib);
         const rad_op join_op = op_join_ar_fused ? op_join_ar_fused : op_join_fused;
         if (join_op) {
+            if (join_op == op_join_ar_fused) join_ahead.step(c, L);
             const RadOperand ids = (!w.calib && batch->draft_pass < 0)
                 ? praw(batch->draft_out_ids, RAD_I32, L) : RAD_NONE;
             if (w.shortcut_moe) {
@@ -1029,6 +1038,7 @@ struct Ml5Mtp {
         }
         const RadOperand x_opd = tail1_slice ? brow_slice(x0, T - 1, 1, E) : brows(tmp, L);
         if (join_op) {
+            if (join_op == op_join_ar_fused) join_ahead.step(c, L);
             if (w.shortcut_moe) {
                 RAD_ISSUE_N(c, join_op, L, x_opd, brows(w.branch, L), RAD_NONE,
                             RAD_W(fn), RAD_W(sn), brows(r1, L),
@@ -1056,6 +1066,7 @@ struct Ml5Mtp {
         }
         const int64_t L = head_rows(batch);
         if (op_head_ar_fused) {
+            head_ahead.step(c, L);
             RAD_ISSUE_N(c, op_head_ar_fused, L, brows(w.sout, L), brows(w.branch, L), brows(r1, L),
                         RAD_W(norm), brows(hidden, L), brows(dq, L), brows(ds, L), RAD_B(dsum));
         } else if (op_add_norm) {

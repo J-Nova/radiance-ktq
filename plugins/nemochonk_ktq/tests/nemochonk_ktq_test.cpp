@@ -5868,6 +5868,117 @@ void test_pr1_v2130_parity_s8_head_trellis_vram_dflash2() {
     std::printf("  -> Parity (v2.13.0 parity, S8-Step3/Decode/mixed-wo, ktqi head+rerank, Trellis, VRAM, DFlash2) OK\n");
 }
 
+/* One user's step of T rows behind ctx_len tokens, on Nano over two ranks. */
+RadCtx run_nano_tp2(RadBuilder& b, int64_t T, int32_t ctx_len) {
+    const int64_t pitch = 512;
+    std::vector<int32_t> tok((size_t)T, 7), pos((size_t)T), slots((size_t)T), bt((size_t)pitch, 0);
+    for (int64_t i = 0; i < T; ++i) { pos[(size_t)i] = ctx_len + (int32_t)i; slots[(size_t)i] = (int32_t)i; }
+    int32_t cu[2] = { 0, (int32_t)T }, ctxl[1] = { ctx_len }, seqused[1] = { ctx_len + (int32_t)T };
+    int32_t out1[1] = { (int32_t)(T - 1) }, seq0[1] = { 0 }, nacc[1] = { 1 }, sidx[4] = { 0, 1, 2, 3 };
+    std::vector<RadKVGroupBatch> kvb;
+    for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) {
+        RadKVGroupBatch kb{};
+        kb.group = (rad_kvgroup)(gi + 1); kb.slot_mapping = slots.data(); kb.block_table = bt.data();
+        kb.block_table_pitch = pitch; kb.seqused = seqused; kb.state_index = sidx;
+        kb.state_index_pitch = 4; kb.block_size = 16;
+        kvb.push_back(kb);
+    }
+    const bool prefill = T > 64;
+    RadBatch batch{};
+    batch.n_tok = T; batch.n_seq = 1; batch.phase = prefill ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+    batch.max_q_len = (int32_t)T; batch.max_q_len_prefill = prefill ? (int32_t)T : 0;
+    batch.n_tok_decode = prefill ? 0 : T; batch.n_seq_decode = prefill ? 0 : 1;
+    batch.n_out = 1; batch.out_ids = out1; batch.seq_ids = seq0; batch.token_ids = tok.data();
+    batch.positions = pos.data(); batch.cu_seqlens = cu; batch.ctx_lens = ctxl; batch.num_accepted = nacc;
+    batch.kv = kvb.data(); batch.n_kv_groups = (int)kvb.size();
+    RadCtx c{ &b, &batch };
+    c.rank = 0; c.world = 2;
+    nemochonk_ktq::step(&c, &batch);
+    assert(c.step_fail.empty());
+    assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+    return c;
+}
+
+/* Two ranks: the routing issued beside the mixer, the weight reads beside the all-reduces and the
+ * routing table; each step is linted for buffers two launches share. */
+void test_tp2_routing_beside_mixer_and_weight_ahead() {
+    setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "1", 1);
+    for (const int kind : { 0, 1, 2 }) {   /* 8-bit trunk, the same without weight reads, cub trunk */
+        const int off = kind == 1;
+        const bool cub = kind == 2;
+        NanoMetaFixture fx(2);
+        if (cub) {
+            fx.kvs.push_back({ "ktq.act.*", "fp8g128" });
+            fx.kvs.push_back({ "ktq.act.output.weight", "f16" });
+            fx.kk.clear();
+            fx.vv.clear();
+            for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
+            fx.meta.n_kv = (int)fx.kk.size();
+            fx.meta.kv_key = fx.kk.data();
+            fx.meta.kv_val = fx.vv.data();
+        }
+        RadBuildCtx ctx{};
+        ctx.world_size = 2; ctx.max_tok = 4096; ctx.max_ctx = 65536; ctx.max_seqs = 8;
+        ctx.kv_dtype = RAD_F8E4M3; ctx.tp_wire_lossy = 1; ctx.weight_prefetch_off = off;
+        RadBuilder b{};
+        if (cub) {
+            auto add = [&](const char* k, int r16, int stacked, int64_t rows, int64_t cols) {
+                RadEncoding e{};
+                if (r16) assert(ktqi_encoding_make(r16, KTQI_CB_CUB, stacked, rows, cols, &e) == RAD_OK);
+                else     e = mk_bf16();
+                b.encs.push_back({ k, e });
+            };
+            for (const char* k : { "token_embd.weight", "ffn_gate_inp.weight", "attn_idx_wkw.weight" }) add(k, 0, 0, 0, 0);
+            b.encs.push_back({ "ffn_up_exps.weight", mk_mxfp4() });
+            b.encs.push_back({ "ffn_down_exps.weight", mk_mxfp4() });
+            add("ffn_up.weight", 80, 0, 12288, 3072);
+            add("ffn_down.weight", 72, 0, 3072, 12288);
+            add("ffn_up_shexp.weight", 80, 0, 4096, 3072);
+            add("ffn_down_shexp.weight", 72, 0, 3072, 4096);
+            add("ffn_latent_in.weight", 88, 0, 768, 3072);
+            add("ffn_latent_out.weight", 88, 0, 3072, 768);
+            add("gdp_in.weight", 80, 1, 18432, 3072);
+            add("gdp_out.weight", 80, 1, 3072, 1536);
+            add("attn_qkv.weight", 80, 0, 8704, 3072);
+            add("attn_idx_wq_b.weight", 72, 0, 512, 3072);
+            add("attn_output.weight", 80, 0, 3072, 8192);
+            add("output.weight", 96, 0, 131072, 3072);
+        } else {
+            NanoMetaFixture::fill_encs(b, 128, false);
+        }
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.route_marked);
+        assert(!cub || (m.layers[0].gdp.in.is_ktqi && m.layers[0].next_ahead.op == 0));
+        assert(b.route_table != 0 && b.route_table == m.moe_wire.moe.ecnt);
+        for (const int64_t T : { (int64_t)4, (int64_t)8, (int64_t)16, (int64_t)33, (int64_t)4096 })
+            for (const int32_t ctx_len : { 0, 6000 }) {
+                RadCtx c = run_nano_tp2(b, T, ctx_len);
+                auto first = [&](rad_op op) {
+                    for (size_t i = 0; op && i < c.issues.size(); ++i)
+                        if (c.issues[i].op == op) return (int)i;
+                    return -1;
+                };
+                int reads = 0;
+                for (const auto& is : c.issues) reads += b.op_of(is.op)->op == "prefetch";
+                assert((reads > 0) == (kind == 0 && T <= WeightAhead::kRows));
+                int beside_gdp = 0, beside_sdsa = 0;
+                for (const auto& l : m.layers) {
+                    if (l.bl.ffn != 'E') continue;
+                    const int fc1 = first(l.moe.fc1.op) >= 0 ? first(l.moe.fc1.op) : first(l.moe.op_fc1_qfp8);
+                    const int out = first(l.bl.mixer == 'M' ? l.gdp.out.op : l.sdsa.wo.op);
+                    if (fc1 < 0 || out < 0) continue;
+                    (l.bl.mixer == 'M' ? beside_gdp : beside_sdsa) += fc1 < out;
+                    if (T > nemochonk_ktq::kRouteAheadDecodeRows && T <= 64) assert(fc1 > out);
+                }
+                if (T <= nemochonk_ktq::kRouteAheadDecodeRows || T > 64) assert(beside_gdp + beside_sdsa > 0);
+                std::printf("  -> TP2 %s trunk T=%d ctx=%d: %d weight reads, routing ahead of %d recurrent and %d attention outputs\n",
+                            cub ? "cub" : "8-bit", (int)T, (int)ctx_len, reads, beside_gdp, beside_sdsa);
+            }
+    }
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+}
+
 void test_r2_sdsa_sparse_prep_and_tbo() {
     /* 1. Optional sdsa_sparse_prep for ctx > 2048 decode/verify (M <= 64) + fallback when absent. */
     auto run_sparse_prep_case = [](int mode) {
@@ -7314,6 +7425,7 @@ int main() {
     test_gdp_fused22_declaration_gating();
     test_sdsa_sharded_step5_and_env_guard();
     test_wave4_v212_arch_features();
+    test_tp2_routing_beside_mixer_and_weight_ahead();
     test_v2130_parity();
     test_pr1_v2130_parity_s8_head_trellis_vram_dflash2();
     test_r2_sdsa_sparse_prep_and_tbo();
