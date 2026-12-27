@@ -1728,7 +1728,7 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
         const int p_idx = (!aq && prep_on && prep->n_members > 0) ? prep->plane_of(&wt) : aq_plane;
         const int n_planes = aq ? site->planes : (prep_on ? prep->planes : 0);
         if (n_planes > 0 && (p_idx < 0 || p_idx + (wt.w_suh1 ? 1 : 0) >= n_planes)) return 0;
-        const int iv = (aq && site->min_rows > KTQI_AQ_I8V_MIN_ROWS)
+        const int iv = (aq && site->op != 0 && site->min_rows > KTQI_AQ_I8V_MIN_ROWS)
                            ? 0
                            : ktq_kernel_opts().int8_verify;
         RadParam params[] = {
