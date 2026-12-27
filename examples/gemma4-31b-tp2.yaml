@@ -21,10 +21,11 @@ models:
     tp: 2
     p2p: on
     tp-wire: wht6
+    tp-wire-min-kb: 640
     kv-cache-dtype: i8
     max-model-len: 262144
     max-num-seqs: 8
-    max-num-batched-tokens: 2048
+    max-num-batched-tokens: 8192
     num-speculative-tokens: 6
     draft-window: adaptive
     vision-tower-placement: ram

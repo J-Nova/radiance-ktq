@@ -350,6 +350,40 @@ void test_claims(const std::string& so) {
             }
             check(has_b16_dts, "ds41_ag8_b16 constraint includes bf16, f16, i16, u16");
         }
+
+        /* 8. > 256K (512K / 1M) sparse indexer opd_shape and scratch size checks. */
+        if (const RadKernelInfo* k = find_row("ds41_index_score_fp8_fast")) {
+            const int64_t W = 1048577;
+            RadParam ps[] = {
+                RAD_INT("M", 48), RAD_INT("heads", 32), RAD_INT("dim", 128), RAD_INT("ratio", 1),
+                RAD_INT("width", W), RAD_F64("wscale", 0.01), RAD_STR("dtype", "bf16"),
+                RAD_STR("key_format", "e4m3_ue8m0_32"),
+            };
+            RadOpdDesc d_sc{};
+            check(k->opd_shape(ps, 8, 6, &d_sc) == RAD_OK && d_sc.dtype == RAD_F32 &&
+                      d_sc.shape[0] == 48 && d_sc.shape[1] == W,
+                  "ds41_index_score_fp8_fast opd_shape(1M) score");
+        }
+        if (const RadKernelInfo* k = find_row("ds41_index_topk_512_fast")) {
+            const int64_t W = 1048577;
+            const int64_t blk = 64;
+            const int64_t exp_kw = ((W + blk - 1) / blk + 31) / 32;
+            const int64_t exp_nch = (W + 8192 - 1) / 8192;
+            const int64_t exp_sb = 48 * exp_nch * 512 * 8 + 48 * exp_nch * 4;
+            RadParam ps[] = {
+                RAD_INT("M", 48), RAD_INT("width", W), RAD_INT("topk", 512),
+                RAD_INT("ratio", 1), RAD_INT("block", blk),
+            };
+            RadArgs a{}; a.p = ps; a.n_p = 5;
+            RadOpdDesc d_keep{}, d_sel{};
+            check(k->opd_shape(ps, 5, 1, &d_keep) == RAD_OK && d_keep.dtype == RAD_I32 &&
+                      d_keep.shape[0] == 48 && d_keep.shape[1] == exp_kw,
+                  "ds41_index_topk_512_fast opd_shape(1M) keep");
+            check(k->opd_shape(ps, 5, 3, &d_sel) == RAD_OK && d_sel.dtype == RAD_I32 &&
+                      d_sel.shape[0] == 48 && d_sel.shape[1] == 512,
+                  "ds41_index_topk_512_fast opd_shape(1M) sel");
+            check(k->scratch(&a) == exp_sb, "ds41_index_topk_512_fast scratch(1M)");
+        }
     }
 
     if (kfd_fn) {

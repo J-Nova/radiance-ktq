@@ -217,9 +217,12 @@ struct AttnGatedKTQ {
     KtqNtPrep prep_in{};     /* fused rmsnorm + multi-plane f16 rotation for q / k / v */
     KtqI8In i8_in{}, i8_o{};   /* int8 groups (ktq_dense_op.h): q / k / v's pair from h, o's from the gated attention */
 
-    rad_op op_norm = 0, op_qg = 0, op_kp = 0, op_vp = 0;
+    rad_op op_norm = 0, op_qg = 0, op_kp = 0, op_vp = 0, op_qkv_multi = 0;
+    static constexpr int64_t kMultiMaxM = 16;
     rad_op op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op op_attn = 0, op_kv_store = 0, op_sigmoid = 0, op_gate = 0;
+    rad_op op_attn_gq_dense = 0;
+    int64_t attn_gq_dense_qmax = 0;
     rad_op op_o = 0, op_ar = 0, op_ar_ov = 0, op_add = 0;
     int    ar_overlap = 0;
     rad_op op_addnorm = 0;   /* ktq_fuse.h addnorm: the previous block's add and this norm, 0 if not served */
@@ -229,6 +232,11 @@ struct AttnGatedKTQ {
     int64_t pf_rows = 32;
     rad_op op_pf_o = 0, op_pf_o_v = 0;
     int64_t pf_o_v_rows = 0, kv_first_rows = 0;
+
+    rad_weight pf_o_weight() const { return wt_o.is_ktqi ? 0 : wt_o.pf_weight(); }
+    int64_t pf_o_bytes(int64_t max_bytes) const {
+        return wt_o.is_ktqi ? 0 : wt_o.pf_bytes(max_bytes);
+    }
     bool ar_out = false;
     /* this step's rows take op_arn: the previous block's all-reduce, add and this norm in one launch. With declare's
      * arn_aq (the dense trunk) op_arn is declared beside the AQ site and serves the rows the site does not take. */
@@ -249,8 +257,10 @@ struct AttnGatedKTQ {
      * of the step (plain_gate: the gated rows into attn, never o's AQ plane); returns o's AQ plane when the gate wrote it.
      * back: o's projection, its all-reduce and the residual add over the first T rows of attn (the last layer's output
      * rows, gathered there by the model; qwen35_ktq.cpp FV-A3). */
-    const KtqAq* step_front(RadCtx* c, const RadBatch* batch, bool pend, bool pend_ar, bool plain_gate) const;
-    void step_back(RadCtx* c, const RadBatch* batch, int64_t T, const KtqAq* aqo, bool defer, bool skip_ar) const;
+    const KtqAq* step_front(RadCtx* c, const RadBatch* batch, bool pend, bool pend_ar, bool plain_gate,
+                              bool* codes_ready = nullptr) const;
+    void step_back(RadCtx* c, const RadBatch* batch, int64_t T, const KtqAq* aqo, bool defer, bool skip_ar,
+                   bool codes_ready = false) const;
     /* K and V into the cache only: MTP chunked history passes without drafting rows, and the last layer of a step
      * with no output rows (pend / pend_ar: the previous block's residual add / all-reduce, as step takes them) */
     void store_kv(RadCtx* c, const RadBatch* batch, bool pend = false, bool pend_ar = false) const;
@@ -352,6 +362,43 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     op_vp = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_v, w.h, w.v, &aq_in,
                            KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_v), prepa);
 
+    /* Fuse plain rotated int8 (i8a8h, group 128) qg, k and v into one gemm_nt_q_multi launch at
+     * M <= kMultiMaxM where served and no runtime LoRA adapter targets any of the three sources.
+     * The three projections stay declared above for M > kMultiMaxM or when the probe declines. */
+    const bool qkv_lora = (src.qg && rad_lora_source_targeted(b, src.qg)) ||
+                          (src.k  && rad_lora_source_targeted(b, src.k)) ||
+                          (src.v  && rad_lora_source_targeted(b, src.v));
+    if (!qkv_lora && ktq_fuse_multi_gemm_on() &&
+        !wt_qg.is_ktqi && !wt_k.is_ktqi && !wt_v.is_ktqi &&
+        wt_qg.is_i8 && wt_k.is_i8 && wt_v.is_i8 &&
+        i8_in.active() && i8_in.group == RAD_SCALE_GROUP &&
+        wt_qg.i8_w_rb == 0 && wt_k.i8_w_rb == 0 && wt_v.i8_w_rb == 0 &&
+        (g.n_embd % RAD_SCALE_GROUP) == 0 && (qg_dim % 16) == 0 && (kv_dim % 16) == 0 &&
+        rad_op_declared(b, "gemm_nt_q_multi")) {
+        RadEncoding eq{}, ek{}, ev{};
+        const bool plain_i8h =
+            rad_weight_encoding(b, nm.f("blk.%d.attn_qg.weight", l), &eq, nullptr, nullptr) == RAD_OK &&
+            rotated_plain_i8_enc(eq) &&
+            rad_weight_encoding(b, nm.f("blk.%d.attn_k.weight", l), &ek, nullptr, nullptr) == RAD_OK &&
+            rotated_plain_i8_enc(ek) &&
+            rad_weight_encoding(b, nm.f("blk.%d.attn_v.weight", l), &ev, nullptr, nullptr) == RAD_OK &&
+            rotated_plain_i8_enc(ev);
+        if (plain_i8h) {
+            const int64_t m_hi = g.max_tok < kMultiMaxM ? g.max_tok : kMultiMaxM;
+            const rad_op o = RAD_OP_OPT(
+                b, "gemm_nt_q_multi",
+                RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("K", g.n_embd),
+                           RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "i8a8h"),
+                           RAD_INT("N0", qg_dim), RAD_INT("N1", kv_dim), RAD_INT("N2", kv_dim),
+                           RAD_INT("src0", 0), RAD_INT("src1", 0), RAD_INT("src2", 0)),
+                RAD_WEIGHTS(wt_qg.w_i8, wt_qg.w_i8_scale,
+                            wt_k.w_i8,  wt_k.w_i8_scale,
+                            wt_v.w_i8,  wt_v.w_i8_scale));
+            if (o && rad_op_resolved(b, o))
+                op_qkv_multi = rw(b, o, { i8_in.q8, i8_in.s8 }, { w.qg, w.k, w.v });
+        }
+    }
+
     op_q_norm = rw(b, RAD_OP(b, "rmsnorm",
                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
                                   RAD_INT("n", g.head_dim),
@@ -447,6 +494,44 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
 
     RAD_ARCH_TRY(aq_o.declare(b, g.max_tok, q_dim, "mul", 0.0, 0.0, g.act_dtype, {&wt_o}, w.aq, w.attn, w.gate, 0, 0));
     RAD_ARCH_TRY(i8_o.declare(b, nm.f("blk.%d.attn_o", l), g.max_tok, q_dim, w.attn, {&wt_o}));
+    /* Dense fused attn + gate + FWHT-128 quant for non-ktqi rotated int8 out weights: probed
+     * optionally so libraries that only serve sparse/q_len=1 rows (or lack this geometry) decline
+     * cleanly without leaving fatal device holes and fall back to op_attn + gate + i8_o. */
+    if (op_attn && !wt_o.is_ktqi && wt_o.is_i8 && i8_o.active() &&
+        wt_o.i8_group == RAD_SCALE_GROUP && (g.head_dim % RAD_SCALE_GROUP) == 0 &&
+        rad_op_declared(b, "attn_paged_gate_had_quant")) {
+        auto probe_gq_dense = [&](int64_t qhi) -> rad_op {
+            return RAD_OP_OPT(b, "attn_paged_gate_had_quant",
+                              RAD_PARAMS(RAD_RANGE("q_len", 1, qhi),
+                                         RAD_INT("head_dim", g.head_dim),
+                                         RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
+                                         RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
+                                         RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                         RAD_INT("max_seqs", g.max_seqs),
+                                         RAD_INT("max_ctx", g.max_ctx),
+                                         RAD_STR("q_dtype", g.dtype),
+                                         RAD_STR("kv_dtype", g.kv_dtype),
+                                         RAD_INT("group", RAD_SCALE_GROUP),
+                                         RAD_STR("act", "sigmoid")),
+                              RAD_NOWEIGHTS);
+        };
+        /* Verify/decode band ceiling: gated decode handles up to 8 query rows (q_len * gqa within
+         * the wave budget), falling back to op_attn + gate + i8_o for larger prefill steps. */
+        constexpr int64_t kDecodeGqMax = 8;
+        op_attn_gq_dense = probe_gq_dense(g.max_tok);
+        if (op_attn_gq_dense) {
+            attn_gq_dense_qmax = g.max_tok;
+        } else if (g.max_tok > kDecodeGqMax) {
+            op_attn_gq_dense = probe_gq_dense(kDecodeGqMax);
+            if (op_attn_gq_dense) attn_gq_dense_qmax = kDecodeGqMax;
+        }
+        if (op_attn_gq_dense) {
+            const rad_buf rd[2] = { w.q, w.qg };
+            const rad_buf wr[3] = { w.attn, i8_o.q8, i8_o.s8 };
+            RAD_ARCH_TRY(rad_op_reads (b, op_attn_gq_dense, rd, 2));
+            RAD_ARCH_TRY(rad_op_writes(b, op_attn_gq_dense, wr, 3));
+        }
+    }
     op_o = decl_ktq_proj(b, g.max_tok, g.n_embd, q_dim, g.dtype, wt_o, w.attn, w.h, &aq_o, 0);
 
     if (g.world > 1) {
@@ -500,12 +585,13 @@ inline void AttnGatedKTQ::store_kv(RadCtx* c, const RadBatch* batch, bool pend, 
 
 inline void AttnGatedKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer,
                                 bool pend_ar, bool skip_ar) const {
-    const KtqAq* aqo = step_front(c, batch, pend, pend_ar, false);
-    step_back(c, batch, batch->n_tok, aqo, defer, skip_ar);
+    bool codes_ready = false;
+    const KtqAq* aqo = step_front(c, batch, pend, pend_ar, false, &codes_ready);
+    step_back(c, batch, batch->n_tok, aqo, defer, skip_ar, codes_ready);
 }
 
 inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, bool pend, bool pend_ar,
-                                             bool plain_gate) const {
+                                             bool plain_gate, bool* codes_ready) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
@@ -523,7 +609,17 @@ inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, b
         aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in, w.x, w.h, w_norm, &prepi);
     }
     i8_in.issue(c, T);
-    if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
+    if (op_qkv_multi && T <= kMultiMaxM) {
+        RAD_ISSUE_N(c, op_qkv_multi, T,
+                    brows(i8_in.q8, T), brows(i8_in.s8, T),
+                    RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                    RAD_W(wt_qg.w_i8), RAD_W(wt_qg.w_i8_scale),
+                    RAD_W(wt_k.w_i8),  RAD_W(wt_k.w_i8_scale),
+                    RAD_W(wt_v.w_i8),  RAD_W(wt_v.w_i8_scale),
+                    RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                    brows(w.qg, T), brows(w.k, T), brows(w.v, T),
+                    RAD_NONE, RAD_NONE);
+    } else if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
         issue_ktq_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi, prepi);
         issue_ktq_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi, prepi);
         issue_ktq_proj(c, op_qg, T, wt_qg, w.h, w.qg, aqi, prepi);
@@ -532,7 +628,8 @@ inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, b
         issue_ktq_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi, prepi);
         issue_ktq_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi, prepi);
     }
-    prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, wt_o.pf_weight(), T);
+    if (!wt_o.is_ktqi)
+        prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, wt_o.pf_weight(), T);
 
     if (op_qk_kv && T <= qk_rows && !rope_mixed(batch)) {
         RAD_ISSUE_N(c, op_qk_kv, T,
@@ -559,6 +656,8 @@ inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, b
     const bool tree_step = op_attn_tree && batch->spec_parent && batch->draft_pass == 0 && D > 0;
     const int32_t qd = batch->phase == RAD_PHASE_MIXED && batch->max_q_len_decode > 0
                            ? batch->max_q_len_decode : batch->max_q_len;
+    bool dense_gated = false;
+    const bool gq_dense_ok = !plain_gate && op_attn_gq_dense;
     auto tree_rows = [&]() {
         RAD_ISSUE_N(c, op_attn_tree, qd,
                     brows(w.q, DT), kv_cache(kv, layer),
@@ -571,19 +670,55 @@ inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, b
     } else if (batch->phase == RAD_PHASE_MIXED && D > 0 && D < batch->n_seq &&
                batch->max_q_len_decode > 0 && qp > batch->max_q_len_decode) {
         const int64_t P = batch->n_seq - D;
-        if (tree_step) tree_rows();
-        else
+        if (tree_step) {
+            tree_rows();
+            RAD_ISSUE_N(c, op_attn, g.max_tok,
+                        brows(w.q, T), kv_cache(kv, layer),
+                        praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                        praw(used ? used + D : nullptr, RAD_I32, P),
+                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                        brows(w.attn, T));
+        } else if (gq_dense_ok && attn_gq_dense_qmax >= g.max_tok) {
+            RAD_ISSUE_N(c, op_attn_gq_dense, batch->max_q_len_decode,
+                        brows(w.q, DT), kv_cache(kv, layer),
+                        praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
+                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                        brows(w.attn, DT),
+                        bcol(w.qg, g.head_dim, g.head_dim, DT),
+                        brows(i8_o.q8, DT), brows(i8_o.s8, DT));
+            RAD_ISSUE_N(c, op_attn_gq_dense, g.max_tok,
+                        brows(w.q, T), kv_cache(kv, layer),
+                        praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                        praw(used ? used + D : nullptr, RAD_I32, P),
+                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                        brows(w.attn, T),
+                        bcol(w.qg, g.head_dim, g.head_dim, T),
+                        brows(i8_o.q8, T), brows(i8_o.s8, T));
+            dense_gated = true;
+        } else {
             RAD_ISSUE_N(c, op_attn, batch->max_q_len_decode,
                         brows(w.q, DT), kv_cache(kv, layer),
                         praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
                         RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
                         brows(w.attn, DT));
-        RAD_ISSUE_N(c, op_attn, g.max_tok,
+            RAD_ISSUE_N(c, op_attn, g.max_tok,
+                        brows(w.q, T), kv_cache(kv, layer),
+                        praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                        praw(used ? used + D : nullptr, RAD_I32, P),
+                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                        brows(w.attn, T));
+        }
+    } else if (!tree_step && gq_dense_ok && batch->max_q_len <= attn_gq_dense_qmax) {
+        RAD_ISSUE_N(c, op_attn_gq_dense, batch->max_q_len,
                     brows(w.q, T), kv_cache(kv, layer),
-                    praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
-                    praw(used ? used + D : nullptr, RAD_I32, P),
-                    RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                    brows(w.attn, T));
+                    praw2(table, RAD_I32, batch->n_seq, pitch),
+                    praw(used, RAD_I32, batch->n_seq),
+                    RAD_NONE, RAD_NONE,
+                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                    brows(w.attn, T),
+                    bcol(w.qg, g.head_dim, g.head_dim, T),
+                    brows(i8_o.q8, T), brows(i8_o.s8, T));
+        dense_gated = true;
     } else {
         RAD_ISSUE_N(c, op_attn, batch->max_q_len,
                     brows(w.q, T), kv_cache(kv, layer),
@@ -595,23 +730,27 @@ inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, b
         if (tree_step) tree_rows();
     }
 
+    if (codes_ready) *codes_ready = dense_gated;
+
     /* AQ: the gate's product goes straight to o's plane; else one act_mul where served, else sigmoid then mul */
     const KtqAq* aqo = nullptr;
-    if (op_gate_act && (plain_gate || !aq_o.takes(T))) {
-        RAD_ISSUE_N(c, op_gate_act, T * g.n_head,
-                    bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.attn, T), brows(w.attn, T));
-    } else {
-        RAD_ISSUE_N(c, op_sigmoid, T * g.n_head,
-                    bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.gate, T));
-        if (!plain_gate) aqo = aq_o.issue(c, T);
-        if (!aqo) RAD_ISSUE(c, op_gate, brows(w.attn, T), brows(w.gate, T), brows(w.attn, T));
+    if (!dense_gated) {
+        if (op_gate_act && (plain_gate || !aq_o.takes(T))) {
+            RAD_ISSUE_N(c, op_gate_act, T * g.n_head,
+                        bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.attn, T), brows(w.attn, T));
+        } else {
+            RAD_ISSUE_N(c, op_sigmoid, T * g.n_head,
+                        bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.gate, T));
+            if (!plain_gate) aqo = aq_o.issue(c, T);
+            if (!aqo) RAD_ISSUE(c, op_gate, brows(w.attn, T), brows(w.gate, T), brows(w.attn, T));
+        }
     }
     return aqo;
 }
 
 inline void AttnGatedKTQ::step_back(RadCtx* c, const RadBatch* batch, int64_t T, const KtqAq* aqo, bool defer,
-                                    bool skip_ar) const {
-    i8_o.issue(c, T);
+                                    bool skip_ar, bool codes_ready) const {
+    if (!codes_ready) i8_o.issue(c, T);
     issue_ktq_proj(c, op_o, T, wt_o, w.attn, w.h, aqo);
     const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
     /* a fold the caller chose without ar_out (skip_ar: the dense trunk's next op_arn) keeps the prefetch beside the

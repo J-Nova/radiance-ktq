@@ -879,26 +879,19 @@ static constexpr int64_t x07_row_bytes(int64_t L, int64_t R) {
 }
 
 static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t window,
-                                int64_t row, bool i8 = false, int64_t L = 0, int64_t R = 0,
-                                bool fp8 = false) {
+                                int64_t row, bool i8 = false, int64_t L = 0, int64_t R = 0) {
     RadKVGroupDecl d{};
     d.kind = sliding ? RAD_KV_WINDOW : RAD_KV_FULL;
     d.window = sliding ? window : 0;
     d.n_head_kv = 1;
-    if ((i8 || fp8) && !sliding) {
+    if (i8 && !sliding) {
         if (L <= 0 || L % 128 != 0 || R <= 0 || (R & 1) != 0) return 0;
         const int64_t rb = x07_row_bytes(L, R);
         /* Stock Radiance computes rad_kv_row_elems(RAD_I8, head_dim) = 2 * head_dim + 4
-         * and rad_kv_row_elems(RAD_F8E4M3, head_dim) = 2 * head_dim across pool sizing,
-         * host mirror pitch, prefix cache, and kvbind. Since rb and rb - 4 are even
+         * across pool sizing, host mirror pitch, prefix cache, and kvbind. Since rb - 4 is even
          * whenever L % 128 == 0 and R % 2 == 0, this allocates exact 656 B rows. */
-        if (fp8) {
-            d.dtype = RAD_F8E4M3;
-            d.head_dim = rb / 2;
-        } else {
-            d.dtype = RAD_I8;
-            d.head_dim = (rb - 4) / 2;
-        }
+        d.dtype = RAD_I8;
+        d.head_dim = (rb - 4) / 2;
     } else {
         d.dtype = RAD_BF16;
         d.head_dim = row / 2;
@@ -1042,7 +1035,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     const bool first_kv = !kv;
     const AttnGeom& a = s.local(lay.sliding);
     if (!kv) kv = latent_group(b, nm, lay.sliding, s.window, s.kv_lora + a.qk_rope, s.kv_i8,
-                               s.kv_lora, a.qk_rope, s.kv_fp8);
+                               s.kv_lora, a.qk_rope);
     if (!kv) return RAD_E_INVAL;
     const int64_t block = lay.sliding ? (int64_t)RAD_KV_BLOCK : s.ix_pool;
     const bool entered_j = (l > 0 && lay.engram < 0 && (bool)m.layers[(size_t)l - 1].j_end &&
@@ -1205,9 +1198,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int bslot = rad_build_slot(ctx);
     if (!ctx->shape_probe && (bslot < 0 || bslot >= MAX_SLOTS))
         return RAD_E_INVAL;
-    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_I8 &&
-        ctx->kv_dtype != RAD_F8E4M3)
-        return refuse("the latent cache is int8, fp8 or bf16; run with --kv-cache-dtype i8, fp8 or bf16");
+    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_I8)
+        return refuse("the latent cache is int8 or bf16; run with --kv-cache-dtype i8 or bf16");
     const bool sizing = ctx->shape_probe != 0;
     auto& slot = sizing ? probe_model : models[bslot];
     slot = std::make_unique<Model>();
@@ -1223,43 +1215,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Shape& s = m.s;
     Geom& g = m.g;
     RAD_ARCH_TRY(read_shape(s, meta));
-    const bool want_kv_fp8 = ctx->kv_dtype == RAD_F8E4M3;
     s.kv_i8 = ctx->kv_dtype == RAD_I8;
-    if (s.kv_i8 || want_kv_fp8) {
+    if (s.kv_i8) {
         bool has_sparse = false;
         for (int sl : s.is_sliding)
             if (!sl) { has_sparse = true; break; }
         if (has_sparse && (s.kv_lora % 128 != 0 || s.sparse.qk_rope <= 0 || (s.sparse.qk_rope & 1) != 0))
-            return refuse("--kv-cache-dtype i8/fp8 requires sparse kv_lora_rank divisible by 128 and even qk_rope_head_dim");
-    }
-    if (want_kv_fp8) {
-        bool fp8_row = false;
-        const char* fp8_tag = "fp8_e4m3";
-        if (rad_op_declared(b, "hy4_kv_store")) {
-            const int64_t rdim = s.sparse.qk_rope > 0 ? s.sparse.qk_rope : 64;
-            const int64_t hd = (s.kv_lora + rdim) / 2;
-            const int64_t blk = s.ix_pool > 0 ? s.ix_pool : 4;
-            for (const char* tag : { "fp8_e4m3", "fp8" }) {
-                const RadParam ps[] = {
-                    RAD_RANGE("M", 1, 1), RAD_INT("head_dim", hd),
-                    RAD_INT("n_head_kv", 1), RAD_INT("block_size", blk),
-                    RAD_STR("kv_dtype", tag), RAD_INT("rope_dim", rdim)
-                };
-                const rad_op hp = rad_decl_op_optional(b, "hy4_kv_store", ps, 6, nullptr, 0);
-                if (hp && rad_op_resolved(b, hp)) {
-                    fp8_row = true;
-                    fp8_tag = tag;
-                    break;
-                }
-            }
-        }
-        if (fp8_row) {
-            s.kv_fp8 = true;
-            s.kv_fp8_str = fp8_tag;
-        } else {
-            s.kv_i8 = true;
-            rad_note(b, "kv-cache-dtype fp8 uses X-07 8-bit rotated latent KV cache (i8)");
-        }
+            return refuse("--kv-cache-dtype i8 requires sparse kv_lora_rank divisible by 128 and even qk_rope_head_dim");
     }
     RAD_ARCH_TRY(split_ranks(s, ctx->world_size ? ctx->world_size : 1, ctx->rank));
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
@@ -1806,7 +1768,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              s.world == 1        ? "all"
              : s.experts_whole   ? "whole per rank"
                                  : nm.f("sliced per rank (ff=%lld/rank)", (long long)s.n_ff_exp_r),
-             s.kv_fp8 ? "fp8" : (s.kv_i8 ? "i8" : "bf16"),
+             s.kv_i8 ? "i8" : "bf16",
              taps_on() ? ", debug taps" : "");
     return RAD_OK;
 }
@@ -2188,7 +2150,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->draft_depth_fixed = dfly_depth > 0 ? 1 : 0;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->ar_slots_bounded = 1;
-    out->kv_fp8_ok = 1;
+    /* Stock v2.13.0 parity: libr4d_hy4flash serves i8 and bf16 latent KV caches only (no fp8_e4m3
+     * KV kernels), so kv_fp8_ok remains 0 and Radiance refuses --kv-cache-dtype fp8 in favor of i8. */
+    out->kv_fp8_ok = 0;
     out->kv_stream_ok = 1;
     /* The gated streams are projected after every block's write (HcProject). */
     out->control_vector_ok = 1;

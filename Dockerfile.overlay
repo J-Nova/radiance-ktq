@@ -27,7 +27,7 @@ FROM ${RADIANCE_IMAGE} AS stage
 # Stock stilldeadcode/radiance:2.13.0+ defaults to a non-root USER (65532:65532).
 # Switch to root only in the throwaway staging layer so unpacking and permission
 # normalization succeed while the final runtime stage keeps the base USER intact.
-USER 0
+USER 0:0
 
 ARG PLUGIN_SRC=oot-plugins
 
