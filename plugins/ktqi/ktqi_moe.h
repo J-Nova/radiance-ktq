@@ -59,6 +59,7 @@ static inline const RadOpSchema* ktqi_moe_dnrkg_schema(void) {
         { "gated",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "M",         RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "chain",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "codebook",  RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec dnrkg_opd[KTQI_DNRKG_N_OPD] = {
         { "x",      RAD_OPD_IN,     0 },
