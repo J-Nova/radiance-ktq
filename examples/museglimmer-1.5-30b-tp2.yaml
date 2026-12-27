@@ -13,9 +13,9 @@
 #     libr4d_museglimmer).
 #   - With 64 GiB across 2 cards, 1M context fits with lossless bf16 KV cache (13 full-attention
 #     layers x 2 KV heads x 128). Keep vision-tower-placement: vram or switch to ram for extra KV.
-#   - Uses lossless tp-wire: exact by default. Sets tp-wire-min-kb: 256 so switching to
-#     tp-wire: wht6 keeps 16-row c=1 DFlash-2 verify (208 KiB) exact and avoids the +1.0..1.2 ms
-#     wht6 decode tax while preserving +10..12% faster long-context prefill.
+#   - Uses lossless tp-wire: exact by default. Sets tp-wire-min-kb: 1792 so switching to
+#     tp-wire: wht6 keeps c=1..8 DFlash-2 verify (up to 128 rows = 1664 KiB) exact on chained
+#     muse_ar_sandwich_norm[_rot] while preserving +10..12% faster long-context prefill.
 #   - Enables official DFlash-2 speculation with num-speculative-tokens: auto (depth 15 in
 #     Radiance v2.13.0; explicit values must be powers of two) plus lossless coupled block
 #     verification (draft-coupling: on, draft-verify: block; +20.5% weighted decode median at 230 W).
@@ -33,12 +33,12 @@ models:
     tp: 2
     p2p: on
     tp-wire: exact
-    tp-wire-min-kb: 256
+    tp-wire-min-kb: 1792
     # Set kv-cache-dtype: i8 for -50% KV VRAM and +3% prefill speed (verified zero-drift out to 465K+ tokens).
     kv-cache-dtype: bf16
     max-model-len: 1048576
     max-num-seqs: 8
-    max-num-batched-tokens: 4096
+    max-num-batched-tokens: 8192
     num-speculative-tokens: auto
     draft-coupling: on
     draft-verify: block

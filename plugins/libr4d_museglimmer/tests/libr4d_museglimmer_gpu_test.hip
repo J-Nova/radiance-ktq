@@ -1148,11 +1148,20 @@ void test_attn_kernels(void* dl) {
         { "muse_attn_paged_h128_gqa4_bidir_bf16",       4, 4, 1, 16, 128,  64, 0, 0, 0, 0, 0 },
         { "muse_attn_paged_h128_gqa4_bidir_bf16",       4, 4, 4, 16, 192,  64, 0, 0, 0, 0, 2 },
         { "muse_attn_paged_h128_gqa4_bidir_i8",         4, 4, 2, 16, 256,   0, 0, 1, 0, 0, 2 },
+        /* 32-wave R=512 FlashAttention causal prefill (qlen >= 64: bf16 & i8 KV, global & sliding, gated & ungated). */
+        { "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1, 128, 384,   0, 1, 0, 1, 0, 2 },
+        { "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 2,  96, 320, 128, 1, 0, 1, 0, 2 },
+        { "muse_attn_paged_gate_h128_gqa16_i8",        16, 1, 1, 128, 512,   0, 1, 1, 1, 0, 2 },
+        { "muse_attn_paged_gate_h128_gqa16_i8",        16, 2, 1,  96, 320, 128, 1, 1, 1, 0, 2 },
+        { "muse_attn_paged_gate_h128_gqa8_bf16",        8, 1, 1, 128, 384,   0, 1, 0, 1, 0, 2 },
+        { "muse_attn_paged_gate_h128_gqa8_i8",          8, 1, 1, 128, 384, 128, 1, 1, 1, 0, 2 },
+        { "muse_attn_paged_h128_gqa16_bf16",           16, 1, 1, 128, 384,   0, 1, 0, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa16w_i8",            16, 1, 1, 128, 384, 128, 1, 1, 0, 0, 2 },
     };
     constexpr int hd = 128, bs = 16;
 
     for (const Case& tc : cases) {
-        setenv("R4D_MUSE_ATTN_WMMA", tc.wmma_mode == 2 ? "2" : "0", 1);
+        setenv("R4D_MUSE_ATTN_WMMA", tc.wmma_mode == 3 ? "3" : (tc.wmma_mode == 2 ? "2" : "0"), 1);
         const RadKernelInfo* kn = find_kernel_by_name(dl, tc.kname);
         assert(kn && kn->launch && kn->scratch);
         const int qh = tc.kvh * tc.gqa;
