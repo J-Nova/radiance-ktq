@@ -3415,10 +3415,10 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_alds_min_rows() == 9, "V: KTQI_ALDS_MIN_ROWS out-of-range falls back to 9");
         unsetenv("KTQI_ALDS_MIN_ROWS");
 
-        /* KTQI_WCACHE toggle (0..1, default 1) and stacked gate_up+down pair scratch sizing. */
+        /* KTQI_WCACHE toggle (0..1, default 0) and opt-in stacked gate_up+down pair scratch sizing. */
         unsetenv("KTQI_WCACHE");
         ktqi_ks_env_reload_for_test();
-        check(ktqi_wcache_on() == 1, "V: KTQI_WCACHE default enabled (1)");
+        check(ktqi_wcache_on() == 0, "V: KTQI_WCACHE default disabled (0)");
         {
             RadParam pw[7] = {
                 { "M", RAD_P_INT, 4096, 0.0, NULL, 0, 0 },
@@ -3435,9 +3435,13 @@ static void test_narrow_ks_and_nt_prep(void) {
             aw.n_p = 6;
             const int64_t sb_plain = ktqi_nt_scratch(&aw);
             aw.n_p = 7;
+            check(ktqi_nt_scratch(&aw) == sb_plain,
+                  "V: default KTQI_WCACHE=0 does not inflate stacked gate_up scratch");
+            setenv("KTQI_WCACHE", "1", 1);
+            ktqi_ks_env_reload_for_test();
             const int64_t sb_pair = ktqi_nt_scratch(&aw);
-            check(sb_pair > sb_plain && sb_pair <= KTQI_A8_CHUNK_BYTES,
-                  "V: ktqi_nt_scratch reserves gate_up+down pair cache when wcache=1");
+            check(ktqi_wcache_on() == 1 && sb_pair > sb_plain && sb_pair <= KTQI_A8_CHUNK_BYTES,
+                  "V: opt-in KTQI_WCACHE=1 reserves gate_up+down pair cache when wcache=1");
             setenv("KTQI_WCACHE", "0", 1);
             ktqi_ks_env_reload_for_test();
             check(ktqi_wcache_on() == 0 && ktqi_nt_scratch(&aw) == sb_plain,
@@ -5383,6 +5387,125 @@ static void test_fp8_host(void) {
     printf("Y FP8 host plan/dispatch/ref: %d checks\n", CHECKS - n0);
 }
 
+/* Issue #621: Radiance Ctx::scratch_take sub-allocates advancing bump slices from one shared
+ * physical scratch buffer across 2-piece TP2 prefill (qwen35_ktq M_decl=2048, T_piece=1024:
+ * piece 0 attn_k at off=0, attn_v at off=35.87 MiB, attn_out at off=0; piece 1 attn_qg at off=0
+ * overwrites attn_v's cached plane at [69.16..71.73) MiB). Verify both:
+ *   1. Default (KTQI_WCACHE unset -> 0) never caches in transient scratch (hits == 0).
+ *   2. Opt-in KTQI_WCACHE=1 invalidates across different base offsets via physical byte-range
+ *      clobbering so piece 1 attn_v re-decodes weights instead of reading overwritten scales. */
+static void test_issue_621_wcache_suballoc_overlap(void) {
+    const int n0 = CHECKS;
+    const RadKernelInfo* rf = find_row("ktqi_gemm_nt");
+    const int64_t M_decl = 2048, T = 1024;
+    const int64_t N_qg = 6144, K_qg = 5120;
+    const int64_t N_kv = 512,  K_kv = 5120;
+    const int64_t N_ao = 5120, K_ao = 3072;
+    const int64_t N_gu = 17408, K_gu = 5120;
+    const char* acts[2] = { "i8g128", "fp8g128" };
+    int ai, opt;
+
+    check(rf != NULL, "Issue621: ktqi_gemm_nt row present");
+    if (!rf) return;
+
+    for (opt = 0; opt < 2; ++opt) {
+        if (opt == 0) unsetenv("KTQI_WCACHE");
+        else          setenv("KTQI_WCACHE", "1", 1);
+        ktqi_ks_env_reload_for_test();
+        for (ai = 0; ai < 2; ++ai) {
+            const char* ac = acts[ai];
+            RadParam pqg[7], pk[7], pv[7], pao[7], pgu[7];
+            RadArgs aqg, ak, av, aao, agu;
+            int64_t sb_qg, sb_kv, sb_ao, sb_gu, s_max, cur = 0;
+            uint8_t *arena, *x_buf, *y_buf, *suh_buf, *svh_buf;
+            uint8_t *rec_qg, *rec_k, *rec_v, *rec_ao;
+            RadTensor t_qg[6], t_k[6], t_v[6], t_ao[6];
+            int p;
+
+            memcpy(pqg, params(M_decl, N_qg, K_qg, "8", "cub", ac), 6 * sizeof(RadParam));
+            memcpy(pk,  params(M_decl, N_kv, K_kv, "8", "cub", ac), 6 * sizeof(RadParam));
+            memcpy(pv,  params(M_decl, N_kv, K_kv, "8", "cub", ac), 6 * sizeof(RadParam));
+            memcpy(pao, params(M_decl, N_ao, K_ao, "8", "cub", ac), 6 * sizeof(RadParam));
+            memcpy(pgu, params(M_decl, N_gu, K_gu, "8", "cub", ac), 6 * sizeof(RadParam));
+            pqg[6] = pk[6] = pv[6] = pao[6] = pgu[6] = (RadParam)RAD_INT("wcache", 1);
+
+            memset(&aqg, 0, sizeof aqg); aqg.p = pqg; aqg.n_p = 7;
+            memset(&ak,  0, sizeof ak);  ak.p  = pk;  ak.n_p  = 7;
+            memset(&av,  0, sizeof av);  av.p  = pv;  av.n_p  = 7;
+            memset(&aao, 0, sizeof aao); aao.p = pao; aao.n_p = 7;
+            memset(&agu, 0, sizeof agu); agu.p = pgu; agu.n_p = 7;
+
+            sb_qg = rf->scratch(&aqg);
+            sb_kv = rf->scratch(&ak);
+            sb_ao = rf->scratch(&aao);
+            sb_gu = rf->scratch(&agu);
+            s_max = sb_gu > sb_qg ? sb_gu : sb_qg;
+            check(sb_kv > 0 && 2 * sb_kv <= s_max && sb_qg > sb_kv,
+                  "Issue621: Qwen3.8-27B TP2 attn_k + attn_v fit two sub-slices inside s_max");
+
+            arena   = (uint8_t*)amalloc((size_t)s_max);
+            x_buf   = (uint8_t*)amalloc((size_t)(T * K_qg * 2));
+            y_buf   = (uint8_t*)amalloc((size_t)(T * N_qg * 2));
+            suh_buf = (uint8_t*)amalloc((size_t)(K_qg * 2));
+            svh_buf = (uint8_t*)amalloc((size_t)(N_qg * 2));
+            rec_qg  = (uint8_t*)amalloc(4096);
+            rec_k   = (uint8_t*)amalloc(4096);
+            rec_v   = (uint8_t*)amalloc(4096);
+            rec_ao  = (uint8_t*)amalloc(4096);
+
+#define INIT_T6(T6, REC, N_V, K_V) do { \
+    memset((T6), 0, sizeof(T6)); \
+    (T6)[0].data = x_buf;   (T6)[0].dtype = RAD_BF16;      (T6)[0].rank = 2; (T6)[0].shape[0] = T;          (T6)[0].shape[1] = (K_V);                    (T6)[0].stride[0] = (K_V);                    (T6)[0].stride[1] = 1; \
+    (T6)[1].data = (REC);   (T6)[1].dtype = KTQI_DT_TILES; (T6)[1].rank = 2; (T6)[1].shape[0] = (N_V) / 16; (T6)[1].shape[1] = ktqi_row_words((K_V), 128); (T6)[1].stride[0] = ktqi_row_words((K_V), 128); (T6)[1].stride[1] = 1; \
+    (T6)[2].data = suh_buf; (T6)[2].dtype = RAD_F16;       (T6)[2].rank = 2; (T6)[2].shape[0] = 1;          (T6)[2].shape[1] = (K_V);                    (T6)[2].stride[0] = (K_V);                    (T6)[2].stride[1] = 1; \
+    (T6)[3].data = svh_buf; (T6)[3].dtype = RAD_F16;       (T6)[3].rank = 2; (T6)[3].shape[0] = (N_V);      (T6)[3].shape[1] = 1;                        (T6)[3].stride[0] = 1;                        (T6)[3].stride[1] = 1; \
+    (T6)[5].data = y_buf;   (T6)[5].dtype = RAD_BF16;      (T6)[5].rank = 2; (T6)[5].shape[0] = T;          (T6)[5].shape[1] = (N_V);                    (T6)[5].stride[0] = (N_V);                    (T6)[5].stride[1] = 1; \
+} while (0)
+            INIT_T6(t_qg, rec_qg, N_qg, K_qg);
+            INIT_T6(t_k,  rec_k,  N_kv, K_kv);
+            INIT_T6(t_v,  rec_v,  N_kv, K_kv);
+            INIT_T6(t_ao, rec_ao, N_ao, K_ao);
+#undef INIT_T6
+
+            aqg.t = t_qg; aqg.n_t = 6; aqg.world_size = 2;
+            ak.t  = t_k;  ak.n_t  = 6; ak.world_size  = 2;
+            av.t  = t_v;  av.n_t  = 6; av.world_size  = 2;
+            aao.t = t_ao; aao.n_t = 6; aao.world_size = 2;
+
+            ktqi_wcache_reset_for_test();
+            reset_calls();
+            for (p = 0; p < 2; ++p) {
+                RadArgs* seq[4] = { &aqg, &ak, &av, &aao };
+                int64_t  sbs[4] = { sb_qg, sb_kv, sb_kv, sb_ao };
+                int si;
+                for (si = 0; si < 4; ++si) {
+                    int64_t off = cur;
+                    if (off + sbs[si] > s_max) off = 0;
+                    cur = off + sbs[si];
+                    seq[si]->scratch = arena + off;
+                    seq[si]->scratch_bytes = sbs[si];
+                    check(rf->launch(seq[si], NULL) == RAD_OK, "Issue621: sub-allocated launch OK");
+                }
+            }
+            if (opt == 0) {
+                check(ktqi_wcache_hits_for_test() == 0 && ktqi_wcache_misses_for_test() == 0 &&
+                      n_fp8_wdec == 8 && n_fp8_gemm == 8,
+                      "Issue621: default KTQI_WCACHE=0 decodes fresh weights on all 8 launches");
+            } else {
+                check(ktqi_wcache_hits_for_test() == 0 && n_fp8_wdec == 8 && n_fp8_gemm == 8,
+                      "Issue621: KTQI_WCACHE=1 invalidates cross-offset attn_v slot after attn_qg overwrite");
+            }
+
+            ktqi_wcache_freed(arena, s_max);
+            free(arena); free(x_buf); free(y_buf); free(suh_buf); free(svh_buf);
+            free(rec_qg); free(rec_k); free(rec_v); free(rec_ao);
+        }
+    }
+    unsetenv("KTQI_WCACHE");
+    ktqi_ks_env_reload_for_test();
+    printf("Z Issue #621 sub-allocated scratch overlap: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -5407,6 +5530,7 @@ int main(void) {
     test_replay_stability_across_model_unload();
     test_ragged_ssuh_ws4_dispatch();
     test_fp8_host();
+    test_issue_621_wcache_suballoc_overlap();
     if (CHECKS == 0) { printf("KTQI TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("KTQI TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);
