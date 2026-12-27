@@ -109,19 +109,6 @@ struct Ml5Mtp {
         const char* e = std::getenv("RADIANCE_NEMO_MTP_SHARD_EH");
         return !(e && e[0] == '0' && !e[1]);
     }
-    bool can_fuse_ar_join(RadBuilder* b, const Geom& geom) const {
-        if (!want_mtp_fuse() || !want_mtp_ar_fuse() ||
-            !world_ok(geom.world) || !n_ok(geom.n_embd) || geom.max_seqs > 64 ||
-            geom.w_bf16 || !w.act.q8_fed || !w.act.q8_rot || !w.act.q8 || !w.act.s8 ||
-            (w.act.g8 != 128 && w.act.g8 != 256))
-            return false;
-        if (w.shortcut_moe) {
-            return w.route.q8_fed && w.route.q8_rot && w.route.q8 && w.route.s8 &&
-                   w.act.g8 == w.route.g8 &&
-                   rad_op_declared(b, "mtp_ar_join_dual_norm_had_quant_i8g");
-        }
-        return rad_op_declared(b, "mtp_ar_join_norm_had_quant_i8g");
-    }
     bool dh_mapped = false;
     bool map_dh(RadBuilder* b) {
         if (dh_mapped) return true;
@@ -130,19 +117,6 @@ struct Ml5Mtp {
         if (map_copy_alt(b, dhn, dhn, w.lm_ckpt) < 0) return false;
         dh_mapped = true;
         return true;
-    }
-    bool can_fuse_ar_head(RadBuilder* b) {
-        if (!want_mtp_fuse() || !want_mtp_ar_fuse() ||
-            !world_ok(g.world) || !n_ok(E) || g.max_seqs > 64 || !w.sout ||
-            !rad_op_declared(b, "mtp_ar_add2_rmsnorm_quant_i8") ||
-            !map_dh(b))
-            return false;
-        const char* dhn = nm.f("draft_head.weight");
-        RadEncoding e{};
-        int64_t dh_shape[RAD_MAX_RANK] = {};
-        uint32_t dh_rank = 0;
-        return rad_weight_encoding(b, dhn, &e, dh_shape, &dh_rank) == RAD_OK &&
-               e.n_planes > 0 && e.plane[0].dtype == RAD_U2;
     }
     rad_op op_add_norm = 0, op_final = 0, op_norm = 0, op_head = 0;
     rad_op op_ktqi_rerank = 0;

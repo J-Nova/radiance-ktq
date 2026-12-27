@@ -69,10 +69,6 @@ static inline int ktqi_prep_parse_pre(const RadParam* p, int n_p, int64_t* M, in
     return RAD_OK;
 }
 
-static inline int ktqi_prep_parse(const RadParam* p, int n_p, int64_t* M, int64_t* K, int* planes) {
-    return ktqi_prep_parse_pre(p, n_p, M, K, planes, 0);
-}
-
 static inline const RadOpSchema* ktqi_prep_schema(void) {
     static const RadParamSpec p_prep[] = {
         { "M",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
