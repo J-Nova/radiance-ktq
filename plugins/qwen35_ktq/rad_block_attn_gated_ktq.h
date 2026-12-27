@@ -47,6 +47,8 @@ struct KtqEmbed {
     rad_op     op_zero  = 0;
     rad_op     op_ar    = 0;
 
+    bool unsharded() const { return tok_bits || tok_m || host_table.active(); }
+
     static rad_op decl_ktqi(RadBuilder* b, const Geom& g, int64_t max_rows, rad_buf out,
                              rad_weight tok, rad_weight suh, rad_weight svh,
                              int m, int cb, int r16) {
@@ -117,9 +119,9 @@ struct KtqEmbed {
                     {}, {dst});
         }
         if (!op) return RAD_E_INVAL;
-        const bool unsharded = tok_bits || tok_m || host_table.active();
-        if (g.world > 1 && (!unsharded || with_media)) {
-            if (unsharded && g.rank > 0) {
+        const bool is_unsharded = unsharded();
+        if (g.world > 1 && (!is_unsharded || with_media)) {
+            if (is_unsharded && g.rank > 0) {
                 op_zero = rw(b, RAD_OP(b, "fill",
                                        RAD_PARAMS(RAD_RANGE("M", 1, max_rows), RAD_INT("n", g.n_embd),
                                                   RAD_STR("dtype", g.dtype), RAD_F64("value", 0.0)),
@@ -158,7 +160,7 @@ struct KtqEmbed {
     void step(RadCtx* c, const RadBatch* batch, int64_t T, const MediaRows* mrows = nullptr,
               bool allow_mm = true) const {
         const bool mm_active = allow_mm && mrows && mrows->op && batch->n_mm_rows > 0;
-        if (tok_bits || tok_m || host_table.active()) {
+        if (unsharded()) {
             if (mm_active && op_ar) {
                 if (op_zero) RAD_ISSUE_N(c, op_zero, T, brows(dst, T));
                 else issue_embed(c, batch, T);
@@ -225,6 +227,8 @@ struct AttnGatedKTQ {
     rad_op op_pf = 0;        /* optional pre-AR weight prefetch */
     rad_weight pf_w = 0;
     int64_t pf_rows = 32;
+    rad_op op_pf_o = 0, op_pf_o_v = 0;
+    int64_t pf_o_v_rows = 0, kv_first_rows = 0;
     bool ar_out = false;
     /* this step's rows take op_arn: the previous block's all-reduce, add and this norm in one launch. With declare's
      * arn_aq (the dense trunk) op_arn is declared beside the AQ site and serves the rows the site does not take. */
@@ -519,9 +523,16 @@ inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, b
         aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in, w.x, w.h, w_norm, &prepi);
     }
     i8_in.issue(c, T);
-    issue_ktq_proj(c, op_qg, T, wt_qg, w.h, w.qg, aqi, prepi);
-    issue_ktq_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi, prepi);
-    issue_ktq_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi, prepi);
+    if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
+        issue_ktq_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi, prepi);
+        issue_ktq_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi, prepi);
+        issue_ktq_proj(c, op_qg, T, wt_qg, w.h, w.qg, aqi, prepi);
+    } else {
+        issue_ktq_proj(c, op_qg, T, wt_qg, w.h, w.qg, aqi, prepi);
+        issue_ktq_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi, prepi);
+        issue_ktq_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi, prepi);
+    }
+    prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, wt_o.pf_weight(), T);
 
     if (op_qk_kv && T <= qk_rows && !rope_mixed(batch)) {
         RAD_ISSUE_N(c, op_qk_kv, T,
