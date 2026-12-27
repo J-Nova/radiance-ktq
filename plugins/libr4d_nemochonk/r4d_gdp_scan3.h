@@ -181,10 +181,11 @@ __device__ __forceinline__ void nemo_gdp_scan3_body(ScanSmem3<HALVES>& sm, const
         const gdp3_mem fb = base(pt ? sc.pt + ((long)h * sc.T + b.tok) * 128 : sc.tw + (srow0 + c0) * 128);
         const bool in = at.row < (pt ? b.nq : b.Lc);
         const unsigned ph = in ? at.h * 2 : 0, ph2 = in ? at.h2 * 2 : 0, pl = in ? at.l * 2 : 0;
+        const unsigned step = in ? 32u : 0u;
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            d.m[2 * ks]     = GDP3_AT(r4d_u32x4, ks == 2 ? fb + ph2 : fb + ph + 32 * ks);
-            d.m[2 * ks + 1] = GDP3_AT(r4d_u32x4, fb + pl + 32 * ks);
+            d.m[2 * ks]     = GDP3_AT(r4d_u32x4, ks == 2 ? fb + ph2 : fb + ph + step * ks);
+            d.m[2 * ks + 1] = GDP3_AT(r4d_u32x4, fb + pl + step * ks);
         }
     };
 
@@ -288,12 +289,17 @@ __device__ __forceinline__ void nemo_gdp_scan3_body(ScanSmem3<HALVES>& sm, const
         unsigned oXh = (unsigned)((const char*)&sm.xh[half][0][0] - sbase) + (unsigned)((lo * kGwtp16 + 8 * hi) * 2);
         unsigned oXl = (unsigned)((const char*)&sm.xl[half][0][0] - sbase) + (unsigned)((lo * kGwtp16 + 8 * hi) * 2);
         if (role >= 0 && role < 4) {
-            v8f a0 = {}, a1 = {}, a2 = {};
-            if (role == 3)      gdp3_mma_factor<4, false>(sbase, d.m, oXh, oXl, a0, a1, a2);
-            else if (role == 2) gdp3_mma_factor<3, false>(sbase, d.m, oXh, oXl, a0, a1, a2);
-            else if (role == 1) gdp3_mma_factor<2, false>(sbase, d.m, oXh, oXl, a0, a1, a2);
-            else                gdp3_mma_factor<1, false>(sbase, d.m, oXh, oXl, a0, a1, a2);
-            split8_v8f_u2(a0 + (a1 + a2), &sm.uhi[half][lo][role * 16 + 8 * hi], &sm.ulo[half][lo][role * 16 + 8 * hi]);
+            if (role * 16 < b.Lc) {
+                v8f a0 = {}, a1 = {}, a2 = {};
+                if (role == 3)      gdp3_mma_factor<4, false>(sbase, d.m, oXh, oXl, a0, a1, a2);
+                else if (role == 2) gdp3_mma_factor<3, false>(sbase, d.m, oXh, oXl, a0, a1, a2);
+                else if (role == 1) gdp3_mma_factor<2, false>(sbase, d.m, oXh, oXl, a0, a1, a2);
+                else                gdp3_mma_factor<1, false>(sbase, d.m, oXh, oXl, a0, a1, a2);
+                split8_v8f_u2(a0 + (a1 + a2), &sm.uhi[half][lo][role * 16 + 8 * hi], &sm.ulo[half][lo][role * 16 + 8 * hi]);
+            } else {
+                st_u4_u2(&sm.uhi[half][lo][role * 16 + 8 * hi], z4);
+                st_u4_u2(&sm.ulo[half][lo][role * 16 + 8 * hi], z4);
+            }
         } else if (w == 4 || w == 5) {
             const int q_off = w == 5 ? 16 : 0;
             if (q_off < b.nq) {

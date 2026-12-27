@@ -8616,6 +8616,86 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
                     eo16, eo8, gvs_eo, gvs_ulp, (int)auto_eq);
     }
 
+    /* Part B2 (Issue #637): poisoned-scratch (0xFF / BF16 -NaN) tail-length parity across all 64
+     * mod-64 residues (covering Lc = 1..64, specifically M % 64 == 43 -> Lc == 1) plus HALVES=1
+     * (H=6) and multi-part nemo_gdp_scan3_prep_kernel (H=12, M=1323 = 43 mod 64). */
+    {
+        ScopedEnv env_gvs("RADIANCE_NEMO_GDP_CHUNK_GVS");
+        struct TailCase { int H, M; };
+        std::vector<TailCase> tcases;
+        for (int m = 1; m <= 64; ++m) tcases.push_back({ 10, m });  /* all Lc=1..64 on HALVES=2 */
+        tcases.push_back({  6,   43 });                            /* Lc=1 on HALVES=1 */
+        tcases.push_back({ 12,   43 });                            /* Nano TP2 Lc=1 single-part */
+        tcases.push_back({ 12, 1323 });                            /* Nano TP2 Lc=1 multi-part */
+
+        double max_eo = 0.0, max_es = 0.0;
+        for (const TailCase& tc : tcases) {
+            const int H = tc.H, M = tc.M;
+            auto hq     = flash_rbf((size_t)M * H * K, -0.5f, 0.5f);
+            auto hk     = flash_rbf((size_t)M * H * HN * K, -0.5f, 0.5f);
+            auto hv     = flash_rbf((size_t)M * H * HN * V, -0.5f, 0.5f);
+            auto ha     = flash_rbf((size_t)M * H, -2.5f, 0.5f);
+            auto hb     = flash_rbf((size_t)M * H * HN, -1.0f, 1.0f);
+            auto halog  = flash_rf32(H, 0.5f, 1.5f);
+            auto hdtb   = flash_rf32(H, 0.0f, 1.5f);
+            auto hstate = flash_rf32((size_t)2 * H * V * K, -0.15f, 0.15f);
+            std::vector<int32_t> hsidx = { 0 }, hcu = { 0, M }, hinit = { 1 };
+
+            DevBuf<uint16_t> dq(hq), dk(hk), dv(hv), da(ha), db(hb);
+            DevBuf<uint16_t> do16((size_t)M * H * V), do8((size_t)M * H * V);
+            DevBuf<float> dalog(halog), ddtb(hdtb), dst16(hstate), dst8(hstate);
+            DevBuf<int32_t> dsidx(hsidx), dcu(hcu), dinit(hinit);
+            RadParam ps[] = {
+                RAD_INT("M", M), RAD_INT("heads", H), RAD_INT("head_k", K), RAD_INT("head_v", V),
+                RAD_INT("householder", HN), RAD_INT("chunk", 64),
+                RAD_F64("scale", scale), RAD_F64("l2_eps", l2_eps),
+                RAD_STR("dtype", "bf16"), RAD_F64("decay_lower_bound", dlb),
+            };
+            RadTensor ts16[12] = {
+                mk_t(dq.ptr, RAD_BF16, {M, H, K}), mk_t(dk.ptr, RAD_BF16, {M, H, HN, K}),
+                mk_t(dv.ptr, RAD_BF16, {M, H, HN, V}), mk_t(da.ptr, RAD_BF16, {M, H}),
+                mk_t(db.ptr, RAD_BF16, {M, H, HN}), mk_t(dalog.ptr, RAD_F32, {H}),
+                mk_t(ddtb.ptr, RAD_F32, {H}), mk_t(dst16.ptr, RAD_F32, {2, H, V, K}),
+                mk_t(dsidx.ptr, RAD_I32, {1, 1}), mk_t(dcu.ptr, RAD_I32, {2}),
+                mk_t(dinit.ptr, RAD_I32, {1}), mk_t(do16.ptr, RAD_BF16, {M, H * V}),
+            };
+            RadArgs scr_a{ ts16, 12, ps, 10, nullptr, 0, nullptr };
+            const int64_t scr_bytes = k_chk->scratch(&scr_a);
+            check(scr_bytes > 0, "nemo_gdp_chunk tail scratch > 0");
+            DevBuf<uint8_t> dscr((size_t)scr_bytes);
+
+            /* Poison scratch with 0xFF (BF16/FP32 -NaN) ahead of both GVS=16 (scan3) and GVS=8. */
+            HIPCHECK(hipMemset(dscr.ptr, 0xFF, (size_t)scr_bytes));
+            env_gvs.set("16");
+            RadArgs a16{ ts16, 12, ps, 10, (void*)dscr.ptr, scr_bytes, nullptr };
+            check(k_chk->launch(&a16, nullptr) == RAD_OK, "nemo_gdp_chunk tail GVS=16 launch");
+
+            RadTensor ts8[12];
+            std::memcpy(ts8, ts16, sizeof(ts8));
+            ts8[7]  = mk_t(dst8.ptr, RAD_F32, {2, H, V, K});
+            ts8[11] = mk_t(do8.ptr,  RAD_BF16, {M, H * V});
+            HIPCHECK(hipMemset(dscr.ptr, 0xFF, (size_t)scr_bytes));
+            env_gvs.set("8");
+            RadArgs a8{ ts8, 12, ps, 10, (void*)dscr.ptr, scr_bytes, nullptr };
+            check(k_chk->launch(&a8, nullptr) == RAD_OK, "nemo_gdp_chunk tail GVS=8 launch");
+            HIPCHECK(hipDeviceSynchronize());
+
+            auto go16 = do16.to_host(), go8 = do8.to_host();
+            auto gst16 = dst16.to_host(), gst8 = dst8.to_host();
+            bool finite_ok = true;
+            for (float v : gst16) if (!std::isfinite(v)) { finite_ok = false; break; }
+            for (uint16_t w : go16) if (!std::isfinite(bf2f(w))) { finite_ok = false; break; }
+            const double eo = rel_l2_bf(go16, go8);
+            const double es = rel_l2_f(gst16, gst8);
+            max_eo = std::max(max_eo, eo);
+            max_es = std::max(max_es, es);
+            check(finite_ok && eo < 3e-3 && es < 5e-4,
+                  "nemo_gdp_chunk poisoned-scratch tail parity (issue #637)");
+        }
+        std::printf("  ok flash_gdp_chunk_tails (67 cases: M=1..64 + H=6/12 M=43,1323, 0xFF scratch) max_eo=%.2e max_es=%.2e\n",
+                    max_eo, max_es);
+    }
+
     /* Part C: Env-gated RADIANCE_NEMO_BENCH_GDP_CHUNK=1 timing sweep (GVS=16 vs GVS=8). */
     const char* bench = std::getenv("RADIANCE_NEMO_BENCH_GDP_CHUNK");
     if (bench && bench[0] == '1' && !bench[1]) {
