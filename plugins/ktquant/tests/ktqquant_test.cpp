@@ -2240,6 +2240,116 @@ void test_cub_and_gemma4_mtp_blk() {
           "ktqi: stamp codebook=cub rejects recipe codebook=mad");
 }
 
+void test_cub_moe_and_hy4_nemochonk_stems() {
+    std::string dir = make_dir_raw(
+        "{ \"quantization_config\": { \"quant_method\": \"ktq\" }, \"text_config\": { \"num_hidden_layers\": 2 } }",
+        "[{\"stamp\": \"cub\", \"args\": {\"codebook\": \"cub\"}}]");
+    /* Routed MoE experts in cub: stacked gate_up (K4.5), Megatron ungated w1 (K5.5), MTP blk.92 w2 (K4.5), and sub-4.5 K4 refusal */
+    std::vector<char> tr_gu_g = proj_i("model.layers.0.mlp.experts.0.gate_proj", 256, 128, 72, 7401);
+    std::vector<char> tr_gu_u = proj_i("model.layers.0.mlp.experts.0.up_proj",   256, 128, 72, 7402);
+    std::vector<char> tr_mg_u = proj_i("layers.0.experts.1.w1",                  128, 256, 88, 7403);
+    std::vector<char> tr_mt_d = proj_i("mtp_layers.0.experts.3.w2",              256, 128, 72, 7404);
+    proj_i("model.layers.0.mlp.experts.2.down_proj",                             256, 128, 64, 7405);
+    /* Hy4 / Hy4.1 trunk + DFly2.1 stems */
+    std::vector<char> tr_hqa  = proj_i("model.layers.0.self_attn.q_a_proj",              256, 128, 80, 7406);
+    std::vector<char> tr_hgt  = proj_i("model.layers.0.self_attn.linear_gate",           256, 128, 80, 7407);
+    std::vector<char> tr_hlin = proj_i("model.layers.0.mlp.routed_expert_down_proj",     256, 128, 88, 7408);
+    std::vector<char> tr_dqb  = proj_i("model.dfly_layers.0.self_attn.q_b_proj",         128, 256, 80, 7409);
+    std::vector<char> tr_dfu  = proj_i("model.dfly_layers.mtp_fusion.eh_proj",           256, 128, 96, 7410);
+    std::vector<char> tr_dlco = proj_i("model.dfly_layers.logit_correction.out_proj",    128, 256, 96, 7411);
+    /* NemoChonk Megatron dense + MTP + output stems */
+    std::vector<char> tr_nqkv = proj_i("layers.1.attention.qkv_proj",                    128, 256, 80, 7412);
+    std::vector<char> tr_nwqb = proj_i("layers.1.attention.indexer.wq_b",                256, 128, 72, 7413);
+    std::vector<char> tr_neh  = proj_i("mtp_linear",                                     256, 128, 80, 7414);
+    std::vector<char> tr_nout = proj_i("output",                                         128, 256, 96, 7415);
+    write_st_file(dir);
+    DIRNH_BAD.push_back(dir);
+
+    Opts op = base(dir);
+    op.s("codebook", "cub");
+
+    /* 1. Stacked cub MoE expert (blk.0.ffn_gate_up_exps.0.weight, K4.5) */
+    {
+        RadEncoding e{};
+        int m = 0, cb = 0, stk = 0;
+        int64_t r = 0, col = 0;
+        check(enc_i("blk.0.ffn_gate_up_exps.0.weight", 256, 256, op, &e) == RAD_OK &&
+              ktqi_encoding_read(&e, &m, &cb, &stk, &r, &col) == RAD_OK &&
+              m == 72 && cb == KTQI_CB_CUB && stk == 1 && r == 256 && col == 256 &&
+              !std::strcmp(e.transform, "cub/h128/k4.5"),
+              "ktqi: cub stacked MoE gate_up encodes at K4.5");
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, "blk.0.ffn_gate_up_exps.0.weight", 256, 256, op, &pl) == RAD_OK,
+              "ktqi: cub stacked MoE gate_up quantizes");
+        KtqiView v{};
+        v.rows = 256; v.cols = 256; v.m = 72; v.cb = KTQI_CB_CUB;
+        v.record = reinterpret_cast<const uint32_t*>(pl[KTQI_PLANE_RECORD].data());
+        std::vector<float> got((size_t)(256 * 256));
+        const auto want_g = what_from_source(tr_gu_g, 256, 128, 72, KTQI_CB_CUB);
+        const auto want_u = what_from_source(tr_gu_u, 256, 128, 72, KTQI_CB_CUB);
+        check(ktqi_decode_what_rows(&v, 0, 256, got.data()) == 0 &&
+              std::vector<float>(got.begin(), got.begin() + 128 * 256) == want_g &&
+              std::vector<float>(got.begin() + 128 * 256, got.end()) == want_u,
+              "ktqi: cub stacked MoE gate_up W_hat matches cub source tiles");
+    }
+
+    /* 2. Ungated cub MoE experts + Hy4.1 trunk/DFly2.1 + NemoChonk stems */
+    struct Case {
+        const char* wname;
+        int64_t rows;
+        int64_t cols;
+        int want_m;
+        const std::vector<char>* src;
+        const char* label;
+    } cases[] = {
+        { "blk.0.ffn_up_exps.1.weight",       256, 128, 88, &tr_mg_u, "cub Megatron ungated ffn_up_exps w1 K5.5" },
+        { "mtp.blk.92.ffn_down_exps.3.weight", 128, 256, 72, &tr_mt_d, "cub MTP blk.92 ffn_down_exps w2 K4.5" },
+        { "blk.0.attn_q_a.weight",            128, 256, 80, &tr_hqa,  "cub hy4 self_attn.q_a_proj K5" },
+        { "blk.0.attn_gate.weight",           128, 256, 80, &tr_hgt,  "cub hy4 self_attn.linear_gate K5" },
+        { "blk.0.ffn_latent_in.weight",       128, 256, 88, &tr_hlin, "cub hy4 routed_expert_down_proj K5.5" },
+        { "dfly.blk.0.attn_q_b.weight",       256, 128, 80, &tr_dqb,  "cub hy4 dfly.blk.0.attn_q_b K5" },
+        { "dfly.fusion.weight",               128, 256, 96, &tr_dfu,  "cub hy4 dfly.fusion K6" },
+        { "dfly.correct_out.weight",          256, 128, 96, &tr_dlco, "cub hy41 dfly.correct_out K6" },
+        { "blk.1.attn_qkv.weight",            256, 128, 80, &tr_nqkv, "cub nemochonk layers.1.attention.qkv_proj K5" },
+        { "blk.1.attn_idx_wq_b.weight",       128, 256, 72, &tr_nwqb, "cub nemochonk layers.1.attention.indexer.wq_b K4.5" },
+        { "mtp.eh_proj.weight",               128, 256, 80, &tr_neh,  "cub nemochonk mtp_linear K5" },
+        { "output.weight",                    256, 128, 96, &tr_nout, "cub nemochonk output K6" },
+    };
+
+    for (const auto& c : cases) {
+        RadEncoding e{};
+        int m = 0, cb = 0, stk = 0;
+        int64_t r = 0, col = 0;
+        check(enc_i(c.wname, c.rows, c.cols, op, &e) == RAD_OK &&
+              ktqi_encoding_read(&e, &m, &cb, &stk, &r, &col) == RAD_OK &&
+              m == c.want_m && cb == KTQI_CB_CUB && !stk && r == c.rows && col == c.cols,
+              (std::string("ktqi: ") + c.label + " encodes").c_str());
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, c.wname, c.rows, c.cols, op, &pl) == RAD_OK,
+              (std::string("ktqi: ") + c.label + " quantizes").c_str());
+        KtqiView v{};
+        v.rows = c.rows; v.cols = c.cols; v.m = c.want_m; v.cb = KTQI_CB_CUB;
+        v.record = reinterpret_cast<const uint32_t*>(pl[KTQI_PLANE_RECORD].data());
+        std::vector<float> got((size_t)(c.rows * c.cols));
+        check(ktqi_decode_what_rows(&v, 0, c.rows, got.data()) == 0 &&
+              got == what_from_source(*c.src, c.cols, c.rows, c.want_m, KTQI_CB_CUB),
+              (std::string("ktqi: ") + c.label + " W_hat matches cub source tiles").c_str());
+    }
+
+    /* 3. cub MoE refusals: K < 4.5 (K4) -> RAD_E_DTYPE, rate=4.25 -> RAD_E_INVAL, rows=r16 -> RAD_E_UNSUPPORTED */
+    RadEncoding ebad{};
+    check(enc_i("blk.0.ffn_down_exps.2.weight", 128, 256, op, &ebad) == RAD_E_DTYPE,
+          "ktqi: cub MoE rejects source trellis below K4.5 (K4)");
+    Opts op_bad_rate = base(dir);
+    op_bad_rate.s("codebook", "cub").s("rate", "4.25");
+    check(enc_i("blk.0.ffn_up_exps.1.weight", 256, 128, op_bad_rate, &ebad) == RAD_E_INVAL,
+          "ktqi: cub MoE rejects recipe rate=4.25");
+    Opts op_r16 = base(dir);
+    op_r16.s("codebook", "cub").s("rows", "r16");
+    check(enc_i("blk.0.ffn_up_exps.1.weight", 256, 128, op_r16, &ebad) == RAD_E_UNSUPPORTED,
+          "ktqi: cub MoE rejects rows=r16");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2309,6 +2419,7 @@ int main(int argc, char** argv) {
     test_gemma4_ple_and_mtp_stems();
     test_language_model_layers_prefix();
     test_cub_and_gemma4_mtp_blk();
+    test_cub_moe_and_hy4_nemochonk_stems();
     test_ktq_hpack(q_hp);
     {
         const RadQuantizerInfo* const all[] = { QI, q_leg, q_hp, q_eb };

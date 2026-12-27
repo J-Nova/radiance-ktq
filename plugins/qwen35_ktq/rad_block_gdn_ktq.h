@@ -112,8 +112,10 @@ struct GdnKTQ {
     bool    tree = false;
     rad_op  op_cr_tree = 0;
     int64_t cr_tree_rows = 0;
-    rad_op  op_pf_out = 0;
-    int64_t pf_out_rows = 0, pf_out_seqs = 0;
+    rad_op  op_pf_out = 0, op_pf_out_v = 0;
+    int64_t pf_out_rows = 0, pf_out_seqs = 0, pf_out_v_rows = 0;
+    bool    ab_lane = false;
+    bool    first_gdn = false;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s,
@@ -153,6 +155,12 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
         fprintf(stderr, "radiance: %lld value heads is not a multiple of %lld key heads\n",
                 (long long)cfg.n_head_v, (long long)cfg.n_head_k);
         return RAD_E_INVAL;
+    }
+    if (g.max_spec > 15) {
+        fprintf(stderr, "radiance: gdn: speculative window of %d exceeds the 15-token limit of "
+                        "gated-delta-net anchor state (lower --num-speculative-tokens, "
+                        "--spec-ngram, or --draft-suffix-max to <= 15)\n", g.max_spec);
+        return RAD_E_UNSUPPORTED;
     }
 
     const double q_scale = 1.0 / std::sqrt((double)cfg.head_k);
@@ -416,11 +424,19 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
         aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in, w.x, w.h, w_norm, &prepi);
     }
     i8_in.issue(c, T);
-    issue_ktq_proj(c, op_in, T, wt_in, w.h, w.in, aqi, prepi);
     const bool fused = cfg.ab_rows > 0;
     if (fused) {
+        issue_ktq_proj(c, op_in, T, wt_in, w.h, w.in, aqi, prepi);
         issue_ktq_proj(c, op_ab, T, wt_ab, w.h, w.ab, aqi, prepi);
+    } else if (ab_lane && !rad_chain_on() && T <= 64 &&
+               rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+        RAD_ISSUE(c, op_a, brows(w.h, T), RAD_W(w_a), brows(w.a, T));
+        RAD_ISSUE(c, op_b, brows(w.h, T), RAD_W(w_b), brows(w.b, T));
+        rad_lane(c, 0);
+        issue_ktq_proj(c, op_in, T, wt_in, w.h, w.in, aqi, prepi);
+        rad_lane_join(c, 1, 0);
     } else {
+        issue_ktq_proj(c, op_in, T, wt_in, w.h, w.in, aqi, prepi);
         RAD_ISSUE(c, op_a, brows(w.h, T), RAD_W(w_a), brows(w.a, T));
         RAD_ISSUE(c, op_b, brows(w.h, T), RAD_W(w_b), brows(w.b, T));
     }
@@ -440,11 +456,12 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
     const int64_t v_dim = cfg.v_dim();
 
     if (op_pf_out && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
+        const rad_op pf = op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out;
         if (prefetch_lane0()) {
-            RAD_ISSUE(c, op_pf_out, RAD_W(wt_out.pf_weight()));
+            RAD_ISSUE(c, pf, RAD_W(wt_out.pf_weight()));
         } else {
             if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK)
-                RAD_ISSUE(c, op_pf_out, RAD_W(wt_out.pf_weight()));
+                RAD_ISSUE(c, pf, RAD_W(wt_out.pf_weight()));
             rad_lane(c, 0);
         }
     }

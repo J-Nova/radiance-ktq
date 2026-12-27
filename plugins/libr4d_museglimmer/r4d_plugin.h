@@ -16,11 +16,11 @@ extern "C" {
 /* Priority just above stock libr4d R4D_PRIO_ATTN_DECODE (70) for chained stock-op overrides. */
 #define R4D_PRIO_MUSE_ATTN            75
 /* Full-context (window=0, causal=1) stock attn_paged gqa=16/gqa=8 priorities: below stock v2.13.0
- * chained R4D_PRIO_ATTN_DECODE (70). Because Radiance's kernel selector applies plugin_order before
- * priority (stopping at the first matching plugin), yielding q_len <= 16 (gqa=16) and q_len <= 8
- * (gqa=8) to stock libr4d under RADIANCE_HOME=/oot:/stock auto-load is enforced via explicit
- * C_GE("q_len", 17) / C_GE("q_len", 9) constraints in r4d_rows.cpp. Windowed gqa=16/gqa=8 use
- * R4D_PRIO_MUSE_ATTN (75) so stock unchained windowed kernels never break chaining. */
+ * chained R4D_PRIO_ATTN_DECODE (70). Because Radiance selects the first matching plugin in
+ * plugin_order before comparing priority, yielding q_len <= 16 (both gqa=16 and gqa=8) to stock
+ * libr4d under RADIANCE_HOME=/oot:/stock auto-load is enforced via explicit C_GE("q_len", 17)
+ * constraints in r4d_rows.cpp. Windowed gqa=16/gqa=8 use R4D_PRIO_MUSE_ATTN (75) so gqa=8 avoids
+ * stock unchained windowed kernels and gqa=16 upgrades stock scalar (q_len < 64) to WMMA. */
 #define R4D_PRIO_MUSE_ATTN_GQA16_FULL 65
 #define R4D_PRIO_MUSE_ATTN_GQA8       65
 

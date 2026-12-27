@@ -49,6 +49,23 @@ using namespace rad::ktq;
 constexpr int64_t kPrefetchBytes    = (int64_t)12 << 20;
 constexpr int64_t kPrefetchStepRows = 32;
 
+static inline int64_t prefetch_step_rows(const RadBatch* batch) {
+    return (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows) ? 1 : INT64_MAX;
+}
+
+static int parse_df2_repl_opt(const RadModelMeta* meta) {
+    const char* opt = (meta && meta->options && meta->n_options > 0)
+        ? rad_param_gets(meta->options, meta->n_options, "df2-repl", "auto")
+        : "auto";
+    if (!opt || !opt[0] || std::strcmp(opt, "auto") == 0) {
+        const char* env = std::getenv("RADIANCE_DF2_REPL");
+        return (env && env[0] == '1' && !env[1]) ? 1 : 0;
+    }
+    if (std::strcmp(opt, "on") == 0) return 1;
+    if (std::strcmp(opt, "off") == 0) return 0;
+    return -1;
+}
+
 struct RicursiveSpec {
     double embed_scale = 1.0;
     double ffn_clamp = 0.0;
@@ -306,6 +323,7 @@ struct AttnRicursive {
         rad_buf sig = 0;
         rad_buf attn = 0;
         KtqAqBuf* aq = nullptr;
+        KtqNtPrepBuf* nt_prep = nullptr;
     };
 
     Geom g{};
@@ -320,6 +338,7 @@ struct AttnRicursive {
     rad_weight w_norm = 0, w_post_norm = 0, w_qn = 0, w_kn = 0, w_valres = 0;
     KtqDenseWeight wt_q{}, wt_k{}, wt_v{}, wt_g{}, wt_o{};
     KtqAq aq_in{}, aq_o{};
+    KtqNtPrep prep_in{}, prep_o{};
     KtqI8In i8_in{}, i8_v{}, i8_o{};
 
     rad_op op_norm = 0, op_addnorm = 0, op_valres = 0;
@@ -452,7 +471,39 @@ struct AttnRicursive {
                                            0, w_norm, 0));
             }
         }
-        if (aq_in.op && ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
+        if (aq_in.any() && ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
+        if (w.nt_prep) {
+            bool prep_need_h = use_valres || !ktq_aq_f16_weight(wt_q) || !ktq_aq_f16_weight(wt_k);
+            if (!use_valres) prep_need_h = prep_need_h || !ktq_aq_f16_weight(wt_v);
+            if (use_gate) prep_need_h = prep_need_h || !ktq_aq_f16_weight(wt_g);
+            const rad_buf prep_h_out = prep_need_h ? w.h : 0;
+            if (use_valres) {
+                if (use_gate) {
+                    RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                                 { &wt_q, &wt_k, &wt_g }, w.nt_prep, w.x,
+                                                 &aq_in, "rmsnorm", g.eps, g.wadd, 0, w_norm,
+                                                 prep_h_out));
+                } else {
+                    RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                                 { &wt_q, &wt_k }, w.nt_prep, w.x,
+                                                 &aq_in, "rmsnorm", g.eps, g.wadd, 0, w_norm,
+                                                 prep_h_out));
+                }
+            } else {
+                if (use_gate) {
+                    RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                                 { &wt_q, &wt_k, &wt_v, &wt_g }, w.nt_prep, w.x,
+                                                 &aq_in, "rmsnorm", g.eps, g.wadd, 0, w_norm,
+                                                 prep_h_out));
+                } else {
+                    RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                                 { &wt_q, &wt_k, &wt_v }, w.nt_prep, w.x,
+                                                 &aq_in, "rmsnorm", g.eps, g.wadd, 0, w_norm,
+                                                 prep_h_out));
+                }
+            }
+            if (prep_in.op && ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+        }
 
         if (use_valres) {
             if (use_gate) {
@@ -474,8 +525,12 @@ struct AttnRicursive {
             }
         }
 
-        op_q = decl_ktq_proj(b, g.max_tok, q_dim, g.n_embd, g.dtype, wt_q, w.h, w.q, &aq_in, 0);
-        op_k = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, &aq_in, 1);
+        const KtqAq* aqi_decl = aq_in.any() ? &aq_in : nullptr;
+        const KtqNtPrep* prepi_decl = prep_in.op ? &prep_in : nullptr;
+        op_q = decl_ktq_proj(b, g.max_tok, q_dim, g.n_embd, g.dtype, wt_q, w.h, w.q, aqi_decl, 0,
+                             prepi_decl);
+        op_k = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, aqi_decl, 1,
+                             prepi_decl);
         if (use_valres) {
             op_valres = rw(b, RAD_OP(b, "valres_lerp",
                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
@@ -487,13 +542,13 @@ struct AttnRicursive {
                                   nullptr, 0);
             if (use_gate)
                 op_g = decl_ktq_proj(b, g.max_tok, q_dim, g.n_embd, g.dtype, wt_g, w.h, w.g,
-                                      &aq_in, 2);
+                                      aqi_decl, 2, prepi_decl);
         } else {
             op_v = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_v, w.h, w.v,
-                                  &aq_in, 2);
+                                  aqi_decl, 2, prepi_decl);
             if (use_gate)
                 op_g = decl_ktq_proj(b, g.max_tok, q_dim, g.n_embd, g.dtype, wt_g, w.h, w.g,
-                                      &aq_in, 3);
+                                      aqi_decl, 3, prepi_decl);
         }
 
         op_qnorm = rw(b, RAD_OP(b, "rmsnorm",
@@ -587,8 +642,14 @@ struct AttnRicursive {
             }
             RAD_ARCH_TRY(aq_o.declare(b, g.max_tok, q_dim, "sigmoid_mul", 0.0, 0.0, g.act_dtype,
                                       { &wt_o }, w.aq, w.attn, w.g, 0, 0));
+            if (w.nt_prep) {
+                RAD_ARCH_TRY(prep_o.declare(b, g.max_tok, q_dim, g.act_dtype, { &wt_o },
+                                            w.nt_prep, w.attn, &aq_o, "sigmoid_mul",
+                                            0.0, 0.0, w.g, 0, 0, /*allow_single=*/true));
+            }
             op_o = decl_ktq_proj(b, g.max_tok, g.n_embd, q_dim, g.dtype, wt_o, w.attn, proj_out,
-                                  &aq_o, 0);
+                                 aq_o.any() ? &aq_o : nullptr, 0,
+                                 prep_o.op ? &prep_o : nullptr);
         } else {
             op_o = decl_ktq_proj(b, g.max_tok, g.n_embd, q_dim, g.dtype, wt_o, w.attn, proj_out);
         }
@@ -615,27 +676,29 @@ struct AttnRicursive {
         return RAD_OK;
     }
 
-    void step(RadCtx* c, const RadBatch* batch, bool pend, bool defer) const {
+    void step(RadCtx* c, const RadBatch* batch, bool pend, bool defer,
+              int64_t pf_h = INT64_MAX) const {
         const RadKVGroupBatch* kvb = kv_batch(batch, kv);
         const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
         const int32_t* table = kvb ? kvb->block_table : nullptr;
         const int32_t* used = kvb ? kvb->seqused : nullptr;
         const int64_t T = batch->n_tok;
 
-        const KtqAq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h,
-                                          w_norm);
+        const KtqNtPrep* prepi = nullptr;
+        const KtqAq* aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in,
+                                              prep_in, w.x, w.h, w_norm, &prepi);
         i8_in.issue(c, T);
-        issue_ktq_proj(c, op_q, T, wt_q, w.h, w.q, aqi);
-        issue_ktq_proj(c, op_k, T, wt_k, w.h, w.k, aqi);
+        issue_ktq_proj(c, op_q, T, wt_q, w.h, w.q, aqi, prepi);
+        issue_ktq_proj(c, op_k, T, wt_k, w.h, w.k, aqi, prepi);
         if (use_valres) {
             RAD_ISSUE_N(c, op_valres, T, brows(w.vr_seed, T), brows(w.h, T), RAD_W(w_valres),
                         brows(w.vr, T));
             i8_v.issue(c, T);
             issue_ktq_proj(c, op_v, T, wt_v, w.vr, w.v, nullptr);
         } else {
-            issue_ktq_proj(c, op_v, T, wt_v, w.h, w.v, aqi);
+            issue_ktq_proj(c, op_v, T, wt_v, w.h, w.v, aqi, prepi);
         }
-        if (use_gate) issue_ktq_proj(c, op_g, T, wt_g, w.h, w.g, aqi);
+        if (use_gate) issue_ktq_proj(c, op_g, T, wt_g, w.h, w.g, aqi, prepi);
 
         if (op_qkr_store) {
             RAD_ISSUE_N(c, op_qkr_store, T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
@@ -657,9 +720,11 @@ struct AttnRicursive {
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1), brows(w.attn, T));
 
         const KtqAq* aqo = nullptr;
+        const KtqNtPrep* prepo = nullptr;
         if (use_gate) {
             aqo = aq_o.issue(c, T);
-            if (!aqo) {
+            if (!aqo) prepo = prep_o.issue(c, T);
+            if (!aqo && !prepo) {
                 if (op_gate_act) {
                     RAD_ISSUE_N(c, op_gate_act, T, brows(w.g, T), brows(w.attn, T),
                                 brows(w.attn, T));
@@ -670,10 +735,8 @@ struct AttnRicursive {
             }
         }
         const rad_buf proj_out = w.ar ? w.ar : w.h;
-        const int64_t pf_h =
-            (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows) ? 1 : INT64_MAX;
         i8_o.issue(c, T);
-        issue_ktq_proj(c, op_o, T, wt_o, w.attn, proj_out, aqo);
+        issue_ktq_proj(c, op_o, T, wt_o, w.attn, proj_out, aqo, prepo);
         prefetch_beside(c, op_pf, pf_w, pf_h);
         if (op_ar_post_norm && ar_wire_is_exact(g, T)) {
             RAD_ISSUE_N(c, op_ar_post_norm, T, brows(proj_out, T), RAD_NONE,
@@ -696,6 +759,7 @@ struct MlpRicursive {
         rad_buf gate_up = 0;
         rad_buf ffn = 0;
         KtqAqBuf* aq = nullptr;
+        KtqNtPrepBuf* nt_prep = nullptr;
     };
 
     Geom g{};
@@ -705,6 +769,7 @@ struct MlpRicursive {
     rad_weight w_norm = 0, w_post_norm = 0;
     KtqDenseWeight wt_gate_up{}, wt_down{};
     KtqAq aq_in{}, aq_down{};
+    KtqNtPrep prep_in{}, prep_down{};
     KtqI8In i8_in{}, i8_down{};
 
     rad_op op_norm = 0, op_addnorm = 0, op_gate_up = 0, op_act = 0;
@@ -753,12 +818,19 @@ struct MlpRicursive {
 
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                    { &wt_gate_up }, w.aq, w.x, 0, w_norm, 0));
-        if (aq_in.op && ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
+        if (aq_in.any() && ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
+        if (w.nt_prep) {
+            RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype, { &wt_gate_up },
+                                         w.nt_prep, w.x, &aq_in, "rmsnorm", g.eps, g.wadd,
+                                         0, w_norm, 0, /*allow_single=*/true));
+            if (prep_in.op && ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+        }
         RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ffn_in", l), g.max_tok, g.n_embd, w.h,
                                    { &wt_gate_up }));
 
         op_gate_up = decl_ktq_proj(b, g.max_tok, 2 * g.n_ff, g.n_embd, g.dtype, wt_gate_up, w.h,
-                                    w.gate_up, &aq_in, 0);
+                                   w.gate_up, aq_in.any() ? &aq_in : nullptr, 0,
+                                   prep_in.op ? &prep_in : nullptr);
 
         const rad_buf proj_out = w.ar ? w.ar : w.h;
         if (clamp_limit > 0.0) {
@@ -771,6 +843,12 @@ struct MlpRicursive {
             RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "swiglu_clamped", 0.0, 0.0,
                                          g.act_dtype, { &wt_down }, w.aq, w.gate_up, 0, 0, 0,
                                          /*allow_xb=*/true, clamp_limit));
+            if (w.nt_prep) {
+                RAD_ARCH_TRY(prep_down.declare(b, g.max_tok, g.n_ff, g.act_dtype, { &wt_down },
+                                               w.nt_prep, w.gate_up, &aq_down, "swiglu_clamped",
+                                               0.0, 0.0, 0, 0, 0, /*allow_single=*/true,
+                                               clamp_limit));
+            }
         } else {
             op_act = rw(b, RAD_OP(b, "silu_mul",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff),
@@ -779,11 +857,17 @@ struct MlpRicursive {
                         { w.gate_up }, { w.ffn });
             RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "silu_mul", 0.0, 0.0, g.act_dtype,
                                          { &wt_down }, w.aq, w.gate_up, 0, 0, 0));
+            if (w.nt_prep) {
+                RAD_ARCH_TRY(prep_down.declare(b, g.max_tok, g.n_ff, g.act_dtype, { &wt_down },
+                                               w.nt_prep, w.gate_up, &aq_down, "silu_mul",
+                                               0.0, 0.0, 0, 0, 0, /*allow_single=*/true));
+            }
         }
         RAD_ARCH_TRY(i8_down.declare(b, nm.f("blk.%d.ffn_down_in", l), g.max_tok, g.n_ff, w.ffn,
                                      { &wt_down }));
         op_down = decl_ktq_proj(b, g.max_tok, g.n_embd, g.n_ff, g.dtype, wt_down, w.ffn,
-                                 proj_out, &aq_down, 0);
+                                proj_out, aq_down.any() ? &aq_down : nullptr, 0,
+                                prep_down.op ? &prep_down : nullptr);
 
         op_ar = decl_ar(b, g, proj_out);
         op_post_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -806,15 +890,17 @@ struct MlpRicursive {
     }
 
     void step(RadCtx* c, int64_t T, bool pend, bool defer, int64_t pf_h = INT64_MAX) const {
-        const KtqAq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h,
-                                          w_norm);
+        const KtqNtPrep* prepi = nullptr;
+        const KtqAq* aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in,
+                                              prep_in, w.x, w.h, w_norm, &prepi);
         i8_in.issue(c, T);
-        issue_ktq_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi);
+        issue_ktq_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi, prepi);
         const KtqAq* aqd = aq_down.issue(c, T);
-        if (!aqd) RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
+        const KtqNtPrep* prepd = aqd ? nullptr : prep_down.issue(c, T);
+        if (!aqd && !prepd) RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
         i8_down.issue(c, T);
         const rad_buf proj_out = w.ar ? w.ar : w.h;
-        issue_ktq_proj(c, op_down, T, wt_down, w.ffn, proj_out, aqd);
+        issue_ktq_proj(c, op_down, T, wt_down, w.ffn, proj_out, aqd, prepd);
         prefetch_beside(c, op_pf, pf_w, pf_h);
         if (op_ar_post_norm && ar_wire_is_exact(g, T)) {
             RAD_ISSUE_N(c, op_ar_post_norm, T, brows(proj_out, T), RAD_NONE,
@@ -846,6 +932,7 @@ struct Model {
     rad_buf b_q = 0, b_k = 0, b_v = 0, b_g = 0, b_sig = 0, b_attn = 0;
     rad_buf b_gate_up = 0, b_ffn = 0, b_hout = 0, b_logits = 0, b_logits_span = 0;
     KtqAqBuf aq{};
+    KtqNtPrepBuf nt_prep{};
 
     rad_weight w_tok = 0, w_out_norm = 0;
     KtqDenseWeight wt_head{};
@@ -870,13 +957,10 @@ static std::unique_ptr<Model> g_models[MAX_SLOTS];
 static thread_local std::unique_ptr<Model> g_probe_model;
 
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
-                           Model& m, int base_layer) {
+                           Model& m, int base_layer, int df2_repl_opt) {
     Names& nm = m.nm;
     Dflash2::Config dc{};
-    {
-        const char* re = std::getenv("RADIANCE_DF2_REPL");
-        dc.repl_layers = (m.g.world > 1) && (re && re[0] == '1' && !re[1]);
-    }
+    dc.repl_layers = (m.g.world > 1) && (df2_repl_opt > 0);
     Geom dg{};
     if (dc.repl_layers) {
         Geom repl_target = m.g;
@@ -1375,6 +1459,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     g.wadd_qk = 0.0f;
     RAD_ARCH_TRY(yarn_from(g, meta, "", g.head_dim));
 
+    const int df2_repl_opt = parse_df2_repl_opt(meta);
+    if (df2_repl_opt < 0) {
+        fprintf(stderr, "radiance: ricursive_ktq: invalid plugin-options df2-repl value "
+                        "(expected auto, on, or off)\n");
+        return RAD_E_INVAL;
+    }
+
     const KtqKernelOpts kopts = ktq_kernel_opts_build(
         b, "ricursive_ktq", (int)g.n_layer,
         { "blk.%d.attn_q.weight", "blk.%d.attn_k.weight", "blk.%d.attn_v.weight",
@@ -1469,12 +1560,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     const int in_planes = s.use_valres ? (s.use_gated_attention ? 3 : 2)
                                        : (s.use_gated_attention ? 4 : 3);
-    m.aq.name     = nm.f("aq");
-    m.aq.rows     = T;
-    m.aq.width    = ktq_aq_row_width({ { E, in_planes }, { q_dim, 1 }, { g.n_ff, 1 } });
-    m.aq.name_xb  = nm.f("aq_xb");
-    m.aq.rows_xb  = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
-    m.aq.width_xb = ktq_aq_xb_row_width({ { E, in_planes }, { q_dim, 1 }, { g.n_ff, 1 } });
+    m.aq.name              = nm.f("aq");
+    m.aq.rows              = T;
+    m.aq.width             = ktq_aq_row_width({ { E, in_planes }, { q_dim, 1 }, { g.n_ff, 1 } });
+    m.aq.name_xb           = nm.f("aq_xb");
+    m.aq.rows_xb           = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
+    m.aq.width_xb          = ktq_aq_xb_row_width({ { E, in_planes }, { q_dim, 1 }, { g.n_ff, 1 } });
+    m.aq.name_f16          = nm.f("aq_f16");
+    m.aq.rows_f16          = std::min<int64_t>(T, (int64_t)(KTQI_AQ_MIN_ROWS - 1));
+    m.aq.width_f16         = ktq_aq_f16_row_width({ { E, in_planes }, { q_dim, 1 }, { g.n_ff, 1 } });
+    m.aq.allow_f16_weights = true;
+
+    m.nt_prep.name         = nm.f("nt_prep");
+    m.nt_prep.rows         = T;
+    m.nt_prep.width        = ktq_nt_prep_row_width({ { E, in_planes }, { q_dim, 1 }, { g.n_ff, 1 } });
 
     if (rad_ctx_draft_head(ctx) && dflash_kind(meta) == 2) {
         const char* key = "draft.dflash_config.target_layer_ids";
@@ -1562,6 +1661,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     aw.sig = m.b_sig;
     aw.attn = m.b_attn;
     aw.aq = &m.aq;
+    aw.nt_prep = &m.nt_prep;
 
     MlpRicursive::Wire mw{};
     mw.x = m.b_x;
@@ -1570,6 +1670,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.gate_up = m.b_gate_up;
     mw.ffn = m.b_ffn;
     mw.aq = &m.aq;
+    mw.nt_prep = &m.nt_prep;
 
     m.layers.resize((size_t)g.n_layer);
     for (int l = 0; l < (int)g.n_layer; ++l) {
@@ -1665,7 +1766,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    if (m.n_taps > 0) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)g.n_layer));
+    if (m.n_taps > 0) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)g.n_layer, df2_repl_opt));
 
     rad_note(b, "Ricursive (ricursive_ktq): TP%d, %lld layers, hidden %lld, ffn %lld, "
                 "heads %lld/%lld x %lld, embed_scale %g, valres %d, gate %d, swiglu_clamp %g, "
@@ -1703,8 +1804,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.op_embed_ar) RAD_ISSUE_N(c, m.op_embed_ar, T * E, brows(m.b_x, T), RAD_NONE);
     if (m.op_vr_seed) RAD_ISSUE(c, m.op_vr_seed, brows(m.b_x, T), brows(m.b_vr_seed, T));
 
-    const int64_t pf_h =
-        (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows) ? 1 : INT64_MAX;
+    const int64_t pf_h = prefetch_step_rows(batch);
     bool pend = false;
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
@@ -1713,7 +1813,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool defer_attn = m.defer_add;
         const bool defer_mlp = m.defer_add && !tap && !l.proj.steered();
 
-        l.attn.step(c, batch, pend, defer_attn);
+        l.attn.step(c, batch, pend, defer_attn, pf_h);
         l.mlp.step(c, T, defer_attn, defer_mlp, pf_h);
         pend = defer_mlp;
         l.proj.step(c, batch, 0, T);
@@ -1752,6 +1852,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }  /* namespace ricursive_ktq */
 
 #ifndef RAD_ARCH_NO_EXPORTS
+static const char* const kOptAutoOnOffVals[] = { "auto", "on", "off" };
+
+static const RadOptionSpec kRicursiveOptions[] = {
+    { "df2-repl", RAD_OPT_ENUM, "auto", kOptAutoOnOffVals, 3,
+      "replicate DFlash2 transformer layers across TP ranks (auto follows RADIANCE_DF2_REPL, default off)" },
+};
+
+extern "C" int rad_plugin_option_count(void) {
+    return (int)(sizeof(kRicursiveOptions) / sizeof(kRicursiveOptions[0]));
+}
+
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return (i < 0 || i >= rad_plugin_option_count()) ? nullptr : &kRicursiveOptions[i];
+}
+
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     ricursive_ktq,
     "ricursive_ktq",

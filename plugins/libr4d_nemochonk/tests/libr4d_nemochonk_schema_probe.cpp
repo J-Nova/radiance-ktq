@@ -49,7 +49,6 @@ int r4d_rad_nemo_mtp_enorm_hnorm_had_quant_i8g(const RadArgs*, RadStream) { retu
 int r4d_rad_nemo_mtp_join_dual_norm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_rmsnorm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
-int r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_verify_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
@@ -66,7 +65,6 @@ int r4d_rad_nemo_ar_wres_write_readout_wht6_rmsnorm(const RadArgs*, RadStream) {
 int r4d_rad_nemo_ar_rmsnorm_had_quant_wht6_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_dsa_token_score_h4(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_dsa_token_score_h8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
-int r4d_rad_nemo_dsa_token_score_fast(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_router_sigmoid_topk(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_router_sigmoid_topk_scatter(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_ar_nrank_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }

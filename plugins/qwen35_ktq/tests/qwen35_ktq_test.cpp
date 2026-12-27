@@ -563,6 +563,7 @@ void test_ktqi() {
 void test_aq() {
     printf("[TEST] Checking AQ: producer sites, consumers' planes, steps at 16 and 1024 rows...\n");
     qwen35_ktq::ktq_test_pins().fuse_off = 0xF;
+    qwen35_ktq::ktq_test_pins().aq_f16_off = true;
     static std::vector<V3Weight> v3;
     static std::vector<std::string> names, keys_s;
     static std::vector<const char*> keys, vals;
@@ -834,6 +835,7 @@ void test_aq() {
         printf("  -> OK (TP2: 2 rows 8 ar_rmsnorm, only the embedding's all_reduce alone; 1 / 1024 rows 7 trunk all_reduce "
                "+ the final norm's ar_rmsnorm)\n");
     }
+    qwen35_ktq::ktq_test_pins().aq_f16_off = false;
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
@@ -845,6 +847,7 @@ void test_aq() {
 void test_kernel_opts() {
     printf("[TEST] Checking the kernel options: int8_verify by the surveyed rate, the AQ sites' rows...\n");
     qwen35_ktq::ktq_test_pins().fuse_off = 0xF;
+    qwen35_ktq::ktq_test_pins().aq_f16_off = true;
     static std::vector<V3Weight> v3;
     static std::vector<std::string> names, keys_s;
     static std::vector<const char*> keys, vals;
@@ -933,6 +936,7 @@ void test_kernel_opts() {
         }
     }
     qwen35_ktq::ktq_test_pins().fuse_off = 0;
+    qwen35_ktq::ktq_test_pins().aq_f16_off = false;
     V3_WEIGHTS = nullptr; N_V3 = 0;
     printf("  -> OK (K4: int8_verify 1 on all 21 declarations, AQ sites from 17 rows; K6: 0, sites from 129, "
            "KTQI_INT8_VERIFY ignored)\n");
@@ -950,6 +954,7 @@ void test_kernel_opts() {
 void test_fuse() {
     printf("[TEST] Checking the step's fusions (addnorm, gdn conv + recurrent, qk prologue)...\n");
     qwen35_ktq::ktq_test_pins().nt_prep_off = true;
+    qwen35_ktq::ktq_test_pins().aq_f16_off = true;
     RadModelMeta m = make_qwen35_meta(4);
     reg_all_ktqi(m);
     auto build = [&](RadBuilder& b) {
@@ -1062,6 +1067,7 @@ void test_fuse() {
         printf("  -> OK (no library resolves the fused ops: adds alone before the norms, the GDN pair, the chain)\n");
     }
     qwen35_ktq::ktq_test_pins().nt_prep_off = false;
+    qwen35_ktq::ktq_test_pins().aq_f16_off = false;
 }
 
 /* The GDN's a | b as one trellis weight: ssm_ab ktqi K4 mad [128, 5120] in layers 0 and 2 (layer 1 keeps its
@@ -1117,6 +1123,7 @@ private:
 
 void test_ab() {
     printf("[TEST] Checking the fused GDN a | b (ssm_ab)...\n");
+    qwen35_ktq::ktq_test_pins().aq_f16_off = true;
     static std::vector<V3Weight> v3;
     static std::vector<std::string> names, keys_s;
     static std::vector<const char*> keys, vals;
@@ -1341,6 +1348,7 @@ void test_ab() {
         }
         printf("  -> OK (TP2: ssm_ab whole on both ranks, a / b the rank's columns (offsets 0 / 48 and 24 / 72 of 24))\n");
     }
+    qwen35_ktq::ktq_test_pins().aq_f16_off = false;
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
@@ -2176,7 +2184,7 @@ void test_moe_ktqi_tp2() {
             if (j < names.size() && k < names.size()) ++n_fixed_order;
         }
         assert(n_issue_gu == NL);
-        assert(n_arn == 2 * NL);   /* 4 MoeNorm + 3 inter-layer GDN/Attn + 1 final norm */
+        assert(n_arn == NL + 1);   /* NL MoeNorm + 1 final norm (T=16 uses aq_in form="f16" after AR) */
         assert(n_fixed_order == NL);
         const auto dec = kit(b, { 1 }, {});
         const auto v = run_passes(b, qwen35moe_ktq::step, { dec.get() }, rnk, 2);
@@ -2745,7 +2753,7 @@ void test_mtp_dense_declare() {
     }
     {   /* the probe, before declare */
         RadArchProbe p{};
-        assert(qwen35_ktq::probe(&m, &p) == RAD_OK && p.draft_depth == 3 && p.draft_depth_fixed == 0);
+        assert(qwen35_ktq::probe(&m, &p) == RAD_OK && p.draft_depth == 5 && p.draft_depth_fixed == 0);
         RadModelMeta m0 = m;
         m0.n_kv = 0;   /* no MTP layer named */
         RadArchProbe p0{};
@@ -2787,6 +2795,7 @@ void test_mtp_dense_declare() {
 void test_mtp_dense_step() {
     printf("[TEST] Checking the dense MTP head's passes (verify + history + rounds, prefill + history; "
            "lint)...\n");
+    qwen35_ktq::ktq_test_pins().aq_f16_off = true;
     RadModelMeta m = make_qwen35_meta(4);
     static const char* k_mtp[] = { "mtp_num_hidden_layers" };
     static const char* v_mtp[] = { "1" };
@@ -2838,6 +2847,7 @@ void test_mtp_dense_step() {
                names[names.size() - 1] == qwen35_ktq::kKtqiDenseOp);   /* mtp.norm(add_rmsnorm), then draft logits */
         n_hist = names.size();
     }
+    qwen35_ktq::ktq_test_pins().aq_f16_off = false;
     printf("  -> OK (tp 1 and both ranks of tp 2: verify + history + rounds 2, 3 and prefill + history "
            "lint clean; the history pass gather -> embed -> pre-norms -> fc -> attention -> the leg -> "
            "mtp.norm(add_rmsnorm) -> logits, %zu ops)\n", n_hist);
@@ -3646,7 +3656,7 @@ void test_parity_state_cvec_tree_prefetch() {
         RadBuildCtx ctx = make_ctx(0, 2, 2048, 262144);
         ctx.max_seqs = 4;
         ctx.max_spec = is_moe ? 0 : 7;
-        /* MoE exact wire with ktqi trunk declares 0 prefetches; BF16 trunk declares 3 GDN op_pf_out.
+        /* MoE exact wire with ktqi trunk declares 0 prefetches; BF16 trunk declares 3 GDN op_pf_out + 3 op_pf_next.
          * MoE lossy wire with ktqi trunk declares only the 4 BF16 shared-expert sh_gate_up prefetches. */
         if (is_moe) {
             RadBuilder bex{};
@@ -3655,7 +3665,7 @@ void test_parity_state_cvec_tree_prefetch() {
             V3_WEIGHTS = nullptr; N_V3 = 0;
             RadBuilder bex_bf16{};
             assert(qwen35moe_ktq::declare(&bex_bf16, mk.meta(), &ctx) == RAD_OK);
-            assert(has_op_name(bex_bf16, "prefetch") == 3);
+            assert(has_op_name(bex_bf16, "prefetch") == 6);
             reg_all_ktqi(*mk.meta(), true);
             ctx.tp_wire_lossy = 1;
             ctx.tp_wire_min_bytes = 0;
@@ -4224,6 +4234,7 @@ void test_m6_hardening_and_perf() {
 
     /* 3. TP2/TP4 multimodal + quantized token_embd (tok_m > 0 and tok_bits > 0): text-only skips
      * fill/all_reduce; MM runs embed (rank 0) / fill (rank > 0) + scatter_rows + all_reduce. */
+    qwen35_ktq::ktq_test_pins().aq_f16_off = true;
     for (int use_tq : { 0, 1 }) {
         RadEncoding te{};
         if (use_tq) {
@@ -4280,6 +4291,7 @@ void test_m6_hardening_and_perf() {
             }
         }
     }
+    qwen35_ktq::ktq_test_pins().aq_f16_off = false;
 
     /* 4. Multimodal + MTP (history scatter into mtp_e on quantized & BF16 embeds) + MTP
      * n_draft_out == 0 uses attn.store_kv() (no attn_paged / moe). */
@@ -5333,10 +5345,12 @@ static void test_nt_prep_f16_and_mixed() {
         return n;
     };
 
-    /* 1. Pure act="f16" trunk at TP1 and TP2: fused rmsnorm + res ktqi_nt_prep across GDN, Attn, and MLP. */
+    /* 1. Pure act="f16" trunk at TP1 and TP2: fused rmsnorm + res ktqi_nt_prep across GDN, Attn, and MLP
+     * (when KTQ_FUSE_AQ_F16=0), plus default KTQ_FUSE_AQ_F16=1 where form="f16" serves <= 128 and ktqi_nt_prep > 128. */
     {
         RadModelMeta m = make_qwen35_meta(4);
         reg_all_ktqi(m);
+        setenv("KTQ_FUSE_AQ_F16", "0", 1);
         for (int world : { 1, 2 }) {
             RadBuilder b{};
             RadBuildCtx ctx = make_ctx(0, world, 128, 262144);
@@ -5355,6 +5369,22 @@ static void test_nt_prep_f16_and_mixed() {
                     assert(rad_fake::count_issued(issued_ops(b, *passes[0]), "rmsnorm") == 0);
                 }
             }
+        }
+        unsetenv("KTQ_FUSE_AQ_F16");
+        {
+            RadBuilder bdef{};
+            RadBuildCtx ctx = make_ctx(0, 1, 256, 262144);
+            assert(qwen35_ktq::declare(&bdef, &m, &ctx) == RAD_OK);
+            assert(count_decl(bdef, KTQI_OP_ACTQ) > 0);
+            assert(count_decl(bdef, "ktqi_nt_prep") > 0);
+            auto pk8 = kit(bdef, {}, { 8 });
+            auto p8 = run_passes(bdef, qwen35_ktq::step, { pk8.get() }, 0, 1);
+            assert(steps_ok(p8) && report_lint(lint_step(bdef, view(p8))) == 0);
+            assert(rad_fake::count_issued(issued_ops(bdef, *p8[0]), KTQI_OP_ACTQ) >= 8);
+            auto pk256 = kit(bdef, {}, { 256 });
+            auto p256 = run_passes(bdef, qwen35_ktq::step, { pk256.get() }, 0, 1);
+            assert(steps_ok(p256) && report_lint(lint_step(bdef, view(p256))) == 0);
+            assert(rad_fake::count_issued(issued_ops(bdef, *p256[0]), "ktqi_nt_prep") >= 8);
         }
         /* KTQ_FUSE_NT_PREP=0 cleanly turns ktqi_nt_prep off. */
         setenv("KTQ_FUSE_NT_PREP", "0", 1);
@@ -5411,6 +5441,337 @@ static void test_nt_prep_f16_and_mixed() {
     printf("  -> OK (pure f16 TP1/TP2 + mixed a8g128/f16/BF16 ktqi_nt_prep, lint clean)\n");
 }
 
+void test_v2130_parity_and_fixes() {
+    printf("[TEST] Checking v2.13.0 parity fixes (TP2 pipelined embed, aq_f16, DFlash2 ktqi+repl_layers, MoE xp_next/shexp, GDN guards)...\n");
+    auto with_vit = [](MetaKV& mk) {
+        mk.set("vision_config.depth", "2").set("vision_config.hidden_size", "1152")
+          .set("vision_config.num_heads", "16").set("vision_config.intermediate_size", "4304")
+          .set("vision_config.patch_size", "16").set("vision_config.temporal_patch_size", "2")
+          .set("vision_config.in_channels", "3").set("vision_config.spatial_merge_size", "2")
+          .set("vision_config.out_hidden_size", "5120").set("vision_config.num_position_embeddings", "2304")
+          .set("vision_config.deepstack_visual_indexes", "").set("vision_config.hidden_act", "gelu_pytorch_tanh");
+    };
+    auto add_df2 = [](MetaKV& mk, const char* taps = "1 3", const char* nff = "1536",
+                      const char* nh = "32", const char* nkv = "8") {
+        mk.set("draft.architectures", "DFlash2DraftModel")
+          .set("draft.num_hidden_layers", "2").set("draft.head_dim", "128")
+          .set("draft.num_attention_heads", nh).set("draft.num_key_value_heads", nkv)
+          .set("draft.intermediate_size", nff).set("draft.rms_norm_eps", "1e-06")
+          .set("draft.rope_theta", "10000000").set("draft.vocab_size", "248320")
+          .set("draft.dflash_config.target_layer_ids", taps)
+          .set("draft.dflash_config.block_size", "8")
+          .set("draft.dflash_config.mask_token_id", "248070")
+          .set("draft.dflash_config.selector_rank", "64")
+          .set("draft.dflash_config.selector_top_k", "8")
+          .set("draft.dflash_config.conv_kernel_size", "2")
+          .set("draft.dflash_config.conv_group_size", "16");
+    };
+    auto count_issued = [](const RadBuilder& b, const RadCtx& c, const char* op) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (o && o->op == op) ++n;
+        }
+        return n;
+    };
+    auto has_op = [](const RadBuilder& b, const char* op) {
+        int n = 0;
+        for (const auto& o : b.ops) if (o.op == op) ++n;
+        return n;
+    };
+    auto pstr_op = [](const RecOp& op, const char* k) -> std::string {
+        for (const auto& p : op.p) if (p.key == k) return p.sval;
+        return std::string();
+    };
+    auto find_buf = [](const RadBuilder& b, const char* name) -> const RecBuf* {
+        for (const auto& bf : b.bufs) if (bf.name == name) return &bf;
+        return nullptr;
+    };
+
+    /* 1. P0: TP2 step_pipelined with media + unsharded quantized token_embd (tok_m > 0 & tok_bits > 0):
+     * text-only prefill T=1024 emits 0 embed all_reduce (2 * 8 = 16 layer collectives only). */
+    for (int use_tq : { 0, 1 }) {
+        RadEncoding te{};
+        if (use_tq) {
+            te = rad_enc_affine(RAD_U4, RAD_BF16, 1, 128);
+            rad_enc_add_plane(&te, "table", RAD_F32, 1, 16);
+            rad_enc_copy_str(te.transform, "fwht128");
+        } else {
+            assert(ktqi_encoding_make_r16(40, KTQI_CB_MAD, 0, 248320, 5120, &te) == RAD_OK);
+        }
+        MetaKV mk(make_qwen35_meta(4));
+        with_vit(mk);
+        reg_all_ktqi(*mk.meta(), true);
+        RadBuilder b{};
+        b.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "token_embd", te } };
+        RadBuildCtx ctx = make_ctx(0, 2, 2048, 262144);
+        ctx.max_seqs = 2;
+        ctx.max_enc_patches = 256;
+        assert(qwen35_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        assert(qwen35_ktq::g_model[0].media);
+        assert(qwen35_ktq::g_model[0].pipe_on);
+        assert(qwen35_ktq::g_model[0].embed.unsharded());
+        assert(qwen35_ktq::g_model[0].embed.op_ar != 0);
+
+        const auto p_txt = kit(b, {}, { 1024 });
+        const auto v_txt = run_passes(b, qwen35_ktq::step, { p_txt.get() }, 0, 2);
+        assert(steps_ok(v_txt) && report_lint(lint_step(b, view(v_txt))) == 0);
+        assert(!v_txt[0]->joins.empty());   /* took step_pipelined */
+        assert(count_issued(b, *v_txt[0], use_tq ? "embed_tq" : "embed_ktqi") == 1);
+        assert(count_issued(b, *v_txt[0], "all_reduce") == 16);   /* no embed double-reduce */
+
+        const auto p_mm = kit(b, {}, { 1024 });
+        std::vector<int32_t> mm_rows = { 1, 2 };
+        std::vector<uint16_t> mm_embd((size_t)2 * 5120, 0);
+        p_mm->b.n_mm_rows = 2;
+        p_mm->b.mm_rows = mm_rows.data();
+        p_mm->b.mm_embd = mm_embd.data();
+        const auto v_mm = run_passes(b, qwen35_ktq::step, { p_mm.get() }, 0, 2);
+        assert(steps_ok(v_mm) && report_lint(lint_step(b, view(v_mm))) == 0);
+        assert(v_mm[0]->joins.empty());   /* fell back to serial step when n_mm_rows > 0 */
+        assert(count_issued(b, *v_mm[0], "scatter_rows") == 1);
+        assert(count_issued(b, *v_mm[0], "all_reduce") == 1);   /* embed AR only; 8 trunk ARs fold into ar_rmsnorm at T=1024 */
+        assert(count_issued(b, *v_mm[0], "ar_rmsnorm") == 8);
+    }
+
+    /* 2. P0: m.aq.name_f16 + allow_f16_weights for Dense mad a8g128 (int8_verify=1) and cub f16,
+     * plus TP2 MoE act="f16" inter-layer all_reduce safety at T = 16. */
+    {
+        MetaKV mk(make_qwen35_meta(4));
+        reg_all_ktqi(*mk.meta(), true);
+        std::vector<V3Weight> v3 = V3_ALL;
+        for (auto& w : v3) { w.cb = KTQI_CB_CUB; w.m = 72; }   /* cub f16 weights (K4.5+) */
+        V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+        RadBuilder bc{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 262144);
+        assert(qwen35_ktq::declare(&bc, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(find_buf(bc, "aq_f16") != nullptr);
+        int n_f16_decl = 0;
+        for (const auto& op : bc.ops)
+            if (op.op == KTQI_OP_ACTQ && pstr_op(op, "form") == "f16") ++n_f16_decl;
+        assert(n_f16_decl >= 8);
+        const auto p8 = kit(bc, {}, { 8 });
+        const auto v8 = run_passes(bc, qwen35_ktq::step, { p8.get() }, 0, 1);
+        assert(steps_ok(v8) && report_lint(lint_step(bc, view(v8))) == 0);
+        assert(count_issued(bc, *v8[0], KTQI_OP_ACTQ) >= 8);
+    }
+    {
+        /* mad a8g128 at rate 64 (int8_verify=1): M=8 uses form="f16" on aq_in, aq_o, aq_down. */
+        MetaKV mk(make_qwen35_meta(4));
+        reg_all_ktqi(*mk.meta(), true);
+        std::vector<std::string> a8k;
+        for (const auto& w : V3_ALL)
+            if (std::strcmp(w.name, "output.weight") != 0)
+                a8k.push_back(std::string("ktq.act.") + w.name);
+        for (const auto& k : a8k) mk.set(k.c_str(), "a8g128");
+        RadBuilder ba{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 262144);
+        assert(qwen35_ktq::declare(&ba, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(find_buf(ba, "aq_f16") != nullptr);
+        const auto p8 = kit(ba, {}, { 8 });
+        const auto v8 = run_passes(ba, qwen35_ktq::step, { p8.get() }, 0, 1);
+        assert(steps_ok(v8) && report_lint(lint_step(ba, view(v8))) == 0);
+        assert(count_issued(ba, *v8[0], KTQI_OP_ACTQ) == 13);
+    }
+    {
+        /* qwen35moe_ktq TP2 (NL=4, act="f16"): T=16 emits 3 inter-layer all_reduce before ktqi_actq
+         * form="f16" and 5 ar_rmsnorm; aq_f16_off restores 8 ar_rmsnorm and 0 all_reduce. */
+        RadModelMeta mm = make_qwen35moe_meta();
+        mm.n_layers = 4;
+        for (int off : { 0, 1 }) {
+            qwen35_ktq::ktq_test_pins().aq_f16_off = (off != 0);
+            reg_all_ktqi(mm);
+            RadBuilder bm{};
+            RadBuildCtx ctx = make_ctx(0, 2, 256, 262144);
+            assert(qwen35moe_ktq::declare(&bm, &mm, &ctx) == RAD_OK);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            const auto k16 = kit(bm, {}, { 16 });
+            const auto v16 = run_passes(bm, qwen35moe_ktq::step, { k16.get() }, 0, 2);
+            assert(steps_ok(v16) && report_lint(lint_step(bm, view(v16))) == 0);
+            assert(count_issued(bm, *v16[0], "ar_rmsnorm") == (off ? 8 : 5));
+            assert(count_issued(bm, *v16[0], "all_reduce") == (off ? 1 : 4));
+        }
+        qwen35_ktq::ktq_test_pins().aq_f16_off = false;
+    }
+
+    /* 3. P0/P1: Dflash2 ktqi (cub & mad) drafter body linears, uneven TP2 ff_lo/ff_hi split,
+     * Dense DFlash2 dc.prefetch on TP2, and Dflash2MetaOpts::repl_layers propagation. */
+    {
+        MetaKV mk(make_qwen35_meta(4));
+        add_df2(mk, "1 3", "640", "32", "8");   /* 640 / 2 = 320 -> uneven 384 / 256 128-aligned split */
+        for (int world : { 1, 2 }) {
+            reg_all_ktqi(*mk.meta(), true);
+            std::vector<V3Weight> v3 = V3_ALL;
+            std::vector<std::string> df_names;
+            df_names.reserve(16);
+            df_names.push_back("dflash.fc.weight");
+            v3.push_back({ df_names.back().c_str(), 80, KTQI_CB_CUB, 0, 5120, 2 * 5120 });
+            for (int l = 0; l < 2; ++l) {
+                auto add_dfw = [&](const char* pat, int cb, int stacked, int64_t r, int64_t c) {
+                    char buf[96];
+                    std::snprintf(buf, sizeof buf, pat, l);
+                    df_names.push_back(buf);
+                    v3.push_back({ df_names.back().c_str(), cb == KTQI_CB_CUB ? 72 : 64, cb, stacked, r, c });
+                };
+                add_dfw("dflash.blk.%d.attn_q.weight",      KTQI_CB_CUB, 0, 32 * 128, 5120);
+                add_dfw("dflash.blk.%d.attn_k.weight",      KTQI_CB_CUB, 0, 8 * 128,  5120);
+                add_dfw("dflash.blk.%d.attn_v.weight",      KTQI_CB_CUB, 0, 8 * 128,  5120);
+                add_dfw("dflash.blk.%d.attn_output.weight", KTQI_CB_MAD, 0, 5120,     32 * 128);
+                add_dfw("dflash.blk.%d.ffn_gate_up.weight", KTQI_CB_MAD, 1, 2 * 640,  5120);
+                add_dfw("dflash.blk.%d.ffn_down.weight",    KTQI_CB_CUB, 0, 5120,     640);
+            }
+            V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+            RadBuilder bd{};
+            bd.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) } };
+            RadBuildCtx ctx = make_ctx(world == 2 ? 1 : 0, world, 1024, 262144);
+            ctx.max_seqs = 2; ctx.max_spec = 7;
+            assert(qwen35_ktq::declare(&bd, mk.meta(), &ctx) == RAD_OK);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+
+            assert(find_buf(bd, "df_aq_f16") != nullptr);
+            const int slot = rad_build_slot(&ctx);
+            assert(qwen35_ktq::g_model[slot].df.kwt_fc.is_ktqi);
+            assert(qwen35_ktq::g_model[slot].df.kwt_q[0].is_ktqi);
+            assert(qwen35_ktq::g_model[slot].df.kwt_dn[0].is_ktqi);
+            assert(world == 1 ? (qwen35_ktq::g_model[slot].df.cfg.prefetch == 0)
+                              : (qwen35_ktq::g_model[slot].df.cfg.prefetch > 0));
+            assert(has_op(bd, "had_quant_act_i8g") == 0);
+            if (world == 2) {
+                assert(qwen35_ktq::g_model[slot].df.fc_rows == 2560);
+                assert(qwen35_ktq::g_model[slot].df.cfg.ff_lo == 384 &&
+                       qwen35_ktq::g_model[slot].df.cfg.ff_hi == 640);
+                assert(n_drafter_gathers(bd) >= 1);
+            }
+            const auto ver = kit(bd, { 8, 8 }, {});
+            const auto cx  = context_pass(bd, *ver);
+            const auto qp  = query_pass(bd, 2, 8, 7);
+            const auto vp  = run_passes(bd, qwen35_ktq::step, { ver.get(), cx.get(), qp.get() },
+                                        world == 2 ? 1 : 0, world);
+            assert(steps_ok(vp) && report_lint(lint_step(bd, view(vp))) == 0);
+            assert(count_issued(bd, *vp[1], qwen35_ktq::kKtqiDenseOp) >= 5);
+            assert(count_issued(bd, *vp[2], qwen35_ktq::kKtqiDenseOp) >= 12);
+            assert(count_issued(bd, *vp[2], KTQI_OP_ACTQ) >= 4);
+        }
+    }
+    {
+        /* Dflash2MetaOpts::repl_layers = true replicates DFlash2 layers and KV at world=2 with 0 op_ar. */
+        MetaKV mk(make_qwen35_meta(4));
+        add_df2(mk, "1 3", "1536", "16", "4");
+        const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+        RadBuilder br{};
+        br.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(1, 2, 256, 262144);
+        ctx.max_seqs = 2; ctx.max_spec = 7;
+        rad::arch::Geom target{};
+        assert(rad::arch::geom_from(target, mk.meta(), &ctx, "bf16", RAD_BF16) == RAD_OK);
+        qwen35_ktq::Names nm("");
+        const rad_buf b_src = rad::arch::decl_b(&br, "df_repl_src", RAD_BF16, {256, 2 * 5120},
+                                                RAD_BUF_PERSIST);
+        const rad_weight w_tok = rad::arch::decl_w(&br, "token_embd.weight", RAD_BF16,
+                                                   {target.n_vocab, 5120}, RAD_ACCESS_VOCAB,
+                                                   RAD_SHARD_ROW, rad::arch::grp_model());
+        qwen35_ktq::Dflash2MetaOpts o{};
+        o.base_layer  = 4;
+        o.n_taps      = 2;
+        o.src_buf     = b_src;
+        o.tok_embd    = w_tok;
+        o.kv_repl_ok  = true;
+        o.repl_layers = true;
+        o.short_block = true;
+        qwen35_ktq::Dflash2 df{};
+        qwen35_ktq::Dflash2::Wire dw{};
+        rad_kvgroup kvd = 0;
+        assert(qwen35_ktq::declare_dflash2_from_meta(&br, nm, mk.meta(), &ctx, target, o, &df, &dw, &kvd) == RAD_OK);
+        assert(df.cfg.repl_layers);
+        assert(df.op_ar == 0);
+        for (const auto& w : br.weights)
+            if (w.name == "dflash.blk.0.attn_q.weight")
+                assert(w.d.shard == RAD_SHARD_NONE && w.d.shape[0] == 16 * 128);
+        const auto ver = kit(br, { 8 }, {});
+        const auto cx  = context_pass(br, *ver);
+        const auto qp  = query_pass(br, 1, 8, 7);
+        RadCtx c_cx{}, c_qp{};
+        c_cx.rank = 1; c_cx.world = 2; c_cx.b = &br; c_cx.batch = &cx->b;
+        c_qp.rank = 1; c_qp.world = 2; c_qp.b = &br; c_qp.batch = &qp->b;
+        df.context(&c_cx, &cx->b);
+        df.step(&c_qp, &qp->b);
+        assert(c_cx.step_fail.empty() && c_qp.step_fail.empty());
+        assert(report_lint(lint_step(br, { &c_cx, &c_qp })) == 0);
+    }
+
+    /* 4. P1: MoE xp_next linkage + ktqi shared expert (mow.aq / mow.nt_prep + aq_f16) + GDN guards. */
+    {
+        const int64_t saved_sh = TEST_N_FF_SHEXP;
+        TEST_N_FF_SHEXP = 1024;
+        RadModelMeta mm = make_qwen35moe_meta();
+        mm.n_layers = 4;
+        MetaKV mk(mm);
+        mk.set("qwen35.expert_shared_feed_forward_length", "1024");
+        for (int world : { 1, 2 }) {
+            reg_all_ktqi(*mk.meta(), true);
+            std::vector<V3Weight> v3 = V3_ALL;
+            std::vector<std::string> sh_names;
+            sh_names.reserve(8);
+            for (int l = 0; l < 4; ++l) {
+                char gu[64], dn[64];
+                std::snprintf(gu, sizeof gu, "blk.%d.ffn_gate_up_shexp.weight", l);
+                std::snprintf(dn, sizeof dn, "blk.%d.ffn_down_shexp.weight", l);
+                sh_names.push_back(gu);
+                v3.push_back({ sh_names.back().c_str(), 64, KTQI_CB_MAD, 1, 2048, 5120 });
+                sh_names.push_back(dn);
+                v3.push_back({ sh_names.back().c_str(), 64, KTQI_CB_MAD, 0, 5120, 1024 });
+            }
+            V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+            RadBuilder bm{};
+            RadBuildCtx ctx = make_ctx(0, world, 512, 262144);
+            assert(qwen35moe_ktq::declare(&bm, mk.meta(), &ctx) == RAD_OK);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+
+            const auto& mdl = qwen35moe_ktq::g_model[0];
+            for (size_t l = 0; l + 1 < mdl.layers.size(); ++l) {
+                assert(mdl.layers[l].moe.xp_next == &mdl.layers[l + 1].moe);
+                assert(mdl.layers[l].moe.w.aq == &mdl.aq);
+                assert(mdl.layers[l].moe.w.nt_prep == &mdl.nt_prep);
+                assert(mdl.layers[l].moe.prep_sh_gu.op != 0);
+                assert(mdl.layers[l].moe.aq_sh_dn.op_f16 != 0 && mdl.layers[l].moe.aq_sh_dn.aq_f16 != 0);
+            }
+            assert(mdl.layers.back().moe.xp_next == nullptr);
+
+            for (int T : { 1, 8, 256 }) {
+                const auto pk = kit(bm, {}, { T });
+                const auto vp = run_passes(bm, qwen35moe_ktq::step, { pk.get() }, 0, world);
+                assert(steps_ok(vp) && report_lint(lint_step(bm, view(vp))) == 0);
+            }
+        }
+        TEST_N_FF_SHEXP = saved_sh;
+    }
+    {
+        /* GdnKTQ max_spec > 15 refusal and GDN head divisibility validation. */
+        RadModelMeta m16 = make_qwen35_meta(4);
+        reg_all_ktqi(m16);
+        RadBuilder b16{};
+        RadBuildCtx c16 = make_ctx(0, 1, 128, 262144);
+        c16.max_spec = 16;
+        const int rc16 = stderr_of_rc([&]() { return qwen35_ktq::declare(&b16, &m16, &c16); });
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(rc16 == RAD_E_UNSUPPORTED);
+
+        MetaKV mbad(make_qwen35_meta(4));
+        mbad.set("linear_num_key_heads", "16").set("linear_num_value_heads", "49");
+        RadBuilder bbad{};
+        RadBuildCtx cbad = make_ctx(0, 1, 128, 262144);
+        const int rcb = stderr_of_rc([&]() { return qwen35_ktq::declare(&bbad, mbad.meta(), &cbad); });
+        assert(rcb == RAD_E_INVAL);
+    }
+
+    printf("  -> OK (TP2 pipelined embed media, aq_f16, DFlash2 ktqi + repl_layers + prefetch, "
+           "MoE xp_next + shared ktqi aq/nt_prep, GDN max_spec/head guards)\n");
+}
+
 int main() {
     qwen35_ktq::fv_test_off() = true;   /* the tests below count the step's issues with every row through
                                                   * the last layer; test_fv has FV-A3 on */
@@ -5445,6 +5806,7 @@ int main() {
     test_host_tables_i8_per_row_and_hpack();
     test_relay_after_layer();
     test_nt_prep_f16_and_mixed();
+    test_v2130_parity_and_fixes();
     qwen35_ktq::fv_test_off() = false;
     test_fv();
     printf("ALL TESTS PASSED.\n");

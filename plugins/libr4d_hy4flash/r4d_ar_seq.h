@@ -212,3 +212,38 @@ __device__ __forceinline__ const V* r4d_archk_moved(const V* p, long md) {
 __device__ __forceinline__ long r4d_archk_md(long stage, const void* my_scratch) {
   return stage ? stage - (long)reinterpret_cast<uintptr_t>(my_scratch) : 0;
 }
+
+__device__ __forceinline__ long long r4d_ar_link_word(const long long* gate, unsigned int tid) {
+  return gate && tid == 0 ? __hip_atomic_load(gate, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)
+                          : 0;
+}
+
+__device__ __forceinline__ void r4d_ar_link_landed(long long* gate, long long word,
+                                                   unsigned int* ctr, unsigned int nb,
+                                                   unsigned int tid) {
+  if (!gate || tid != 0) return;
+  const unsigned int prev = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED,
+                                                   __HIP_MEMORY_SCOPE_AGENT);
+  if (prev + 1u != nb) return;
+  __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  if (word & 1) __hip_atomic_fetch_add(gate, -1LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+#define R4D_AR_SPIN_DEADLINE 400000000ull
+__device__ __forceinline__ bool r4d_ar_spin_tick(unsigned long long& z,
+                                                  unsigned long long& t0) {
+  ++z;
+  if ((z & 63ull) != 0ull) return false;
+  const unsigned long long now = wall_clock64();
+  if (t0 == 0ull) { t0 = now; return false; }
+  return now - t0 > R4D_AR_SPIN_DEADLINE;
+}
+
+__device__ __forceinline__ void r4d_lds_barrier() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+  asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}

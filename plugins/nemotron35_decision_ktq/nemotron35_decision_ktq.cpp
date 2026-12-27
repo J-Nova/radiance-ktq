@@ -47,8 +47,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     if (ctx->max_ctx <= 0 || ctx->max_ctx > 32768) {
         std::fprintf(stderr,
-                     "radiance: nemotron35_decision_ktq: max context is 32768 tokens "
-                     "(embed_attn limit); set --max-model-len 32768 or lower\n");
+                     "radiance: nemotron35_decision_ktq: max context is 32768 tokens; "
+                     "set --max-model-len 32768 or lower\n");
         return RAD_E_INVAL;
     }
 
@@ -182,9 +182,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 }
 
+inline int option_count() { return ministral3_option_count(); }
+inline const RadOptionSpec* option_at(int i) { return ministral3_option_at(i); }
+
 }  // namespace nemotron35_decision_ktq
 
 #ifndef RAD_ARCH_NO_EXPORTS
+extern "C" int rad_plugin_option_count(void) { return nemotron35_decision_ktq::option_count(); }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return nemotron35_decision_ktq::option_at(i);
+}
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     nemotron35_decision_ktq,
     "nemotron35_decision_ktq",

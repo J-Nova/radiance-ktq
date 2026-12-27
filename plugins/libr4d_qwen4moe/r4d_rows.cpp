@@ -551,7 +551,7 @@ static const RadKernelInfo kKernels[] = {
       "QSA indexer block score for 9..16 query heads: relu per (block, head), summed over heads, over 1/sqrt(n)",
       "n a multiple of 32 up to 256, 9..16 heads, any block count and any M",
       "bf16 queries and block keys, i32 page-id table, f32 scores; absent entries score -inf",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      RAD_DOMAIN_DEVICE, R4D_PRIO_QWEN4,
       ROW(cQsaScoreH16), NOTUNE,
       nullptr, nullptr, r4d_rad_qsa_score_h16, nullptr, nullptr, nullptr,
       r4d_shape_qsa_score },

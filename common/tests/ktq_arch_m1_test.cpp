@@ -1548,6 +1548,37 @@ static void test_m1_hardening_contracts() {
         assert(decl_ktq_weight(&b_r16, "output.weight", 256, 256, RAD_SHARD_ROW, grp_model(),
                                 0, nullptr, &wt_r16, 2) == RAD_OK);
         assert(wt_r16.r16 == 1 && wt_r16.replicated);
+
+        /* KtqAq::issue_rows issues op_f16 for n < min_rows even when op != 0. */
+        RadBuilder b_f16{};
+        b_f16.encs.push_back({ "blk.0.attn_q.weight", enc });
+        const rad_buf x_f = decl_b(&b_f16, "x", RAD_BF16, { M, 256 });
+        const rad_weight wn_f = decl_w(&b_f16, "blk.0.attn_norm.weight", RAD_F32, { 256 },
+                                       RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        KtqDenseWeight wt_f{};
+        assert(decl_ktq_weight(&b_f16, "blk.0.attn_q.weight", 256, 256, RAD_SHARD_NONE, grp_layer(0), 0, nullptr, &wt_f) == RAD_OK);
+        std::snprintf(wt_f.act, sizeof wt_f.act, "a8g128");
+        KtqAqBuf ab_f{};
+        ab_f.name = "aq";
+        ab_f.rows = M;
+        ab_f.width = ktq_aq_row_width({ { 256, 1 } });
+        ab_f.name_xb = "aq_xb";
+        ab_f.rows_xb = KTQI_AQ_XB_ISSUE_ROWS;
+        ab_f.width_xb = ktq_aq_xb_row_width({ { 256, 1 } });
+        ab_f.name_f16 = "aq_f16";
+        ab_f.rows_f16 = M - 1;
+        ab_f.width_f16 = ktq_aq_f16_row_width({ { 256, 1 } });
+        KtqAq aq_f{};
+        assert(aq_f.declare(&b_f16, M, 256, "rmsnorm", 1e-6, 0.0, RAD_BF16, { &wt_f }, &ab_f, x_f, 0, wn_f, 0) == RAD_OK);
+        assert(aq_f.op != 0 && aq_f.op_f16 != 0 && aq_f.op_xb != 0);
+        auto k_f = rad_fake::kit(b_f16, {}, { (int)M });
+        RadCtx cf{};
+        cf.b = &b_f16; cf.batch = &k_f->b;
+        assert(aq_f.issue_rows(&cf, 0, 1) == nullptr);
+        assert(aq_f.issue_rows(&cf, 0, 4) == &aq_f);
+        assert(cf.issues.size() == 1 && cf.issues[0].op == aq_f.op_f16);
+        assert(aq_f.issue_rows(&cf, 0, M) == &aq_f);
+        assert(cf.issues.size() == 2 && cf.issues[1].op == aq_f.op);
     }
 
     /* 2. ktq_fuse.h hoisted helpers and RAD_ISSUE_N band sizing */
@@ -1631,6 +1662,51 @@ static void test_m1_hardening_contracts() {
         assert(c_rows.issues[(size_t)find_issue_idx(b, c_rows, "silu_mul")].n == 3);
         assert(c_rows.issues[(size_t)find_issue_idx(b, c_rows, "add")].n == 3);
         assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c_rows })) == 0);
+
+        /* MlpKTQ: prep_in coexists with aq_in (int8_verify == 0) and prep_down fuses silu_mul (single plane). */
+        RadEncoding enc_k{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 1024, 256, &enc_k) == RAD_OK);
+        RadEncoding enc_kd{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 512, &enc_kd) == RAD_OK);
+        RadBuilder bm{};
+        bm.encs.push_back({ "blk.0.ffn_gate_up.weight", enc_k });
+        bm.encs.push_back({ "blk.0.ffn_down.weight", enc_kd });
+        const char* act_keys[] = { "ktq.act.blk.0.ffn_gate_up.weight" };
+        const char* act_vals[] = { "a8g128" };
+        RadModelMeta ameta{};
+        ameta.n_kv = 1; ameta.kv_key = act_keys; ameta.kv_val = act_vals;
+        KtqActScope ascope(&ameta, "ktq_m1_mlp_prep");
+        Geom gm{};
+        gm.n_embd = 256; gm.n_ff = 512; gm.max_tok = 256; gm.world = 1; gm.dtype = "bf16"; gm.act_dtype = RAD_BF16; gm.eps = 1e-6;
+        KtqAqBuf aqm{};
+        aqm.name = "aq"; aqm.rows = gm.max_tok; aqm.width = ktq_aq_row_width({ { gm.n_embd, 2 }, { gm.n_ff, 1 } });
+        aqm.name_xb = "aq_xb"; aqm.rows_xb = KTQI_AQ_XB_ISSUE_ROWS; aqm.width_xb = ktq_aq_xb_row_width({ { gm.n_embd, 2 }, { gm.n_ff, 1 } });
+        KtqNtPrepBuf npm{};
+        npm.name = "nt_prep"; npm.rows = gm.max_tok; npm.width = ktq_nt_prep_row_width({ { gm.n_embd, 2 }, { gm.n_ff, 1 } });
+        MlpKTQ::Wire wm{};
+        wm.x = decl_b(&bm, "x", RAD_BF16, { gm.max_tok, gm.n_embd });
+        wm.h = decl_b(&bm, "h", RAD_BF16, { gm.max_tok, gm.n_embd });
+        wm.gate_up = decl_b(&bm, "gu", RAD_BF16, { gm.max_tok, 2 * gm.n_ff });
+        wm.ffn = decl_b(&bm, "ffn", RAD_BF16, { gm.max_tok, gm.n_ff });
+        wm.aq = &aqm;
+        wm.nt_prep = &npm;
+        const rad_op seed_m = rw(&bm, RAD_OP(&bm, "fill",
+                                            RAD_PARAMS(RAD_RANGE("M", 1, gm.max_tok), RAD_INT("n", gm.n_embd),
+                                                       RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                                            RAD_NOWEIGHTS),
+                                 {}, { wm.x });
+        MlpKTQ mlpm{};
+        assert(mlpm.declare(&bm, nm, gm, 0, wm, ms) == RAD_OK);
+        assert(mlpm.aq_in.op != 0 && mlpm.prep_in.op != 0);
+        assert(mlpm.prep_down.op != 0 && mlpm.prep_down.pre_kind == KTQI_AQ_PRE_SILU_MUL);
+        auto km = rad_fake::kit(bm, { 8 }, {});
+        RadCtx cm{};
+        cm.b = &bm; cm.batch = &km->b; cm.rank = 0; cm.world = 1;
+        RAD_ISSUE_N(&cm, seed_m, 8, brows(wm.x, 8));
+        mlpm.step(&cm, &km->b, false, false);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(bm, cm), "ktqi_nt_prep") == 2);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(bm, cm), "silu_mul") == 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(bm, { &cm })) == 0);
     }
 
     /* 4. KtqiMoeBank bounds + issue null guard */
@@ -1743,6 +1819,78 @@ static void test_m1_hardening_contracts() {
             moe.step(&c, &k->b, &bs, nullptr);
             assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
         }
+    }
+
+    /* 6. MoeQKTQ shared-expert aq_sh_dn with f16-only band (op == 0 && op_f16 != 0) */
+    {
+        RadEncoding enc_exp_gu{}, enc_exp_dn{}, enc_gu{}, enc_dn{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 512, 256, &enc_exp_gu) == RAD_OK);
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 256, &enc_exp_dn) == RAD_OK);
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 1024, 256, &enc_gu) == RAD_OK);
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 512, &enc_dn) == RAD_OK);
+        RadBuilder b{};
+        b.encs.push_back({ "blk.0.ffn_gate_up_exps.", enc_exp_gu });
+        b.encs.push_back({ "blk.0.ffn_down_exps.", enc_exp_dn });
+        b.encs.push_back({ "blk.0.ffn_gate_up_shexp.", enc_gu });
+        b.encs.push_back({ "blk.0.ffn_down_shexp.", enc_dn });
+        Names nm;
+        Geom g{};
+        g.n_embd = 256; g.max_tok = 16; g.world = 1; g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.w_bf16 = true; g.eps = 1e-6;
+        MoeQKTQ::Src src{};
+        src.cfg.n_expert = 4; src.cfg.n_expert_all = 4; src.cfg.top_k = 2;
+        src.cfg.n_ff_exp = 256; src.cfg.n_ff_shared = 512;
+        src.cfg.shared_ungated = 1;
+        src.cfg.rows = 16; src.cfg.sigmoid_router = 1;
+        src.router = "blk.0.ffn_gate_inp.weight";
+        src.router_bias = "blk.0.exp_probs_b.bias";
+        src.experts = "blk.0.experts";
+        src.shared = "blk.0.shared_expert";
+        assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+
+        KtqAqBuf aqb{};
+        aqb.name = "aq"; aqb.rows = g.max_tok; aqb.width = ktq_aq_row_width({ { 512, 1 } });
+        aqb.name_f16 = "aq_f16"; aqb.rows_f16 = g.max_tok; aqb.width_f16 = ktq_aq_f16_row_width({ { 512, 1 } });
+        aqb.allow_f16_weights = true;
+        KtqNtPrepBuf npb{};
+        npb.name = "nt_prep"; npb.rows = g.max_tok; npb.width = ktq_nt_prep_row_width({ { g.n_embd, 2 } });
+        KtqAq dummy_aq{};
+        MoeQKTQ::Wire w{};
+        w.x = decl_b(&b, "x", RAD_BF16, { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
+        w.h.x = decl_b(&b, "hx", RAD_BF16, { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
+        w.logits = decl_b(&b, "logits", RAD_F32, { g.max_tok, src.cfg.n_expert_all });
+        w.ids = decl_b(&b, "ids", RAD_I32, { g.max_tok, src.cfg.top_k });
+        w.ew = decl_b(&b, "ew", RAD_F32, { g.max_tok, src.cfg.top_k });
+        w.eoff = decl_b(&b, "eoff", RAD_I32, { src.cfg.n_expert + 1 });
+        w.ecnt = decl_b(&b, "ecnt", RAD_I32, { src.cfg.n_expert });
+        w.sorted = decl_b(&b, "sorted", RAD_I32, { src.cfg.rows * src.cfg.top_k });
+        w.inv = decl_b(&b, "inv", RAD_I32, { src.cfg.rows * src.cfg.top_k });
+        w.edn = decl_b(&b, "edn", RAD_BF16, { src.cfg.rows * src.cfg.top_k, g.n_embd });
+        w.sgu = decl_b(&b, "sgu", RAD_BF16, { g.max_tok, 2 * src.cfg.n_ff_shared });
+        w.sff.x = decl_b(&b, "sff", RAD_BF16, { g.max_tok, src.cfg.n_ff_shared });
+        w.sout = decl_b(&b, "sout", RAD_BF16, { g.max_tok, g.n_embd });
+        w.sgate = decl_b(&b, "sgate", RAD_BF16, { g.max_tok, 1 });
+        w.aq = &aqb;
+        w.aq_in = &dummy_aq;   /* not active -> must not suppress prep_sh_gu */
+        w.nt_prep = &npb;
+        const rad_op op_seed = rw(&b, RAD_OP(&b, "fill",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                                        RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                                             RAD_NOWEIGHTS),
+                                  {}, { w.x, w.h.x });
+        MoeQKTQ moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        assert(moe.prep_sh_gu.op != 0 && !moe.sh_gu_uses_aq_in);
+        assert(moe.aq_sh_dn.op == 0 && moe.aq_sh_dn.op_f16 != 0);
+        auto k = rad_fake::kit(b, { 4 }, {});
+        RadCtx c{};
+        c.b = &b; c.batch = &k->b; c.rank = 0; c.world = 1;
+        RAD_ISSUE_N(&c, op_seed, 4, brows(w.x, 4), brows(w.h.x, 4));
+        const MoeQKTQ::Beside bs{};
+        moe.step(&c, &k->b, &bs, nullptr);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, c), "ktqi_nt_prep") == 1);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, c), KTQI_OP_ACTQ) == 1);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, c), "silu_mul") == 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
     }
 
     std::printf("  -> OK\n");
@@ -2051,6 +2199,33 @@ static void test_kernel_opts_rules() {
     assert(ktq_kernel_opts().int8_verify == 0 && ktq_kernel_opts_from(sv, "qwen35_ktq").int8_verify == 0);
     unsetenv("KTQI_INT8_VERIFY");
     unsetenv("EXL3I_INT8_VERIFY");
+    /* ABI 53 RadModelMeta::options override layering (int8-verify: auto|on|off). */
+    {
+        const RadParam p_off[] = { RAD_STR("int8-verify", "off") };
+        RadModelMeta m_off{};
+        m_off.options = p_off;
+        m_off.n_options = 1;
+        const KtqKernelOpts ov_off = ktq_kernel_opts_from(KtqKoptSurvey{}, "qwen4_ktq", &m_off);
+        assert(ov_off.int8_verify == 0 && ov_off.int8_verify_src == KTQ_KOPT_OVERRIDE);
+
+        const RadParam p_on[] = { RAD_STR("int8-verify", "on") };
+        RadModelMeta m_on{};
+        m_on.options = p_on;
+        m_on.n_options = 1;
+        const KtqKernelOpts ov_on = ktq_kernel_opts_from(sv, "qwen35_ktq", &m_on);
+        assert(ov_on.int8_verify == 1 && ov_on.int8_verify_src == KTQ_KOPT_OVERRIDE);
+
+        const RadParam p_auto[] = { RAD_STR("int8-verify", "auto") };
+        RadModelMeta m_auto{};
+        m_auto.options = p_auto;
+        m_auto.n_options = 1;
+        const KtqKernelOpts ov_auto = ktq_kernel_opts_from(sv, "qwen35_ktq", &m_auto);
+        assert(ov_auto.int8_verify == 0 && ov_auto.int8_verify_src == KTQ_KOPT_AUTO);
+
+        RadBuilder bo{};
+        const KtqKernelOpts ov_b = ktq_kernel_opts_build(&bo, &m_on, "other_ktq", false);
+        assert(ov_b.int8_verify == 1 && ov_b.int8_verify_src == KTQ_KOPT_OVERRIDE);
+    }
     std::printf("kernel options rules: ok\n");
 }
 
@@ -2507,6 +2682,69 @@ static void test_r2_audit_contracts() {
         setenv("RADIANCE_KTQ_FP8_PREFILL", "a8g128", 1);
         assert(rad::ktq::ktq_act_of("blk.0.attn_q.weight", act) == RAD_E_FORMAT);
         unsetenv("RADIANCE_KTQ_FP8_PREFILL");
+    }
+    /* Issue #554 contract: KtqAq serves mad/cub i8g128 weights with fused int8 prefill (M >= min_rows),
+     * form="f16" (M = 1..min_rows-1), op_xb == 0, and respects KTQI_I8_MIN_ROWS. */
+    {
+        using namespace rad::arch;
+        using namespace rad::ktq;
+        const int64_t K = 2048, N = 512, max_tok = 512;
+        RadEncoding enc_q{}, enc_gu{};
+        assert(ktqi_encoding_make(112, KTQI_CB_CUB, 0, N, K, &enc_q) == RAD_OK);
+        assert(ktqi_encoding_make(112, KTQI_CB_CUB, 1, 2 * N, K, &enc_gu) == RAD_OK);
+
+        setenv("RADIANCE_KTQ_PREFILL", "i8g128", 1);
+        unsetenv("KTQI_I8_MIN_ROWS");
+
+        RadBuilder b{};
+        b.encs.push_back({ "blk.0.attn_q.weight", enc_q });
+        b.encs.push_back({ "blk.0.ffn_gate_up.weight", enc_gu });
+        KtqActScope scope(nullptr, "ktq_test");
+
+        KtqDenseWeight wq{}, wgu{};
+        assert(decl_ktq_weight(&b, "blk.0.attn_q.weight", N, K, RAD_SHARD_NONE, grp_layer(0), 0, nullptr, &wq) == RAD_OK);
+        assert(decl_ktq_weight(&b, "blk.0.ffn_gate_up.weight", 2 * N, K, RAD_SHARD_NONE, grp_layer(0), 0, nullptr, &wgu) == RAD_OK);
+        assert(std::strcmp(wq.act, "i8g128") == 0 && std::strcmp(wgu.act, "i8g128") == 0);
+        assert(ktq_act_same("q_gu", 0, { &wq, &wgu }) == RAD_OK);
+
+        const rad_weight w_norm = decl_w(&b, "blk.0.norm.weight", RAD_BF16, { K }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        const rad_weight w_post = decl_w(&b, "blk.0.post.weight", RAD_BF16, { K }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        const rad_buf bx = decl_b(&b, "x", RAD_BF16, { max_tok, K });
+        const rad_buf bres = decl_b(&b, "res", RAD_BF16, { max_tok, K });
+        const rad_buf bh = decl_b(&b, "h", RAD_BF16, { max_tok, K });
+        const rad_buf by = decl_b(&b, "y", RAD_BF16, { max_tok, 2 * N });
+
+        KtqAqBuf abuf{ "aq", max_tok, ktq_aq_row_width({ { K, 3 } }), 0,
+                       "aq_xb", KTQI_AQ_XB_ISSUE_ROWS, ktq_aq_xb_row_width({ { K, 3 } }), 0,
+                       "aq_f16", 128, ktq_aq_f16_row_width({ { K, 3 } }), 0 };
+        KtqAq aq{};
+        assert(aq.declare(&b, max_tok, K, "rmsnorm", 1e-5, 1.0, RAD_BF16,
+                          { &wq, &wgu }, &abuf, bx, 0, w_norm, bh) == RAD_OK);
+        assert(aq.op != 0 && aq.op_xb == 0 && aq.op_f16 != 0);
+        assert(aq.planes == 3 && aq.min_rows == 129 && aq.f16_min_rows == 1 && aq.f16_max_rows == 128);
+        aq.declare_res(&b, bres);
+        assert(aq.op_res != 0 && aq.op_xb_res == 0 && aq.op_f16_res != 0);
+        aq.declare_sandwich(&b, &abuf, bx, bres, w_norm, w_post, 0, 1e-5, 1.0, true);
+        assert(aq.op_sw != 0 && aq.op_xb_sw == 0 && aq.op_f16_sw != 0);
+
+        KtqNtPrepBuf pbuf{ "nt_prep", max_tok, ktq_nt_prep_row_width({ { K, 3 } }), 0, 0 };
+        KtqNtPrep prep{};
+        assert(prep.declare(&b, max_tok, K, RAD_BF16, { &wq, &wgu }, &pbuf, bh, &aq) == RAD_OK);
+        assert(prep.op == 0); /* aq.op_f16 covers [1..128] */
+
+        const rad_op op_gu = decl_ktq_proj(&b, max_tok, 2 * N, K, "bf16", wgu, bh, by, &aq, 1);
+        assert(op_gu != 0);
+
+        /* KTQI_I8_MIN_ROWS=65 shifts threshold to 65 and form="f16" ceiling to 64. */
+        setenv("KTQI_I8_MIN_ROWS", "65", 1);
+        KtqAq aq65{};
+        assert(aq65.declare(&b, max_tok, K, "rmsnorm", 1e-5, 1.0, RAD_BF16,
+                            { &wq, &wgu }, &abuf, bx, 0, w_norm, bh) == RAD_OK);
+        assert(aq65.op != 0 && aq65.op_xb == 0 && aq65.min_rows == 65 &&
+               aq65.f16_min_rows == 1 && aq65.f16_max_rows == 64);
+
+        unsetenv("KTQI_I8_MIN_ROWS");
+        unsetenv("RADIANCE_KTQ_PREFILL");
     }
     std::printf("  -> OK\n");
 }
