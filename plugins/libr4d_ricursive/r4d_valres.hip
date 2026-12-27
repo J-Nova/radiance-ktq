@@ -28,12 +28,6 @@ __device__ __forceinline__ float load_lambda(const void* lam, uint32_t lam_dt) {
         : bf16_to_f32(((const uint16_t*)lam)[0]);
 }
 
-__device__ __forceinline__ uint16_t bf16_rtne_quiet(float f) {
-    const uint32_t u = __float_as_uint(f);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);
-    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
 __device__ __forceinline__ void valres_lerp_body(
     const uint16_t* vr, long long vr_ld,
     const uint16_t* nm, long long nm_ld,
@@ -52,7 +46,7 @@ __device__ __forceinline__ void valres_lerp_body(
     for (uint32_t i = threadIdx.x; i < hidden; i += kValresThreads) {
         const float a = bf16_to_f32(vr_row[i]);
         const float b = bf16_to_f32(nm_row[i]);
-        o_row[i] = bf16_rtne_quiet(a + blend * (b - a));
+        o_row[i] = f32_to_bf16_quiet(a + blend * (b - a));
     }
 }
 

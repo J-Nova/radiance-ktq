@@ -47,6 +47,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern int ktqi_ks_slices_cb_for_test(int64_t T, int64_t N, int64_t K, int m, int cb);
+extern int ktqi_plain_dec_mode(void);
+
 static int FAILS = 0, CHECKS = 0;
 static void check(int ok, const char* what) {
     ++CHECKS;
@@ -3233,6 +3236,35 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(7, 4096, 5376) == 7, "V: Gemma4-31B TP2 SWA q (4096x5376, T=7 verify) keeps min_blocks=6 -> ks=7");
         check(ktqi_ks_slices_for_test(7, 5376, 4096) == 5, "V: Gemma4-31B TP2 SWA o (5376x4096, T=7 verify) keeps min_blocks=6 -> ks=5");
         check(ktqi_ks_slices_for_test(7, 2048, 6656) == 8, "V: Muse TP2 q/gate (2048x6656, T=7 verify) keeps min_blocks=6 -> ks=8");
+        /* Issue #555: high-rate / cub decode GEMV K-split relaxation + opt-in KTQI_PLAIN_DEC mode. */
+        check(ktqi_ks_slices_cb_for_test(2, 2048, 5376, 88, KTQI_CB_MAD) == 14,
+              "V: Gemma4-31B m562 TP2 SWA k/v (2048x5376, m=88, T=2) relaxes min_blocks=3 -> ks=14 (224 WGs)");
+        check(ktqi_ks_slices_cb_for_test(4, 2048, 5376, 88, KTQI_CB_MAD) == 7,
+              "V: Gemma4-31B m562 TP2 SWA k/v (2048x5376, m=88, T=4) keeps min_blocks=6 -> ks=7");
+        check(ktqi_ks_slices_cb_for_test(4, 2048, 6656, 112, KTQI_CB_CUB) == 8,
+              "V: Muse TP2 cub q/gate (2048x6656, T=4 MTP verify) keeps min_blocks=6 -> ks=8");
+        check(ktqi_ks_slices_cb_for_test(2, 2048, 6656, 112, KTQI_CB_CUB) == 17,
+              "V: Muse TP2 cub q/gate (2048x6656, T=2 GEMV) relaxes min_blocks=3 -> ks=17 (272 WGs)");
+        check(ktqi_ks_slices_cb_for_test(7, 4096, 5376, 88, KTQI_CB_MAD) == 7,
+              "V: Gemma4-31B m562 TP2 SWA q (4096x5376, m=88, T=7, 224 WGs) keeps min_blocks=6 -> ks=7");
+        check(ktqi_ks_slices_cb_for_test(1, 512, 5376, 88, KTQI_CB_MAD) == 21,
+              "V: Gemma4-31B m562 TP2 global k (512x5376, m=88, T=1) relaxes medium min_blocks=2 -> ks=21 (84 WGs)");
+        check(ktqi_ks_slices_cb_for_test(7, 1024, 2048, 88, KTQI_CB_MAD) == 8,
+              "V: Gemma4 Assistant o/down (1024x2048, m=88, T=7) relaxes medium min_blocks=2 -> ks=8 (64 WGs)");
+        unsetenv("KTQI_PLAIN_DEC");
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_plain_dec_mode() == 0, "V: KTQI_PLAIN_DEC default NT loads (0)");
+        setenv("KTQI_PLAIN_DEC", "1", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_plain_dec_mode() == 1, "V: KTQI_PLAIN_DEC=1 enables cub plain decode loads");
+        setenv("KTQI_PLAIN_DEC", "2", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_plain_dec_mode() == 2, "V: KTQI_PLAIN_DEC=2 enables plain decode loads for cub + frac mad");
+        setenv("KTQI_PLAIN_DEC", "9", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_plain_dec_mode() == 0, "V: KTQI_PLAIN_DEC out-of-range falls back to 0");
+        unsetenv("KTQI_PLAIN_DEC");
+        ktqi_ks_env_reload_for_test();
         check(ktqi_ks_slices_for_test(1, 128, 128) == 1, "V: tiny K=128 (nkb=1) -> ks=1");
         /* Cliff-safe ks_slices: Gemma 4 12B down_proj (cbs=30, K=15360): s=17 -> 2040 waves (cliff), steps to s=16 (1920 waves). */
         check(ktqi_ks_slices_for_test(1, 3840, 15360) == 16, "V: Gemma4-12B down_proj (3840x15360) escapes 2040-wave cliff -> ks=16");
@@ -5075,6 +5107,78 @@ static void test_fp8_host(void) {
               n_fp8_gemm == 1 && last_fp8_actq.cb == KTQI_CB_CUB && last_fp8_actq.mats == 2 && last_fp8_actq.i8 == 1,
               "I8G: cub M=129 routes to fused INT8 two-pass prefill");
         free_ops(&o);
+
+        /* Issue #554: producer-packed KTQI_OPD_AQ on cub i8g128 skips fp8_actq, sets strided a_ld/sa_ld,
+         * reserves wcache pair scratch, and respects KTQI_I8_MIN_ROWS + chain=1 forwarding. */
+        {
+            const int64_t T = 256, N = 1024, K = 512, np = 3, rb = ktqi_aq_row_bytes(K, (int)np);
+            Ops oq;
+            RadParam pp[9];
+            RadTensor t7[7];
+            RadArgs a;
+            void* aq = amalloc((size_t)(T * rb));
+            make_ops(&oq, T, N, K, 112, 1, RAD_BF16);
+            memcpy(pp, params(1024, N, K, "7", "cub", "i8g128"), 6 * sizeof(RadParam));
+            pp[6] = (RadParam)RAD_INT("aq_plane", 1);
+            pp[7] = (RadParam)RAD_INT("aq_planes", np);
+            pp[8] = (RadParam)RAD_INT("wcache", 1);
+            memcpy(t7, oq.t, 6 * sizeof(RadTensor));
+            memset(&t7[6], 0, sizeof t7[6]);
+            t7[6].data = aq; t7[6].dtype = RAD_U8; t7[6].rank = 2;
+            t7[6].shape[0] = T; t7[6].shape[1] = rb; t7[6].stride[0] = rb; t7[6].stride[1] = 1;
+            memset(&a, 0, sizeof a);
+            a.p = pp; a.n_p = 8; a.t = t7; a.n_t = 7; a.world_size = 1;
+            const int64_t sb_no_wc = rf->scratch(&a);
+            a.n_p = 9;
+            const int64_t sb_wc = rf->scratch(&a);
+            check(sb_wc >= sb_no_wc, "I8G: wcache=1 scratch >= plain scratch on cub i8g128");
+            a.scratch_bytes = sb_wc;
+            oq.scratch = amalloc((size_t)sb_wc);
+            a.scratch = oq.scratch;
+            reset_calls();
+            check(rf->launch(&a, 0) == RAD_OK && n_fp8_actq == 0 && n_fp8_gemm == 1 &&
+                  (const char*)fp8_gemm_log[0].aq == (const char*)aq + K &&
+                  (const char*)fp8_gemm_log[0].sa == (const char*)aq + np * K + 4 * (K / 128) &&
+                  fp8_gemm_log[0].a_ld == rb && fp8_gemm_log[0].a_ms == K &&
+                  fp8_gemm_log[0].sa_ld == rb / 4 && fp8_gemm_log[0].sa_ms == K / 128,
+                  "I8G: cub i8g128 consumes strided producer KTQI_OPD_AQ without fp8_actq");
+            /* fp8g128 and i8g256 refuse producer RAD_U8 KTQI_OPD_AQ */
+            pp[5] = (RadParam)RAD_STR("act", "fp8g128");
+            reset_calls();
+            check(rf->launch(&a, 0) == RAD_E_SHAPE && n_fp8_gemm == 0, "FP8: fp8g128 refuses int8 KTQI_OPD_AQ");
+            pp[5] = (RadParam)RAD_STR("act", "i8g256");
+            reset_calls();
+            check(rf->launch(&a, 0) == RAD_E_SHAPE && n_fp8_gemm == 0, "I8G: i8g256 refuses g128 KTQI_OPD_AQ");
+            free(aq);
+            free_ops(&oq);
+        }
+        {
+            setenv("KTQI_I8_MIN_ROWS", "65", 1);
+            ktqi_ks_env_reload_for_test();
+            rc = run(rf, 512, 64, 512, 512, "7", 112, "cub", "i8g128", 1, RAD_BF16, -1, &o);
+            check(rc == RAD_OK && n_nt_cub == 1 && n_fp8_actq == 0,
+                  "I8G: KTQI_I8_MIN_ROWS=65 keeps M=64 on exact f16 nt_cub");
+            free_ops(&o);
+
+            Ops oc;
+            RadParam pc[7];
+            RadArgs ac;
+            make_ops(&oc, 65, 512, 512, 112, 1, RAD_BF16);
+            memcpy(pc, params(512, 512, 512, "7", "cub", "i8g128"), 6 * sizeof(RadParam));
+            pc[6] = (RadParam)RAD_INT("chain", 1);
+            memset(&ac, 0, sizeof ac);
+            ac.p = pc; ac.n_p = 7; ac.t = oc.t; ac.n_t = 6; ac.world_size = 1;
+            ac.scratch_bytes = rf->scratch(&ac);
+            oc.scratch = amalloc((size_t)ac.scratch_bytes);
+            ac.scratch = oc.scratch;
+            reset_calls();
+            check(rf->launch(&ac, 0) == RAD_OK && n_nt_cub == 0 && n_fp8_actq == 1 && n_fp8_gemm == 1 &&
+                  last_fp8_actq.i8 == 1 && last_fp8_actq.chain == 1 && fp8_gemm_log[0].chain == 1,
+                  "I8G: KTQI_I8_MIN_ROWS=65 routes M=65 chain=1 to chained INT8 two-pass");
+            free_ops(&oc);
+            unsetenv("KTQI_I8_MIN_ROWS");
+            ktqi_ks_env_reload_for_test();
+        }
     }
 
     /* Reference math check on CUB K8.0: verify i8g128 beats fp8g128 by >3x lower relative RMSE! */

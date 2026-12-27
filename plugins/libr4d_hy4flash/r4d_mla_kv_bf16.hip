@@ -179,24 +179,6 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
             for (int r = 0; r < MB; ++r) b[q][r] = kvp_ld8<VEC>(xp[r] + k0);
         }
     };
-    /* The quarter's weight fragments (the `load`'s a half) and token fragments (its b half) on
-     * their own, so that a chained launch can ask for the weight before the acquire. */
-    auto wload = [&](v8s (&a)[KC][NC], int c) {
-#pragma unroll
-        for (int q = 0; q < KC; ++q) {
-            const int k0 = 16 * (c * KC + q);
-#pragma unroll
-            for (int n = 0; n < NC; ++n) a[q][n] = kvp_wfrag<ABSORB, VEC>(wb, m.wp, o0 + 16 * n, k0, lane);
-        }
-    };
-    auto xload = [&](v8s (&b)[KC][MB], int c) {
-#pragma unroll
-        for (int q = 0; q < KC; ++q) {
-            const int k0 = 16 * (c * KC + q);
-#pragma unroll
-            for (int r = 0; r < MB; ++r) b[q][r] = kvp_ld8<VEC>(xp[r] + k0);
-        }
-    };
     auto step = [&](const v8s (&a)[KC][NC], const v8s (&b)[KC][MB]) {
 #pragma unroll
         for (int q = 0; q < KC; ++q)
@@ -213,13 +195,7 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
      * wait, exactly where the plain form's single `load` has them -- and they are this block's only
      * read there, a vector load of its two rows, so the wait is the vector-cache one: no scalar
      * load crosses it. */
-    if constexpr (CH::on) {
-        wload(a0, 0);
-        r4d_chain_wait_vec();
-        xload(b0, 0);
-    } else {
-        load(a0, b0, 0);
-    }
+    load(a0, b0, 0);
 #pragma unroll 1
     for (int c = 0; c < NCH; c += 2) {
         load(a1, b1, c + 1);
@@ -362,7 +338,7 @@ template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, typename C
 __global__ __launch_bounds__(ABSORB ? NW * 32 : kvp_threads(false)) void kv_project_wmma(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ g, uint16_t* __restrict__ y, KvProjectMeta m) {
-    if constexpr (CH::on) r4d_chain_flush_scalar();
+    if constexpr (CH::on) r4d_chain_wait_vec();
     kvp_body<ABSORB, MB, NC, VEC, GATE, ROT, CH, NW>(x, w, g, y, m);
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -568,23 +544,6 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
             for (int r = 0; r < MB; ++r) b[qq][r] = kvp_ld8<true>(xp[r] + k0);
         }
     };
-    /* kvp_body's wload / xload, over one column tile a wave: the weight's fragments of the first
-     * chunk on their own, so a chained launch can ask for them before the acquire. */
-    auto wload = [&](v8s (&a)[KC], int c) {
-#pragma unroll
-        for (int qq = 0; qq < KC; ++qq) {
-            const int k0 = 16 * (c * KC + qq);
-            a[qq] = kvp_wfrag<false, true>(wb, m.wp, o0, k0, lane);
-        }
-    };
-    auto xload = [&](v8s (&b)[KC][MB], int c) {
-#pragma unroll
-        for (int qq = 0; qq < KC; ++qq) {
-            const int k0 = 16 * (c * KC + qq);
-#pragma unroll
-            for (int r = 0; r < MB; ++r) b[qq][r] = kvp_ld8<true>(xp[r] + k0);
-        }
-    };
     auto step = [&](const v8s (&a)[KC], const v8s (&b)[KC][MB]) {
 #pragma unroll
         for (int qq = 0; qq < KC; ++qq)
@@ -594,13 +553,7 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
     /* Chained, the weight's first chunk goes out before the acquire and the tokens' after it, as
      * kvp_body's do (a static weight's bytes; see the note there), and for the same reason the wait
      * is the vector-cache one. */
-    if constexpr (CH::on) {
-        wload(a0, 0);
-        r4d_chain_wait_vec();
-        xload(b0, 0);
-    } else {
-        load(a0, b0, 0);
-    }
+    load(a0, b0, 0);
 #pragma unroll 1
     for (int c = 0; c < NCH; c += 2) {
         load(a1, b1, c + 1);
@@ -672,7 +625,7 @@ template <int MB, typename CH>
 __global__ __launch_bounds__(kQThreads) void kv_expand_gate_quant(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ g,
     signed char* __restrict__ q, float* __restrict__ sc, uint16_t* __restrict__ y, KvQuantMeta m) {
-    if constexpr (CH::on) r4d_chain_flush_scalar();
+    if constexpr (CH::on) r4d_chain_wait_vec();
     kvq_body<MB, CH>(x, w, g, q, sc, y, m);
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -748,35 +701,6 @@ int kvp_pick(RadStream s, unsigned heads, int mb, bool vec, bool chain, bool sta
         }
     }
     return R4D_NO(RAD_E_INVAL);
-}
-
-// One thread a chunk of C elements (8 for 16-byte accesses, 1 otherwise) of one (row, head): the
-// k row's chunks, kvb's then k_rope's, then the v row's.
-template <int C>
-__global__ __launch_bounds__(256) void kv_split_kernel(
-    const uint16_t* __restrict__ kvb, const uint16_t* __restrict__ kr, uint16_t* __restrict__ k,
-    uint16_t* __restrict__ v, uint32_t N, uint32_t heads, uint32_t kd, uint32_t vd, uint32_t rd,
-    uint64_t bp, uint64_t rp, uint64_t kp, uint64_t vp) {
-    const uint32_t kc = (kd + rd) / C, vc = vd / C, per = kc + vc;
-    const uint64_t g = (uint64_t)blockIdx.x * 256u + threadIdx.x;
-    if (g >= (uint64_t)N * heads * per) return;
-    const uint64_t rh = g / per;
-    const uint32_t c = (uint32_t)(g % per), h = (uint32_t)(rh % heads);
-    const uint64_t i = rh / heads;
-    const uint16_t* src = kvb + i * bp + (uint64_t)h * (kd + vd);
-    uint16_t* dst;
-    const uint16_t* from;
-    if (c < kc) {
-        const uint32_t e = c * C;
-        dst = k + i * kp + (uint64_t)h * (kd + rd) + e;
-        from = e < kd ? src + e : kr + i * rp + (e - kd);
-    } else {
-        const uint32_t e = (c - kc) * C;
-        dst = v + i * vp + (uint64_t)h * vd + e;
-        from = src + kd + e;
-    }
-    if (C == 8) *(uint4*)dst = *(const uint4*)from;
-    else        *dst = *from;
 }
 
 }  // namespace
@@ -911,46 +835,4 @@ extern "C" int r4d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
                         (signed char*)q->data, (float*)sc->data, yp, m);
     return R4D_EMIT(s, (kv_expand_gate_quant<1, R4dUnchained>), grid, dim3(kQThreads), 0, xp, wp, gp,
                     (signed char*)q->data, (float*)sc->data, yp, m);
-}
-
-extern "C" int r4d_rad_mla_kv_split(const RadArgs* a, RadStream s) {
-    const RadTensor *kvb = r4d_opt(a, 0), *kr = r4d_opt(a, 1), *k = r4d_opt(a, 2),
-                    *v = r4d_opt(a, 3);
-    if (!kvb || !kr || !k || !v) return R4D_NO(RAD_E_INVAL);
-    if (kvb->dtype != RAD_BF16 || kr->dtype != RAD_BF16 || k->dtype != RAD_BF16 ||
-        v->dtype != RAD_BF16)
-        return R4D_NO(RAD_E_DTYPE);
-    const long long H = r4d_geti_or(a, "heads", 0), kd = r4d_geti_or(a, "k_dim", 0),
-                    vd = r4d_geti_or(a, "v_dim", 0), rd = r4d_geti_or(a, "rope_dim", 0);
-    long long kd_vd = 0, kd_rd = 0, h_kdvd = 0, h_kdrd = 0, h_vd = 0, kdrdvd = 0;
-    if (H < 1 || kd < 1 || vd < 1 || rd < 1 ||
-        !r4d_add_ok(kd, vd, &kd_vd) || !r4d_add_ok(kd, rd, &kd_rd) ||
-        !r4d_add_ok(kd_vd, rd, &kdrdvd) ||
-        !r4d_mul_ok(H, kd_vd, &h_kdvd) || !r4d_mul_ok(H, kd_rd, &h_kdrd) ||
-        !r4d_mul_ok(H, vd, &h_vd))
-        return R4D_NO(RAD_E_SHAPE);
-    long long N = 0, Nr = 0, Nk = 0, Nv = 0;
-    const long long bp = r4d_rows_pitch(kvb, h_kdvd, &N), rp = r4d_rows_pitch(kr, rd, &Nr),
-                    kp = r4d_rows_pitch(k, h_kdrd, &Nk),
-                    vp = r4d_rows_pitch(v, h_vd, &Nv);
-    if (bp < 0 || rp < 0 || kp < 0 || vp < 0) return R4D_NO(RAD_E_STRIDE);
-    if (N < 1 || Nr != N || Nk != N || Nv != N ||
-        !r4d_u32_ok(N) || !r4d_u32_ok(H) || !r4d_u32_ok(kd) || !r4d_u32_ok(vd) || !r4d_u32_ok(rd))
-        return R4D_NO(RAD_E_SHAPE);
-    const bool vec = kd % 8 == 0 && vd % 8 == 0 && rd % 8 == 0 && bp % 8 == 0 && rp % 8 == 0 &&
-                     kp % 8 == 0 && vp % 8 == 0 && r4d_aligned(kvb->data, 16) &&
-                     r4d_aligned(kr->data, 16) && r4d_aligned(k->data, 16) &&
-                     r4d_aligned(v->data, 16);
-    const long long per = kdrdvd / (vec ? 8 : 1);
-    long long total_ll = 0;
-    if (!r4d_mul3_ok(N, H, per, &total_ll)) return R4D_NO(RAD_E_SHAPE);
-    const unsigned long long blocks = (unsigned long long)(1 + (total_ll - 1) / 256);
-    if (blocks > 0x7fffffffull) return R4D_NO(RAD_E_SHAPE);
-#define R4D_KVS(C)                                                                               \
-    R4D_EMIT(s, (kv_split_kernel<C>), dim3((uint32_t)blocks), dim3(256), 0,                      \
-             (const uint16_t*)kvb->data, (const uint16_t*)kr->data, (uint16_t*)k->data,         \
-             (uint16_t*)v->data, (uint32_t)N, (uint32_t)H, (uint32_t)kd, (uint32_t)vd,           \
-             (uint32_t)rd, (uint64_t)bp, (uint64_t)rp, (uint64_t)kp, (uint64_t)vp)
-    return vec ? R4D_KVS(8) : R4D_KVS(1);
-#undef R4D_KVS
 }

@@ -1151,18 +1151,17 @@ struct Dfly {
                     if (!q_flat) return RAD_E_INVAL;
                 }
                 d.op_qsplit = (sec && *sec)
-                    ? mk(b, "q_split_rope",
-                         { RAD_RANGE("M", 1, Md), RAD_INT("n_head", H), RAD_INT("nope_dim", N),
-                           RAD_INT("rotary_dim", RO), RAD_F64("theta", s.theta_sparse),
-                           RAD_F64("scale", 1.0), RAD_STR("mode", "imrope_gptj"),
-                           RAD_STR("sections", sec) },
-                         {}, { q_flat }, { q_nope, q_rope })
-                    : mk(b, "q_split_rope",
-                         { RAD_RANGE("M", 1, Md), RAD_INT("n_head", H), RAD_INT("nope_dim", N),
-                           RAD_INT("rotary_dim", RO), RAD_F64("theta", s.theta_sparse),
-                           RAD_F64("scale", 1.0), RAD_STR("mode", "gptj") },
-                         {}, { q_flat }, { q_nope, q_rope });
-                d.op_qsplit = optional_op(b, d.op_qsplit);
+                    ? mk_opt(b, "q_split_rope",
+                             { RAD_RANGE("M", 1, Md), RAD_INT("n_head", H), RAD_INT("nope_dim", N),
+                               RAD_INT("rotary_dim", RO), RAD_F64("theta", s.theta_sparse),
+                               RAD_F64("scale", 1.0), RAD_STR("mode", "imrope_gptj"),
+                               RAD_STR("sections", sec) },
+                             {}, { q_flat }, { q_nope, q_rope })
+                    : mk_opt(b, "q_split_rope",
+                             { RAD_RANGE("M", 1, Md), RAD_INT("n_head", H), RAD_INT("nope_dim", N),
+                               RAD_INT("rotary_dim", RO), RAD_F64("theta", s.theta_sparse),
+                               RAD_F64("scale", 1.0), RAD_STR("mode", "gptj") },
+                             {}, { q_flat }, { q_nope, q_rope });
             }
             d.q_b_out = d.op_qsplit ? q_flat : q;
             RAD_ARCH_TRY(predecl_dfly(d.p_qb, ln + ".attn_q_b", H * Q, s.q_lora, RAD_SHARD_ROW));
@@ -1216,27 +1215,25 @@ struct Dfly {
              * late store's. */
             if (cache_row_on() && !taps_on() && !break_store_late &&
                 rad_op_declared(b, "mla_row_norm_rope_store")) {
-                rad_op h = (sec && *sec)
-                    ? mk(b, "mla_row_norm_rope_store",
-                         { RAD_RANGE("M", 1, Md), RAD_INT("latent", L), RAD_INT("rope_dim", RO),
-                           RAD_F64("eps", dfly_eps), RAD_F64("theta", s.theta_sparse),
-                           RAD_F64("scale", 1.0), RAD_STR("mode", "imrope_gptj"),
-                           RAD_STR("sections", sec), RAD_INT("block_size", s.ix_pool),
-                           RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", kq8 ? kv_dt : "bf16") },
-                         { d.kv_norm }, { row }, { row })
-                    : mk(b, "mla_row_norm_rope_store",
-                         { RAD_RANGE("M", 1, Md), RAD_INT("latent", L), RAD_INT("rope_dim", RO),
-                           RAD_F64("eps", dfly_eps), RAD_F64("theta", s.theta_sparse),
-                           RAD_F64("scale", 1.0), RAD_STR("mode", "gptj"),
-                           RAD_INT("block_size", s.ix_pool), RAD_STR("dtype", "bf16"),
-                           RAD_STR("kv_dtype", kq8 ? kv_dt : "bf16") },
-                         { d.kv_norm }, { row }, { row });
-                if (const rad_op hr = optional_op(b, h)) d.op_row_q = hr;
+                d.op_row_q = (sec && *sec)
+                    ? mk_opt(b, "mla_row_norm_rope_store",
+                             { RAD_RANGE("M", 1, Md), RAD_INT("latent", L), RAD_INT("rope_dim", RO),
+                               RAD_F64("eps", dfly_eps), RAD_F64("theta", s.theta_sparse),
+                               RAD_F64("scale", 1.0), RAD_STR("mode", "imrope_gptj"),
+                               RAD_STR("sections", sec), RAD_INT("block_size", s.ix_pool),
+                               RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", kq8 ? kv_dt : "bf16") },
+                             { d.kv_norm }, { row }, { row })
+                    : mk_opt(b, "mla_row_norm_rope_store",
+                             { RAD_RANGE("M", 1, Md), RAD_INT("latent", L), RAD_INT("rope_dim", RO),
+                               RAD_F64("eps", dfly_eps), RAD_F64("theta", s.theta_sparse),
+                               RAD_F64("scale", 1.0), RAD_STR("mode", "gptj"),
+                               RAD_INT("block_size", s.ix_pool), RAD_STR("dtype", "bf16"),
+                               RAD_STR("kv_dtype", kq8 ? kv_dt : "bf16") },
+                             { d.kv_norm }, { row }, { row });
             }
-            const char* dfly_stream_op = kq8 ? "hy4_kv_store_streamed" : "kv_store_streamed";
-            if (rad_op_declared(b, dfly_stream_op))
+            if (rad_op_declared(b, "kv_store_streamed"))
                 d.op_store_stream = kq8
-                    ? mk(b, "hy4_kv_store_streamed",
+                    ? mk(b, "kv_store_streamed",
                          { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
                            RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
                            RAD_STR("kv_dtype", kv_dt), RAD_INT("rope_dim", RO) },
@@ -1289,12 +1286,11 @@ struct Dfly {
                            {}, { ao, gt }, { ag });
             const char* eg = std::getenv("RADIANCE_HY4_EXPAND_GATE");
             if (!(eg && !std::strcmp(eg, "0")) && rad_op_declared(b, "mla_expand_gate")) {
-                d.op_expand_gate = optional_op(
-                    b, mk(b, "mla_expand_gate",
-                          { RAD_RANGE("M", 1, Md), RAD_INT("heads", H), RAD_INT("k_dim", N),
-                            RAD_INT("v_dim", VD), RAD_INT("latent_dim", L),
-                            RAD_STR("dtype", "bf16") },
-                          { d.kv_b }, { lat, gt }, { ag }));
+                d.op_expand_gate = mk_opt(b, "mla_expand_gate",
+                                          { RAD_RANGE("M", 1, Md), RAD_INT("heads", H),
+                                            RAD_INT("k_dim", N), RAD_INT("v_dim", VD),
+                                            RAD_INT("latent_dim", L), RAD_STR("dtype", "bf16") },
+                                          { d.kv_b }, { lat, gt }, { ag });
             }
             RAD_ARCH_TRY(predecl_dfly(d.p_out, ln + ".attn_output", E, H * VD, RAD_SHARD_COL));
             if (d.p_out.lin.is_ktq()) {
@@ -1319,13 +1315,12 @@ struct Dfly {
                 (H * VD) % d.p_out.lin.g8 == 0 &&
                 fuse_on("RADIANCE_HY4_FUSE_EXPAND_QUANT") &&
                 rad_op_declared(b, "mla_expand_gate_had_quant_i8g")) {
-                d.op_expand_q = mk(b, "mla_expand_gate_had_quant_i8g",
-                                   { RAD_RANGE("M", 1, std::min(Md, kFuseRows)),
-                                     RAD_INT("heads", H), RAD_INT("k_dim", N),
-                                     RAD_INT("v_dim", VD), RAD_INT("latent_dim", L),
-                                     RAD_INT("group", d.p_out.lin.g8), RAD_STR("dtype", "bf16") },
-                                   { d.kv_b }, { lat, gt }, { d.p_out.lin.q8, d.p_out.lin.s8 });
-                d.op_expand_q = optional_op(b, d.op_expand_q);
+                d.op_expand_q = mk_opt(b, "mla_expand_gate_had_quant_i8g",
+                                       { RAD_RANGE("M", 1, std::min(Md, kFuseRows)),
+                                         RAD_INT("heads", H), RAD_INT("k_dim", N),
+                                         RAD_INT("v_dim", VD), RAD_INT("latent_dim", L),
+                                         RAD_INT("group", d.p_out.lin.g8), RAD_STR("dtype", "bf16") },
+                                       { d.kv_b }, { lat, gt }, { d.p_out.lin.q8, d.p_out.lin.s8 });
             }
             RAD_ARCH_TRY(d.t_oproj.declare(b, nm, Md, "dfly.attn_o_proj", li, RAD_BF16, E, o));
             if (d.post) d.op_post = decl_rmsnorm(b, Md, E, dfly_eps, d.post_norm, o, y);
@@ -1353,24 +1348,24 @@ struct Dfly {
             if ((s.world == 2 || s.world == 4) && E <= 28672 && !taps_on() && fused_quant_on() &&
                 d.op_ffn_norm_q) {
                 if (!d.post && rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
-                    d.op_ar_ffn_norm_q = optional_op(
-                        b, mk(b, "ar_rmsnorm_had_quant_i8g",
-                              { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
-                                RAD_F64("eps", dfly_eps), RAD_INT("group", d.p_gu.lin.g8),
-                                RAD_INT("world_size", s.world), RAD_STR("dtype", "bf16"),
-                                RAD_INT("wire", 0) },
-                              { d.ffn_norm }, { o, x },
-                              { o, x, d.p_gu.lin.q8, d.p_gu.lin.s8, xn }));
+                    d.op_ar_ffn_norm_q = mk_opt(
+                        b, "ar_rmsnorm_had_quant_i8g",
+                        { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
+                          RAD_F64("eps", dfly_eps), RAD_INT("group", d.p_gu.lin.g8),
+                          RAD_INT("world_size", s.world), RAD_STR("dtype", "bf16"),
+                          RAD_INT("wire", 0) },
+                        { d.ffn_norm }, { o, x },
+                        { o, x, d.p_gu.lin.q8, d.p_gu.lin.s8, xn });
                 } else if (d.post && rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) {
-                    d.op_ar_ffn_norm_q = optional_op(
-                        b, mk(b, "ar_rmsnorm_post_had_quant_i8g",
-                              { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
-                                RAD_F64("eps", dfly_eps), RAD_F64("post_eps", dfly_eps),
-                                RAD_INT("group", d.p_gu.lin.g8),
-                                RAD_INT("world_size", s.world), RAD_STR("dtype", "bf16"),
-                                RAD_INT("wire", 0) },
-                              { d.ffn_norm, d.post_norm }, { o, x },
-                              { o, x, d.p_gu.lin.q8, d.p_gu.lin.s8, xn }));
+                    d.op_ar_ffn_norm_q = mk_opt(
+                        b, "ar_rmsnorm_post_had_quant_i8g",
+                        { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
+                          RAD_F64("eps", dfly_eps), RAD_F64("post_eps", dfly_eps),
+                          RAD_INT("group", d.p_gu.lin.g8),
+                          RAD_INT("world_size", s.world), RAD_STR("dtype", "bf16"),
+                          RAD_INT("wire", 0) },
+                        { d.ffn_norm, d.post_norm }, { o, x },
+                        { o, x, d.p_gu.lin.q8, d.p_gu.lin.s8, xn });
                 }
             }
             d.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, Md), RAD_INT("n", F), RAD_STR("dtype", "bf16") },
@@ -1388,12 +1383,11 @@ struct Dfly {
             if (fused_quant_on() && qplans(d.p_down) &&
                 d.p_down.lin.form.rot && d.p_down.lin.g8 == RAD_FP8_BLOCK &&
                 F % d.p_down.lin.g8 == 0 && rad_op_declared(b, "gated_had_quant_i8g")) {
-                d.op_gated = mk(b, "gated_had_quant_i8g",
-                                { RAD_RANGE("M", 1, Md), RAD_INT("n", F),
-                                  RAD_INT("group", d.p_down.lin.g8), RAD_STR("dtype", "bf16"),
-                                  RAD_STR("act", "silu") },
-                                {}, { ffgu }, { d.p_down.lin.q8, d.p_down.lin.s8 });
-                d.op_gated = optional_op(b, d.op_gated);
+                d.op_gated = mk_opt(b, "gated_had_quant_i8g",
+                                    { RAD_RANGE("M", 1, Md), RAD_INT("n", F),
+                                      RAD_INT("group", d.p_down.lin.g8), RAD_STR("dtype", "bf16"),
+                                      RAD_STR("act", "silu") },
+                                    {}, { ffgu }, { d.p_down.lin.q8, d.p_down.lin.s8 });
                 if (d.op_gated && qplans(d.p_gu) && d.p_gu.lin.i8 && d.p_gu.lin.i8_rot &&
                     F % d.p_gu.lin.g8 == 0 && d.p_gu.lin.g8 == RAD_FP8_BLOCK &&
                     rad_op_declared(b, "gemm_nt_q_gated")) {
@@ -1452,11 +1446,10 @@ struct Dfly {
          * serves add_rmsnorm (byte-identical to the add and the norm on both outputs, radiance:docs/OPS.md):
          * this norm feeds no quantiser, so nothing else can take it in. */
         if (!taps_on() && rad_op_declared(b, "add_rmsnorm")) {
-            op_final_add = mk(b, "add_rmsnorm",
-                              { RAD_RANGE("M", 1, Md), RAD_INT("n", E), RAD_F64("eps", dfly_eps),
-                                RAD_STR("dtype", "bf16") },
-                              { out_norm }, { x, y }, { x, z });
-            op_final_add = optional_op(b, op_final_add);
+            op_final_add = mk_opt(b, "add_rmsnorm",
+                                  { RAD_RANGE("M", 1, Md), RAD_INT("n", E), RAD_F64("eps", dfly_eps),
+                                    RAD_STR("dtype", "bf16") },
+                                  { out_norm }, { x, y }, { x, z });
             if (op_final_add) {
                 op_final = 0;
                 if (!lay.empty()) lay.back().op_add2 = 0;   /* the add moved into the norm */
@@ -1471,14 +1464,14 @@ struct Dfly {
                 Layer& d = lay[(size_t)i];
                 Layer& nxt = lay[(size_t)(i + 1)];
                 if (!nxt.op_attn_norm_q) continue;
-                d.op_ar_next_norm_q = optional_op(
-                    b, mk(b, "ar_rmsnorm_had_quant_i8g",
-                          { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
-                            RAD_F64("eps", dfly_eps), RAD_INT("group", nxt.p_qa.lin.g8),
-                            RAD_INT("world_size", s.world), RAD_STR("dtype", "bf16"),
-                            RAD_INT("wire", 0) },
-                          { nxt.attn_norm }, { y, x },
-                          { y, x, nxt.p_qa.lin.q8, nxt.p_qa.lin.s8, xn }));
+                d.op_ar_next_norm_q = mk_opt(
+                    b, "ar_rmsnorm_had_quant_i8g",
+                    { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
+                      RAD_F64("eps", dfly_eps), RAD_INT("group", nxt.p_qa.lin.g8),
+                      RAD_INT("world_size", s.world), RAD_STR("dtype", "bf16"),
+                      RAD_INT("wire", 0) },
+                    { nxt.attn_norm }, { y, x },
+                    { y, x, nxt.p_qa.lin.q8, nxt.p_qa.lin.s8, xn });
             }
         }
 
@@ -1536,8 +1529,11 @@ struct Dfly {
         auto init_persist_aq = [&](const char* tag, int64_t rows, int64_t K_in, int max_planes,
                                    rad::ktq::KtqAqBuf& ab, rad::ktq::KtqNtPrepBuf* pb,
                                    bool need_a8, bool need_f16, bool need_prep) -> int {
-            const int64_t f16_cap = std::max<int64_t>(rad::ktq::ktq_aq_f16_max_rows(),
-                                                      (int64_t)(KTQI_FP8_MIN_ROWS - 1));
+            int64_t f16_cap = std::max<int64_t>(rad::ktq::ktq_aq_f16_max_rows(),
+                                                (int64_t)(KTQI_FP8_MIN_ROWS - 1));
+#ifdef KTQI_I8_MIN_ROWS
+            f16_cap = std::max<int64_t>(f16_cap, (int64_t)(KTQI_I8_MIN_ROWS - 1));
+#endif
             if (need_a8) {
                 ab.name = nm.f("%s_aq", tag);
                 ab.rows = rows;
@@ -1667,10 +1663,10 @@ struct Dfly {
                                   { token }, { prev }, { pe });
                 st.op_en = decl_rmsnorm(b, S, E, dfly_eps, c_enorm, pe, ccat);
                 if (want_silu_split)
-                    st.op_silu_split = optional_op(
-                        b, mk(b, "silu_mul_split",
-                              { RAD_RANGE("M", 1, S), RAD_INT("n", Cw), RAD_STR("dtype", "bf16") },
-                              {}, { cg, cup }, { cff }));
+                    st.op_silu_split = mk_opt(
+                        b, "silu_mul_split",
+                        { RAD_RANGE("M", 1, S), RAD_INT("n", Cw), RAD_STR("dtype", "bf16") },
+                        {}, { cg, cup }, { cff });
                 if (!st.op_silu_split) {
                     if (!cgu) {
                         cgu = bf("chain_gate_up", { S, 2 * Cw });
@@ -1693,21 +1689,21 @@ struct Dfly {
                 }
                 if (want_lc_fused) {
                     if (s.world > 1)
-                        st.op_lc_fused = optional_op(
-                            b, mk(b, "logits_gemm_k128_scale_add_topk",
-                                  { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr),
-                                    RAD_INT("n_embd", lc_rank), RAD_INT("R", R),
-                                    RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "bf16") },
-                                  { lc_out, st.c_slot_scale_k }, { lc_low, logits },
-                                  { cidx, cval, pairs }));
+                        st.op_lc_fused = mk_opt(
+                            b, "logits_gemm_k128_scale_add_topk",
+                            { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr),
+                              RAD_INT("n_embd", lc_rank), RAD_INT("R", R),
+                              RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "bf16") },
+                            { lc_out, st.c_slot_scale_k }, { lc_low, logits },
+                            { cidx, cval, pairs });
                     else
-                        st.op_lc_fused = optional_op(
-                            b, mk(b, "logits_gemm_k128_scale_add_topk",
-                                  { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr),
-                                    RAD_INT("n_embd", lc_rank), RAD_INT("R", R),
-                                    RAD_STR("dtype", "bf16") },
-                                  { lc_out, st.c_slot_scale_k }, { lc_low, logits },
-                                  { cidx, cval }));
+                        st.op_lc_fused = mk_opt(
+                            b, "logits_gemm_k128_scale_add_topk",
+                            { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr),
+                              RAD_INT("n_embd", lc_rank), RAD_INT("R", R),
+                              RAD_STR("dtype", "bf16") },
+                            { lc_out, st.c_slot_scale_k }, { lc_low, logits },
+                            { cidx, cval });
                 }
                 if (!st.op_lc_fused) {
                     RAD_ARCH_TRY(ensure_lc_unfused());
@@ -1764,16 +1760,15 @@ struct Dfly {
                  * otherwise. */
                 if (rad_op_declared(b, "cast_row_topk")) {
                     if (s.world > 1)
-                        st.op_ctopk = mk(b, "cast_row_topk",
-                                         { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
-                                           RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "f32") },
-                                         {}, { logits }, { cidx, cval, pairs });
+                        st.op_ctopk = mk_opt(b, "cast_row_topk",
+                                             { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
+                                               RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "f32") },
+                                             {}, { logits }, { cidx, cval, pairs });
                     else
-                        st.op_ctopk = mk(b, "cast_row_topk",
-                                         { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
-                                           RAD_STR("dtype", "f32") },
-                                         {}, { logits }, { cidx, cval });
-                    st.op_ctopk = optional_op(b, st.op_ctopk);
+                        st.op_ctopk = mk_opt(b, "cast_row_topk",
+                                             { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
+                                               RAD_STR("dtype", "f32") },
+                                             {}, { logits }, { cidx, cval });
                 }
                 if (!st.op_ctopk) {
                     if (!lbf) {
@@ -1929,11 +1924,10 @@ struct Dfly {
                                   rad_weight gain, rad_buf in, rad_buf out, rad_buf q8,
                                   rad_buf s8, int64_t grp) {
         if (!rad_op_declared(b, "rmsnorm_had_quant_i8g")) return 0;
-        rad_op h = mk(b, "rmsnorm_had_quant_i8g",
+        return mk_opt(b, "rmsnorm_had_quant_i8g",
                       { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
                         RAD_INT("group", grp), RAD_STR("dtype", "bf16") },
                       { gain }, { in }, { q8, s8, out });
-        return optional_op(b, h);
     }
     /* Whether `p` quantises its input itself (an int8 plan of its own, not a fed one), into the
      * pair a fused producer can write instead. */
@@ -2107,7 +2101,9 @@ struct Dfly {
                     RAD_ISSUE_N(c, d.op_store_stream, M, bcol(row, 0, half, M),
                                 bcol(row, half, half, M), slots, kv_cache(kvg, d.kvl),
                                 praw(S.res, RAD_I32, S.blocks),
-                                praw2(S.host, RAD_U8, S.blocks, S.bbytes));
+                                praw2(S.host, RAD_U8, S.blocks, S.bbytes),
+                                (staged || !S.slot_block || S.slots <= 0)
+                                    ? RAD_NONE : praw(S.slot_block, RAD_I32, S.slots));
                     if (staged)
                         RAD_ISSUE_N(c, d.op_store, M, bcol(row, 0, half, M), bcol(row, half, half, M),
                                     slots, kv_cache(kvg, d.kvl));

@@ -106,7 +106,7 @@ RadTensor make_t(void* data, uint32_t dt, std::initializer_list<int64_t> sh) {
  * Test 1 & 2: attn_qsa_pair_ghq (gqa=8) and attn_qsa_quad_ghq (gqa=4)
  * ============================================================================ */
 void test_attn_qsa(const RadKernelInfo* k, int gqa, int num_seqs, int n_head, int n_pool_blocks,
-                   int max_blocks, uint32_t seed, const char* tag) {
+                   int max_blocks, uint32_t seed, const char* tag, bool chain = false) {
     constexpr int HD   = 256;
     constexpr int BS   = 4;
     constexpr int ROWB = 2 * HD + 4;
@@ -245,8 +245,9 @@ void test_attn_qsa(const RadKernelInfo* k, int gqa, int num_seqs, int n_head, in
         RAD_F64("scale", (double)scale), RAD_INT("max_ctx", max_blocks * BS),
         RAD_INT("n_head", n_head), RAD_INT("max_seqs", num_seqs),
         RAD_INT("group", 128), RAD_STR("act", "sigmoid"),
+        RAD_INT("chain", chain ? 1 : 0),
     };
-    RadArgs a{ ops, 11, ps, 14, nullptr, 0 };
+    RadArgs a{ ops, 11, ps, 15, nullptr, 0 };
     const int64_t need = k->scratch(&a);
     if (need > 0) {
         hip_ok(hipMalloc(&d_scr, (size_t)need), "malloc scr");
@@ -461,11 +462,13 @@ int main(int argc, char** argv) {
     }
 
     test_attn_qsa(k8, 8, 37, 16, 160, 24, 101u, "attn_pair_tp1_odd37");
+    test_attn_qsa(k8, 8, 37, 16, 160, 24, 101u, "attn_pair_tp1_odd37_chain", true);
     test_attn_qsa(k8, 8, 34, 8,  160, 24, 202u, "attn_pair_tp2_34");
     test_attn_qsa(k8, 8, 5,  16, 160, 24, 303u, "attn_split_tp1_5");
     test_attn_qsa(k8, 8, 3,  8,  160, 24, 404u, "attn_split_tp2_3");
 
     test_attn_qsa(k4, 4, 37, 4,  160, 24, 505u, "attn_quad_tp4_37_rem1");
+    test_attn_qsa(k4, 4, 37, 4,  160, 24, 505u, "attn_quad_tp4_37_rem1_chain", true);
     test_attn_qsa(k4, 4, 38, 4,  160, 24, 606u, "attn_quad_tp4_38_rem2");
     test_attn_qsa(k4, 4, 39, 4,  160, 24, 707u, "attn_quad_tp4_39_rem3");
     test_attn_qsa(k4, 4, 64, 4,  160, 24, 808u, "attn_quad_tp4_64");

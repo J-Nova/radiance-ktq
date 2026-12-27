@@ -3,8 +3,8 @@
 # libr4d_hy4flash -- RDNA 4 (gfx12xx) OOT delta kernel library for Hy4-flash.
 #
 # Stock Radiance v2.13.0 libr4d.so, libgeneric.so, and libavx.so serve baseline Hy4-flash ops.
-# This plugin builds 12 HIP units serving 21 op schemas and 24 base device rows (+ 2 host-mailbox
-# collective twins = 26 total rows): pure OOT delta kernels at R4D_PRIO_ONLY (50) and upgraded
+# This plugin builds 12 HIP units serving 20 op schemas and 23 base device rows (+ 2 host-mailbox
+# collective twins = 25 total rows): pure OOT delta kernels at R4D_PRIO_ONLY (50) and upgraded
 # RDNA 4 Hy4/Hy4.1-flash overrides (MLA sink/KV, DFly2.1, TP4 AR iHC junction) at R4D_PRIO_HY4 (600).
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
@@ -87,7 +87,7 @@ if(R4D_BUILD_HIP)
     # Cast + row_topk + keyed buffer helper
     "r4d_rowtopk_bf16|"
     "r4d_keyed|"
-    # Engram dequant, small-group FP8 quant, rotated FP8 quant
+    # Engram dequant and small-group FP8 quant
     "r4d_quant_act_fp8|"
     # DFly2.1 32-thread dfly_sel and aligned q_split_rope
     "r4d_dfly|"

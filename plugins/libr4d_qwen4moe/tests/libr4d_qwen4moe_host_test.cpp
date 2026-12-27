@@ -167,7 +167,9 @@ TEST(all_kernel_rows_have_level2_chaining_and_proper_flags) {
         CHECK(k->launch != nullptr);
         CHECK(k->opd_shape != nullptr);
         CHECK_EQ(rad_kernel_chain(i), 2);
-        CHECK_EQ(k->priority, (int)R4D_PRIO_ONLY);
+        const int exp_prio = (std::strcmp(k->name, "qsa_score_bf16_h16") == 0)
+                                 ? (int)R4D_PRIO_QWEN4 : (int)R4D_PRIO_ONLY;
+        CHECK_EQ(k->priority, exp_prio);
         const bool is_ar      = (std::strncmp(k->name, "ar_", 3) == 0);
         const bool is_gwr     = (std::strncmp(k->name, "gather_hc_write_read", 20) == 0);
         const bool is_rgts    = (std::strcmp(k->name, "router_gemm_topk_scatter_f32") == 0);

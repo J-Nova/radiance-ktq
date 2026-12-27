@@ -176,6 +176,45 @@ extern "C" int r4d_shape_kv_store_streamed(const RadParam* p, int n_p, int opera
         opd(KV, 1, kvh, bs, rowe),
         opd_idx(1, 0, 1, 0),
         opd((uint32_t)RAD_U8, 1, row),
+        opd_idx(1, 0, 1, 0),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_mla_row_norm_rope_store(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t L  = pi(p, n_p, "latent");
+    const int64_t R  = pi(p, n_p, "rope_dim");
+    const int64_t bs = pi(p, n_p, "block_size");
+    const char* mode = r4d_pgets(p, n_p, "mode");
+    const char* sec  = r4d_pgets(p, n_p, "sections");
+    if (M <= 0 || M > 65535 || L < 8 || R < 2 || (R & 1) || ((L + R) & 1) || bs <= 0 ||
+        !mode || (std::strcmp(mode, "gptj") && std::strcmp(mode, "imrope_gptj")))
+        return RAD_E_UNSUPPORTED;
+    int n_sec = 0;
+    for (const char* q = sec; q && *q;) {
+        char* e = nullptr;
+        const long long v = std::strtoll(q, &e, 10);
+        if (e == q || v <= 0 || ++n_sec > 3) return RAD_E_UNSUPPORTED;
+        q = e;
+    }
+    const bool multi = !std::strcmp(mode, "imrope_gptj");
+    if (multi && n_sec != 3) return RAD_E_UNSUPPORTED;
+    const uint32_t KV = dt_act(p, n_p, "kv_dtype");
+    if (KV != (uint32_t)RAD_BF16 && KV != (uint32_t)RAD_I8) return RAD_E_UNSUPPORTED;
+    int64_t kvrow = L + R;
+    if (KV == (uint32_t)RAD_I8) {
+        if (L % r4d_row_i8::kBlock) return RAD_E_UNSUPPORTED;
+        kvrow = r4d_row_i8::row_bytes(L, R);
+    }
+    const int64_t nb = (M + bs - 1) / bs + 2;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, L + R),
+        opd((uint32_t)RAD_F32, L),
+        multi ? opd_idx(3, M, M) : opd_idx(M, 0, M),
+        opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
+        opd(KV, nb, 1, bs, kvrow),
     };
     R4D_PICK(l);
 }
@@ -209,20 +248,6 @@ extern "C" int r4d_shape_row_topk(const RadParam* p, int n_p, int operand, RadOp
         opd((uint32_t)RAD_I32, M, R),
         opd((uint32_t)RAD_F32, M, R),
         opd((uint32_t)RAD_F32, M, R, 2),
-    };
-    R4D_PICK(l);
-}
-
-extern "C" int r4d_shape_quant_act_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M");
-    const int64_t n = pi(p, n_p, "n");
-    const int64_t g = pi(p, n_p, "group", R4D_FP8_BLOCK);
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    if (g != R4D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        opd(D, M, n),
-        opd((uint32_t)RAD_F8E4M3, M, n),
-        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
     };
     R4D_PICK(l);
 }

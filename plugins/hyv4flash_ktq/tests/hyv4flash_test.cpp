@@ -9,6 +9,19 @@
 #include "arch_fakes.h"
 #include "ktqi_encoding.h"
 
+extern "C" int rad_op_domain(RadCtx* c, rad_op op) {
+    if (!c || !c->b || !op || op > c->b->ops.size()) return RAD_DOMAIN_DEVICE;
+    const rad_fake::RecOp& r = c->b->ops[op - 1];
+    for (const auto& p : r.p) {
+        if (p.key == "site" && (p.sval == "ram" || p.sval == "vram")) return RAD_DOMAIN_DEVICE;
+    }
+    for (rad_buf h : r.writes) {
+        if (h > 0 && h <= c->b->bufs.size() && c->b->bufs[h - 1].d.domain == RAD_DOMAIN_HOST)
+            return RAD_DOMAIN_HOST;
+    }
+    return RAD_DOMAIN_DEVICE;
+}
+
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -555,14 +568,16 @@ void test_kv_stream_ok_and_streamed_path() {
         assert(rc.step_fail.empty());
         assert(report_lint(rad_fake::lint_step(b, { &rc })) == 0);
         const auto ops = rad_fake::issued_ops(b, rc);
-        /* 2 sparse layers -> 2 kv_store_streamed, 2 kv_resolve; 2 sliding layers -> 2 mla_row_norm_rope_store */
+        /* 2 sparse layers -> 2 kv_store_streamed (7 operands with slot_block), 2 kv_resolve; 2 sliding layers -> 2 mla_row_norm_rope_store */
         assert(rad_fake::count_issued(ops, "kv_store_streamed") == 2);
         assert(rad_fake::count_issued(ops, "mla_row_norm_rope_store") == 2);
         assert(rad_fake::count_issued(ops, "kv_store") == 0);
         assert(rad_fake::count_issued(ops, "kv_resolve") == 2);
+        const rad_fake::RecIssue* ks_dec = rad_fake::issue_of(b, rc, "kv_store_streamed", 0);
+        assert(ks_dec && ks_dec->opd.size() == 7 && ks_dec->opd[6].kind == RAD_OPK_RAW);
     }
 
-    /* 2. Staged prefill pass: kv_store_streamed + staged kv_store, no kv_resolve. */
+    /* 2. Staged prefill pass: kv_store_streamed (slot_block=RAD_NONE) + staged kv_store, no kv_resolve. */
     {
         auto pf = rad_fake::kit(b, {}, { 16 }, 0);
         pf->kv[(size_t)(mdl.kv_sparse - 1)].stream = &st;
@@ -582,6 +597,8 @@ void test_kv_stream_ok_and_streamed_path() {
         assert(rad_fake::count_issued(ops, "kv_store") == 2);
         assert(rad_fake::count_issued(ops, "kv_resolve") == 0);
         assert(rc.stages.size() == 2);
+        const rad_fake::RecIssue* ks_stg = rad_fake::issue_of(b, rc, "kv_store_streamed", 0);
+        assert(ks_stg && ks_stg->opd.size() == 7 && ks_stg->opd[6].kind == RAD_OPK_NONE);
     }
 
     /* 3. DFly2 query pass on streamed sparse group. */
@@ -602,6 +619,8 @@ void test_kv_stream_ok_and_streamed_path() {
         const auto ops = rad_fake::issued_ops(b, rc);
         assert(rad_fake::count_issued(ops, "kv_store_streamed") == 1);
         assert(rad_fake::count_issued(ops, "kv_resolve") == 1);
+        const rad_fake::RecIssue* ks_df = rad_fake::issue_of(b, rc, "kv_store_streamed", 0);
+        assert(ks_df && ks_df->opd.size() == 7 && ks_df->opd[6].kind == RAD_OPK_RAW);
     }
 }
 
@@ -1166,12 +1185,16 @@ void test_x07_i8_latent_kv() {
     assert(g_sliding.dtype == RAD_BF16);
     assert(g_sliding.head_dim == 288);
 
-    /* Sparse trunk + DFly2 use hy4_kv_store (i8, rope_dim=64) and wht128 absorb/sinks. */
+    /* Sparse trunk + DFly2 use hy4_kv_store and stock kv_store_streamed (i8, rope_dim=64) and wht128 absorb/sinks. */
     assert(rad_fake::count_op(b, "hy4_kv_store") > 0);
-    assert(rad_fake::count_op(b, "hy4_kv_store_streamed") > 0);
+    assert(rad_fake::count_op(b, "kv_store_streamed") > 0);
+    assert(rad_fake::count_op(b, "hy4_kv_store_streamed") == 0);
     const RecOp* hs = rad_fake::find_op(b, "hy4_kv_store", 0);
     assert(hs && rad_fake::pstr(hs, "kv_dtype") == "i8" && rad_fake::pint(hs, "rope_dim") == 64 &&
            rad_fake::pint(hs, "head_dim") == 288);
+    const RecOp* hss = rad_fake::find_op(b, "kv_store_streamed", 0);
+    assert(hss && rad_fake::pstr(hss, "kv_dtype") == "i8" && rad_fake::pint(hss, "rope_dim") == 64 &&
+           rad_fake::pint(hss, "head_dim") == 288);
 
     bool found_wht128_absorb = false;
     bool found_i8_sel = false;
@@ -1306,30 +1329,58 @@ void test_mixed_strided_sidx_and_engram() {
     CHECK_PASSES(b, v);
     const auto ops = rad_fake::issued_ops(b, *v[0]);
     assert(rad_fake::count_issued(ops, "engram_ids_multi") == 2);
-    assert(rad_fake::count_issued(ops, "qsa_work_pool_tail") >= 1);
+    assert(rad_fake::count_issued(ops, "qsa_norm_work_pool_tail") >= 1);
 }
 
 void test_indexer_fp8_and_int8() {
-    std::printf("[TEST] RADIANCE_HY4_INDEXER=fp8 and int8 packed-page indexer modes...\n");
+    std::printf("[TEST] RADIANCE_HY4_INDEXER=fp8 and int8 packed-page indexer modes (op_norm_front + fallback)...\n");
     Hy4Meta hm;
     RadModelMeta* meta = hm.build(false, false, false);
     for (const char* mode : { "fp8", "int8" }) {
         ScopedEnv env("RADIANCE_HY4_INDEXER", mode);
-        RadBuilder b{};
-        b.kv_block = 4;
-        add_bf16_experts(b);
-        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
-        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
-        const char* want_op = std::strcmp(mode, "int8") == 0 ? "idx_pool_gated_i8" : "idx_pool_gated_fp8";
-        const RecOp* pool = rad_fake::find_op(b, want_op, 0);
-        assert(pool != nullptr);
-        assert(rad_fake::count_op(b, "qsa_work_pool_tail") == 0);
+        const char* want_nf = std::strcmp(mode, "int8") == 0 ? "qsa_norm_work_pool_tail_i8"
+                                                             : "qsa_norm_work_pool_tail_fp8";
+        const char* want_pool = std::strcmp(mode, "int8") == 0 ? "idx_pool_gated_i8" : "idx_pool_gated_fp8";
 
-        auto dec_sel = rad_fake::kit(b, { 1, 1 }, {});
-        for (size_t i = 0; i < dec_sel->pos.size(); ++i) dec_sel->pos[i] = 16;
-        auto pf = rad_fake::kit(b, {}, { 16 }, 0);
-        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec_sel.get() }));
-        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }));
+        /* 1. Fused single-launch op_norm_front path. */
+        {
+            RadBuilder b{};
+            b.kv_block = 4;
+            add_bf16_experts(b);
+            RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+            assert(rad_fake::find_op(b, want_nf, 0) != nullptr);
+            assert(rad_fake::count_op(b, want_pool) == 0);
+            assert(rad_fake::count_op(b, "qsa_work_pool_tail") == 0);
+            assert(rad_fake::count_op(b, "qsa_tail_store") == 0);
+
+            auto dec_sel = rad_fake::kit(b, { 1, 1 }, {});
+            for (size_t i = 0; i < dec_sel->pos.size(); ++i) dec_sel->pos[i] = 16;
+            auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec_sel.get() }));
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }));
+        }
+
+        /* 2. Fallback when op_norm_front is refused: optional rollback + idx_pool_gated_{fp8,i8}. */
+        {
+            RadBuilder b{};
+            b.kv_block = 4;
+            b.refuse.insert(want_nf);
+            add_bf16_experts(b);
+            RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+            const RecOp* nf = rad_fake::find_op(b, want_nf, 0);
+            assert(nf && !nf->resolved && nf->optional);
+            assert(rad_fake::find_op(b, want_pool, 0) != nullptr);
+            assert(rad_fake::count_op(b, "qsa_work_pool_tail") == 0);
+            assert(rad_fake::count_op(b, "qsa_tail_store") > 0);
+
+            auto dec_sel = rad_fake::kit(b, { 1, 1 }, {});
+            for (size_t i = 0; i < dec_sel->pos.size(); ++i) dec_sel->pos[i] = 16;
+            auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec_sel.get() }));
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }));
+        }
     }
 }
 
@@ -2383,7 +2434,9 @@ void test_tail_layout_prefill_compaction() {
 void test_tp4_junction_rows_128() {
     std::printf("[TEST] TP4 kjRows4 == 128 ar_rmsnorm_ihc_junction up to M=128 and fallback at M=129...\n");
     Hy4Meta hm;
-    RadModelMeta* meta = hm.build(false, false, false);
+    hm.build(false, false, false);
+    hm.m.n_expert = 8;
+    RadModelMeta* meta = hm.refresh();
     RadBuilder b{};
     b.kv_block = 4;
     add_bf16_experts(b);
@@ -2419,6 +2472,7 @@ void test_tp4_dsa_row_shard() {
     auto check_case = [](bool use_ktq, bool with_mrope) {
         Hy4Meta hm;
         hm.build(false, false, false);
+        hm.m.n_expert = 8;
         if (with_mrope) {
             hm.set("vision_config.num_hidden_layers", "1");
             hm.set("vision_config.hidden_size", "128");
@@ -2446,7 +2500,6 @@ void test_tp4_dsa_row_shard() {
             assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 256, 512, &e_qn) == RAD_OK);
             assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 256, 512, &e_qr) == RAD_OK);
             assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, 128, 512, &e_hd) == RAD_OK);
-            b.encs.insert(b.encs.begin(), { ".index_head.", e_hd });
             b.encs.insert(b.encs.begin(), { ".index_query_rope.", e_qr });
             b.encs.insert(b.encs.begin(), { ".index_query_nope.", e_qn });
             b.encs.insert(b.encs.begin(), { ".index_key.", e_hd });
@@ -2464,10 +2517,10 @@ void test_tp4_dsa_row_shard() {
         assert(mdl.layers[1].ix.op_gather_sel != 0);
         assert(!with_mrope || mdl.layers[1].ix.op_rpos_copy != 0);
 
-        /* M=128, S=1 -> Rp = 36, rank 3 runs rn = 128 - 3*36 = 20 rows while all_gather collects 36/rank. */
-        auto pf = rad_fake::kit(b, {}, { 128 }, 0);
+        /* M=132, S=1 -> Rp = 36, rank 3 runs rn = 132 - 3*36 = 24 rows while all_gather collects 36/rank. */
+        auto pf = rad_fake::kit(b, {}, { 132 }, 0);
         for (size_t i = 0; i < pf->pos.size(); ++i) pf->pos[i] = 32 + (int32_t)i;
-        std::vector<int32_t> rpos(3 * 128, 7);
+        std::vector<int32_t> rpos(3 * 132, 7);
         if (with_mrope) pf->b.rope_pos = rpos.data();
 
         auto v1 = rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, rank, 4);
@@ -2475,12 +2528,12 @@ void test_tp4_dsa_row_shard() {
         const auto ops1 = rad_fake::issued_ops(b, *v1[0]);
         /* 2 sparse layers x 2 gathers (sel, len; nsel skipped when !stream && !sel_out) = 4 */
         assert(rad_fake::count_issued(ops1, "all_gather") >= 4);
-        int saw_rn20_select = 0;
+        int saw_rn24_select = 0;
         for (const RecIssue& is : v1[0]->issues) {
             const RecOp* ro = b.op_of(is.op);
-            if (ro && ro->op == "hy4_qsa_select" && is.n == 20) ++saw_rn20_select;
+            if (ro && ro->op == "hy4_qsa_select" && is.n == 24) ++saw_rn24_select;
         }
-        assert(saw_rn20_select == 2);
+        assert(saw_rn24_select == 2);
 
         /* S=2 falls back to unsharded indexer (M=128 across 2 sequences). */
         auto pf2 = rad_fake::kit(b, {}, { 64, 64 }, 0);
@@ -2504,7 +2557,9 @@ void test_tp4_dsa_row_shard() {
     {
         ScopedEnv off("RADIANCE_DSA_ROW_SHARD", "0");
         Hy4Meta hm;
-        RadModelMeta* meta = hm.build(false, false, false);
+        hm.build(false, false, false);
+        hm.m.n_expert = 8;
+        RadModelMeta* meta = hm.refresh();
         RadBuilder b{};
         b.kv_block = 4;
         add_bf16_experts(b);
@@ -2552,7 +2607,7 @@ void test_dfly21_fusions_and_fallbacks() {
         assert(rad_fake::count_op(b, "q_split_rope") == 1);
         assert(rad_fake::count_op(b, "silu_mul_split") == 7);
         assert(rad_fake::count_op(b, "logits_gemm_k128_scale_add_topk") == 7);
-        assert(rad_fake::count_op(b, "logits_gemm") == 1);  /* only hoisted op_head_all */
+        assert(rad_fake::count_op(b, "logits_gemm") == 2);  /* target m.op_head + hoisted dfly.op_head_all */
 
         auto dec = rad_fake::kit(b, { 1, 1 }, {});
         for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
@@ -2758,15 +2813,18 @@ void test_hy4_rework_ktq_features() {
         hm.build(false, false, false);
         hm.m.n_vocab = 256;
         RadModelMeta* meta = hm.refresh();
-        RadEncoding mad80{};
+        RadEncoding mad80{}, mad_gu0{};
         assert(ktqi_encoding_make(80, KTQI_CB_MAD, 0, 512, 512, &mad80) == RAD_OK);
+        assert(ktqi_encoding_make(80, KTQI_CB_MAD, 1, 1024, 512, &mad_gu0) == RAD_OK);
         RadEncoding mad_h{};
         assert(ktqi_encoding_make(80, KTQI_CB_MAD, 0, 256, 512, &mad_h) == RAD_OK);
 
         auto build_mad = [&](int want_min) {
             RadBuilder b{};
             b.kv_block = 4;
+            b.encs.push_back({ "attn_output.weight", make_bf16_enc() });
             b.encs.push_back({ "output.weight", mad_h });
+            b.encs.push_back({ "blk.0.ffn_gate_up.weight", mad_gu0 });
             b.encs.push_back({ ".ffn_latent_in.", mad80 });
             b.encs.push_back({ ".attn_q_a.", mad80 });
             b.encs.push_back({ ".", make_bf16_enc() });
@@ -2805,6 +2863,7 @@ void test_hy4_rework_ktq_features() {
         for (int rank : { 0, 1 }) {
             RadBuilder b{};
             b.kv_block = 4;
+            b.encs.push_back({ "attn_output.weight", make_bf16_enc() });
             b.encs.push_back({ "output.weight", head_r16 });
             b.encs.push_back({ ".", make_bf16_enc() });
             RadBuildCtx ctx = rad_fake::build_ctx(rank, 2);
@@ -2828,7 +2887,7 @@ void test_hy4_rework_ktq_features() {
             rc.b = &b;
             rc.rank = rank;
             rc.world = 2;
-            rc.slot_base = rad_build_slot(&ctx);
+            rc.slot_base = ctx.slot_base;
             assert((hyv4flash::pass_key(&rc, &dec_all->b, nullptr) & 16u) != 0);
         }
     }
@@ -2870,6 +2929,7 @@ void test_hy4_rework_ktq_features() {
         b.encs.push_back({ "dfly.correct_up.weight", mad_gu });
         b.encs.push_back({ "dfly.correct_down.weight", mad_dn });
         b.encs.push_back({ "dfly.correct_out.weight", make_bf16_enc() });
+        b.encs.push_back({ "attn_output.weight", make_bf16_enc() });
         b.encs.push_back({ "output.weight", head_pad });
         b.encs.push_back({ ".", make_bf16_enc() });
 
@@ -2890,6 +2950,57 @@ void test_hy4_rework_ktq_features() {
         d_qry->b.anchor_rows = anchors.data();
         auto v = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_qry.get() }, 0, 1);
         CHECK_PASSES(b, v);
+    }
+}
+
+void test_prefill_fold_qrope_and_optional_ops() {
+    std::printf("[TEST] Prefill fold_qrope (L8) and rad_decl_op_optional rollback...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(true, true, false);
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 5);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+        /* Both stable=1 and stable=0 mla_attn_*_sink ops declare rope_mode. */
+        for (const char* opname : { "mla_attn_paged_sink", "mla_attn_sel_sink" }) {
+            for (int nth = 0;; ++nth) {
+                const RecOp* ro = rad_fake::find_op(b, opname, nth);
+                if (!ro) break;
+                assert(rad_fake::param(ro, "rope_mode") != nullptr);
+            }
+        }
+
+        /* Selecting prefill: op_sel_pf receives non-null rpos1 (folded query RoPE). */
+        auto pf = rad_fake::kit(b, {}, { 16 }, 32);
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { pf.get() });
+        CHECK_PASSES(b, v);
+        const rad_fake::RecIssue* sel_is = rad_fake::issue_of(b, *v[0], "mla_attn_sel_sink", 0);
+        assert(sel_is && sel_is->opd.size() == 8 && sel_is->opd[7].kind == RAD_OPK_RAW);
+    }
+
+    /* Optional fusion refusals leave optional=true on every declined op. */
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        for (const char* opt : { "mla_row_norm_rope_store", "mla_expand_gate",
+                                 "engram_gate_ihc_attn", "qsa_norm_work_pool_tail",
+                                 "qsa_work_pool_tail", "q_split_rope", "silu_mul_split",
+                                 "cast_row_topk", "add_rmsnorm", "rmsnorm_ihc_junction" }) {
+            b.refuse.insert(opt);
+        }
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 5);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        for (const RecOp& o : b.ops) {
+            if (!o.resolved) assert(o.optional);
+        }
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 8 }, 0);
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }));
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }));
     }
 }
 
@@ -2923,6 +3034,7 @@ int main() {
     test_dfly21_fusions_and_fallbacks();
     test_engram_option_placement();
     test_hy4_rework_ktq_features();
+    test_prefill_fold_qrope_and_optional_ops();
     assert(radtest::failures().load() == 0);
     std::printf("hyv4flash_test: all checks passed\n");
     return 0;
