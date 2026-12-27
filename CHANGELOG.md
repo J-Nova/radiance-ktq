@@ -2,6 +2,73 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.13.0-r0.7.10 (2026-12-27)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, new KTQ-v1-Next HEPH models, and existing legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **HEPH routed-expert trellis compression (`2.0` to `4.0` bits) for NemoChonk Nano-95B and Flash-422B:** Adds the new HEPH expert format, importer, and RDNA 4 expert kernels for both NemoChonk Nano-95B and NemoChonk Flash-422B across 1, 2, 4, and 8 cards, cutting routed-expert KL divergence by up to `48%` at equal size (or saving `5.8 GB` at equal quality) while accelerating long-context prefill.
+- **Fixed two-card INT8 and FP8 prefill scratch corruption from `r0.7.9`:** Fixes a transient scratch-cache overwrite that corrupted two-piece two-card prefill under INT8 and FP8 runtime prefill modes (such as `NaN` or degraded KL on Qwen 3.8 27B, reported by `@Hero422`).
+- **Faster RDNA 4 FlashAttention, decode, and pipelined INT8/FP8 prefill on Muse Glimmer, Gemma 4, and hybrid `cub` models:** Adds 32-wave RDNA 4 WMMA FlashAttention prefill kernels for Muse Glimmer 1.5 30B (up to `1.45x` faster attention prefill, plus `+6.3%` single-user decode `183.6 -> 195.1 tok/s` and `+6.6%` two-user decode `169.4 -> 180.6 tok/s`) and Gemma 4 (up to `2.73x` faster sliding-window prefill at `8K`, plus `-19.3%` four-user and `-26.5%` eight-user max TTFT), software-pipelined two-pass INT8/FP8 prefill matrix kernels with Infinity Cache tile swizzling, and shared single-pass activation quantization across hybrid `cub` and `mad` layers.
+- **Faster NemoChonk two-card decode/prefill and four-card multi-user stability:** Fixes a four-card linear-attention scratch buffer crash with multiple concurrent users on NemoChonk, overlaps two-card speculative attention and router exchanges, and keeps Gemma 4 31B two-card `1..8`-user speculative verification chained on fused all-reduce norm kernels.
+- **1M-context DeepSeek-V4.1-Flash sparse indexing, Docker 29 overlay builds, and full Radiance 2.13.0 block parity:** Extends fast RDNA 4 sparse attention top-k indexing past `256K` out to `1M+` context with `<= 32 KiB` shared-memory occupancy on DeepSeek-V4.1-Flash, fixes overlay Docker image builds on Docker 29, and completes Radiance 2.13.0 parity and shared kernel-header cleanup across Qwen 3.5, Nemotron-3.5, Hy4.1-Flash, Ripple-65B, Gemma 4, and core MoE/MLP blocks.
+
+### Added
+
+- **HEPH routed-expert kernels, loader, and importer for NemoChonk Nano-95B and Flash-422B (PRs #595, #596, #597, #602, #620; Closes #619):**
+  - Added the `heph.d1/mxfp4/e2s2048` record format (`common/heph`), the new `kernels/ktqi_heph.so` RDNA 4 decode and prefill plugin (`24` shipped OOT plugins total), `HephMoeBank` in `nemochonk_ktq`, and `ktqquant` HEPH importer and tooling.
+  - Extended `ktqi_heph`, `HephMoeBank`, and `ktqquant` to cover both NemoChonk Nano-95B (`768 x 4096`) and NemoChonk Flash-422B (`1536 x 7168`, lossless subsegment `896/1792/3584` slicing across TP1/2/4/8, all 9 rates `K2.00..K4.00`, and `mtp.blk.*` import).
+- **Gemma 4 W8hForm + PLE `KtqAq` and `MoeQKTQ` v2.13.0 parity (PRs #608, #614; Closes #574):**
+  - Enabled all `W8hForm` trunk encodings and wired `PLE` `KtqAq` in `gemma4_ktq` (`PR #608`).
+  - Ported Radiance `v2.13.0` `MoeQ` parity into `MoeQKTQ` and constrained ragged down codebook selection (`PR #614`).
+
+### Performance
+
+- **NemoChonk TP2 decode and prefill speedups (PRs #598, #603, #612):**
+  - Overlapped routing beside the mixer and prefetched next GEMM weights beside decode all-reduce (`nemochonk_ktq`), de-spilled trunk INT8 GEMM, added direct E4M3 sparse attention prefill and counting-based sigmoid router ranking, and tuned `wht6` overlap (`libr4d_nemochonk`, `PR #598` / `#603`).
+  - Wired `KtqAq` on the `ktqi` trunk and synced `v2.13.0` `mistrallarge5` parity (`PR #612`).
+- **32-wave RDNA 4 WMMA FlashAttention prefill on Gemma 4 and Muse Glimmer (PRs #613, #617, #618; Closes #556, #569):**
+  - `libr4d_gemma4` (`PR #613`): Added 32-wave WMMA FlashAttention prefill for `h256`/`h512`: `2,090.1 us` vs `5,700.6 us` (`2.73x`, BF16 KV) and `2,754.8 us` vs `5,279.8 us` (`1.92x`, INT8 KV) at `h=256, win=1024, q=8192`; `1.13x-1.14x` on global `h=512` (`q=2048..8192`); Wave32 `g4_gelu_mul_bf16` up to `2.85x` vs `libgeneric`.
+  - `gemma4_ktq` (`PR #618`): Kept TP2 `c=1..8` verify chained on fused all-reduce and raised batch tokens, cutting `c=4` max TTFT `214.1 -> 172.8 ms` (`-19.3%`) and `c=8` max TTFT `237.8 -> 174.8 ms` (`-26.5%`).
+  - `libr4d_museglimmer` (`PR #617`): Added 32-wave gated WMMA FlashAttention prefill (`1.45x` global / `1.43x` `win=2048` at `q=2048`, `1.23x` / `1.19x` at `q=8192`) and fixed `gu` prefetch. Live 2x R9700 TP2 on Muse Glimmer 1.5 30B `m695` (`cub` + `i8g128`, `0` `RAD_E_` errors): `c=1` decode `183.60 -> 195.09 tok/s` (`+6.3%`), `c=2` per-user `169.35 -> 180.60 tok/s` (`+6.6%`), `c=4` per-user `101.60 -> 102.62 tok/s` (`+1.0%`), cold prefill `3,347-3,613 tok/s` (`2K..32K`).
+- **Pipelined two-pass `ktqi` prefill, hybrid `cub+mad` `KtqAq`, and DeepSeek-V4.1-Flash `1M+` DSA indexing (PRs #604, #607, #611, #616; Closes #567, #572):**
+  - Pipelined two-pass `fp8g128`/`i8g128` prefill GEMMs with Infinity Cache tile swizzling and enabled hybrid `cub+mad` `KtqAq` (`PR #616`).
+  - Extended fast RDNA 4 DSA `index_topk` past `256K` out to `1M+` context with `<= 32 KiB` LDS on `deepseek41_ktq` / `libr4d_deepseek41` (`PR #611`).
+  - Wired `valres` `wt_v` `KtqAq` and `aq_f16` sizing for `i8g128` in `ricursive_ktq` (`PR #604`), and synced `AttnGatedKTQ` / `GdnKTQ` with `v2.13.0` in `qwen35_ktq` (`PR #607`).
+
+### Fixed
+
+- **Fixed `ktqi` two-card INT8/FP8 prefill transient scratch-cache overwrite (PR #622; Closes #621):**
+  - Defaulted `KTQI_WCACHE` to `0` (`RadArgs::scratch` is sub-allocated across ops/plugins and two-pass weight decode is already fused in `ktqi_a8_gemmd`/`ktqi_fp8_gemmd`), fixed `wcache_clobber_locked` to invalidate by physical byte-range overlap across all rings when `KTQI_WCACHE=1` is opted in, and added Qwen 3.8 27B sub-allocated bump-ring regression tests in `ktqi_twopass_host_test.c` and `test_twopass.hip`.
+- **Fixed NemoChonk TP4 multi-user GDP split-V scratch crash and Docker 29 overlay builds (PRs #593, #594, #603):**
+  - Sized the `libr4d_nemochonk` GDP split-V scratch buffer to its final size from the start (`PR #593` / `#603`) and added `USER 0:0` in `Dockerfile.overlay` for Docker 29 builds (`PR #594`).
+- **Fixed `nemotron35_ktq` decision head scope and `hyv4flash_ktq` `mtp_couple_propose` / `kv_fp8` (PRs #605, #606; Closes #565, #577):**
+  - Kept the Nemotron-3.5 decision head inside `KtqKernelOptsScope` with `ffn-chunk` boundary tests (`PR #605`), and switched `hyv4flash_ktq` to 7-operand `mtp_couple_propose` while reconciling `kv_fp8` behavior (`PR #606`).
+
+### Changed
+
+- **Core block parity and `common/r4d` header consolidation (PRs #609, #610; Closes #570, #575, #581):**
+  - Synced `MlpKTQ` / `DFlash2KTQ` with Radiance `v2.13.0`, deduplicated SDK host helpers (`PR #609`), and consolidated duplicate `r4d` headers into `common/r4d/` (`PR #610`).
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.13.0` SDK (Plugin ABI 53, `gfx1201`):**
+  - `24/24` shipped OOT plugins (including `kernels/ktqi_heph.so`) + `17/17` isolated `-DKTQ_BUILD_<PLUGIN>=ON` builds + `59/59` (`100%`) `ctest -L host` suites + `104/104` Python tool tests pass; `tools/lint_repo.py --privacy` (`41` Markdown, `563` ASCII/hygiene files clean) and `tools/validate_ci_configs.py` (`27` examples, `3` workflows, `28` recipes) clean; `rad-info --plugins` (`0` load errors, `ktqquant 0.4.0` advertising `heph`) and `rad-schemas` (`62` shared ops across stock + OOT kernels, `0` disagree); `tools/chain_scalar_audit_oot.py --check` (`3,163` chained kernels, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire); `tools/spill_audit_oot.py --check --check-scratch --check-waterfall` (`6,002/6,002` strict OOT kernels across all `10` pure OOT kernel binaries `0` spills, `0` private scratch, `0` waterfalls; `0` VGPR spills across `543` `libr4d_hy4flash.so` kernels).
+- **Live RDNA 4 (`gfx1201`) GPU suites and hardware gates (`stilldeadcode/radiance:2.13.0`):**
+  - `19/19` (`100%`) `ctest -L gpu` suites pass on AMD Radeon AI PRO R9700, including `ktqi_twopass` (`2,695` checks, `0` failed, with Issue `#621` `cub K=8` scratch-overlap regression) and `ktqi_heph_gpu_test` (`471.06s`, `100%` pass across all 9 rates `K2.00..K4.00` and both Nano-95B `768x4096` and Flash-422B `1536x{896,1792,3584,7168}` geometries), plus live 2x R9700 TP2 Muse Glimmer 1.5 30B `m695` A/B gate (`0` `RAD_E_` errors).
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py --strict`):**
+  - `11` `gfx1201` kernel binaries (including `ktqi_heph.so`), `84` unique ELF objects, `6,737` kernels, `168` functions, `26,535,602/26,535,602` (`100.0%`) instructions decoded, `0` errors, `0` warnings, `0` incomplete.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.13.0`):**
+  - Verified on `radiance-ktq-2.13.0-r0.7.10-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@Hero422](https://codeberg.org/Hero422): Authored the HEPH routed-expert record format, RDNA 4 decode and prefill expert kernels (`ktqi_heph`), `nemochonk_ktq` HEPH loader, and `ktqquant` HEPH importer and tooling (PRs #595, #596, #597, integrated in PR #602); fixed the four-card multi-user NemoChonk GDP split-V scratch crash and delivered two-card NemoChonk decode/prefill overlap, de-spilled trunk INT8 GEMM, and `wht6` overlap tuning (PRs #593, #598, integrated in PR #603); fixed Docker 29 `Dockerfile.overlay` root user builds (PR #594); and reported the `r0.7.9` two-card prefill scratch cache corruption under `RADIANCE_KTQ_PREFILL` on Qwen 3.8 27B `cub K=8` (Issue #621).
+- [@keptn42](https://codeberg.org/keptn42): Diagnosed and fixed the cross-offset transient `RadArgs::scratch` cache overwrite in `ktqi` prefill (PR #622, Closes #621); extended `ktqi_heph`, `HephMoeBank`, and `ktqquant` to dual-model NemoChonk Nano-95B and Flash-422B across all 9 rates `K2.00..K4.00` (PR #620, Closes #619); added 32-wave RDNA 4 WMMA FlashAttention prefill for Gemma 4 (PR #613, Closes #556) and Muse Glimmer 1.5 (PR #617, Closes #569), pipelined `ktqi` two-pass INT8/FP8 prefill GEMMs with hybrid `cub+mad` `KtqAq` (PR #616), Gemma 4 TP2 `c=1..8` chained verify AR retention (PR #618), and DeepSeek-V4.1-Flash `>256K..1M+` fast DSA `index_topk` (PR #611); completed Radiance 2.13.0 parity and `common/r4d` consolidation across `ricursive_ktq`, `nemotron35_*_ktq`, `hyv4flash_ktq`, `qwen35_ktq`, `gemma4_ktq`, `nemochonk_ktq`, `MoeQKTQ`, `MlpKTQ`, and `DFlash2KTQ` (PRs #604-#610, #612, #614); and integrated, hardware-verified, and packaged `ktq-2.13.0-r0.7.10` (PRs #602, #603).
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.9...ktq-2.13.0-r0.7.10
+
 ## ktq-2.13.0-r0.7.9 (2026-12-27)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 23 plugins. Replace your plugin folder or tarball and restart. Both current KTQ-v1 models and existing legacy EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.
