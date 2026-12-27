@@ -7612,7 +7612,7 @@ void test_heph_experts() {
                     b.encs.push_back({ "blk.5.ffn_down_exps." + std::to_string(e) + ".weight", d });
                 }
                 NemoChonkFfnShape s{};
-                s.embd = 5632; s.dense = 22528; s.shared = 7168; s.expert = 7168; s.latent = 1536;
+                s.embd = 5632; s.dense_ff = 22528; s.shared_ff = 7168; s.expert_ff = 7168; s.latent = 1536;
                 s.experts = 64; s.top_k = 10;
                 Geom g{};
                 g.n_embd = 5632; g.max_tok = 128; g.max_seqs = 4; g.world = world; g.rank = rank;
