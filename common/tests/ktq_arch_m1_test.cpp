@@ -2749,6 +2749,149 @@ static void test_r2_audit_contracts() {
     std::printf("  -> OK\n");
 }
 
+static void test_mlp_v2130_and_check_not_ktqi() {
+    std::printf("[TEST] Checking MlpKTQ v2.13.0 parity (swiglu_limit, situ, slice/body/tail, ar_overlap) and ktq_check_not_ktqi...\n");
+    using namespace rad::arch;
+    using namespace rad::ktq;
+
+    /* 1. ktq_check_not_ktqi refuses ktqi weights and accepts BF16 or missing weights */
+    {
+        RadEncoding enc_k{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 256, &enc_k) == RAD_OK);
+        RadEncoding enc_b = rad_enc_plain(RAD_BF16);
+        RadBuilder b{};
+        b.encs.push_back({ "blk.0.ssm_dt.weight", enc_k });
+        b.encs.push_back({ "token_embd.weight", enc_b });
+        assert(ktq_check_not_ktqi(&b, "blk.0.ssm_dt.weight", "nemotronh_ktq") == RAD_E_DTYPE);
+        assert(ktq_check_not_ktqi(&b, "token_embd.weight", "nemotronh_ktq") == RAD_OK);
+        assert(ktq_check_not_ktqi(&b, "missing.weight", "nemotronh_ktq") == RAD_OK);
+    }
+
+    auto find_param_i64 = [](const RecOp& op, const char* key, int64_t def = -1) -> int64_t {
+        for (const RecParam& p : op.p) {
+            if (p.key == key && p.kind == RAD_P_INT) return (int64_t)p.ival;
+        }
+        return def;
+    };
+    auto find_param_f64 = [](const RecOp& op, const char* key, double def = -1.0) -> double {
+        for (const RecParam& p : op.p) {
+            if (p.key == key && p.kind == RAD_P_F64) return p.dval;
+        }
+        return def;
+    };
+
+    /* 2. MlpKTQ swiglu_limit + refusals */
+    {
+        RadEncoding enc_k{}, enc_kd{};
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 1024, 256, &enc_k) == RAD_OK);
+        assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 256, 512, &enc_kd) == RAD_OK);
+        RadBuilder bm{};
+        bm.encs.push_back({ "blk.0.ffn_gate_up.weight", enc_k });
+        bm.encs.push_back({ "blk.0.ffn_down.weight", enc_kd });
+        const char* act_keys[] = { "ktq.act.blk.0.ffn_gate_up.weight" };
+        const char* act_vals[] = { "a8g128" };
+        RadModelMeta ameta{};
+        ameta.n_kv = 1; ameta.kv_key = act_keys; ameta.kv_val = act_vals;
+        KtqActScope ascope(&ameta, "ktq_m1_mlp_clamped");
+        Geom gm{};
+        gm.n_embd = 256; gm.n_ff = 512; gm.max_tok = 256; gm.world = 1; gm.dtype = "bf16"; gm.act_dtype = RAD_BF16; gm.eps = 1e-6;
+        KtqAqBuf aqm{};
+        aqm.name = "aq"; aqm.rows = gm.max_tok; aqm.width = ktq_aq_row_width({ { gm.n_embd, 2 }, { gm.n_ff, 1 } });
+        aqm.name_xb = "aq_xb"; aqm.rows_xb = KTQI_AQ_XB_ISSUE_ROWS; aqm.width_xb = ktq_aq_xb_row_width({ { gm.n_embd, 2 }, { gm.n_ff, 1 } });
+        KtqNtPrepBuf npm{};
+        npm.name = "nt_prep"; npm.rows = gm.max_tok; npm.width = ktq_nt_prep_row_width({ { gm.n_embd, 2 }, { gm.n_ff, 1 } });
+        MlpKTQ::Wire wm{};
+        wm.x = decl_b(&bm, "x", RAD_BF16, { gm.max_tok, gm.n_embd });
+        wm.h = decl_b(&bm, "h", RAD_BF16, { gm.max_tok, gm.n_embd });
+        wm.gate_up = decl_b(&bm, "gu", RAD_BF16, { gm.max_tok, 2 * gm.n_ff });
+        wm.ffn = decl_b(&bm, "ffn", RAD_BF16, { gm.max_tok, gm.n_ff });
+        wm.aq = &aqm;
+        wm.nt_prep = &npm;
+        const rad_op seed_m = rw(&bm, RAD_OP(&bm, "fill",
+                                            RAD_PARAMS(RAD_RANGE("M", 1, gm.max_tok), RAD_INT("n", gm.n_embd),
+                                                       RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                                            RAD_NOWEIGHTS),
+                                 {}, { wm.x });
+        Names nm;
+        MlpKTQ::Src ms{ "n.w", "g.w", "u.w", "d.w" };
+
+        MlpKTQ mlp_bad{};
+        assert(mlp_bad.declare(&bm, nm, gm, 0, wm, ms, false, -1.0) == RAD_E_INVAL);
+        mlp_bad.situ = true;
+        assert(mlp_bad.declare(&bm, nm, gm, 0, wm, ms, false, 7.0) == RAD_E_INVAL);
+        mlp_bad.situ_gate_cap = -1.0;
+        assert(mlp_bad.declare(&bm, nm, gm, 0, wm, ms, false, 0.0) == RAD_E_INVAL);
+
+        MlpKTQ mlp_cl{};
+        assert(mlp_cl.declare(&bm, nm, gm, 0, wm, ms, false, 7.0) == RAD_OK);
+        const RecOp* act_op = bm.op_of(mlp_cl.op_act);
+        assert(act_op && act_op->op == "swiglu_clamped" && find_param_f64(*act_op, "limit") == 7.0);
+        assert(mlp_cl.prep_down.op != 0 && mlp_cl.prep_down.pre_kind == KTQI_AQ_PRE_SWIGLU_CLAMPED);
+        assert(mlp_cl.prep_down.limit == 7.0);
+        auto km = rad_fake::kit(bm, { 8 }, {});
+        RadCtx cm{};
+        cm.b = &bm; cm.batch = &km->b; cm.rank = 0; cm.world = 1;
+        RAD_ISSUE_N(&cm, seed_m, 8, brows(wm.x, 8));
+        mlp_cl.step(&cm, &km->b);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(bm, cm), "ktqi_nt_prep") == 2);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(bm, cm), "swiglu_clamped") == 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(bm, { &cm })) == 0);
+    }
+
+    /* 3. MlpKTQ situ_mul, ar_overlap, slice, body, tail, and issue_ar */
+    {
+        RadBuilder bs{};
+        Names nm;
+        Geom gs{};
+        gs.n_embd = 256; gs.n_ff = 512; gs.max_tok = 16; gs.world = 2; gs.dtype = "bf16"; gs.act_dtype = RAD_BF16; gs.eps = 1e-6;
+        MlpKTQ::Wire ws{};
+        ws.x = decl_b(&bs, "x", RAD_BF16, { gs.max_tok, gs.n_embd });
+        ws.h = decl_b(&bs, "h", RAD_BF16, { gs.max_tok, gs.n_embd });
+        ws.gate_up = decl_b(&bs, "gu", RAD_BF16, { gs.max_tok, 2 * gs.n_ff });
+        ws.ffn = decl_b(&bs, "ffn", RAD_BF16, { gs.max_tok, gs.n_ff });
+        const rad_op seed_s = rw(&bs, RAD_OP(&bs, "fill",
+                                            RAD_PARAMS(RAD_RANGE("M", 1, gs.max_tok), RAD_INT("n", gs.n_embd),
+                                                       RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                                            RAD_NOWEIGHTS),
+                                 {}, { ws.x });
+        MlpKTQ::Src ms{ "n.w", "g.w", "u.w", "d.w" };
+        MlpKTQ mlp_si{};
+        mlp_si.situ = true;
+        mlp_si.situ_gate_cap = 5.0;
+        mlp_si.situ_up_cap = 20.0;
+        mlp_si.ar_overlap = 1;
+        assert(mlp_si.declare(&bs, nm, gs, 0, ws, ms) == RAD_OK);
+        const RecOp* act_si = bs.op_of(mlp_si.op_act);
+        assert(act_si && act_si->op == "situ_mul" &&
+               find_param_f64(*act_si, "gate_cap") == 5.0 &&
+               find_param_f64(*act_si, "up_cap") == 20.0);
+        assert(mlp_si.aq_down.op == 0 && mlp_si.prep_down.op == 0);
+        const RecOp* ov_op = bs.op_of(mlp_si.op_ar_ov);
+        assert(ov_op && ov_op->op == "all_reduce" && find_param_i64(*ov_op, "overlap") == 1);
+
+        auto ks = rad_fake::kit(bs, { 8 }, {});
+        RadCtx cs{};
+        cs.b = &bs; cs.batch = &ks->b; cs.rank = 0; cs.world = 2;
+        RAD_ISSUE_N(&cs, seed_s, 8, brows(ws.x, 8));
+        mlp_si.slice(&cs, 8, 0, 4);
+        mlp_si.slice(&cs, 8, 4, 0);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(bs, cs), "situ_mul") == 2);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(bs, cs), "all_reduce") == 2);
+        assert(rad_fake::report_lint(rad_fake::lint_step(bs, { &cs })) == 0);
+
+        RadCtx cb{};
+        cb.b = &bs; cb.batch = &ks->b; cb.rank = 0; cb.world = 2;
+        RAD_ISSUE_N(&cb, seed_s, 4, brows(ws.x, 4));
+        RAD_ISSUE_N(&cb, mlp_si.op_norm, 4, brows(ws.x, 4), RAD_W(mlp_si.w_norm), brows(ws.h, 4));
+        mlp_si.body(&cb, 4, 0, 4);
+        mlp_si.issue_ar(&cb, 0, 4);
+        assert(cb.issues.back().op == mlp_si.op_ar_ov);
+        assert(rad_fake::report_lint(rad_fake::lint_step(bs, { &cb })) == 0);
+    }
+
+    std::printf("  -> OK\n");
+}
+
 static void test_moe_v2130_parity() {
     std::printf("[TEST] Checking MoeQKTQ v2.13.0 parity (calib_bf16, ep_no_tail, op_gu_relu2_fp8, w_local, cyclic6, ncls4, quantize_expert_input, ragged codebook)...\n");
     using namespace rad::arch;
@@ -3231,6 +3374,7 @@ int main() {
     test_ktq_dual_read_compat();
     test_moe_ktqi_protected_bf16();
     test_r2_audit_contracts();
+    test_mlp_v2130_and_check_not_ktqi();
     test_moe_v2130_parity();
     std::printf("PASS\n");
     return 0;
