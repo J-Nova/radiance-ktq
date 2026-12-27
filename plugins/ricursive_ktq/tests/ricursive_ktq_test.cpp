@@ -2329,7 +2329,7 @@ void test_r16_head_proj_span() {
         const int64_t Vr = vocab / world;
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(rank, world, 128, 7);
-        ctx.max_seqs = 4; /* max_logit_rows = 32 > KTQI_SPAN_MAX_ROWS (16) */
+        ctx.max_seqs = 4; /* max_logit_rows = 32 == KTQI_SPAN_MAX_ROWS (32) */
         assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
 
         const RecBuf* bspan = rad_fake::find_b(b, "logits_span");
@@ -2337,8 +2337,7 @@ void test_r16_head_proj_span() {
                bspan->d.shape[1] == Vr);
         assert(count_op(b, "all_gather") == 1);
 
-        /* Verify n_out <= 16 (decode T=2 and verify T=16) issues op_logits_span + all_gather,
-         * while n_out = 24 (> 16) falls back to whole-vocab op_logits. */
+        /* Verify n_out <= 32 (decode T=2, verify T=16 and T=24) issues op_logits_span + all_gather. */
         const auto k_dec = rad_fake::kit(b, { 1, 1 }, {});
         const auto k_ver16 = rad_fake::kit(b, { 8, 8 }, {});
         const auto k_ver24 = rad_fake::kit(b, { 8, 8, 8 }, {});
@@ -2348,7 +2347,7 @@ void test_r16_head_proj_span() {
         CHECK_PASSES(b, v);
         assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "all_gather") == 1);
         assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "all_gather") == 1);
-        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[2]), "all_gather") == 0);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[2]), "all_gather") == 1);
     }
 
     /* Refusing all_gather cleanly disables head_span_rows and uses whole-vocab op_logits. */

@@ -1683,7 +1683,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 rad_buf bspan = decl_b(b, nm.f("logits_span"), RAD_F32, {span_rows, span_n});
                 const rad_op os = bspan
                     ? decl_ktq_proj_span(b, span_rows, span_n, g.n_embd, m.wt_head,
-                                         (int64_t)g.rank * span_n, V, m.b_hout, bspan)
+                                         (int64_t)g.rank * span_n, V, m.b_hout, bspan, 1, 1)
                     : 0;
                 if (os && rad_op_resolved(b, os)) {
                     const rad_op og = rw(b, RAD_OP(b, "all_gather",

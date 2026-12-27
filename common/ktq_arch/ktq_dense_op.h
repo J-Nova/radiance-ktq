@@ -720,7 +720,7 @@ inline bool ktq_aq_f16_weight(const KtqDenseWeight& w) {
 inline bool ktq_aq_enabled() { return !ktq_test_pins().aq_off; }
 /* The decode band's AQ (form xb, mad consumers). */
 inline bool ktq_aq_xb_enabled() { return !ktq_test_pins().aq_xb_off; }
-/* The f16 band's AQ (form f16, M=2..min_rows-1: 2..16 with int8_verify=1, 2..128 with int8_verify=0). */
+/* The f16 band's AQ (form f16, M=2..min_rows-1: 2..8 with int8_verify=1, 2..128 with int8_verify=0). */
 inline bool ktq_aq_f16_enabled() {
     if (ktq_test_pins().aq_f16_off) return false;
     const char* e = std::getenv("KTQ_FUSE_AQ_F16");
@@ -1851,7 +1851,8 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
 /* A row span of a ktqi weight (ktqi_abi.h version 9): output rows [row0, row0 + N) of the weight's rec_rows, the planes
  * the whole weight's (the replicated R16 head split over the ranks); no AQ. Issued as issue_ktq_proj issues the whole. */
 inline rad_op decl_ktq_proj_span(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K, const KtqDenseWeight& wt,
-                                 int64_t row0, int64_t rec_rows, rad_buf in_act, rad_buf out_act) {
+                                 int64_t row0, int64_t rec_rows, rad_buf in_act, rad_buf out_act,
+                                 int chain = 0, int wcache = 1) {
     if (!wt.is_ktqi) return 0;   /* int8 and bf16 weights have no row span op */
     std::vector<rad_weight> wts = { wt.w_codes, wt.w_suh, wt.w_svh };
     if (wt.w_suh1) wts.push_back(wt.w_suh1);
@@ -1864,9 +1865,11 @@ inline rad_op decl_ktq_proj_span(RadBuilder* b, int64_t max_tok, int64_t N, int6
         RAD_STR("act", wt.act),
         RAD_INT("int8_verify", ktq_kernel_opts().int8_verify),
         RAD_INT("row0", row0),
-        RAD_INT("rec_rows", rec_rows)
+        RAD_INT("rec_rows", rec_rows),
+        RAD_INT("wcache", wcache),
+        RAD_INT("chain", chain)
     };
-    rad_op op = rad_decl_op(b, kKtqiDenseOp, params, 9, wts.data(), (int)wts.size());
+    rad_op op = rad_decl_op(b, kKtqiDenseOp, params, 11, wts.data(), (int)wts.size());
     if (!op) return 0;
     return rad::arch::rw(b, op, { in_act }, { out_act });
 }

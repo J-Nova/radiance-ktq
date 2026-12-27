@@ -1713,10 +1713,14 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
         (!ROT || rad_ptr_aligned(suh->data, 16));
     const int64_t span_est = window > 0 ? window + kWBQ_G
                                         : r4d_geti_or(a, "max_ctx", max_blocks * 16);
+    /* Auto (mode 1) also takes sliding-window GQA=8/16/4 decode at q=1..4: attn_wmma_body masks
+     * padded positions with rval (Q load, FWHT epilogue, split-K partials all guarded), so a
+     * partial 16-position tile is exact; KV reuse is 4x the scalar BQ=4 tile there. */
     const bool use_wmma =
         kWmmaCapable && wmma_aligned &&
         ((wmma_mode == 2 || wmma_mode == 3) ||
-         (wmma_mode == 1 && (qmax_est >= 5 || (window == 0 && span_est >= 2048))));
+         (wmma_mode == 1 && (qmax_est >= 5 || (window == 0 && span_est >= 2048) ||
+                             (window > 0 && qmax_est <= 4))));
     const bool use_flash_pf =
         !TREE && !ROT && (GQA == 16 || GQA == 8) && (causal == 1) &&
         use_wmma && (wmma_mode != 3) &&
@@ -1767,6 +1771,10 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
         const int64_t nkt = (span + bk_use - 1) / bk_use + 1;
         if (ns > nkt / 2) ns = nkt / 2;
         if (ns < 1) ns = 1;
+        /* Small-q decode: 48 tiny splits + merge costs more than the KV reuse saves (q<=2 -> 8
+         * splits, q<=16 -> 16); the nkt/2 cap above already bounds long windows. */
+        if (ns > 8 && qmax_est <= 2) ns = 8;
+        if (ns > 16 && qmax_est <= 16) ns = 16;
         if (ns > 1 && (!a->scratch || a->scratch_bytes < scratch_need() ||
                        !rad_ptr_aligned(a->scratch, 16)))
             ns = 1;

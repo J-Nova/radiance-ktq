@@ -2487,7 +2487,7 @@ void test_xp_next_and_lilicorr_r16_span() {
         assert(prev != nullptr && prev->xp_next == nullptr);
     }
 
-    /* 2. R16 replicated output.weight uses decl_ktq_proj_span + all_gather when srows <= 16. */
+    /* 2. R16 replicated output.weight uses decl_ktq_proj_span + all_gather when srows <= KTQI_SPAN_MAX_ROWS (32). */
     for (int world : { 2, 4 }) {
         for (int max_seqs : { 1, 2 }) {
             const int64_t want_srows = (int64_t)max_seqs * 7;

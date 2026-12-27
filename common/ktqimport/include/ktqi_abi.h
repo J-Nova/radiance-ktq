@@ -148,6 +148,7 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
         { "row0",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 9: a row span (ktqi_span_parse) */
         { "rec_rows", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "wcache",   RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* 1: immutable model weight eligible for scratch plane cache */
+        { "chain",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* 1: r4dchain forms (decl_ktq_proj_span) */
     };
     static const RadOperandSpec nt_opd[KTQI_N_OPD] = {
         { "a",      RAD_OPD_IN,     0 },
@@ -255,7 +256,9 @@ static inline int ktqi_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t*
 
 /* Version 9's row span: row0 (default 0) and rec_rows (default N), both multiples of 128, row0 + N <= rec_rows. RAD_OK
  * or RAD_E_SHAPE. */
-#define KTQI_SPAN_MAX_ROWS 16
+/* Row-span (version 9) decode band: nt_pass's decode / slab forms only, one 16-row tile a workgroup
+ * (MT 1 up to 16 rows, MT 2 at 17..32), so the launch grid and the region scratch scale linearly in rows. */
+#define KTQI_SPAN_MAX_ROWS 32
 static inline int ktqi_span_parse(const RadParam* p, int n_p, int64_t N, int64_t* row0, int64_t* rec_rows) {
     *row0 = rad_param_geti(p, n_p, "row0", 0);
     *rec_rows = rad_param_geti(p, n_p, "rec_rows", N);

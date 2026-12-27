@@ -4795,7 +4795,7 @@ void test_mainline_sync_and_p0_fixes() {
         assert(b_mtp_off.drafter_name.empty());
     }
 
-    /* 2. TP2 MtpHeadKTQ with replicated r16 output.weight issues op_lm_span + all_gather at L <= 16. */
+    /* 2. TP2 MtpHeadKTQ with replicated r16 output.weight issues op_lm_span + all_gather at L <= 32. */
     {
         MetaKV mk(make_qwen35_meta(4));
         mk.set("mtp_num_hidden_layers", "1");
@@ -4823,11 +4823,11 @@ void test_mainline_sync_and_p0_fixes() {
         assert(count_issued_op(b, *v_lo[1], "all_gather") == 1);
         assert(count_issued_op(b, *v_lo[2], "all_gather") == 1);
 
-        /* L = 20 > 16 falls back to full op_lm without drafter all_gather. */
+        /* L = 20 <= 32 takes the span head + drafter all_gather. */
         const auto r2_20 = round_pass(b, 20, 2);
         const auto v_hi = run_passes(b, qwen35_ktq::step, { r2_20.get() }, 0, 2);
         assert(steps_ok(v_hi) && report_lint(lint_step(b, view(v_hi))) == 0);
-        assert(count_issued_op(b, *v_hi[0], "all_gather") == 0);
+        assert(count_issued_op(b, *v_hi[0], "all_gather") == 1);
     }
 
     /* 3. Section 3.2: cvec_row_gates declaration + TP2 two-stream step_pipelined at T = 1024. */

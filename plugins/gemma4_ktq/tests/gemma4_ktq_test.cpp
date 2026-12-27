@@ -2212,7 +2212,7 @@ void test_aq_sites_in_dense_and_moe() {
     }
 
     {   /* Issue #203: KTQ output.weight (natural sharded and replicated R16 TP2+ head split with
-         * decl_ktq_proj_span + all_gather at n_out <= 16, whole fallback at n_out > 16, and no
+         * decl_ktq_proj_span + all_gather at n_out <= 32, whole fallback at n_out > 32, and no
          * MALL prefetch on NT ktqi output.weight). */
         for (int r16 : { 0, 1 }) {
             fill_container(0, 12, 40);
@@ -2247,7 +2247,7 @@ void test_aq_sites_in_dense_and_moe() {
             for (const std::string& o : issued_ops(b2, s2_dec)) n_ag += (o == "all_gather");
             assert(n_ag == (r16 ? 1 : 0));
 
-            /* Wide logit batch n_out = 20 (> KTQI_SPAN_MAX_ROWS = 16 -> falls back to full op_logits) */
+            /* Wide logit batch n_out = 20 (<= KTQI_SPAN_MAX_ROWS = 32 -> span head + all_gather) */
             static int32_t out20[20];
             for (int i = 0; i < 20; ++i) out20[i] = i;
             RadBatch d20 = decode_batch();
@@ -2260,7 +2260,7 @@ void test_aq_sites_in_dense_and_moe() {
             assert(s2_wide.step_fail.empty() && report_lint(lint_step(b2, { &s2_wide })) == 0);
             int n_ag_wide = 0;
             for (const std::string& o : issued_ops(b2, s2_wide)) n_ag_wide += (o == "all_gather");
-            assert(n_ag_wide == 0);
+            assert(n_ag_wide == 1);
         }
     }
     printf("  -> OK (dense prefill/decode/TP2-overlap and MoE rmsnorm+gelu_mul AQ sites lint clean)\n");
@@ -3727,7 +3727,7 @@ void test_assistant_head_r16_span_fallback() {
     assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
     const auto& hd = gemma4_ktq::g_model[0].head;
     assert(hd.op_logits_span != 0 && hd.op_logits_gather != 0 && !hd.sharded_gather &&
-           hd.head_span_rows == 16);
+           hd.head_span_rows == 20);
 
     /* T = 4 (<= 16): trunk + history + round pass; history and round use op_logits_span + all_gather. */
     RadBatch tb4 = decode_batch(), hb4 = decode_batch(), rb4 = decode_batch();
@@ -3746,7 +3746,7 @@ void test_assistant_head_r16_span_fallback() {
     for (const std::string& o : issued_ops(b, cr4)) ag_r4 += (o == "all_gather");
     assert(ag_h4 == 1 && ag_r4 == 1);
 
-    /* T = 20 (> 16): trunk + history + round pass; head falls back to op_logits writing logits directly, zero all_gather. */
+    /* T = 20 (<= 32): trunk + history + round pass; head takes the span + all_gather. */
     static int32_t out20[20], pos20[20], tok20[20];
     for (int i = 0; i < 20; ++i) { out20[i] = i; pos20[i] = i; tok20[i] = i + 1; }
     RadBatch tb20 = decode_batch();
@@ -3766,9 +3766,9 @@ void test_assistant_head_r16_span_fallback() {
     int ag_h20 = 0, ag_r20 = 0;
     for (const std::string& o : issued_ops(b, ch20)) ag_h20 += (o == "all_gather");
     for (const std::string& o : issued_ops(b, cr20)) ag_r20 += (o == "all_gather");
-    assert(ag_h20 == 0 && ag_r20 == 0);
+    assert(ag_h20 == 1 && ag_r20 == 1);
     g_v3.clear();
-    printf("  -> OK (T=4 uses span + all_gather; T=20 falls back cleanly to op_logits)\n");
+    printf("  -> OK (T=4 and T=20 both use span + all_gather)\n");
 }
 
 /* Wave 2: optional libr4d_gemma4 op wiring (ar_sandwich_rmsnorm, q_norm_rope) + graceful fallback

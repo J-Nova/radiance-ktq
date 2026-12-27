@@ -870,10 +870,10 @@ static int mad_gemv_on(const RadArgs* a) {
     return act_a8g128(a) && ktqi_pins[KTQI_PIN_MAD_GEMV_OFF] == 0;
 }
 /* INT8 VERIFY: a declaration with int8_verify = 1 (ktqi_abi.h version 8: the architecture's choice for the model) takes
- * a mad a8g128 launch of KTQI_AQ_I8V_MIN_ROWS .. KTQI_KS_MAX_ROWS rows (the speculative verify past 16 rows: nt_pass's
- * staged-slab form) onto the A8 path's int8 rows (ktqi_nt.hip.h nt_pass_i8) instead of nt_pass's f16 rows: int8
- * activations, so another output than with 0. At 2 .. 16 rows nt_pass's decode form stays (nt_pass_i8 at one tile was
- * no faster there: ktqi_nt.hip.h). The test pin KTQI_PIN_INT8_VERIFY overrides the parameter (1 on, 2 off). */
+ * a mad a8g128 launch of KTQI_AQ_I8V_MIN_ROWS .. KTQI_KS_MAX_ROWS rows (the speculative verify past the decode
+ * band: nt_pass_i8, one 16-row tile a workgroup at 9..16 rows, the staged-slab form past 16) onto the A8 path's
+ * int8 rows (ktqi_nt.hip.h nt_pass_i8) instead of nt_pass's f16 rows: int8 activations, so another output than
+ * with 0. At 1 .. 8 rows nt_pass's decode form stays (the form-xb band). The test pin KTQI_PIN_INT8_VERIFY overrides the parameter (1 on, 2 off). */
 _Static_assert(KTQI_AQ_I8V_MIN_ROWS > KTQI_AQ_XB_MAX_ROWS, "INT8 VERIFY's rows start past the decode band's (form xb)");
 static int int8_verify_on(const RadArgs* a) {
     const int64_t pin = ktqi_pins[KTQI_PIN_INT8_VERIFY];
@@ -929,7 +929,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     const int rc = fill(a, &q, &cb);
     if (rc != RAD_OK) return rc;
     const int kind = act_kind(a);
-    if (q.cnt) {   /* a row span (version 9): the decode band's forms only (nt_pass's decode form, the byte-sum GEMV) */
+    if (q.cnt) {   /* a row span (version 9): the decode band's forms only (nt_pass decode / MT 2 slab, the byte-sum GEMV) */
         if (q.g.T > KTQI_SPAN_MAX_ROWS) return RAD_E_SHAPE;
         q.g.raw = 0;
     }

@@ -3350,7 +3350,7 @@ void test_issue_255_router_f16_adaptive_mla() {
     }
 
     /* 5. R16 output.weight decl_ktq_proj_span + all_gather on trunk and MTP (TP2 & TP4):
-     * n_out <= 16 takes the per-rank vocab span + all_gather, n_out > 16 falls back to op_logits. */
+     * n_out <= 32 takes the per-rank vocab span + all_gather, n_out > 32 falls back to op_logits. */
     for (int world : { 2, 4 }) {
         for (int rank : { 0, world - 1 }) {
             RadBuilder b_sp{};
@@ -3359,9 +3359,9 @@ void test_issue_255_router_f16_adaptive_mla() {
             c_sp.max_seqs = 32;
             assert(bailing_ktq::declare(&b_sp, m, &c_sp) == RAD_OK);
             const auto& mdl = bailing_ktq::g_model[rank];
-            assert(mdl.op_logits_span != 0 && mdl.op_logits_gather != 0 && mdl.head_span_rows == 16);
+            assert(mdl.op_logits_span != 0 && mdl.op_logits_gather != 0 && mdl.head_span_rows == 32);
             assert(mdl.mtp.op_head_span != 0 && mdl.mtp.op_head_gather != 0 &&
-                   mdl.mtp.head_span_rows == 16);
+                   mdl.mtp.head_span_rows == 32);
             assert(mdl.mtp.logits_span == mdl.b_logits_span);
 
             auto dc4 = rad_fake::kit(b_sp, { 4 }, {});
@@ -3373,7 +3373,7 @@ void test_issue_255_router_f16_adaptive_mla() {
                                           rank, world);
             CHECK_PASSES(b_sp, v);
             assert(cnt_op(b_sp, v[0].get(), "all_gather") == 1);
-            assert(cnt_op(b_sp, v[1].get(), "all_gather") == 0);
+            assert(cnt_op(b_sp, v[1].get(), "all_gather") == 1);
             assert(cnt_op(b_sp, v[2].get(), "all_gather") == 1);
             assert(cnt_op(b_sp, v[3].get(), "all_gather") == 1);
         }
