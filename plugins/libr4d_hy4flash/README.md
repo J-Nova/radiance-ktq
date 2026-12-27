@@ -45,7 +45,7 @@ ctest --test-dir build-hy4 -R libr4d_hy4flash_gpu_test --output-on-failure
 
 ## Provenance
 
-Derived from **Code000**'s [RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash), **Deadcode and the radiance contributors**' upstream `libr4d`, and **Pearcenator / gostar and the RadianceTP4-Lab contributors**' [RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab) (Apache-2.0).
+Derived from **Code000**'s [RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash), **Deadcode and the radiance contributors**' upstream `libr4d`, and **Pearcenator, goodman-b, and the RadianceTP4-Lab contributors**' [RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab) (Apache-2.0).
 Schema-aligned and hardened for RDNA 4 (`gfx1201`) ABI 53 by **keptn42**.
 
 ## See Also
