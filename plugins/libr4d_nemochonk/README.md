@@ -4,7 +4,7 @@
 
 RDNA 4 (`gfx1201`) out-of-tree delta kernel library for Mistral Large 5 (`NemoChonk-Nano-95B-A7B-Preview` and `NemoChonk-Flash-422B`) KTQ and MXFP4 models on Radiance `v2.13.0` (Plugin ABI 53).
 
-Output plugin: `kernels/libr4d_nemochonk.so` (49 op schemas, 288 kernels: 195 base rows plus 93 `_host` twins; 279 with `RADIANCE_NEMO_I8KPAR2_IQ8R=0`). `rad_plugin_open()` enforces a KFD `gfx12xx` topology check.
+Output plugin: `kernels/libr4d_nemochonk.so` (48 op schemas, 284 kernels: 193 base rows plus 91 `_host` twins; 275 with `RADIANCE_NEMO_I8KPAR2_IQ8R=0`). `rad_plugin_open()` enforces a KFD `gfx12xx` topology check.
 
 ## Exported Kernel Groups
 
@@ -15,7 +15,7 @@ Decode and verify kernels export level-2 ABI kernel chaining (`r4dchain` wrapper
 - **SDSA sparse attention (`r4d_sdsa_fused.hip`, `r4d_layernorm_bf16.hip`, `r4d_dsa_score_prefill.hip`, `r4d_mqa_sparse_pair_h256.hip`):** Chained `sdsa_dense_prep`, `sdsa_dense_slots`, `sdsa_idx_k_store_gate`, `sdsa_sparse_prep`, `sdsa_tp_q_exchange`, `sdsa_tp_o_exchange_i8g`, `layernorm_had_quant_i8g`, short-batch `layernorm`, `dsa_token_score` prefill (`r4d_dsa_score_prefill`), and `nemo_mqa_attn_sparse`.
 - **INT8 and F32 GEMMs (`r4d_gemm_i8a8_nemo.hip`, `r4d_gemm_f32_wmma.hip`):** Chained `kpar2` INT8 WMMA decode GEMMs (group 128 and IQ8R group 256), fused `gemm_nt_q_relu2_had_i8g`, prefill INT8 GEMMs, and prefill WMMA `gemm_nt_f32`.
 - **Latent MoE and activations (`r4d_router_sigmoid_fused.hip`, `r4d_moe_mxfp4_decode.hip`, `r4d_relu2_quant.hip`):** Fused `nemo_router_sigmoid_topk`, `nemo_router_sigmoid_topk_scatter`, `nemo_router_sigmoid_gemm_topk_scatter`, persistent `moe_mxfp4_up_relu2_fp8` and `moe_mxfp4_down_decode`, `relu2_clamped_had_quant_i8g`, and `rmsnorm_had_quant_i8g`.
-- **MTP draft head and upstream ports (`r4d_mtp_fused.hip`, `r4d_draft_ids_remap.hip`, `r4d_upstream_tamas.hip`):** Chained MTP junction and TP2/N-rank AR fusions, `draft_ids_remap`, plus C_Tamas upstream ports (`verify_had_rows`, `dsp8_merge`, `proposal_wave`).
+- **MTP draft head and upstream ports (`r4d_mtp_fused.hip`, `r4d_draft_ids_remap.hip`, `r4d_upstream_tamas.hip`):** Chained MTP junction and TP2/N-rank AR fusions, `draft_ids_remap`, plus C_Tamas upstream ports (`verify_had_rows`).
 
 See [Environment](../../docs/ENVIRONMENT.md) for all runtime toggles (`RADIANCE_NEMO_*`).
 

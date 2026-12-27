@@ -6647,6 +6647,466 @@ void test_issue508_cub_fp8g128_trunk_and_mtp_ws4() {
     std::printf("  -> Issue #508 cub+fp8g128 trunk/MTP linears, sharded cub lm_head (TP1/2/4), and MTP blk.92 ktqi K2.5/cub WS2/WS4 + lint_step OK\n");
 }
 
+void test_v2130_kvstream_dflash2_repl_parity_and_host_table() {
+    auto step_model_once = [](RadBuilder& b, int world, int rank, int64_t T, int64_t S,
+                              int draft_pass, int64_t n_draft_out) {
+        std::vector<int32_t> tok((size_t)T, 7), pos((size_t)T), slots((size_t)T);
+        for (int64_t i = 0; i < T; ++i) {
+            pos[(size_t)i] = (int32_t)(64 + i);
+            slots[(size_t)i] = (int32_t)i;
+        }
+        const int64_t pitch = 256;
+        std::vector<int32_t> bt((size_t)(S * pitch), 0);
+        std::vector<int32_t> cu((size_t)(S + 1), 0);
+        std::vector<int32_t> ctxl((size_t)S, 64);
+        std::vector<int32_t> seqused((size_t)S, 0);
+        std::vector<int32_t> out_ids((size_t)S, 0);
+        std::vector<int32_t> seq_ids((size_t)S, 0);
+        std::vector<int32_t> nacc((size_t)S, 1);
+        std::vector<int32_t> sidx((size_t)(S * 4), 0);
+        const int64_t per_s = T / S;
+        for (int64_t s = 0; s < S; ++s) {
+            cu[(size_t)(s + 1)] = (int32_t)((s == S - 1) ? T : (s + 1) * per_s);
+            const int32_t slen = cu[(size_t)(s + 1)] - cu[(size_t)s];
+            seqused[(size_t)s] = 64 + slen;
+            out_ids[(size_t)s] = cu[(size_t)(s + 1)] - 1;
+            seq_ids[(size_t)s] = (int32_t)s;
+            sidx[(size_t)(s * 4)] = (int32_t)s;
+        }
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.slot_mapping = slots.data();
+            kb.block_table = bt.data();
+            kb.block_table_pitch = pitch;
+            kb.seqused = seqused.data();
+            kb.state_index = sidx.data();
+            kb.state_index_pitch = 4;
+            kb.block_size = 16;
+            kvb.push_back(kb);
+        }
+        RadBatch batch{};
+        batch.n_tok = T;
+        batch.n_seq = S;
+        batch.draft_pass = draft_pass;
+        batch.phase = (draft_pass == 0 && T >= 64) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+        batch.max_q_len = (int32_t)(T / S);
+        batch.max_q_len_prefill = (batch.phase == RAD_PHASE_PREFILL) ? (int32_t)T : 0;
+        batch.n_tok_decode = (batch.phase == RAD_PHASE_PREFILL) ? 0 : T;
+        batch.n_seq_decode = (batch.phase == RAD_PHASE_PREFILL) ? 0 : S;
+        batch.n_out = S;
+        batch.out_ids = out_ids.data();
+        batch.n_draft_out = n_draft_out;
+        batch.draft_out_ids = n_draft_out > 0 ? out_ids.data() : nullptr;
+        batch.seq_ids = seq_ids.data();
+        batch.token_ids = tok.data();
+        batch.positions = pos.data();
+        batch.cu_seqlens = cu.data();
+        batch.ctx_lens = ctxl.data();
+        batch.num_accepted = nacc.data();
+        batch.kv = kvb.data();
+        batch.n_kv_groups = (int)kvb.size();
+        RadCtx c{ &b, &batch };
+        c.rank = rank;
+        c.world = world;
+        c.slot_base = 0;
+        nemochonk_ktq::step(&c, &batch);
+        assert(c.step_fail.empty());
+        return c;
+    };
+    unsetenv("RADIANCE_DF2_REPL");
+    unsetenv("RADIANCE_NEMO_TBO");
+    unsetenv("RADIANCE_KTQ_EBLOCK_PLACEMENT");
+
+    /* 1. SDSA core KV streaming (v2.13.0 parity: core_bs=1, kv_store_streamed, kv_resolve,
+     *    covered-ring skip, staged prefill kv_stage_layer/kv_stage_next, MTP history + can_run_tbo=0). */
+    for (uint32_t kv_dt : { (uint32_t)RAD_F8E4M3, (uint32_t)RAD_BF16 }) {
+        NanoMetaFixture fx(2);
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = 2;
+        ctx.rank = 0;
+        ctx.max_tok = 512;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 4;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = kv_dt;
+        ctx.kv_resident_blocks = 16;
+        ctx.kv_stream_ok = 1;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.layers[2].sdsa.core_bs == 1);
+        assert(m.layers[2].sdsa.op_kv_store_stream != 0);
+        assert(m.layers[2].sdsa.op_resolve != 0);
+        assert(m.layers[2].sdsa.op_dense_prep == 0);
+        assert(m.layers[2].sdsa.op_sparse_prep == 0);
+        assert(op_param_i(*b.op_of(m.layers[2].sdsa.op_kv_store), "block_size") == 1);
+        assert(op_param_i(*b.op_of(m.layers[2].sdsa.op_kv_store_stream), "block_size") == 1);
+        assert(m.mtp_sdsa.core_bs == 1);
+        assert(m.mtp_sdsa.op_kv_store_stream != 0 && m.mtp_sdsa.op_resolve != 0);
+
+        uint8_t dummy_host[4096]{};
+        int32_t dummy_res[4096]{}, dummy_sb[64]{}, dummy_ss[128]{}, dummy_ctl[16]{};
+        RadKVStream core_st{};
+        core_st.host = dummy_host;
+        core_st.res = dummy_res;
+        core_st.slot_block = dummy_sb;
+        core_st.slot_state = dummy_ss;
+        core_st.ctl = dummy_ctl;
+        core_st.block_bytes = 1024;
+        core_st.host_layer_stride = 256 * 1024;
+        core_st.slots = 16;
+        core_st.host_bytes = 8 * core_st.host_layer_stride;
+        core_st.covered = 0;
+
+        auto run_stream = [&](int64_t T, int64_t S, int draft_pass, int64_t n_draft_out,
+                              int64_t pitch_ib, bool stage_on, bool covered,
+                              bool poison_ib_stream = false) {
+            core_st.covered = covered ? 1 : 0;
+            std::vector<int32_t> tok((size_t)T, 7), pos((size_t)T), slots((size_t)T);
+            for (int64_t i = 0; i < T; ++i) { pos[(size_t)i] = (int32_t)(64 + i); slots[(size_t)i] = (int32_t)i; }
+            std::vector<int32_t> bt_ib((size_t)(S * pitch_ib), 0);
+            std::vector<int32_t> bt_cb((size_t)(S * pitch_ib * 16), 0);
+            std::vector<int32_t> cu((size_t)(S + 1), 0), ctxl((size_t)S, 64), seqused((size_t)S, 0);
+            std::vector<int32_t> out_ids((size_t)S, 0), seq_ids((size_t)S, 0), nacc((size_t)S, 1);
+            std::vector<int32_t> sidx((size_t)(S * 4), 0);
+            const int64_t per_s = T / S;
+            for (int64_t s = 0; s < S; ++s) {
+                cu[(size_t)(s + 1)] = (int32_t)((s == S - 1) ? T : (s + 1) * per_s);
+                const int32_t slen = cu[(size_t)(s + 1)] - cu[(size_t)s];
+                seqused[(size_t)s] = 64 + slen;
+                out_ids[(size_t)s] = cu[(size_t)(s + 1)] - 1;
+                seq_ids[(size_t)s] = (int32_t)s;
+                sidx[(size_t)(s * 4)] = (int32_t)s;
+            }
+            std::vector<RadKVGroupBatch> kvb;
+            for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) {
+                const rad_kvgroup grp = (rad_kvgroup)(gi + 1);
+                const bool is_core = (grp == m.sdsa_caches.core || grp == m.mtp_caches.core);
+                const bool is_idx  = (grp == m.sdsa_caches.index);
+                RadKVGroupBatch kb{};
+                kb.group = grp;
+                kb.slot_mapping = slots.data();
+                kb.block_table = is_core ? bt_cb.data() : bt_ib.data();
+                kb.block_table_pitch = is_core ? (pitch_ib * 16) : pitch_ib;
+                kb.seqused = seqused.data();
+                kb.state_index = sidx.data();
+                kb.state_index_pitch = 4;
+                kb.block_size = is_core ? 1 : 16;
+                kb.stream = is_core ? &core_st : (poison_ib_stream && is_idx ? &core_st : nullptr);
+                kvb.push_back(kb);
+            }
+            RadBatch batch{};
+            batch.n_tok = T; batch.n_seq = S; batch.draft_pass = draft_pass;
+            batch.phase = (draft_pass == 0 && T >= 64) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+            batch.max_q_len = (int32_t)(T / S);
+            batch.max_q_len_prefill = (batch.phase == RAD_PHASE_PREFILL) ? (int32_t)T : 0;
+            batch.n_tok_decode = (batch.phase == RAD_PHASE_PREFILL) ? 0 : T;
+            batch.n_seq_decode = (batch.phase == RAD_PHASE_PREFILL) ? 0 : S;
+            batch.n_out = S; batch.out_ids = out_ids.data();
+            batch.n_draft_out = n_draft_out;
+            batch.draft_out_ids = n_draft_out > 0 ? out_ids.data() : nullptr;
+            batch.seq_ids = seq_ids.data(); batch.token_ids = tok.data();
+            batch.positions = pos.data(); batch.cu_seqlens = cu.data();
+            batch.ctx_lens = ctxl.data(); batch.num_accepted = nacc.data();
+            batch.kv = kvb.data(); batch.n_kv_groups = (int)kvb.size();
+            RadCtx c{ &b, &batch };
+            c.rank = 0; c.world = 2; c.stage_on = stage_on;
+            nemochonk_ktq::step(&c, &batch);
+            if (!poison_ib_stream) assert(c.step_fail.empty());
+            return c;
+        };
+
+        /* 1a. Non-covered sparse decode + MTP history + draft rounds 2..3 -> lint_step == 0. */
+        {
+            RadCtx c0 = run_stream(4, 1, 0, 1, 256, false, false);
+            RadCtx ch = run_stream(4, 1, -1, 1, 256, false, false);
+            RadCtx d2 = run_stream(1, 1, 2, 1, 256, false, false);
+            RadCtx d3 = run_stream(1, 1, 3, 1, 256, false, false);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c0, &ch, &d2, &d3 })) == 0);
+            int n_st = 0, n_res = 0, n_kv = 0, n_dp = 0, n_sp = 0;
+            for (const auto& is : c0.issues) {
+                const std::string& on = b.op_of(is.op)->op;
+                if (on == "kv_store_streamed") ++n_st;
+                if (on == "kv_resolve") ++n_res;
+                if (on == "kv_store" || on == "kv_store_fp8ds") ++n_kv;
+                if (on == "sdsa_dense_prep") ++n_dp;
+                if (on == "sdsa_sparse_prep") ++n_sp;
+            }
+            assert(n_st == 1 && n_res == 1 && n_kv == 0 && n_dp == 0 && n_sp == 0);
+        }
+
+        /* 1b. Covered decode skips kv_resolve while still writing host mirror via kv_store_streamed. */
+        {
+            RadCtx cc = run_stream(4, 1, 0, 1, 256, false, true);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &cc })) == 0);
+            int n_st = 0, n_res = 0;
+            for (const auto& is : cc.issues) {
+                const std::string& on = b.op_of(is.op)->op;
+                if (on == "kv_store_streamed") ++n_st;
+                if (on == "kv_resolve") ++n_res;
+            }
+            assert(n_st == 1 && n_res == 0);
+        }
+
+        /* 1c. Staged prefill stages before store and hands off after attn with zero kv_resolve. */
+        {
+            RadCtx cp = run_stream(128, 1, 0, 1, 256, true, false);
+            RadCtx ch = run_stream(128, 1, -1, 0, 256, true, false);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &cp, &ch })) == 0);
+            assert(cp.stages.size() == 1 && cp.stages_next.size() == 1);
+            int n_st = 0, n_kv = 0, n_res = 0;
+            for (const auto& is : cp.issues) {
+                const std::string& on = b.op_of(is.op)->op;
+                if (on == "kv_store_streamed") ++n_st;
+                if (on == "kv_store" || on == "kv_store_fp8ds") ++n_kv;
+                if (on == "kv_resolve") ++n_res;
+            }
+            assert(n_st == 1 && n_kv == 1 && n_res == 0);
+        }
+
+        /* 1d. Multi-sequence pruned history with streaming core cache -> lint_step == 0. */
+        {
+            RadCtx c0 = run_stream(8, 2, 0, 2, 256, false, false);
+            RadCtx ch = run_stream(8, 2, -1, 2, 256, false, false);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c0, &ch })) == 0);
+            int ch_res = 0;
+            for (const auto& is : ch.issues)
+                if (b.op_of(is.op)->op == "kv_resolve") ++ch_res;
+            assert(ch_res == 1);
+        }
+
+        /* 1e. Streamed indexer cache must still fail closed. */
+        {
+            RadCtx bad = run_stream(4, 1, 0, 1, 256, false, false, true);
+            assert(!bad.step_fail.empty());
+        }
+    }
+
+    /* 2. TBO must refuse a streamed core KV group (can_run_tbo == false). */
+    {
+        setenv("RADIANCE_NEMO_TBO", "1", 1);
+        NanoMetaFixture fx(2);
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = 2; ctx.rank = 0; ctx.max_tok = 4096; ctx.max_ctx = 65536;
+        ctx.max_seqs = 4; ctx.max_spec = 0; ctx.kv_dtype = RAD_F8E4M3;
+        ctx.kv_resident_blocks = 16; ctx.kv_stream_ok = 1;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.tbo_enabled);
+        RadKVStream dummy{};
+        RadKVGroupBatch kvb[2]{};
+        kvb[0].group = m.sdsa_caches.core; kvb[0].stream = &dummy;
+        kvb[1].group = m.sdsa_caches.index;
+        int32_t pos[4096]{}, cu[2]{ 0, 4096 }, ctxl[1]{ 64 };
+        RadBatch batch{};
+        batch.n_tok = 4096; batch.n_seq = 1; batch.phase = RAD_PHASE_PREFILL;
+        batch.positions = pos; batch.cu_seqlens = cu; batch.ctx_lens = ctxl;
+        batch.kv = kvb; batch.n_kv_groups = 2;
+        assert(!can_run_tbo(m, &batch));
+        unsetenv("RADIANCE_NEMO_TBO");
+    }
+
+    /* 3. DFlash2 repl_layers default ON on TP2 and RADIANCE_DF2_REPL=0 opt-out. */
+    {
+        NanoMetaFixture fx(2);
+        fx.kvs.push_back({ "draft.architectures", "DFlash2DraftModel" });
+        fx.kvs.push_back({ "draft.num_hidden_layers", "2" });
+        fx.kvs.push_back({ "draft.hidden_size", "3072" });
+        fx.kvs.push_back({ "draft.intermediate_size", "6144" });
+        fx.kvs.push_back({ "draft.num_attention_heads", "16" });
+        fx.kvs.push_back({ "draft.num_key_value_heads", "4" });
+        fx.kvs.push_back({ "draft.head_dim", "128" });
+        fx.kvs.push_back({ "draft.rms_norm_eps", "1e-5" });
+        fx.kvs.push_back({ "draft.rope_theta", "1000000" });
+        fx.kvs.push_back({ "draft.is_causal", "0" });
+        fx.kvs.push_back({ "draft.use_sliding_window", "1" });
+        fx.kvs.push_back({ "draft.sliding_window", "2048" });
+        fx.kvs.push_back({ "draft.dflash_config.block_size", "16" });
+        fx.kvs.push_back({ "draft.dflash_config.conv_kernel_size", "2" });
+        fx.kvs.push_back({ "draft.dflash_config.conv_group_size", "16" });
+        fx.kvs.push_back({ "draft.dflash_config.target_layer_ids", "0 2 5" });
+        fx.kvs.push_back({ "draft.dflash_config.selector_rank", "256" });
+        fx.kvs.push_back({ "draft.dflash_config.selector_top_k", "16" });
+        fx.kvs.push_back({ "draft.dflash_config.mask_token_id", "131071" });
+        fx.kk.clear(); fx.vv.clear();
+        for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
+        fx.meta.n_kv = (int)fx.kk.size();
+        fx.meta.kv_key = fx.kk.data();
+        fx.meta.kv_val = fx.vv.data();
+
+        auto make_df_builder = []() {
+            RadBuilder b{};
+            b.encs.push_back({ "dflash.fc.weight", mk_iq8r(128) });
+            b.encs.push_back({ "dflash.draft_head.weight", mk_u2_head() });
+            for (int l = 0; l < 2; ++l) {
+                b.encs.push_back({ "dflash.blk." + std::to_string(l) + ".attn_q.weight", mk_iq8r(128) });
+                b.encs.push_back({ "dflash.blk." + std::to_string(l) + ".attn_k.weight", mk_iq8r(128) });
+                b.encs.push_back({ "dflash.blk." + std::to_string(l) + ".attn_v.weight", mk_iq8r(128) });
+                b.encs.push_back({ "dflash.blk." + std::to_string(l) + ".attn_output.weight", mk_iq8r(128) });
+                b.encs.push_back({ "dflash.blk." + std::to_string(l) + ".ffn_gate_up.weight", mk_iq8r(128) });
+                b.encs.push_back({ "dflash.blk." + std::to_string(l) + ".ffn_down.weight", mk_iq8r(128) });
+            }
+            NanoMetaFixture::fill_encs(b, 128, false);
+            return b;
+        };
+
+        RadBuildCtx ctx{};
+        ctx.world_size = 2; ctx.rank = 0; ctx.max_tok = 256;
+        ctx.max_ctx = 65536; ctx.max_seqs = 4; ctx.max_spec = 7; ctx.kv_dtype = RAD_F8E4M3;
+
+        unsetenv("RADIANCE_DF2_REPL");
+        {
+            RadBuilder b = make_df_builder();
+            assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+            const auto& m = *nemochonk_ktq::models[0];
+            assert(m.have_df && m.df.cfg.repl_layers == 1);
+            assert(m.df.op_ar == 0);
+            assert(b.kv_groups[(size_t)m.kv_draft - 1].replicated);
+        }
+        setenv("RADIANCE_DF2_REPL", "0", 1);
+        {
+            RadBuilder b = make_df_builder();
+            assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+            const auto& m = *nemochonk_ktq::models[0];
+            assert(m.have_df && m.df.cfg.repl_layers == 0);
+            assert(m.df.op_ar != 0);
+        }
+        unsetenv("RADIANCE_DF2_REPL");
+    }
+
+    /* 4. P1 v2.13.0 parity: dsa.n_heads=64, gdp.decay.lower_bound > 0.0, mtp.shortcut_moe,
+     *    rad_kv_cache_dtype, and ctx.calib_dir RAD_DRAFT_HISTORY MTP calibration. */
+    {
+        /* 4a. dsa.n_heads = 64 accepted, OOT idx_heads<=32 fusions skipped cleanly, lint_step == 0. */
+        NanoMetaFixture fx(1);
+        for (auto& kv : fx.kvs)
+            if (kv.first == "dsa.n_heads") kv.second = "64";
+        fx.kvs.push_back({ "dsa.fp8_kv_cache", "1" });
+        fx.kk.clear(); fx.vv.clear();
+        for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
+        fx.meta.n_kv = (int)fx.kk.size();
+        fx.meta.kv_key = fx.kk.data();
+        fx.meta.kv_val = fx.vv.data();
+
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, false);
+        RadBuildCtx ctx{};
+        ctx.world_size = 1; ctx.rank = 0; ctx.max_tok = 256;
+        ctx.max_ctx = 65536; ctx.max_seqs = 4; ctx.max_spec = 0;
+        ctx.kv_dtype = 0; /* defaults via rad_kv_cache_dtype(ctx, RAD_BF16) */
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.sdsa_cfg.idx_heads == 64 && !m.sdsa_cfg.fp8_kv);
+        assert(m.layers[2].sdsa.op_idx_k_store == 0 && m.layers[2].sdsa.op_sparse_prep == 0);
+        {
+            RadCtx c0 = step_model_once(b, 1, 0, 4, 1, 0, 0);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c0 })) == 0);
+        }
+
+        RadBuilder bi4{};
+        NanoMetaFixture::fill_encs(bi4, 128, false);
+        ctx.kv_dtype = RAD_I4R;
+        assert(nemochonk_ktq::declare(&bi4, &fx.meta, &ctx) == RAD_E_UNSUPPORTED);
+    }
+    {
+        /* 4b. gdp.decay.lower_bound == 0.0 accepted, > 0.0 refused, invalid mtp.shortcut_moe refused. */
+        NanoMetaFixture fx(0);
+        fx.kvs.push_back({ "gdp.decay.lower_bound", "0.0" });
+        auto refresh_fx = [](NanoMetaFixture& f) {
+            f.kk.clear(); f.vv.clear();
+            for (const auto& kv : f.kvs) { f.kk.push_back(kv.first.c_str()); f.vv.push_back(kv.second.c_str()); }
+            f.meta.n_kv = (int)f.kk.size();
+            f.meta.kv_key = f.kk.data();
+            f.meta.kv_val = f.vv.data();
+        };
+        refresh_fx(fx);
+        RadBuildCtx ctx{};
+        ctx.world_size = 1; ctx.rank = 0; ctx.max_tok = 256;
+        ctx.max_ctx = 4096; ctx.max_seqs = 2; ctx.max_spec = 0; ctx.kv_dtype = RAD_BF16;
+        {
+            RadBuilder b0{};
+            NanoMetaFixture::fill_encs(b0, 128, false);
+            assert(nemochonk_ktq::declare(&b0, &fx.meta, &ctx) == RAD_OK);
+        }
+        for (auto& kv : fx.kvs)
+            if (kv.first == "gdp.decay.lower_bound") kv.second = "0.1";
+        refresh_fx(fx);
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, false);
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_E_UNSUPPORTED);
+
+        NanoMetaFixture fx_sm(2);
+        for (auto& kv : fx_sm.kvs)
+            if (kv.first == "mtp.shortcut_moe") kv.second = "maybe";
+        refresh_fx(fx_sm);
+        RadBuilder bsm{};
+        NanoMetaFixture::fill_encs(bsm, 128, true);
+        ctx.max_spec = 3;
+        assert(nemochonk_ktq::declare(&bsm, &fx_sm.meta, &ctx) == RAD_E_UNSUPPORTED);
+    }
+    {
+        /* 4c. ctx.calib_dir + max_spec=0 enters RAD_DRAFT_HISTORY MTP calibration mode cleanly. */
+        NanoMetaFixture fx(2);
+        RadBuilder bprobe{};
+        NanoMetaFixture::fill_encs(bprobe, 128, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = 2; ctx.rank = 0; ctx.max_tok = 256;
+        ctx.max_ctx = 4096; ctx.max_seqs = 2; ctx.max_spec = 0; ctx.kv_dtype = RAD_F8E4M3;
+        ctx.calib_dir = "/tmp/calib_out";
+        ctx.calib_tokens = 128;
+        ctx.shape_probe = 1;
+        assert(nemochonk_ktq::declare(&bprobe, &fx.meta, &ctx) == RAD_E_UNSUPPORTED);
+
+        ctx.shape_probe = 0;
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, true);
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.mtp_calib && m.have_mtp && m.mtp.w.calib);
+        assert(b.drafter.kind == RAD_DRAFT_HISTORY && b.drafter.depth == 0);
+        assert(m.mtp.op_head == 0 && m.mtp.op_resid_sel == 0 && m.mtp.op_sel_x == 0);
+        {
+            RadCtx c0 = step_model_once(b, 2, 0, 4, 1, 0, 0);
+            RadCtx ch = step_model_once(b, 2, 0, 4, 1, -1, 0);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c0, &ch })) == 0);
+        }
+    }
+
+    /* 5. KtqHostTable (ktq_hpack) on token_embd.weight across trunk and MTP (TP2, lint_step == 0). */
+    {
+        RadEncoding hp{};
+        assert(ktq_hpack_encoding_make(131072, 3072, KTQ_HPACK_I8, RAD_BF16, 0, 131072 * 3072, &hp) == RAD_OK);
+        NanoMetaFixture fx(2);
+        RadBuilder b{};
+        b.encs.push_back({ "token_embd.weight", hp });
+        NanoMetaFixture::fill_encs(b, 128, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = 2; ctx.rank = 0; ctx.max_tok = 256;
+        ctx.max_ctx = 4096; ctx.max_seqs = 2; ctx.max_spec = 3; ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.tok_host.active() && m.tok_host.is_packed());
+        assert(b.op_of(m.embed)->op == "embed_lookup_packed");
+        assert(m.embed_copy != 0 && m.embed_ar == 0);
+        assert(m.mtp.w.tok_host.active() && b.op_of(m.mtp.op_embed)->op == "embed_lookup_packed");
+        assert(m.mtp.op_embed_copy != 0 && m.mtp.op_embed_ar == 0 && m.mtp.op_eh_ar_fused == 0);
+        {
+            RadCtx c0 = step_model_once(b, 2, 0, 4, 1, 0, 1);
+            RadCtx ch = step_model_once(b, 2, 0, 4, 1, -1, 1);
+            RadCtx d2 = step_model_once(b, 2, 0, 1, 1, 2, 1);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c0, &ch, &d2 })) == 0);
+        }
+    }
+
+    std::printf("  -> v2.13.0 KV streaming, DFlash2 repl_layers, parity guards, MTP calib, and KtqHostTable OK\n");
+}
+
+
 void test_issue561_tp_sdsa_i8g128_and_cub_moe() {
     auto mk_ktqi_enc = [](int m, int cb, int stacked, int64_t rows, int64_t cols) {
         RadEncoding e{};
@@ -6858,6 +7318,7 @@ int main() {
     test_r2_sdsa_sparse_prep_and_tbo();
     test_issue508_cub_fp8g128_trunk_and_mtp_ws4();
     test_issue561_tp_sdsa_i8g128_and_cub_moe();
+    test_v2130_kvstream_dflash2_repl_parity_and_host_table();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

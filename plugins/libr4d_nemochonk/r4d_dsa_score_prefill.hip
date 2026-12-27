@@ -743,7 +743,3 @@ extern "C" int r4d_rad_nemo_dsa_token_score_h4(const RadArgs* a, RadStream s) {
 extern "C" int r4d_rad_nemo_dsa_token_score_h8(const RadArgs* a, RadStream s) {
     return dsa_token_score_launch(a, s, 8);
 }
-
-extern "C" int r4d_rad_nemo_dsa_token_score_fast(const RadArgs* a, RadStream s) {
-    return dsa_token_score_launch(a, s, 0);
-}

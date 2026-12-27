@@ -25,6 +25,7 @@
 #include <arch/rad_linear.h>
 #include <rad_spechub.h>
 #include "ktq_dense_op.h"
+#include "ktq_host_table.h"
 #include "rad_nemo_trellis.h"
 
 #include <cstdio>
@@ -48,10 +49,12 @@ struct Ml5Mtp {
         uint32_t    head_dtype = RAD_BF16;
         const rad::ktq::KtqDenseWeight* ktq_head = nullptr; /* non-null when output.weight is ktqi */
         bool       images = false;   /* the trunk declares the vision tower: image rows merge here too */
+        bool       calib = false;    /* calibration pass: full history through MTP without logits/head */
         bool       coupled = false;  /* --draft-coupling on: shortlist + mtp_couple_propose planes */
         bool       shortcut_moe = true; /* true: Nano shortcut MoE; false: Flash sequential MoE */
         int64_t    draft_vocab_parts = 2; /* local-rerank vocab partition count (2 = TP1/2, 8 = TP4/8) */
         const char* q2_opt = "on";   /* mtp-draft-head-q2 option: on | auto | off */
+        rad::ktq::KtqHostTable tok_host{};
         /* External frequency shortlist (--draft-vocab): source head name and this rank's ids. */
         const char* head_src = nullptr;
         std::vector<int32_t> vocab;
@@ -74,7 +77,8 @@ struct Ml5Mtp {
     DraftHeadQ2 dhead{};
     NemoLinKTQ  eh_lin{};
     ActQ        eh_act{};
-    rad_buf hidden_prev = 0, hidden = 0, embedding = 0, concat = 0, eh_part = 0, x0 = 0, r1 = 0, tmp = 0;
+    rad_buf hidden_prev = 0, hidden = 0, embedding = 0, emb_host = 0, concat = 0, eh_part = 0,
+            x0 = 0, r1 = 0, tmp = 0;
     rad_buf dq = 0, ds = 0, dsum = 0, dlog = 0;
     rad_buf didx = 0, dval = 0, dpairs = 0, dgath = 0;
     rad_buf couple_draws = 0, couple_state = 0;
@@ -82,7 +86,8 @@ struct Ml5Mtp {
     rad_weight sl_head = 0;
     rad_buf    sl_logits = 0, sl_ids = 0;
     mutable bool sl_uploaded = false;
-    rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_hn_prev = 0, op_hn_final = 0, op_eh_q = 0;
+    rad_op op_prev = 0, op_embed = 0, op_embed_copy = 0, op_embed_zero = 0, op_embed_ar = 0,
+           op_en = 0, op_hn = 0, op_hn_prev = 0, op_hn_final = 0, op_eh_q = 0;
     rad_op op_eh_fused = 0, op_eh_fused_prev = 0, op_eh_fused_final = 0, op_eh_ag = 0, op_join_fused = 0;
     rad_op op_eh_ar_fused = 0, op_eh_ar_fused_prev = 0, op_eh_ar_fused_final = 0, op_join_ar_fused = 0, op_head_ar_fused = 0;
     int64_t eh_ar_max_rows = 0;
@@ -170,8 +175,10 @@ struct Ml5Mtp {
         layer = l;
         E = g.n_embd;
         const bool has_head = (w.head != 0) || (w.ktq_head && w.ktq_head->is_ktqi);
-        if (!b || !w.final_hidden || !w.logits || !w.branch || !w.token || !has_head || !w.act.x ||
-            (w.shortcut_moe && !w.route.x) || g.max_spec < 1)
+        const bool has_tok  = (w.token != 0) || w.tok_host.active();
+        if (!b || !w.final_hidden || (!w.calib && (!w.logits || !has_head)) || !w.branch ||
+            !has_tok || !w.act.x || (w.shortcut_moe && !w.route.x) ||
+            (!w.calib && g.max_spec < 1) || (w.calib && (g.max_spec != 0 || w.coupled)))
             return RAD_E_INVAL;
         const int64_t T = g.max_tok;
         const int64_t H = g.max_logit_rows > 0 ? g.max_logit_rows : g.max_seqs;
@@ -211,14 +218,36 @@ struct Ml5Mtp {
                                           RAD_STR("dtype", "bf16")),
                                RAD_NOWEIGHTS),
                      { w.final_hidden }, { hidden_prev });
-        op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", E),
-                                           RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
-                                           RAD_INT("vocab_offset", g.vocab_off)),
-                                RAD_WEIGHTS(w.token)),
-                      {}, { embedding });
+        emb_host = 0;
+        op_embed_copy = 0;
+        op_embed_zero = 0;
+        op_embed_ar = 0;
+        if (w.tok_host.active()) {
+            emb_host = decl_b(b, nm.f("emb_host"), RAD_BF16, { T, E }, RAD_BUF_TRANSIENT,
+                              RAD_DOMAIN_HOST);
+            if (!emb_host) return RAD_E_INVAL;
+            op_embed = w.tok_host.declare_op(b, T, g.dtype, 1.0, 0, emb_host);
+            op_embed_copy = cast_op(b, T, E, g.dtype, g.dtype, emb_host, embedding);
+            if (!op_embed || !op_embed_copy) return RAD_E_INVAL;
+        } else {
+            op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", E),
+                                               RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
+                                               RAD_INT("vocab_offset", g.vocab_off)),
+                                    RAD_WEIGHTS(w.token)),
+                          {}, { embedding });
+        }
         if (w.images) RAD_ARCH_TRY(images.declare(b, T, E, embedding));
-        if (g.world > 1) {
+        if (g.world > 1 && (!w.tok_host.active() || w.images)) {
+            if (w.tok_host.active() && g.rank > 0) {
+                op_embed_zero = rw(b, RAD_OP(b, "fill",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                                        RAD_STR("dtype", "bf16"),
+                                                        RAD_F64("value", 0.0)),
+                                             RAD_NOWEIGHTS),
+                                   {}, { embedding });
+                if (!op_embed_zero) return RAD_E_INVAL;
+            }
             /* Vocab-split lookup: each token's row comes from one rank, so the sum is exact. */
             op_embed_ar = rw(b, RAD_OP(b, "all_reduce",
                                        RAD_PARAMS(RAD_INT("world_size", g.world),
@@ -343,7 +372,8 @@ struct Ml5Mtp {
             if (hf && rad_op_resolved(b, hf))
                 op_eh_fused_final = rw(b, hf, { embedding, w.final_hidden }, { eh_act.q8, eh_act.s8 });
         }
-        if (want_mtp_fuse() && want_mtp_ar_fuse() && world_ok(g.world) && n_ok(E) &&
+        if ((!w.tok_host.active() || w.images) &&
+            want_mtp_fuse() && want_mtp_ar_fuse() && world_ok(g.world) && n_ok(E) &&
             eh_act.q8_fed && eh_act.q8_rot && !eh_lin.reads_x &&
             eh_act.q8 && eh_act.s8 && (eh_act.g8 == 128 || eh_act.g8 == 256) &&
             rad_op_declared(b, "mtp_ar_enorm_hnorm_had_quant_i8g")) {
@@ -395,29 +425,43 @@ struct Ml5Mtp {
         const int64_t T = g.max_tok;
         /* Sequential MTP (!shortcut_moe) feeds w.act.x directly to mtp_moe's BF16 router. */
         need_ffn_x = want_ffn_x || !w.shortcut_moe;
-        op_sel_x = select(b, x0, tmp);
-        op_sel_b = select(b, w.branch, r1);
-        op_resid = rw(b, RAD_OP(b, "add",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                      { x0, tmp, w.branch }, { r1 });
-        op_resid_sel = rw(b, RAD_OP(b, "add",
+        op_sel_x = 0;
+        op_sel_b = 0;
+        op_resid_sel = 0;
+        if (!w.calib) {
+            op_sel_x = select(b, x0, tmp);
+            op_sel_b = select(b, w.branch, r1);
+            op_resid = rw(b, RAD_OP(b, "add",
                                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
                                                RAD_STR("dtype", "bf16")),
                                     RAD_NOWEIGHTS),
-                          { tmp, r1 }, { r1 });
-        if (!op_resid || !op_resid_sel || !op_sel_x || !op_sel_b) return RAD_E_INVAL;
+                          { x0, tmp, w.branch }, { r1 });
+            op_resid_sel = rw(b, RAD_OP(b, "add",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                                   RAD_STR("dtype", "bf16")),
+                                        RAD_NOWEIGHTS),
+                              { tmp, r1 }, { r1 });
+            if (!op_resid || !op_resid_sel || !op_sel_x || !op_sel_b) return RAD_E_INVAL;
+        } else {
+            op_resid = rw(b, RAD_OP(b, "add",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_NOWEIGHTS),
+                          { x0, w.branch }, { r1 });
+            if (!op_resid) return RAD_E_INVAL;
+        }
         RAD_ARCH_TRY(ffn_nq.declare(b, g, fn, r1, w.act, E));
         if (w.shortcut_moe) {
             RAD_ARCH_TRY(route_nq.declare(b, g, sn, x0, w.route, E));
-            RAD_ARCH_TRY(rad_op_reads(b, route_nq.op_norm, RAD_BUFS(tmp)));
+            if (!w.calib) RAD_ARCH_TRY(rad_op_reads(b, route_nq.op_norm, RAD_BUFS(tmp)));
         }
         op_join_fused = 0;
         op_join_ar_fused = 0;
         const bool join_common = want_mtp_fuse() && n_ok(E) && !g.w_bf16 &&
                                  w.act.q8_fed && w.act.q8_rot && w.act.q8 && w.act.s8 &&
                                  (w.act.g8 == 128 || w.act.g8 == 256);
+        const rad_buf rds_join[3] = { x0, w.branch, tmp };
+        const int n_rds_join = w.calib ? 2 : 3;
         if (w.shortcut_moe && join_common &&
             w.route.q8_fed && w.route.q8_rot && w.route.q8 && w.route.s8 &&
             w.act.g8 == w.route.g8) {
@@ -430,7 +474,6 @@ struct Ml5Mtp {
             wrs[nwrs++] = w.route.q8;
             wrs[nwrs++] = w.route.s8;
             if (w.route.x) wrs[nwrs++] = w.route.x;
-            const rad_buf rds[3] = { x0, tmp, w.branch };
             if (want_mtp_ar_fuse() && world_ok(g.world) && g.max_seqs <= 64 &&
                 rad_op_declared(b, "mtp_ar_join_dual_norm_had_quant_i8g")) {
                 const rad_op h = RAD_OP_OPT(b, "mtp_ar_join_dual_norm_had_quant_i8g",
@@ -442,7 +485,7 @@ struct Ml5Mtp {
                                                        RAD_STR("dtype", "bf16")),
                                             RAD_WEIGHTS(fn, sn));
                 if (h && rad_op_resolved(b, h)) {
-                    rad_op_reads(b, h, rds, 3);
+                    rad_op_reads(b, h, rds_join, n_rds_join);
                     rad_op_writes(b, h, wrs, nwrs);
                     op_join_ar_fused = h;
                 }
@@ -455,7 +498,7 @@ struct Ml5Mtp {
                                                        RAD_STR("dtype", "bf16")),
                                             RAD_WEIGHTS(fn, sn));
                 if (h && rad_op_resolved(b, h)) {
-                    rad_op_reads(b, h, rds, 3);
+                    rad_op_reads(b, h, rds_join, n_rds_join);
                     rad_op_writes(b, h, wrs, nwrs);
                     op_join_fused = h;
                 }
@@ -468,7 +511,6 @@ struct Ml5Mtp {
             wrs[nwrs++] = w.act.q8;
             wrs[nwrs++] = w.act.s8;
             if (need_ffn_x && w.act.x) wrs[nwrs++] = w.act.x;
-            const rad_buf rds[3] = { x0, tmp, w.branch };
             if (want_mtp_ar_fuse() && world_ok(g.world) && g.max_seqs <= 64 &&
                 rad_op_declared(b, "mtp_ar_join_norm_had_quant_i8g")) {
                 const rad_op h = RAD_OP_OPT(b, "mtp_ar_join_norm_had_quant_i8g",
@@ -480,7 +522,7 @@ struct Ml5Mtp {
                                                        RAD_STR("dtype", "bf16")),
                                             RAD_WEIGHTS(fn));
                 if (h && rad_op_resolved(b, h)) {
-                    rad_op_reads(b, h, rds, 3);
+                    rad_op_reads(b, h, rds_join, n_rds_join);
                     rad_op_writes(b, h, wrs, nwrs);
                     op_join_ar_fused = h;
                 }
@@ -493,7 +535,7 @@ struct Ml5Mtp {
                                                        RAD_STR("dtype", "bf16")),
                                             RAD_WEIGHTS(fn));
                 if (h && rad_op_resolved(b, h)) {
-                    rad_op_reads(b, h, rds, 3);
+                    rad_op_reads(b, h, rds_join, n_rds_join);
                     rad_op_writes(b, h, wrs, nwrs);
                     op_join_fused = h;
                 }
@@ -507,6 +549,14 @@ struct Ml5Mtp {
      * hop), the logits (or 2-bit DraftHeadQ2 + optional exact logit_rerank when
      * mtp.draft_head.weight is present), and the drafter's declaration. */
     int declare_head(RadBuilder* b, bool reduce_rout = false, bool allow_ar_head = true) {
+        if (w.calib) {
+            RadDrafterDecl dd{};
+            dd.name = "mtp";
+            dd.kind = RAD_DRAFT_HISTORY;
+            dd.depth = 0;
+            dd.mask_token = -1;
+            return rad_declare_drafter(b, &dd);
+        }
         const int64_t H = g.max_logit_rows > 0 ? g.max_logit_rows : g.max_seqs;
         op_add_norm = 0;
         op_final = 0;
@@ -880,9 +930,9 @@ struct Ml5Mtp {
     }
 
     /* The rows a pass runs its MoE and head on: the proposal rows of a history pass, every row of
-     * a draft round. */
-    static int64_t head_rows(const RadBatch* batch) {
-        return batch->draft_pass < 0 ? batch->n_draft_out : batch->n_tok;
+     * a draft round (or every token row during calibration). */
+    static int64_t head_rows(const RadBatch* batch, bool calib = false) {
+        return (!calib && batch->draft_pass < 0) ? batch->n_draft_out : batch->n_tok;
     }
 
     /* Upload the --draft-vocab id table once before the first draft pass. */
@@ -914,14 +964,29 @@ struct Ml5Mtp {
         const rad_op eh_ar_op = use_prev ? op_eh_ar_fused_prev : use_final ? op_eh_ar_fused_final : op_eh_ar_fused;
         const rad_op eh_op = use_prev ? op_eh_fused_prev : use_final ? op_eh_fused_final : op_eh_fused;
         const rad_op hn_op = use_prev ? op_hn_prev : use_final ? op_hn_final : op_hn;
-        RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w.token),
-                    brows(embedding, T));
-        images.step(c, batch, T, E);
-        if (eh_ar_op && T <= eh_ar_max_rows) {
+        bool embed_needs_ar = (op_embed_ar != 0);
+        if (w.tok_host.active()) {
+            const bool mm_active = w.images && images.op && batch->n_mm_rows > 0;
+            if (op_embed_zero && mm_active) {
+                RAD_ISSUE_N(c, op_embed_zero, T, brows(embedding, T));
+            } else {
+                w.tok_host.issue(c, op_embed, T, praw(batch->token_ids, RAD_I32, T),
+                                 brows(emb_host, T));
+                RAD_ISSUE_N(c, op_embed_copy, T, brows(emb_host, T), brows(embedding, T));
+            }
+            if (mm_active) images.step(c, batch, T, E);
+            embed_needs_ar = mm_active && (op_embed_ar != 0);
+        } else {
+            RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w.token),
+                        brows(embedding, T));
+            images.step(c, batch, T, E);
+        }
+        if (embed_needs_ar && eh_ar_op && T <= eh_ar_max_rows) {
             RAD_ISSUE_N(c, eh_ar_op, T, brows(embedding, T), brows(h_in, T),
                         RAD_W(en), RAD_W(hn), brows(eh_act.q8, T), brows(eh_act.s8, T));
         } else {
-            if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
+            if (embed_needs_ar && op_embed_ar)
+                RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
             if (eh_op) {
                 RAD_ISSUE_N(c, eh_op, T, brows(embedding, T), brows(h_in, T),
                             RAD_W(en), RAD_W(hn), brows(eh_act.q8, T), brows(eh_act.s8, T));
@@ -943,10 +1008,10 @@ struct Ml5Mtp {
     }
     void step_join(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok;
-        const int64_t L = head_rows(batch);
+        const int64_t L = head_rows(batch, w.calib);
         const rad_op join_op = op_join_ar_fused ? op_join_ar_fused : op_join_fused;
         if (join_op) {
-            const RadOperand ids = (batch->draft_pass < 0)
+            const RadOperand ids = (!w.calib && batch->draft_pass < 0)
                 ? praw(batch->draft_out_ids, RAD_I32, L) : RAD_NONE;
             if (w.shortcut_moe) {
                 RAD_ISSUE_N(c, join_op, L, brows(x0, T), brows(w.branch, T), ids,
@@ -962,7 +1027,7 @@ struct Ml5Mtp {
             }
             return;
         }
-        if (batch->draft_pass < 0) {
+        if (!w.calib && batch->draft_pass < 0) {
             const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
             RAD_ISSUE_N(c, op_sel_x, L, RAD_B(x0), ids, brows(tmp, L));
             RAD_ISSUE_N(c, op_sel_b, L, RAD_B(w.branch), ids, brows(r1, L));
@@ -1009,6 +1074,7 @@ struct Ml5Mtp {
         if (w.shortcut_moe) route_nq.step(c, L, sn, tmp, w.route);
     }
     void step_head(RadCtx* c, const RadBatch* batch) const {
+        if (w.calib) return;
         const int r = batch->draft_pass;
         if (w.coupled && (r == 0 || r > g.max_spec)) {
             rad_step_fail(c, "nemochonk_ktq: MTP coupled round outside the declared draft depth");

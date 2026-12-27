@@ -39,7 +39,6 @@ int r4d_rad_nemo_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s);
  * Same stock "dsa_token_score" schema as r4d_rad_nemo_dsa_token_score_h4, with C_EQ("heads", 8).
  * Index KV cache row stride remains 132 B (128 E4M3 + 4 f32 scale); idx_kw=136 is w.kw width. */
 int r4d_rad_nemo_dsa_token_score_h8(const RadArgs* a, RadStream s);
-int r4d_rad_nemo_dsa_token_score_fast(const RadArgs* a, RadStream s);
 
 /* 4. Flash-422B extended kpar2 picker (superset of r4d_nemo_i8_kpar2_pick_ex in r4d_plugin.h).
  * Notes for r4d_plugin.h and r4d_rows.cpp:
