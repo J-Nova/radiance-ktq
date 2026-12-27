@@ -1,16 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 #include "heph_quant.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace ktq {
 namespace {
@@ -24,6 +35,168 @@ struct Import {
     Source*     src = nullptr;
     int         r4 = 0, ring = 0;
     std::string base;   /* layers.<L>.experts.<E>.w1 */
+};
+
+/* Reusable per-worker scratch buffers so multi-thousand-weight imports avoid repeated mmap/munmap churn. */
+struct Scratch {
+    std::vector<uint8_t> codes;
+    std::vector<uint8_t> scales;
+    std::vector<uint8_t> work;
+    std::vector<uint8_t> lab;
+    std::vector<uint8_t> codes2;
+    std::vector<uint8_t> scales2;
+};
+
+struct SliceRes {
+    bool    oom       = false;
+    bool    exp_err   = false;
+    int64_t off       = 0;
+    bool    shape_err = false;
+    int64_t bad_byte  = -1;
+    bool    bad_scale = false;
+};
+
+int parse_env_threads(const char* name) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (!end || *end != '\0' || v <= 0) return 0;
+    return (int)std::min<long>(v, 64);
+}
+
+int default_hw_threads() {
+#if defined(__linux__)
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (::sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        const int c = CPU_COUNT(&mask);
+        if (c > 0) return std::min(c, 32);
+    }
+#endif
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    return (int)std::min(hw, 32u);
+}
+
+/* Desired worker count for one weight, and whether KTQ_HEPH_THREADS explicitly pinned it. */
+int wanted_threads(bool* explicit_pin) {
+    const int ktq_n = parse_env_threads("KTQ_HEPH_THREADS");
+    if (ktq_n > 0) {
+        if (explicit_pin) *explicit_pin = true;
+        return ktq_n;
+    }
+    if (explicit_pin) *explicit_pin = false;
+    const int omp_n = parse_env_threads("OMP_NUM_THREADS");
+    if (omp_n > 0) return std::min(omp_n, 32);
+    static const int hw = default_hw_threads();
+    return hw;
+}
+
+class HephPool {
+public:
+    std::mutex job_mu;
+
+    ~HephPool() {
+        {
+            std::lock_guard<std::mutex> lk(cv_mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        for (std::thread& t : workers_)
+            if (t.joinable()) t.join();
+    }
+
+    template <class F>
+    void run(int total_threads, Scratch& caller_sc, F&& body) {
+        const int nw = total_threads - 1;
+        ensure_workers(nw);
+        std::function<void(int, Scratch&)> task(std::forward<F>(body));
+        {
+            std::lock_guard<std::mutex> lk(cv_mu_);
+            fn_ = &task;
+            active_workers_ = nw;
+            pending_ = nw;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+
+        task(0, caller_sc);
+
+        {
+            std::unique_lock<std::mutex> lk(cv_mu_);
+            cv_done_.wait(lk, [&] { return pending_ == 0; });
+            fn_ = nullptr;
+            active_workers_ = 0;
+        }
+    }
+
+private:
+    void ensure_workers(int need) {
+        const int have = (int)workers_.size();
+        if (need <= have) return;
+        scratch_.reserve((size_t)need);
+        workers_.reserve((size_t)need);
+        for (int id = have; id < need; ++id) {
+            scratch_.push_back(std::make_unique<Scratch>());
+            Scratch* sc = scratch_.back().get();
+            uint64_t seen_gen = 0;
+            {
+                std::lock_guard<std::mutex> lk(cv_mu_);
+                seen_gen = gen_;
+            }
+            workers_.emplace_back([this, id, sc, seen_gen]() mutable {
+                for (;;) {
+                    const std::function<void(int, Scratch&)>* task = nullptr;
+                    bool run_it = false;
+                    {
+                        std::unique_lock<std::mutex> lk(cv_mu_);
+                        cv_work_.wait(lk, [&] { return stop_ || gen_ != seen_gen; });
+                        if (stop_) return;
+                        seen_gen = gen_;
+                        if (id < active_workers_) {
+                            task = fn_;
+                            run_it = true;
+                        }
+                    }
+                    if (run_it) {
+                        (*task)(id + 1, *sc);
+                        std::lock_guard<std::mutex> lk(cv_mu_);
+                        if (--pending_ == 0) cv_done_.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    std::mutex                                        cv_mu_;
+    std::condition_variable                           cv_work_;
+    std::condition_variable                           cv_done_;
+    std::vector<std::thread>                          workers_;
+    std::vector<std::unique_ptr<Scratch>>             scratch_;
+    uint64_t                                          gen_ = 0;
+    int                                               active_workers_ = 0;
+    int                                               pending_ = 0;
+    bool                                              stop_ = false;
+    const std::function<void(int, Scratch&)>*         fn_ = nullptr;
+};
+
+HephPool& heph_pool() {
+    static HephPool pool;
+    return pool;
+}
+
+std::atomic<int>& active_heph_callers() {
+    static std::atomic<int> n{0};
+    return n;
+}
+
+struct CallerCountGuard {
+    std::atomic<int>& ref;
+    int               callers;
+    explicit CallerCountGuard(std::atomic<int>& r)
+        : ref(r), callers(r.fetch_add(1, std::memory_order_acq_rel) + 1) {}
+    ~CallerCountGuard() { ref.fetch_sub(1, std::memory_order_acq_rel); }
 };
 
 /* heph.json of a directory, read once a process. */
@@ -126,29 +299,121 @@ int heph_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float*, i
     if (!w || !planes || !planes[1] || !planes[2]) return RAD_E_INVAL;
     if (row0 != 0 || rows != w->rows) return say(w, RAD_E_STATE, "this quantiser takes a weight whole");
     try {
+        CallerCountGuard caller_guard(active_heph_callers());
+        thread_local Scratch tl_sc;
         Import im;
         std::string why;
-        std::vector<uint8_t> codes, scales, codes2((size_t)(rows * w->cols / 2)), scales2((size_t)(rows * w->cols / 32));
         int rc = find(o, n_o, w, &im);
         if (rc != RAD_OK) return rc;
-        if (!heph_rate_ok(im.r4) || !heph_ring_ok(im.r4, im.ring) || rows % im.ring || w->cols % 128) return RAD_E_SHAPE;
-        if ((rc = fetch(im.src, im.base + ".weight", rows, w->cols / 2, &codes, &why)) != RAD_OK || (rc = fetch(im.src, im.base + ".weight_scale", rows, w->cols / 32, &scales, &why)) != RAD_OK)
+        const int64_t cols = w->cols;
+        if (rows <= 0 || cols <= 0 || !heph_rate_ok(im.r4) || !heph_ring_ok(im.r4, im.ring) || rows % im.ring || cols % 128)
+            return RAD_E_SHAPE;
+        const int64_t cb_row = cols / 2, sb_row = cols / 32;
+        if ((rc = fetch(im.src, im.base + ".weight", rows, cb_row, &tl_sc.codes, &why)) != RAD_OK ||
+            (rc = fetch(im.src, im.base + ".weight_scale", rows, sb_row, &tl_sc.scales, &why)) != RAD_OK)
             return say(w, rc, why);
-        const HephCode* code = heph_code_of(im.r4);
+
+        const HephCode* const code = heph_code_of(im.r4);
         uint32_t* const labels = static_cast<uint32_t*>(planes[1]);
         uint8_t* const exps = static_cast<uint8_t*>(planes[2]);
-        if (heph_pack_exps(rows, w->cols, scales.data(), exps)) return say(w, RAD_E_FORMAT, "a scale is more than 3 steps below its row's largest; the encoder has to raise it");
-        if (!code) std::memcpy(labels, codes.data(), codes.size());
-        else {
-            std::vector<uint8_t> lab((size_t)(rows * w->cols)), work(heph_find_work());
-            const int64_t off = heph_find_labels(code, im.ring, rows, w->cols, codes.data(), lab.data(), work.data());
-            if (off) return say(w, RAD_E_FORMAT, std::to_string(off) + " rings are not on the trellis of r4 " + std::to_string(im.r4) + ", ring " + std::to_string(im.ring));
-            if (heph_pack_labels(code, rows, w->cols, lab.data(), labels)) return RAD_E_SHAPE;
+        const int64_t rw = heph_row_words(cols, im.r4);
+        const int64_t eb = heph_exp_bytes(cols);
+        const int64_t n_groups = rows / im.ring;
+        const uint8_t* const codes_ptr = tl_sc.codes.data();
+        const uint8_t* const scales_ptr = tl_sc.scales.data();
+
+        bool explicit_pin = false;
+        const int want = wanted_threads(&explicit_pin);
+        const int budget = std::max(1, want - (caller_guard.callers - 1));
+        const int64_t max_by_work = explicit_pin
+                                        ? n_groups
+                                        : std::min<int64_t>(n_groups / 4, (rows * cols) / 16384);
+        int nt = (int)std::max<int64_t>(1, std::min<int64_t>(budget, max_by_work));
+
+        HephPool& pool = heph_pool();
+        std::unique_lock<std::mutex> pool_lk(pool.job_mu, std::defer_lock);
+        if (nt > 1 && !pool_lk.try_lock()) nt = 1;
+
+        std::vector<SliceRes> res((size_t)nt);
+        auto run_slice = [&](int k, Scratch& sc) {
+            SliceRes& r = res[(size_t)k];
+            try {
+                const int64_t g0 = (n_groups * k) / nt;
+                const int64_t g1 = (n_groups * (k + 1)) / nt;
+                const int64_t sr0 = g0 * im.ring;
+                const int64_t srn = (g1 - g0) * im.ring;
+                if (srn <= 0) return;
+
+                const uint8_t* const s_codes = codes_ptr + (size_t)(sr0 * cb_row);
+                const uint8_t* const s_scales = scales_ptr + (size_t)(sr0 * sb_row);
+                uint32_t* const s_labels = labels + (size_t)(sr0 * rw);
+                uint8_t* const s_exps = exps + (size_t)(sr0 * eb);
+
+                if (heph_pack_exps(srn, cols, s_scales, s_exps)) {
+                    r.exp_err = true;
+                    return;
+                }
+                if (!code) {
+                    std::memcpy(s_labels, s_codes, (size_t)(srn * cb_row));
+                } else {
+                    const size_t lab_need = (size_t)(srn * cols);
+                    const size_t work_need = heph_find_work();
+                    if (sc.lab.size() < lab_need) sc.lab.resize(lab_need);
+                    if (sc.work.size() < work_need) sc.work.resize(work_need);
+                    r.off = heph_find_labels(code, im.ring, srn, cols, s_codes, sc.lab.data(), sc.work.data());
+                    if (r.off != 0) return;
+                    if (heph_pack_labels(code, srn, cols, sc.lab.data(), s_labels)) {
+                        r.shape_err = true;
+                        return;
+                    }
+                }
+                const size_t c2_need = (size_t)(srn * cb_row);
+                const size_t s2_need = (size_t)(srn * sb_row);
+                if (sc.codes2.size() < c2_need) sc.codes2.resize(c2_need);
+                if (sc.scales2.size() < s2_need) sc.scales2.resize(s2_need);
+                if (heph_decode(code, im.ring, srn, cols, s_labels, s_exps, sc.codes2.data(), sc.scales2.data())) {
+                    r.shape_err = true;
+                    return;
+                }
+                for (size_t i = 0; i < c2_need; ++i) {
+                    if (no_neg_zero(s_codes[i]) != no_neg_zero(sc.codes2[i])) {
+                        r.bad_byte = sr0 * cb_row + (int64_t)i;
+                        return;
+                    }
+                }
+                if (std::memcmp(s_scales, sc.scales2.data(), s2_need) != 0) r.bad_scale = true;
+            } catch (const std::bad_alloc&) {
+                r.oom = true;
+            }
+        };
+
+        if (nt > 1) pool.run(nt, tl_sc, run_slice);
+        else run_slice(0, tl_sc);
+
+        if (pool_lk.owns_lock()) pool_lk.unlock();
+
+        for (int k = 0; k < nt; ++k)
+            if (res[(size_t)k].oom) return RAD_E_NOMEM;
+        for (int k = 0; k < nt; ++k)
+            if (res[(size_t)k].exp_err)
+                return say(w, RAD_E_FORMAT, "a scale is more than 3 steps below its row's largest; the encoder has to raise it");
+        int64_t total_off = 0;
+        for (int k = 0; k < nt; ++k) {
+            if (res[(size_t)k].off < 0) return RAD_E_SHAPE;
+            total_off += res[(size_t)k].off;
         }
-        if (heph_decode(code, im.ring, rows, w->cols, labels, exps, codes2.data(), scales2.data())) return RAD_E_SHAPE;
-        for (size_t i = 0; i < codes.size(); ++i)
-            if (no_neg_zero(codes[i]) != no_neg_zero(codes2[i])) return say(w, RAD_E_FORMAT, "decodes to other values than the source's at byte " + std::to_string(i));
-        if (scales != scales2) return say(w, RAD_E_FORMAT, "decodes to other scales than the source's");
+        if (total_off)
+            return say(w, RAD_E_FORMAT, std::to_string(total_off) + " rings are not on the trellis of r4 " +
+                                            std::to_string(im.r4) + ", ring " + std::to_string(im.ring));
+        for (int k = 0; k < nt; ++k)
+            if (res[(size_t)k].shape_err) return RAD_E_SHAPE;
+        for (int k = 0; k < nt; ++k)
+            if (res[(size_t)k].bad_byte >= 0)
+                return say(w, RAD_E_FORMAT, "decodes to other values than the source's at byte " +
+                                                std::to_string(res[(size_t)k].bad_byte));
+        for (int k = 0; k < nt; ++k)
+            if (res[(size_t)k].bad_scale)
+                return say(w, RAD_E_FORMAT, "decodes to other scales than the source's");
         return RAD_OK;
     } catch (const std::bad_alloc&) { return RAD_E_NOMEM; }
 }

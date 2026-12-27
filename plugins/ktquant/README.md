@@ -157,7 +157,7 @@ Any tensor name that does not map to a KTQ rule declines with `RAD_E_UNSUPPORTED
 blk.*.ffn_*_exps.*.weight heph src=$ENCODE
 ```
 
-`src` is a directory with the encoder's shards (MXFP4 codes that lie on the trellis, E8M0 scales), an index, `config.json` and `heph.json` (the rate of each layer or expert); [`tools/heph_source.py`](tools/heph_source.py) makes the last three. A layer that `heph.json` does not list is declined, so the next rule decides it. Every weight is decoded again from the packed record and compared with the source; one difference stops the conversion. Layout: [`heph_quant.h`](heph_quant.h), record: [`common/heph/heph_record.h`](../../common/heph/heph_record.h). Serve the file with [`ktqi_heph`](../ktqi_heph/README.md).
+`src` is a directory with the encoder's shards (MXFP4 codes that lie on the trellis, E8M0 scales), an index, `config.json` and `heph.json` (the rate of each layer or expert); [`tools/heph_source.py`](tools/heph_source.py) makes the last three. A layer that `heph.json` does not list is declined, so the next rule decides it. Wide expert matrices pack and verify across `ring`-aligned row bands on a reusable CPU `std::thread` pool (bounded by `KTQ_HEPH_THREADS`, `OMP_NUM_THREADS`, or the active CPU affinity mask). Every weight is decoded again from the packed record and compared with the source; one difference stops the conversion. Layout: [`heph_quant.h`](heph_quant.h), record: [`common/heph/heph_record.h`](../../common/heph/heph_record.h). Serve the file with [`ktqi_heph`](../ktqi_heph/README.md).
 
 ## Validation Rules
 
