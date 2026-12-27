@@ -2279,7 +2279,9 @@ static void test_long_ctx_dsa_and_tp_prefetch() {
         assert(deepseek41::declare(&pb, meta, &pctx) == RAD_OK);
         assert(pb.ops.size() == fb.ops.size());
         const deepseek41::Model* pm = deepseek41::models[0].get();
-        assert(pm != nullptr && pm->cmax == 1048577 && pm->irows == 48);
+        assert(pm == m && pm->cmax == 1048577 && pm->irows == 256);
+        const RecBuf* pscore = rad_fake::find_b(pb, "index_score");
+        assert(pscore != nullptr && pscore->d.shape[0] == 48 && pscore->d.shape[1] == 1048577);
 
         std::vector<int32_t> tok(512, 1), pos(512), seq(512, 0), out_ids(512), slots(512), bt(65536, 0);
         for (int i = 0; i < 512; ++i) { pos[i] = 524288 + i; out_ids[i] = i; slots[i] = i; }
@@ -2311,6 +2313,11 @@ static void test_long_ctx_dsa_and_tp_prefetch() {
     {
         setenv("RADIANCE_DS41_AR8", "1", 1);
         setenv("RADIANCE_DS41_ATTN_PCN", "1", 1);
+        MetaPack mp1 = make_meta(false);
+        mp1.kv("deepseek41.ple.layers", "");
+        mp1.kv("deepseek41.attention.output_group_count", "1");
+        const RadModelMeta* meta1 = mp1.build();
+
         MetaPack mp = make_meta(false);
         mp.kv("deepseek41.ple.layers", "");
         mp.kv("deepseek41.attention.output_group_count", "8");
@@ -2322,7 +2329,7 @@ static void test_long_ctx_dsa_and_tp_prefetch() {
         assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kQLora, kEmbd, &cub_qa) == RAD_OK);
         assert(ktqi_encoding_make(80, KTQI_CB_CUB, 0, kVocab, kEmbd, &cub_head) == RAD_OK);
 
-        auto decl_run = [&](int world, int wp_off, bool ktq_dense) {
+        auto decl_run = [&](int world, int wp_off, bool ktq_dense, bool force_ktq = false) {
             RadBuilder fb{};
             fb.encs = {
                 { "blk.0.ffn_gate_up_exps.", ktq_gu }, { "blk.0.ffn_down_exps.", ktq_dn },
@@ -2336,12 +2343,13 @@ static void test_long_ctx_dsa_and_tp_prefetch() {
             bctx.slot_base = 0; bctx.rank = 0; bctx.world_size = world;
             bctx.max_tok = 64; bctx.max_seqs = 4; bctx.max_ctx = 256;
             bctx.weight_prefetch_off = wp_off;
-            assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+            assert(deepseek41::declare(&fb, (world == 1 ? meta1 : meta), &bctx) == RAD_OK);
 
             int n_decl_pf = 0;
             for (const auto& o : fb.ops) if (o.op == "prefetch") ++n_decl_pf;
+            const bool expect_4 = !ktq_dense || force_ktq;
             if (world <= 1 || wp_off) assert(n_decl_pf == 0);
-            else if (!ktq_dense)      assert(n_decl_pf == 4); /* 2 layers * (sh_gate_up + next/head) */
+            else if (expect_4)        assert(n_decl_pf == 4); /* 2 layers * (sh_gate_up + next/head) */
             else                      assert(n_decl_pf == 2); /* sh_gate_up only when KTQI_PLAIN_DEC=0 */
 
             std::vector<int32_t> tok(64, 1), pos(64), seq(64, 0), out_ids(64), slots(64), bt(64, 0);
@@ -2372,7 +2380,7 @@ static void test_long_ctx_dsa_and_tp_prefetch() {
             const int pf8   = step_n(RAD_PHASE_PREFILL, 8);
             if (world <= 1 || wp_off) {
                 assert(dec1 == 0 && dec32 == 0 && dec33 == 0 && pf8 == 0);
-            } else if (!ktq_dense) {
+            } else if (expect_4) {
                 assert(dec1 == 4 && dec32 == 4 && dec33 == 0 && pf8 == 0);
             } else {
                 assert(dec1 == 2 && dec32 == 2 && dec33 == 0 && pf8 == 0);
@@ -2384,7 +2392,7 @@ static void test_long_ctx_dsa_and_tp_prefetch() {
         decl_run(8, 0, false);
         decl_run(8, 0, true);
         setenv("RADIANCE_KTQ_PREFETCH_KTQ", "1", 1);
-        decl_run(8, 0, true);
+        decl_run(8, 0, true, true);
         unsetenv("RADIANCE_KTQ_PREFETCH_KTQ");
         unsetenv("RADIANCE_DS41_AR8");
         unsetenv("RADIANCE_DS41_ATTN_PCN");

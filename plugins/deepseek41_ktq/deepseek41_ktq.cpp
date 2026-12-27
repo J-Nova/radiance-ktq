@@ -2580,7 +2580,13 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         L.kv_g = linear(b, m, T, L.wkv, hd, D, m.xn, m.kv, &L.xn_aq,
                         ktq_plane_of(xn_ws, ktq_ptr(L.wkv)), &L.xn_prep);
         L.q_kv = linear_pair(b, m, T, L.wq_a, L.wkv, c.q_lora, hd, D, m.xn, m.qr, m.kv);
+        if (L.idx && r > 0)
+            L.i_w = linear(b, m, T, L.iproj, c.ih, D, m.xn, m.iw, &L.xn_aq,
+                           ktq_plane_of(xn_ws, ktq_ptr(L.iproj)), &L.xn_prep);
         L.q_an = rmsnorm(b, m, T, L.q_norm, c.q_lora, m.qr, m.qrn);
+        if (L.idx && r > 0)
+            L.i_q = linear(b, m, T, L.iq_w, c.ih * c.idim, c.q_lora, m.qrn, m.iq, &L.qb_aq,
+                           ktq_plane_of(qb_ws, ktq_ptr(L.iq_w)), &L.qb_prep);
         L.q_b = linear(b, m, T, L.wq_b, HD, c.q_lora, m.qrn, m.q, &L.qb_aq,
                        ktq_plane_of(qb_ws, ktq_ptr(L.wq_b)), &L.qb_prep);
         if (!L.qb_aq.any() && !L.qb_prep.op)
@@ -2688,16 +2694,12 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
 
         /* ---- the indexer, at an index source */
         if (L.idx && r > 0) {
-            L.i_q = linear(b, m, T, L.iq_w, c.ih * c.idim, c.q_lora, m.qrn, m.iq, &L.qb_aq,
-                           ktq_plane_of(qb_ws, ktq_ptr(L.iq_w)), &L.qb_prep);
+            if (!L.i_q || !L.i_w) return RAD_E_INVAL;
             L.i_f = rope_rt(b, m, T, c.ih, c.idim, 0, 32, "fp4_e2m1", "ue8m0", m.iq, m.cs_b);
             if (!L.i_f) {
                 L.i_rope = rope_rows(b, m, T, c.ih, c.idim, 0, m.iq, m.cs_b);
                 L.i_qq = roundtrip(b, T, c.ih * c.idim, 32, "fp4_e2m1", "ue8m0", m.iq);
             }
-            L.i_w = linear(b, m, T, L.iproj, c.ih, D, m.xn, m.iw, &L.xn_aq,
-                           ktq_plane_of(xn_ws, ktq_ptr(L.iproj)), &L.xn_prep);
-            if (!L.i_q || !L.i_w) return RAD_E_INVAL;
             const int64_t width = g.max_ctx / r + 1, IR = m.irows;
             /* One index_score a run of rows (index_runs()): run p scores step rows [p R, p R + R)
              * into the score plane's first R rows. */
@@ -4114,6 +4116,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     int64_t nb = 0;
                     if (pf_dense_weight(m.head, m.head_rows, D, &lay.pf_next_w, &nb))
                         lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, nb);
+                } else if (m.head_ktq.is_ktqi) {
+                    const bool allow = (m.head_ktq.codebook == KTQI_CB_CUB) ? plain_cub : plain_mad;
+                    const int64_t nb = m.head_ktq.pf_bytes(pf_cap);
+                    if (allow && m.head_ktq.pf_weight() && nb >= 16) {
+                        lay.pf_next_w = m.head_ktq.pf_weight();
+                        lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, nb);
+                    }
                 }
             }
         }
