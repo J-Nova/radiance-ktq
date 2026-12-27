@@ -93,7 +93,8 @@ struct EngramWire {
     std::vector<bool> hashless_const;
     std::vector<bool> table_mapped;
     std::vector<Engram*>* all = nullptr;
-    int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g) {
+    int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g,
+                const RadModelMeta* meta = nullptr) {
         if (s.engram_pad < 0)
             return refuse("the config has Engram layers and no engram_pad_id");
         const int64_t T = g.max_tok, H = s.engram_heads, HD = s.engram_head_dim, W = H * HD;
@@ -156,7 +157,7 @@ struct EngramWire {
         }
         table_mapped.assign((size_t)K, false);
         bool all_eblock_dev = (K > 0) &&
-                              std::strcmp(rad::ktq::eblock_placement_env(), "disk") != 0;
+                              std::strcmp(rad::ktq::eblock_placement_from(meta), "disk") != 0;
         for (int64_t k = 0; k < K; ++k) {
             const int l = s.engram_layers[(size_t)k];
             const char* ep = nm.ckpt("model.layers.%d.engram_layer", l);
@@ -253,7 +254,8 @@ struct Engram {
 
     /* `rows` is the layer's table height (the sum of its head moduli). */
     int declare(RadBuilder* b, Names& nm, const Shape& shape, const Geom& geom, int l, int64_t rows,
-                EngramWire& wire, rad_buf streams, rad_kvgroup history) {
+                EngramWire& wire, rad_buf streams, rad_kvgroup history,
+                const RadModelMeta* meta = nullptr) {
         s = shape;
         g = geom;
         w = wire;
@@ -294,10 +296,10 @@ struct Engram {
         host_table = rad::ktq::KtqHostTable{};
         if (table_bf16) {
             table = decl_w(b, tn, RAD_BF16, { rows, HD }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
-        } else if (rad::ktq::KtqHostTable::probe(te, rows, HD)) {
+        } else if (rad::ktq::KtqHostTable::probe(te, rows, HD, nullptr, meta)) {
             RAD_ARCH_TRY(host_table.declare_weights(
                 b, nm, tn, nm.f("blk.%d.engram_table", l), rows, HD, te,
-                /*primary_name_is_src=*/true));
+                /*primary_name_is_src=*/true, meta));
             table = host_table.w0;
             table_scale = host_table.is_planes() ? host_table.w1 : host_table.w3;   /* 0: no scale */
         } else {
@@ -516,8 +518,8 @@ struct Engram {
         const rad_weight ws[8] = {
             key_g, query_g, val_g, branch, hc_attn.fn, hc_attn.scale, hc_attn.base, w_next
         };
-        const rad_op raw = optional_op(
-            b, rad_decl_op(b, "engram_gate_ihc_attn", ps.data(), (int)ps.size(), ws, 8));
+        const rad_op raw = rad_decl_op_optional(
+            b, "engram_gate_ihc_attn", ps.data(), (int)ps.size(), ws, 8);
         if (!raw) return RAD_OK;
         std::vector<rad_buf> rd = { w.key, w.val, w.mask, h };
         std::vector<rad_buf> wr = { h, xn };
@@ -572,8 +574,15 @@ struct Engram {
         const int64_t P = S - D;
         const RadOperand tok = praw(batch->token_ids, RAD_I32, T);
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
+        auto any_host_gather = [&]() -> bool {
+            if (!w.multi) return rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
+            if (w.all)
+                for (const Engram* eg : *w.all)
+                    if (rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST) return true;
+            return false;
+        };
         const int64_t A =
-            P > 0 && ahead_on() && !w.eblock_dev
+            P > 0 && ahead_on() && any_host_gather()
                 ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
                 : 0;
         if (w.multi) {
@@ -622,9 +631,10 @@ struct Engram {
             }
         }
         const RadOperand ids_k = w.multi ? brow_slice(w.ids, (int64_t)idx * T, T, H) : brows(w.ids, T);
+        const bool want_ah = A > 0 && rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
         const RadOperand ah_k =
-            A > 0 ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
-                  : RAD_NONE;
+            want_ah ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
+                    : RAD_NONE;
         t_ids.step(c, ids_k, T);
         if (host_table.active()) {
             host_table.issue(c, op_gather, T * H, ids_k, brows(w.raw, T), ah_k);

@@ -3,6 +3,7 @@
 /* hyv4flash_claim_test.cpp -- verify Plugin ABI claim exports, probe, and declare contracts for hyv4flash.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
+#include <rad_runtime.h>
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -11,6 +12,7 @@
 
 extern "C" RadBuilder* oot_claim_builder_new(void);
 extern "C" void oot_claim_builder_free(RadBuilder* b);
+extern "C" __attribute__((weak)) int rad_op_domain(RadCtx*, rad_op) { return RAD_DOMAIN_HOST; }
 
 namespace {
 

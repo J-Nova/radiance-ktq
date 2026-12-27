@@ -172,7 +172,7 @@ static const RadConstraint c_moe_dn[] = {
 #define N_MOE_DN (int)(sizeof c_moe_dn / sizeof c_moe_dn[0])
 static const RadConstraint c_moe_dng[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -301,11 +301,11 @@ static const RadKernelInfo k_rows[] = {
         .name = "ktqi_gemm_nt", .op = KTQI_OP_NT, .family = "gemm",
         .computes = "KTQ dense linear: the dense GEMM's arithmetic (a x suh / suh.1 rotated, trellis decode in "
                     "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill for f16; "
-                    "two-pass RDNA 4 FP8 E4M3 prefill from 129 rows for fp8t / fp8g<N>) with the "
+                    "two-pass RDNA 4 FP8 E4M3 / per-128 INT8 iu8 prefill for fp8t / fp8g<N> / i8t / i8g<N>) with the "
                     "decode at any rate m / 16 (integer K Plan<BITS>, fractional and sub-1 the plan table) in "
                     "codebook mad (K0.125 .. K8) or cub (K4.5 .. K8)",
-        .shape = "any M (FP8 from 129 rows); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps (cub 4.5 .. 8)",
-        .dtypes = "ktqi (rate=, codebook= mad | cub); act f16 | fp8t | fp8g128 | fp8g256 | fp8g512 | fp8g1024; a f16 or bf16; "
+        .shape = "any M (FP8 from 129 rows, I8 from KTQI_I8_MIN_ROWS); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps (cub 4.5 .. 8)",
+        .dtypes = "ktqi (rate=, codebook= mad | cub); act f16 | fp8t | fp8g128..1024 | i8t | i8g128..1024; a f16 or bf16; "
                   "y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_nt, .n_constraints = N_NT,
@@ -638,6 +638,22 @@ static const RadKernelInfo k_rows[] = {
         .init = embed_eblock_init, .fini = embed_eblock_fini,
         .launch = embed_eblock_device_launch, .layout = embed_eblock_layout, .opd_shape = embed_eblock_shape,
     },
+    {
+        .name = "ref_moe_ktqi_down_gather", .op = KTQI_OP_MOE_DNG, .family = "moe",
+        .computes = "the host reference (moe_ref.c): fused down + gather + optional shared/HyperConn",
+        .shape = "as the device row", .dtypes = "the container's planes (record u32, scales f16); y bf16",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_dng, .n_constraints = N_MOE_DNG,
+        .launch = ktqi_moe_ref_dng, .opd_shape = ktqi_moe_dng_shape,
+    },
+    {
+        .name = "ref_moe_ktqi_down_ragged_gather", .op = KTQI_OP_MOE_DN_RKG, .family = "moe",
+        .computes = "the host reference (moe_ref.c): ragged down + gather + optional shared/HyperConn",
+        .shape = "as the device row", .dtypes = "ragged U8/U32 chunk blobs (ktqi_ragged_abi.h); y bf16",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_dn_rkg, .n_constraints = N_MOE_DN_RKG,
+        .launch = ktqi_moe_ref_dnrkg, .opd_shape = ktqi_moe_dnrkg_shape,
+    },
 };
 
 #ifndef KTQI_BUILD_TARGET
@@ -773,10 +789,11 @@ int rad_kernel_chain(int i) {
     return k_rows[i].domain == RAD_DOMAIN_DEVICE ? 2 : 0;
 }
 
-/* the host rows of the two embedding gathers (rows 6 and 8) and of the routed-expert ops (19 .. 26) are their
- * references; every other row serves */
+/* the host rows of the two embedding gathers (rows 6 and 8) and of the routed-expert ops (19 .. 26,
+ * plus 30 .. 31 for down_gather and down_ragged_gather) are their references; every other row serves */
 int rad_kernel_reference(int i) {
     const int ref0 = KTQI_N_DENSE_ROWS + 14;
+    const int ref_g0 = KTQI_N_DENSE_ROWS + 25;
     return i == KTQI_N_DENSE_ROWS + 1 || i == KTQI_N_DENSE_ROWS + 3 ||
-           (i >= ref0 && i <= ref0 + 7);
+           (i >= ref0 && i <= ref0 + 7) || (i >= ref_g0 && i <= ref_g0 + 1);
 }

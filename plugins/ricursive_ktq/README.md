@@ -10,7 +10,7 @@ It supports TP1, TP2, and TP4 and registers `("ricursive", "ktq")` and legacy `(
 - **Engine contracts:** Uses `RAD_ARCH_MULTI_INSTANCE`, `RAD_ARCH_CLAIM_NO_IMPORTS`, shape probing, level-2 chaining (`RAD_CHAIN_ALWAYS`), control vectors, and `bf16` or `i8` KV caches.
 - **Embeddings:** Scales `embed_lookup` by `embed_scale` before seeding the value residual stream.
 - **Hybrid 80-layer trunk:** Interleaves 4:1 `sliding_attention` (NeoX RoPE) and `full_attention` (NoPE) with PeriNorm RMSNorm, per-head Q/K RMSNorm, value-residual blending, full-precision `attn_gate`, and clamped SwiGLU (`ffn_clamp_threshold = 20.0`).
-- **DFlash2 drafter:** Runs a 5-layer drafter (4 sliding layers with window 4096 and 1 full NoPE layer capped at 16384), 4-tap grouped convolution, and `block_size = 16`. Set `RADIANCE_DF2_REPL=1` to replicate drafter projections across TP ranks.
+- **DFlash2 drafter:** Runs a 5-layer drafter (4 sliding layers with window 4096 and 1 full NoPE layer capped at 16384), 4-tap grouped convolution, and `block_size = 16`. Set `plugin-options: { ricursive_ktq: { df2-repl: on } }` (or `RADIANCE_DF2_REPL=1` when `auto`) to replicate drafter projections across TP ranks.
 - **Chat format:** Extracts `<think>` reasoning blocks (`RAD_CHAT_THINK_FROM_PROMPT`). OpenAI Hermes `tools=[...]` parsing awaits upstream chat template support.
 
 ## Serving

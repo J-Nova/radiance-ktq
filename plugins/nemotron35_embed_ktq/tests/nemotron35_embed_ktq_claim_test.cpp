@@ -118,6 +118,19 @@ void claims(const std::string& so) {
     check(dlsym(h, "rad_plugin_info") != nullptr, "rad_plugin_info");
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
+    const auto opt_cnt_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_plugin_option_count"));
+    const auto opt_at_fn = reinterpret_cast<const RadOptionSpec* (*)(int)>(
+        dlsym(h, "rad_plugin_option_at"));
+    check(opt_cnt_fn != nullptr && opt_at_fn != nullptr, "rad_plugin_option_{count,at} present");
+    if (opt_cnt_fn && opt_at_fn) {
+        check(opt_cnt_fn() == 1, "rad_plugin_option_count == 1");
+        const RadOptionSpec* o0 = opt_at_fn(0);
+        check(o0 != nullptr && o0->key && std::string(o0->key) == "ffn-chunk" &&
+              o0->type == RAD_OPT_INT && o0->deflt && std::string(o0->deflt) == "8192",
+              "option 0 == (ffn-chunk, RAD_OPT_INT, 8192)");
+        check(opt_at_fn(-1) == nullptr && opt_at_fn(1) == nullptr,
+              "rad_plugin_option_at out-of-range == nullptr");
+    }
     check_probe(h);
     dlclose(h);
 }

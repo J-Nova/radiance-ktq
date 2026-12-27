@@ -28,12 +28,6 @@ namespace {
 
 constexpr uint32_t kSwigluThreads = 256;
 
-__device__ __forceinline__ uint16_t swiglu_bf16_rtne_quiet(float f) {
-    const uint32_t u = __float_as_uint(f);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);
-    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
 __device__ __forceinline__ float swiglu_clamped_elem(float g_in, float u_in, float limit) {
     const float g = fminf(g_in, limit);
     const float u = fminf(fmaxf(u_in, -limit), limit);
@@ -50,7 +44,7 @@ __device__ __forceinline__ void swiglu_clamped_body(
         const uint16_t* gu_row = gu + (size_t)r * (size_t)gp;
         uint16_t*       y_row  = y + (size_t)r * (size_t)yp;
         const float out = swiglu_clamped_elem(bf16_to_f32(gu_row[i]), bf16_to_f32(gu_row[n + i]), limit);
-        y_row[i] = swiglu_bf16_rtne_quiet(out);
+        y_row[i] = f32_to_bf16_quiet(out);
     }
 }
 
@@ -89,7 +83,7 @@ __global__ __launch_bounds__(kSwigluThreads) void r4dchain_swiglu_clamped(
     const uint16_t* gu, uint16_t* y, long long gp, long long yp,
     uint32_t M, uint32_t n, float limit)
 {
-    r4d_chain_wait();
+    r4d_chain_wait_vec();
     swiglu_clamped_body(gu, y, gp, yp, M, n, limit);
     r4d_chain_done();
 }
@@ -105,7 +99,7 @@ __global__ __launch_bounds__(kSwigluThreads) void r4dchain_swiglu_clamped_vec8(
     const uint16_t* __restrict__ gu, uint16_t* __restrict__ y, long long gp, long long yp,
     uint32_t M, uint32_t n8, float limit)
 {
-    r4d_chain_wait();
+    r4d_chain_wait_vec();
     swiglu_clamped_vec8_body(gu, y, gp, yp, M, n8, limit);
     r4d_chain_done();
 }

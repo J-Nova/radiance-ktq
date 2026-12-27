@@ -409,14 +409,15 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         RAD_ARCH_TRY(out_lin.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
                                      RAD_SHARD_COL, grp_layer(l), { src.out }, w.o, w.h.x));
     } else {
-        if (w.aq && wt_out.is_ktq && ktq_kernel_opts().int8_verify) {
+        if (w.aq && wt_out.is_ktq &&
+            (ktq_kernel_opts().int8_verify || ktq_act_is_twopass_prefill_str(wt_out.act))) {
             RAD_ARCH_TRY(aq_out.declare(b, g.max_tok, v_dim, "none", 0.0, 0.0, g.act_dtype,
                                         {&wt_out}, w.aq, w.o.x, 0, 0, 0, /*allow_xb=*/false));
         }
         RAD_ARCH_TRY(i8_out.declare(b, nm.f("blk.%d.ssm_out", l), g.max_tok, v_dim, w.o.x,
                                     {&wt_out}));
         op_out = decl_ktq_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o.x, w.h.x,
-                               aq_out.op ? &aq_out : nullptr, 0);
+                               aq_out.any() ? &aq_out : nullptr, 0);
     }
 
     if (g.world > 1) {
@@ -608,9 +609,10 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         q_o.step(c, T, r0, n);
                         out_lin.step(c, w.o, w.h.x, T, r0, n);
                     } else {
+                        const KtqAq* aqo = aq_out.issue_rows(c, r0, n);
                         i8_out.issue_rows(c, r0, n);
                         issue_ktq_proj_rows(c, op_out, n, r0, wt_out, w.o.x, v_dim,
-                                            w.h.x, g.n_embd);
+                                            w.h.x, g.n_embd, aqo);
                     }
                     if (r0 + n < T) pieces->hand(r0, n);
                 }

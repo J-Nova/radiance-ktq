@@ -33,8 +33,6 @@ using NormQuantFP8 = NormQuant;
 #ifndef RAD_FP8_BLOCK
 #define RAD_FP8_BLOCK RAD_SCALE_GROUP
 #endif
-inline int64_t fp8_blocks(int64_t n) { return scale_groups(n); }
-inline rad_op optional_op(RadBuilder* b, rad_op op) { return (op && rad_op_resolved(b, op)) ? op : 0; }
 
 /* One attention geometry: the sparse layers', the sliding layers', or the drafter's. */
 struct AttnGeom {
@@ -120,6 +118,14 @@ inline rad_op mk(RadBuilder* b, const char* name, std::initializer_list<RadParam
                                  ws.size() ? ws.begin() : nullptr, (int)ws.size());
     return rw(b, h, reads, writes);
 }
+/* Optional fused op with its liveness: returns 0 without recording a miss when unresolved. */
+inline rad_op mk_opt(RadBuilder* b, const char* name, std::initializer_list<RadParam> ps,
+                     std::initializer_list<rad_weight> ws, std::initializer_list<rad_buf> reads,
+                     std::initializer_list<rad_buf> writes) {
+    const rad_op h = rad_decl_op_optional(b, name, ps.begin(), (int)ps.size(),
+                                          ws.size() ? ws.begin() : nullptr, (int)ws.size());
+    return h ? rw(b, h, reads, writes) : RAD_NULL_HANDLE;
+}
 /* mk with the params assembled at run time: an op whose optional parameters exist only on some of
  * its instances (the latent sinks' folded rotary) cannot write them in an initializer list. */
 inline rad_op mk_list(RadBuilder* b, const char* name, const std::vector<RadParam>& ps,
@@ -128,6 +134,13 @@ inline rad_op mk_list(RadBuilder* b, const char* name, const std::vector<RadPara
     const rad_op h = rad_decl_op(b, name, ps.data(), (int)ps.size(),
                                  ws.size() ? ws.begin() : nullptr, (int)ws.size());
     return rw(b, h, reads, writes);
+}
+inline rad_op mk_list_opt(RadBuilder* b, const char* name, const std::vector<RadParam>& ps,
+                          std::initializer_list<rad_weight> ws, std::initializer_list<rad_buf> reads,
+                          std::initializer_list<rad_buf> writes) {
+    const rad_op h = rad_decl_op_optional(b, name, ps.data(), (int)ps.size(),
+                                          ws.size() ? ws.begin() : nullptr, (int)ws.size());
+    return h ? rw(b, h, reads, writes) : RAD_NULL_HANDLE;
 }
 
 /* An op that must resolve: a graph with a hole would look servable. */
@@ -192,7 +205,7 @@ inline void issue_all_reduce(RadCtx* c, rad_op op, rad_buf x, int64_t rows, int6
     if (op && rows > 0) RAD_ISSUE_N(c, op, rows * n, brows(x, rows), RAD_NONE);
 }
 
-constexpr int64_t kPrefetchBytes    = (int64_t)12 << 20;
+constexpr int64_t kPrefetchBytes    = (int64_t)8 << 20;
 constexpr int64_t kPrefetchStepRows = 32;
 
 inline int64_t prefetch_height(const RadBatch* batch) {
@@ -288,8 +301,11 @@ struct Codes {
     rad::ktq::KtqNtPrepBuf ktq_prep{}, ktq_prep_q{};
     void init_ktq(const char* prefix, std::initializer_list<std::pair<int64_t, int>> sites,
                   std::initializer_list<std::pair<int64_t, int>> q_sites = {}) {
-        const int64_t f16_cap = std::max<int64_t>(rad::ktq::ktq_aq_f16_max_rows(),
-                                                  (int64_t)(KTQI_FP8_MIN_ROWS - 1));
+        int64_t f16_cap = std::max<int64_t>(rad::ktq::ktq_aq_f16_max_rows(),
+                                            (int64_t)(KTQI_FP8_MIN_ROWS - 1));
+#ifdef KTQI_I8_MIN_ROWS
+        f16_cap = std::max<int64_t>(f16_cap, (int64_t)(KTQI_I8_MIN_ROWS - 1));
+#endif
         auto setup = [&](const char* tag, std::initializer_list<std::pair<int64_t, int>> st,
                          rad::ktq::KtqAqBuf& aq, rad::ktq::KtqNtPrepBuf& prep) {
             if (!nm || rows <= 0 || st.size() == 0) return;
@@ -378,12 +394,6 @@ inline bool share_codes_on() {
  * Off: RADIANCE_HY4_FUSED_QUANT=0. */
 inline bool fused_quant_on() {
     const char* e = std::getenv("RADIANCE_HY4_FUSED_QUANT");
-    return !(e && *e && std::strcmp(e, "0") == 0);
-}
-
-/* The chained 128-group rotated int8 quantisers (Geom::chain_q8). Off: RADIANCE_HY4_CHAIN_Q8=0. */
-inline bool chain_q8_on() {
-    const char* e = std::getenv("RADIANCE_HY4_CHAIN_Q8");
     return !(e && *e && std::strcmp(e, "0") == 0);
 }
 
@@ -851,17 +861,9 @@ inline bool cache_row_on() {
     return !(e && *e && std::strcmp(e, "0") == 0);
 }
 
-/* The four-rank twin (ar_rmsnorm_ihc_junction _4rank) fuses the reduction into the norm's own
- * kernel, so it holds the CUs while it waits on the link: that pays only where the step is
- * launch-bound. Measured on 4x R9700 behind Gen4 switches at 210 W (Hy4-flash, DFly2 at depth 5,
- * greedy): a six-row verify, one sequence, decodes 132.8 tok/s fused against 131.0 chained, +1.4%;
- * twelve rows (two sequences) 213.1 against 221.6, -3.8%; twenty-four rows -6.2%; forty-eight -9%.
- * kjRows4 is the height up to which it pays: 8 keeps a depth-5 verify fused and stops below two
- * sequences'. World 2 fuses at every height (its twin was tested there).
- * RADIANCE_HY4_JUNCTION_TP4 overrides the four-rank rule: 1 fuses every verify height (the whole
- * ar_wide_write_rows band), 0 never fuses at four ranks, and the chain (add, standalone exact
- * all_reduce, plain junction) carries every height above the band either way. */
-enum { kjRows4 = 8 };
+/* Four-rank ar_rmsnorm_ihc_junction fuses reduction and IHC junction up to kjRows4 = 128 rows.
+ * RADIANCE_HY4_JUNCTION_TP4=1 extends to ar_wide_write_rows; 0 disables at world == 4. */
+enum { kjRows4 = 128 };
 inline int64_t junction_rows(const Geom& g) {
     if (g.world == 2) return g.max_tok;      /* tested, and two ranks is one link */
     const char* e = std::getenv("RADIANCE_HY4_JUNCTION_TP4");
@@ -939,7 +941,8 @@ struct Junction {
          * all: an undeclared op name stops the startup. */
         auto decl = [&](const char* name, const std::vector<RadParam>& p) -> rad_op {
             if (!rad_op_declared(bl, name)) return 0;
-            const rad_op o = rad_decl_op(bl, name, p.data(), (int)p.size(), ws.data(), (int)ws.size());
+            const rad_op o = rad_decl_op_optional(bl, name, p.data(), (int)p.size(), ws.data(),
+                                                  (int)ws.size());
             if (!o) return o;
             rad_op_reads(bl, o, rd.data(), (int)rd.size());
             rad_op_writes(bl, o, wr.data(), (int)wr.size());

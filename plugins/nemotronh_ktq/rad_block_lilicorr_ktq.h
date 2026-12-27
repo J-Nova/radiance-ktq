@@ -7,8 +7,9 @@
  * Adapted from Radiance arch/common/rad_block_lilicorr.h for KTQ trunks:
  *   - Routes head logits through decl_ktq_proj / issue_ktq_proj so output.weight works as BF16
  *     or ktqi (natural row order or R16 replicated across TP ranks).
- *   - When output.weight is R16 and world > 1, every rank computes full n_vocab_all logits,
- *     omits vocab_off in sample_logprobs, skips all_gather, and calls lili_cand with world = 1.
+ *   - When output.weight is R16 and world > 1: if srows <= KTQI_SPAN_MAX_ROWS, splits logits via
+ *     decl_ktq_proj_span + sample_logprobs(vocab_off) + all_gather + lili_cand(world); otherwise
+ *     computes full n_vocab_all logits on every rank with lili_cand(world = 1).
  *   - Keeps token_embd.weight BF16 (vocab-sharded with exact all-reduce when world > 1).
  */
 #ifndef NEMOTRONH_KTQ_RAD_BLOCK_LILICORR_KTQ_H
@@ -75,6 +76,7 @@ struct LiliCorrKTQ {
     Wire    w{};
     int64_t srows = 0, lrows = 0, rk = 0;
     bool    head_repl = false;
+    bool    head_span = false;
 
     const KtqDenseWeight* wt_lm = nullptr;
     rad_weight w_tok = 0;
@@ -118,8 +120,10 @@ inline int LiliCorrKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
     lrows = srows * K;
     rk    = row_k(K);
     head_repl = wt_lm->replicated && g.world > 1;
-    const int64_t head_vocab = head_repl ? g.n_vocab_all : g.n_vocab;
-    const bool sharded_logits = !head_repl && g.world > 1;
+    head_span = head_repl && srows <= KTQI_SPAN_MAX_ROWS && wt_lm->is_ktqi &&
+                g.n_vocab_all % (128 * g.world) == 0 && g.n_vocab == g.n_vocab_all / g.world;
+    const int64_t head_vocab = (head_repl && !head_span) ? g.n_vocab_all : g.n_vocab;
+    const bool sharded_logits = (!head_repl || head_span) && g.world > 1;
     if (!w.sel_h || !w.c || !w.tokens || !w.logits || !w.stats || (sharded_logits && !w.sgath) ||
         !w.pas || !w.cand || !w.feat || !w.hh || !w.emb || !w.y || !w.qkv || !w.att || !w.up ||
         !w.ups || !w.cat || !w.fh || !w.fhs || !w.edges || !w.anc || !w.ast || !w.an || !w.aout)
@@ -226,7 +230,10 @@ inline int LiliCorrKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
     };
     const int64_t sw = 2 + 2 * rk;
 
-    if (wt_lm->is_ktq) {
+    if (head_span) {
+        op_logits = decl_ktq_proj_span(b, srows, head_vocab, E, *wt_lm, g.vocab_off,
+                                       g.n_vocab_all, w.sel_h, w.logits);
+    } else if (wt_lm->is_ktq) {
         op_logits = decl_ktq_proj(b, srows, head_vocab, E, g.dtype, *wt_lm, w.sel_h, w.logits);
     } else {
         op_logits = rw(b, RAD_OP(b, "logits_gemm",

@@ -68,8 +68,8 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_deepseek41") == 0,
           "name == libr4d_deepseek41");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn && sc_fn() == 13, "rad_kernel_schema_count == 13");
-    check(kc_fn && kc_fn() == 25, "rad_kernel_count == 25");
+    check(sc_fn && sc_fn() == 10, "rad_kernel_schema_count == 10");
+    check(kc_fn && kc_fn() == 21, "rad_kernel_count == 21");
 
     if (sc_fn && sa_fn) {
         bool saw_moe_nzt = false;
@@ -91,7 +91,7 @@ void test_claims(const std::string& so) {
     }
 
     if (kc_fn && ka_fn && chn_fn && conc_fn && coll_fn) {
-        bool saw_pair = false, saw_mxfp4 = false, saw_topk = false, saw_walk = false;
+        bool saw_pair = false, saw_mxfp4 = false, saw_topk = false, saw_router = false;
         for (int i = 0; i < kc_fn(); ++i) {
             const RadKernelInfo* k = ka_fn(i);
             check(k && k->name && k->op && k->launch && k->opd_shape, "kernel info complete");
@@ -117,12 +117,10 @@ void test_claims(const std::string& so) {
                 }
             }
             const bool is_coll = (i < 14);
-            const bool is_prefill_only = (i >= 23);
             check(coll_fn(i) == (is_coll ? 2 : 0),
                   "rad_kernel_collective contract matches (ABI 53 early link-gate release)");
             check(conc_fn(i) == (is_coll ? 0 : 1), "rad_kernel_concurrent contract matches");
-            check(chn_fn(i) == (is_prefill_only ? 0 : 2),
-                  "rad_kernel_chain == 2 for decode/verify/collectives and 0 for prefill-only");
+            check(chn_fn(i) == 2, "rad_kernel_chain == 2 for all decode/verify/collective rows");
             /* Verify format/scale constraints never cross-claim invalid fp8+e4m3 or fp4+f32. */
             const char* fmt_in = nullptr;
             const char* sc_in  = nullptr;
@@ -157,13 +155,17 @@ void test_claims(const std::string& so) {
                 }
                 check(found_m64, "ar8_mhc_pcn / ar8_gather_mhc_pcn covers M <= 64 band");
             }
-            if (std::strcmp(k->name, "ds41_swiglu_clamped_quant_fp8") == 0) {
+            if (std::strcmp(k->name, "ds41_router_scored_topk_scatter") == 0) {
+                saw_router = true;
+                bool found_tk32 = false;
                 for (int c = 0; c < k->n_constraints; ++c) {
                     if (k->constraints[c].op == RAD_C_LE && k->constraints[c].key &&
-                        std::strcmp(k->constraints[c].key, "M") == 0) {
-                        check(false, "swiglu_clamped_quant_fp8 must not cap M at 65535");
+                        std::strcmp(k->constraints[c].key, "top_k") == 0 &&
+                        k->constraints[c].ival == 32) {
+                        found_tk32 = true;
                     }
                 }
+                check(found_tk32, "router_scored_topk_scatter allows top_k <= 32");
             }
             if (std::strcmp(k->name, "ds41_gemm_nt_ggml_pair_q8_0") == 0) {
                 saw_pair = true;
@@ -178,20 +180,8 @@ void test_claims(const std::string& so) {
                 saw_topk = true;
                 check(k->scratch != nullptr, "index_topk_512_fast has scratch hook");
             }
-            if (std::strcmp(k->name, "ds41_dspark_walk_step_chained") == 0) {
-                saw_walk = true;
-                bool found_f32 = false;
-                for (int c = 0; c < k->n_constraints; ++c) {
-                    if (k->constraints[c].op == RAD_C_IN &&
-                        std::strcmp(k->constraints[c].key, "dtype") == 0 &&
-                        std::strcmp(k->constraints[c].sval, "f32") == 0) {
-                        found_f32 = true;
-                    }
-                }
-                check(found_f32, "dspark_walk_step dtype constraint is f32");
-            }
         }
-        check(saw_pair && saw_mxfp4 && saw_topk && saw_walk, "expected flagship rows present");
+        check(saw_pair && saw_mxfp4 && saw_topk && saw_router, "expected flagship rows present");
         check(ka_fn(-1) == nullptr && ka_fn(kc_fn()) == nullptr, "kernel out-of-range nullptr");
     }
 
@@ -238,28 +228,20 @@ void test_claims(const std::string& so) {
             check(k->launch(&a, nullptr) == RAD_E_SHAPE, "index_score rejects kc.shape[2] == 0");
         }
 
-        /* 2. rope_rt_prefill rejects odd head_dim / off and invalid fp8_e4m3 + e4m3 scale. */
-        if (const RadKernelInfo* k = find_row("ds41_rope_rt_prefill")) {
-            RadTensor ts[3] = {
-                mk2(RAD_BF16, 64, 32), mk2(RAD_F32, 64, 16), mk1(RAD_I32, 64),
+        /* 2. router_scored_topk_scatter rejects top_k > 32 with RAD_E_SHAPE before HIP launch. */
+        if (const RadKernelInfo* k = find_row("ds41_router_scored_topk_scatter")) {
+            RadTensor ts[7] = {
+                mk2(RAD_F32, 1, 64), mk1(RAD_F32, 64), mk2(RAD_I32, 1, 33),
+                mk2(RAD_F32, 1, 33), mk1(RAD_I32, 33), mk1(RAD_I32, 65), mk1(RAD_I32, 64),
             };
-            RadParam ps_odd[] = {
-                RAD_INT("M", 64), RAD_INT("n_head", 1), RAD_INT("head_dim", 33), RAD_INT("rot", 16),
-                RAD_INT("off", 0), RAD_STR("mode", "gptj"), RAD_INT("inverse", 0),
-                RAD_INT("block", 32), RAD_STR("format", "fp8_e4m3"), RAD_STR("scale", "ue8m0"),
-                RAD_STR("dtype", "bf16"),
+            RadParam ps[] = {
+                RAD_INT("M", 1), RAD_INT("n_expert", 64), RAD_INT("n_local", 64),
+                RAD_INT("top_k", 33), RAD_INT("norm", 1), RAD_F64("route_scale", 1.0),
+                RAD_STR("dtype", "f32"), RAD_INT("expert_base", 0), RAD_STR("score", "sqrtsoftplus"),
             };
-            RadArgs a{}; a.t = ts; a.n_t = 3; a.p = ps_odd; a.n_p = 11;
-            check(k->launch(&a, nullptr) == RAD_E_SHAPE, "rope_rt_prefill rejects odd head_dim");
-            RadParam ps_bad_sc[] = {
-                RAD_INT("M", 64), RAD_INT("n_head", 1), RAD_INT("head_dim", 32), RAD_INT("rot", 16),
-                RAD_INT("off", 0), RAD_STR("mode", "gptj"), RAD_INT("inverse", 0),
-                RAD_INT("block", 32), RAD_STR("format", "fp8_e4m3"), RAD_STR("scale", "e4m3"),
-                RAD_STR("dtype", "bf16"),
-            };
-            a.p = ps_bad_sc;
-            check(k->launch(&a, nullptr) == RAD_E_UNSUPPORTED,
-                  "rope_rt_prefill rejects invalid fp8_e4m3 + e4m3");
+            RadArgs a{}; a.t = ts; a.n_t = 7; a.p = ps; a.n_p = 9;
+            check(k->launch(&a, nullptr) == RAD_E_SHAPE,
+                  "router_scored_topk_scatter rejects top_k == 33");
         }
 
         /* 3. rmsnorm_rope_rt_kv_store rejects invalid fp4_e2m1 + f32 scale. */
@@ -406,7 +388,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_deepseek41_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_deepseek41_claim_test: PASS (13 schemas, 25 kernels, ABI %u)\n",
+    std::printf("libr4d_deepseek41_claim_test: PASS (10 schemas, 21 kernels, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

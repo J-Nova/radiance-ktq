@@ -1925,12 +1925,14 @@ static void test_down_gather_suite() {
 
     auto run_dng_case = [&](const char* name, int m, int64_t W, int64_t D, int64_t ne, int64_t k,
                             int64_t M, bool ew_f32, bool with_sh, bool sig_act, int hc, bool write_y,
-                            float ew_scale, int drop_every) {
+                            float ew_scale, int drop_every, int cb_kind = KTQI_CB_MAD) {
         ++n_cases;
-        RNG = 0xD6000000ull ^ (uint64_t)(m * 97 + W * 13 + M * 29 + hc * 7 + (ew_f32 ? 1 : 0) + (with_sh ? 2 : 0));
+        RNG = 0xD6000000ull ^ (uint64_t)(m * 97 + W * 13 + M * 29 + hc * 7 + (ew_f32 ? 1 : 0) + (with_sh ? 2 : 0) + cb_kind * 41);
         Case c = make_case(m, W, D, ne, k, M, 1, 1, drop_every ? 1 : 0, drop_every, 1);
+        c.cb = cb_kind;
+        if (cb_kind == KTQI_CB_CUB) c.h_rot = 0;
         const int64_t T = c.rt.T;
-        set_env_opt("KTQI_MOE_MODE", "i8");
+        set_env_opt("KTQI_MOE_MODE", cb_kind == KTQI_CB_CUB ? "f16" : "i8");
         set_env_opt("KTQI_MOE_FORM", nullptr);
         const DevRun ref_dn = run_dev(c, false, false, nullptr, false);
         if (ref_dn.rc != RAD_OK) { fail(std::string(name) + ": ref down rc"); return; }
@@ -2102,6 +2104,9 @@ static void test_down_gather_suite() {
     run_dng_case("DNG bm128 M256",           72, 1024, 512, 16, 4, 256, true,  true,  true,  4, true,  1.0f, 9);
     // Finalize w32<8> 2048-wave cliff: M=2048, N=768 -> (2048+7)/8 = 256 WGs * 8 waves = 2048 waves -> padded to 257.
     run_dng_case("DNG cliff fin w32 M2048",  48, 256, 768,   8, 2, 2048, true, false, false, 0, true,  1.0f, 5);
+    // KTQI_CB_CUB (K4.5..K8.0) moe_ktq_down_gather for Hy4.1-Flash hc=4 HyperConn + shared expert.
+    run_dng_case("DNG cub K4.5 hc4 M70",     72, 256, 512,  16, 4,  70, true,  true,  false, 4, true,  1.0f, 0, KTQI_CB_CUB);
+    run_dng_case("DNG cub K5.5 hc4 y=0 M129",88, 512, 1024, 16, 4, 129, true,  true,  false, 4, false, 1.0f, 7, KTQI_CB_CUB);
 
     set_env_opt("KTQI_MOE_MODE", nullptr);
     std::printf("D down_gather: %ld cases (incl. hc=4, shared, drops, overflow, bit-exact repeat); worst rel_rms y %.3g hc %.3g\n",

@@ -277,8 +277,8 @@ extern "C" int rad_kernel_concurrent(int i) {
     return (i >= 0 && i < rad_kernel_count()) ? 1 : 0;
 }
 
-/* Split-KV decode and combine chain with full scalar-cache acquire (2); prefill (>= 32 seqs)
- * launches plain kernels without r4dchain in their symbol name so AQL keeps the barrier bit. */
+/* Both prefill (>= 32 seqs) and split-KV decode/combine (< 32 seqs) chain with full
+ * scalar-cache acquire (2) when chain != 0 and run plain unchained forms when chain == 0. */
 extern "C" int rad_kernel_chain(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;

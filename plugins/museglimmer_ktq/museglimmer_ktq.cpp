@@ -290,7 +290,8 @@ struct Layer {
     rad_op op_norm = 0;
     rad_op op_q = 0, op_gate = 0, op_k = 0, op_v = 0;
     rad_op op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
-    rad_op op_kv = 0, op_qkrk = 0, op_attn = 0, op_attn_gate = 0, op_attn_gate_rot = 0;
+    rad_op op_kv = 0, op_qkrk = 0, op_qkv_store = 0;
+    rad_op op_attn = 0, op_attn_gate = 0, op_attn_gate_rot = 0;
     rad_op op_attn_tree = 0, op_attn_gate_tree = 0, op_attn_gate_tree_rot = 0;
     rad_op op_sig = 0, op_mul = 0, op_sigmul = 0, op_act_mul = 0;
     rad_op op_o = 0, op_ar = 0, op_ar_ov = 0;
@@ -299,6 +300,8 @@ struct Layer {
     rad_op op_fnorm = 0, op_gu = 0, op_act = 0, op_down = 0, op_far = 0, op_far_ov = 0;
     rad_op op_fpost = 0, op_fadd = 0, op_fpost_add = 0, op_sw_ffn_next = 0, op_sw_ffn_next_rot = 0;
     rad_op op_ar_fpost = 0, op_ar_sw_ffn_next = 0, op_ar_sw_ffn_next_rot = 0;
+    rad_weight pf_gu_w = 0, pf_next_w = 0;
+    rad_op     op_pf_gu = 0, op_pf_next = 0;
 };
 
 struct SliceTrim {
@@ -377,13 +380,20 @@ static Model g_model[MAX_SLOTS];
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    const int slot = rad_build_slot(ctx);
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
+        (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS)))
         return RAD_E_INVAL;
 
     KtqActScope act_scope(meta, "museglimmer_ktq");
 
-    Model& m = g_model[rad_build_slot(ctx)];
+    static thread_local Model probe_model;
+    Model& m = ctx->shape_probe ? probe_model : g_model[slot];
     m = Model{};
+    struct ProbeReset {
+        Model* pm;
+        ~ProbeReset() { if (pm) *pm = Model{}; }
+    } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
     m.nm = Names(ctx->scope);
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
 
@@ -1107,6 +1117,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     lay.op_qkrk = rw(b, oq, {m.b_q, m.b_k, m.b_v}, {m.b_q, m.b_k});
             }
         }
+        if (!lay.op_qkrk &&
+            (g.head_dim == 128 || g.head_dim == 256 || g.head_dim == 512) &&
+            !std::strcmp(g.dtype, "bf16") && rad_op_declared(b, "qkv_norm_rope_kv_store")) {
+            const RadParam qp[] = {
+                RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
+                RAD_INT("n_head", g.n_head), RAD_INT("n_head_kv", g.n_head_kv),
+                RAD_F64("theta", gr.theta), RAD_F64("eps", g.eps),
+                RAD_F64("scale", gr.rope_scale), RAD_STR("mode", "neox"),
+                RAD_INT("rotary_dim", lay.rope ? n_rot : 0),
+                RAD_F64("q_mult", (double)m.qk_mult), RAD_INT("v_norm", 0),
+                RAD_STR("dtype", g.dtype), RAD_INT("block_size", rad_kv_block_size(b, kg)),
+                RAD_STR("kv_dtype", g.kv_dtype),
+            };
+            const Geom& qg = lay.rope ? gr : g;
+            const rad_op oq = decl_rotary(b, qg, "qkv_norm_rope_kv_store", qp,
+                                          (int)(sizeof(qp) / sizeof(qp[0])), nullptr, 0, true);
+            if (oq && rad_op_resolved(b, oq))
+                lay.op_qkv_store = rw(b, oq, {m.b_q, m.b_k, m.b_v}, {m.b_q, m.b_k});
+        }
         lay.op_sig = rw(b, RAD_OP(b, "sigmoid",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
                                              RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
@@ -1146,7 +1175,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                  lay.aq_o.any() ? &lay.aq_o : nullptr, 0);
         if (!lay.op_o) return RAD_E_INVAL;
         if (lay.aq_o.aq_f16 != 0 && lay.wo.is_ktqi && !lay.wo.r16 &&
-            lay.wo.codebook == KTQI_CB_MAD && lay.wo.w_suh != 0 && !lay.wo.w_suh1) {
+            ktq_f16_or_fp8_cb(lay.wo.codebook) && lay.wo.w_suh != 0 && !lay.wo.w_suh1) {
             if (fuse_attn_gate_rot && attn_gate_hi > 0) {
                 const rad_op ogr = RAD_OP_OPT(b, "muse_attn_paged_gate_rot",
                                               RAD_PARAMS(RAD_RANGE("q_len", 1, attn_gate_hi),
@@ -1498,6 +1527,57 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.fv_on = true;
     }
 
+    /* Bounded leading-weight prefetch into the 64 MiB Infinity Cache beside TP decode collectives
+     * for temporal-load weights (cub under default KTQI_PLAIN_DEC=1, non-KTQ BF16/i8, or mad when
+     * KTQI_PLAIN_DEC=2 / RADIANCE_KTQ_PREFETCH_MAD=1; RADIANCE_KTQ_PREFETCH_KB=0 disables). */
+    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        int64_t pf_kb = 8192;
+        if (const char* pfe = std::getenv("RADIANCE_KTQ_PREFETCH_KB")) {
+            char* end = nullptr;
+            const long v = std::strtol(pfe, &end, 10);
+            if (end != pfe && *end == '\0' && v >= 0 && v <= 65536) pf_kb = (int64_t)v;
+        }
+        const int64_t pf_cap = pf_kb << 10;
+        const char* pde = std::getenv("KTQI_PLAIN_DEC");
+        const int pmode = (pde && *pde) ? std::atoi(pde) : 0;
+        const char* pfc = std::getenv("RADIANCE_KTQ_PREFETCH_CUB");
+        const char* pfk = std::getenv("RADIANCE_KTQ_PREFETCH_KTQ");
+        const char* pfm = std::getenv("RADIANCE_KTQ_PREFETCH_MAD");
+        const bool force_ktq = pfk && (std::strcmp(pfk, "1") == 0 || std::strcmp(pfk, "on") == 0);
+        const bool plain_cub = pf_cap > 0 &&
+                               (pmode > 0 || force_ktq ||
+                                (pfc && (std::strcmp(pfc, "1") == 0 || std::strcmp(pfc, "on") == 0)));
+        const bool plain_mad = pf_cap > 0 &&
+                               (pmode >= 2 || force_ktq ||
+                                (pfm && (std::strcmp(pfm, "1") == 0 || std::strcmp(pfm, "on") == 0)));
+        auto ktq_pf_w = [plain_cub, plain_mad](const KtqDenseWeight& w) -> rad_weight {
+            if (w.is_ktqi)
+                return (w.codebook == KTQI_CB_CUB ? plain_cub : plain_mad) ? w.w_codes : (rad_weight)0;
+            return w.is_i8 ? w.w_i8 : w.w_bf16;
+        };
+        if (pf_cap > 0) {
+            for (size_t li = 0; li < m.layers.size(); ++li) {
+                Layer& lay = m.layers[li];
+                lay.pf_gu_w = ktq_pf_w(lay.wgu);
+                const int64_t gu_b = std::min<int64_t>(lay.wgu.codes_bytes, pf_cap);
+                if (lay.pf_gu_w && gu_b >= 16)
+                    lay.op_pf_gu = decl_prefetch(b, lay.pf_gu_w, gu_b);
+                if (li + 1 < m.layers.size()) {
+                    const Layer& nx = m.layers[li + 1];
+                    lay.pf_next_w = ktq_pf_w(nx.wq);
+                    const int64_t nx_b = std::min<int64_t>(nx.wq.codes_bytes, pf_cap);
+                    if (lay.pf_next_w && nx_b >= 16)
+                        lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, nx_b);
+                } else {
+                    lay.pf_next_w = ktq_pf_w(m.wt_head);
+                    const int64_t hd_b = std::min<int64_t>(m.wt_head.codes_bytes, pf_cap);
+                    if (lay.pf_next_w && hd_b >= 16)
+                        lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, hd_b);
+                }
+            }
+        }
+    }
+
     /* 2-lane TP2/TP4 prefill overlap (default ON across exact and lossy wht6/ti8 wires;
      * RADIANCE_MUSE_PREFILL_PIPE=0 disables). Lane-1 reductions declare overlap=1 so they launch
      * the narrow 8x256 kernel without stealing CUs from concurrent Lane-0 ktqi GEMMs. */
@@ -1541,7 +1621,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * an entire Attention or MLP block instead of only Slice B's o_proj / QKV. */
     if (m.overlap && muse_env_on("RADIANCE_MUSE_SLICE_ATTN", true)) {
         bool ok = !g.rope_mc && rad_op_declared(b, "kv_len_trim");
-        for (const Layer& lay : m.layers) ok = ok && lay.op_qkrk != 0 && lay.op_attn != 0;
+        for (const Layer& lay : m.layers)
+            ok = ok && (lay.op_qkrk != 0 || lay.op_qkv_store != 0) && lay.op_attn != 0;
         const rad_kvgroup kvs[2] = { m.kv_win, m.kv_full };
         for (int k = 0; k < 2 && ok; ++k) {
             SliceTrim& t = m.trim[m.n_trim];
@@ -1888,6 +1969,12 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                         l.rope ? rope_posmc(m.g, batch, T) : RAD_NONE,
                         praw(slot, RAD_I32, T), kv_cache(kg, (int)li),
                         (l.rope && m.op_rope_cs) ? brows(m.b_rope_cs, T) : RAD_NONE);
+        } else if (l.op_qkv_store) {
+            RAD_ISSUE_N(c, l.op_qkv_store, T,
+                        brows(m.b_q, T), brows(m.b_k, T), brows(m.b_v, T),
+                        l.rope ? rope_posmc(m.g, batch, T) : RAD_NONE,
+                        RAD_NONE, RAD_NONE,
+                        praw(slot, RAD_I32, T), kv_cache(kg, (int)li));
         } else {
             RAD_ISSUE_N(c, l.op_qn, T * m.g.n_head,    brows(m.b_q, T), RAD_NONE, brows(m.b_q, T));
             RAD_ISSUE_N(c, l.op_kn, T * m.g.n_head_kv, brows(m.b_k, T), RAD_NONE, brows(m.b_k, T));
@@ -1914,16 +2001,28 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
         const RadKVGroupBatch* kvb = kv_batch(batch, kg);
         const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
         const int32_t* table = kvb ? kvb->block_table  : nullptr;
-        RAD_ISSUE_N(c, l.op_qkrk, n,
-                    brow_slice(m.b_q, r0, n, q_dim),
-                    brow_slice(m.b_k, r0, n, kv_dim),
-                    brow_slice(m.b_v, r0, n, kv_dim),
-                    l.rope ? praw(batch->positions ? batch->positions + r0 : nullptr, RAD_I32, n)
-                           : RAD_NONE,
-                    praw(slot ? slot + r0 : nullptr, RAD_I32, n),
-                    kv_cache(kg, (int)li),
-                    (l.rope && m.op_rope_cs) ? brow_slice(m.b_rope_cs, r0, n, m.g.head_dim)
-                                             : RAD_NONE);
+        if (l.op_qkrk) {
+            RAD_ISSUE_N(c, l.op_qkrk, n,
+                        brow_slice(m.b_q, r0, n, q_dim),
+                        brow_slice(m.b_k, r0, n, kv_dim),
+                        brow_slice(m.b_v, r0, n, kv_dim),
+                        l.rope ? praw(batch->positions ? batch->positions + r0 : nullptr, RAD_I32, n)
+                               : RAD_NONE,
+                        praw(slot ? slot + r0 : nullptr, RAD_I32, n),
+                        kv_cache(kg, (int)li),
+                        (l.rope && m.op_rope_cs) ? brow_slice(m.b_rope_cs, r0, n, m.g.head_dim)
+                                                 : RAD_NONE);
+        } else {
+            RAD_ISSUE_N(c, l.op_qkv_store, n,
+                        brow_slice(m.b_q, r0, n, q_dim),
+                        brow_slice(m.b_k, r0, n, kv_dim),
+                        brow_slice(m.b_v, r0, n, kv_dim),
+                        l.rope ? praw(batch->positions ? batch->positions + r0 : nullptr, RAD_I32, n)
+                               : RAD_NONE,
+                        RAD_NONE, RAD_NONE,
+                        praw(slot ? slot + r0 : nullptr, RAD_I32, n),
+                        kv_cache(kg, (int)li));
+        }
         RAD_ISSUE_N(c, l.op_attn, n,
                     brow_slice(m.b_q, r0, n, q_dim), kv_cache(kg, (int)li),
                     praw2(table, RAD_I32, 1, kvb ? kvb->block_table_pitch : 0),
@@ -2268,6 +2367,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         l.rope ? rope_posmc(m.g, batch, T) : RAD_NONE,
                         praw(slot, RAD_I32, T), kv_cache(kg, (int)li),
                         (l.rope && m.op_rope_cs) ? brows(m.b_rope_cs, T) : RAD_NONE);
+        } else if (l.op_qkv_store) {
+            RAD_ISSUE_N(c, l.op_qkv_store, T,
+                        brows(m.b_q, T), brows(m.b_k, T), brows(m.b_v, T),
+                        l.rope ? rope_posmc(m.g, batch, T) : RAD_NONE,
+                        RAD_NONE, RAD_NONE,
+                        praw(slot, RAD_I32, T), kv_cache(kg, (int)li));
         } else {
             RAD_ISSUE_N(c, l.op_qn, T * m.g.n_head,    brows(m.b_q, T), RAD_NONE, brows(m.b_q, T));
             RAD_ISSUE_N(c, l.op_kn, T * m.g.n_head_kv, brows(m.b_k, T), RAD_NONE, brows(m.b_k, T));
@@ -2413,6 +2518,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 l.i8_o.issue(c, R);
             }
             issue_ktq_proj(c, l.op_o, R, l.wo, m.b_attn, m.b_h, aqo);
+            if (batch->phase == RAD_PHASE_DECODE && m.g.world > 1)
+                prefetch_beside(c, l.op_pf_gu, l.pf_gu_w, R);
         }
 
         /* Attention -> FFN sandwich junction (AR + post_norm(1e-8) + add + ffn_norm(1e-5)). */
@@ -2522,6 +2629,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.i8_down.issue(c, R);
         }
         issue_ktq_proj(c, l.op_down, R, l.wdown, m.b_ffn, m.b_h, aqd);
+        if (batch->phase == RAD_PHASE_DECODE && m.g.world > 1)
+            prefetch_beside(c, l.op_pf_next, l.pf_next_w, R);
 
         /* FFN -> next layer Attention sandwich junction (or final layer post_norm + add). */
         if (!is_last) {
@@ -2683,7 +2792,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->chain_pays = RAD_CHAIN_ALWAYS;
-    out->shape_probe_ok = 0;
+    out->shape_probe_ok = 1;
     out->ar_slots_bounded = 1;
     if (MuseTowerKTQ::present(meta)) {
         const int64_t vcr = MuseTowerKTQ::compression_ratio(meta);

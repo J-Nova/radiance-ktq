@@ -176,7 +176,7 @@ extern "C" int r4d_rad_moe_gather_inv_i8g(const RadArgs* a, RadStream s) {
     if (gpin == 2 && !wide_ok) return R4D_NO(RAD_E_UNSUPPORTED);
     if (gpin == 3 && !sixteen) return R4D_NO(RAD_E_UNSUPPORTED);
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool chain = r4d_chain_ok(a, M, 64);
     const int32_t* inv = (const int32_t*)sorted->data;
 
     if ((gpin == 0 && wide_ok) || gpin == 2) {

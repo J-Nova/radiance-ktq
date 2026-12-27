@@ -249,8 +249,10 @@ extern "C" int r4d_shape_g4_q_norm_rope(const RadParam* p, int n_p,
     }
 }
 
-extern "C" int r4d_shape_g4_attn_paged(const RadParam* p, int n_p,
-                                       int operand, RadOpdDesc* out) {
+namespace {
+
+int shape_g4_attn_common(const RadParam* p, int n_p,
+                         int operand, RadOpdDesc* out, bool tree) {
     if (!p || !out) return RAD_E_INVAL;
     const int64_t ql  = rad_param_getdim(p, n_p, "q_len", 1);
     const int64_t hd  = rad_param_geti(p, n_p, "head_dim", 0);
@@ -285,7 +287,20 @@ extern "C" int r4d_shape_g4_attn_paged(const RadParam* p, int n_p,
     if (operand == 3) return set_1d(out, RAD_I32, ns);
     if (operand == 4 || operand == 5) return RAD_E_UNSUPPORTED;
     if (operand == 6) return set_1d(out, RAD_I32, ns + 1);
+    if (tree && operand == 8) return set_1d(out, RAD_I32, rows);
     return RAD_E_INVAL;
+}
+
+}  /* namespace */
+
+extern "C" int r4d_shape_g4_attn_paged(const RadParam* p, int n_p,
+                                       int operand, RadOpdDesc* out) {
+    return shape_g4_attn_common(p, n_p, operand, out, false);
+}
+
+extern "C" int r4d_shape_g4_attn_paged_tree(const RadParam* p, int n_p,
+                                            int operand, RadOpdDesc* out) {
+    return shape_g4_attn_common(p, n_p, operand, out, true);
 }
 
 /* ===================================================================== i8 lm_head layout hooks */

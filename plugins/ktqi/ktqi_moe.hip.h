@@ -1430,11 +1430,14 @@ extern "C" int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* stream) 
 // ----------------------------------------------------------------------------- one unit x one 128-column block
 // The workgroup: 8 MATS / NPW waves, wave c holding local tiles c NPW .. c NPW + NPW - 1 of the block's 8 MATS (gate's
 // 8, then up's 8); MT 16-row tiles of the unit's rows [rc, r1).
-template <class R, int NPW, int MATS, int MT, bool TOK_X = (MATS == 2), bool RELU2 = false, bool KS = false>
+template <class R, int NPW, int MATS, int MT, bool TOK_X = (MATS == 2), bool RELU2 = false, bool KS = false, bool ACC_OUT = false>
 static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1, float* lds,
                                                 int m, bool rot_in, uint32_t inv_k = 0u, int unit_id = 0, int ksn = 1,
-                                                float* kpart = nullptr, unsigned* kctr = nullptr, int z_slice = -1) {
+                                                float* kpart = nullptr, unsigned* kctr = nullptr, int z_slice = -1,
+                                                const void* ew = nullptr, int ew_pitch = 0, bool ew_f32 = false,
+                                                int32_t* acc_i32 = nullptr, void* ovf = nullptr, int M_tok = 0) {
   static_assert(!KS || MT == 1, "moe_pass K-split is decode (MT=1) only");
+  static_assert(!ACC_OUT || (!KS && MATS == 1 && !RELU2), "ACC_OUT is unsplit down only");
   constexpr int NW = R::NW;
   /* Keep f16-mode moe_pass on exact codebook fp16 weights (DQ=false) so gate_up activation
    * (gelu_tanh/silu) stays within the strict 1/256 (1 bf16 ULP) bound against moe_ref.c;
@@ -1450,13 +1453,15 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   const int h = lane >> 4, nl = lane & 15;
   const int width = MATS == 2 ? w.rows / 2 : w.rows;   // the output's columns
   if (cb * 128 >= width) {
-    if ((!KS || z_slice == 0) && cb * 128 < p.y_cols) {
-      const gi32 sorted_d = (gi32)ktqi_uniform_ptr(p.sorted);
-      uint16_t* const y16 = (uint16_t*)p.y;
-      const int c0 = cb * 128, c1 = min(c0 + 128, p.y_cols);
-      for (int r = rc; r < r1; ++r)
-        if (sorted_d[r] < 0)
-          for (int c = c0 + tid; c < c1; c += (int)blockDim.x) y16[(size_t)r * p.y_pitch + c] = 0;
+    if constexpr (!ACC_OUT) {
+      if ((!KS || z_slice == 0) && cb * 128 < p.y_cols) {
+        const gi32 sorted_d = (gi32)ktqi_uniform_ptr(p.sorted);
+        uint16_t* const y16 = (uint16_t*)p.y;
+        const int c0 = cb * 128, c1 = min(c0 + 128, p.y_cols);
+        for (int r = rc; r < r1; ++r)
+          if (sorted_d[r] < 0)
+            for (int c = c0 + tid; c < c1; c += (int)blockDim.x) y16[(size_t)r * p.y_pitch + c] = 0;
+      }
     }
     return;
   }
@@ -1780,11 +1785,21 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   }
 
 #pragma unroll
-  for (int t = 0; t < MT; t++)
-    epilogue_block<NPW, MATS, true, false, true, RELU2, (MT > 1)>(p, w, acc[t], col_local, 0, lane, cb, row[t], in_run[t], live[t], lds, svp);
+  for (int t = 0; t < MT; t++) {
+    const int slot = ACC_OUT ? (in_run[t] ? sorted[row[t]] : -1) : -1;
+    if (t + 1 < MT) {
+      epilogue_block<NPW, MATS, true, false, true, RELU2, true, ACC_OUT>(
+          p, w, acc[t], col_local, 0, lane, cb, row[t], in_run[t], live[t], lds, svp, 0,
+          ew, ew_pitch, ew_f32, acc_i32, ovf, inv_k, M_tok, slot);
+    } else {
+      epilogue_block<NPW, MATS, true, false, true, RELU2, false, ACC_OUT>(
+          p, w, acc[t], col_local, 0, lane, cb, row[t], in_run[t], live[t], lds, svp, 0,
+          ew, ew_pitch, ew_f32, acc_i32, ovf, inv_k, M_tok, slot);
+    }
+  }
 }
 
-template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, bool KS = false, int DNG = 1>
+template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, bool KS = false, int DNG = 1, bool ACC_OUT = false>
 static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, float* lds, int bx, int by, int bz) {
   const Ktqr4dGemm& p = q.q.g;
   const bool can_dot = q.moe_mode == KTQI_MOE_MODE_AUTO || q.moe_mode == KTQI_MOE_MODE_DOT;
@@ -1813,13 +1828,15 @@ static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, floa
       }
     }
     if (!rk_done) {
-      if (!can_dot && by == 0 && (!KS || bz == 0)) {
-        if constexpr (DNG == 1) {
-          ktqi_moe_zero_unowned<NTH>(p, cb0);
-        } else {
+      if constexpr (!ACC_OUT) {
+        if (!can_dot && by == 0 && (!KS || bz == 0)) {
+          if constexpr (DNG == 1) {
+            ktqi_moe_zero_unowned<NTH>(p, cb0);
+          } else {
 #pragma unroll
-          for (int g = 0; g < DNG; ++g)
-            if (cb0 + g < ncb) ktqi_moe_zero_unowned<NTH>(p, cb0 + g);
+            for (int g = 0; g < DNG; ++g)
+              if (cb0 + g < ncb) ktqi_moe_zero_unowned<NTH>(p, cb0 + g);
+          }
         }
       }
       if (ktqi_moe_use_dec_utable(q)) {
@@ -1839,19 +1856,23 @@ static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, floa
   if (can_dot && (r1 - rc) <= KTQI_MOE_DOT_ROWS) return;
   const Planes w = planes_of(p, e);
   if constexpr (DNG == 1) {
-    moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, cb0, rc, r1, lds, q.q.m, q.rot != 0,
-                                                 q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr, z_cur);
+    moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS, ACC_OUT>(
+        p, w, cb0, rc, r1, lds, q.q.m, q.rot != 0, q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr, z_cur,
+        ktqi_moe_ew(&q), ktqi_moe_ew_pitch(&q), ktqi_moe_ew_f32(&q), ktqi_moe_acc_i32(&q),
+        ktqi_moe_ovf(&q), ktqi_moe_M_tok(&q));
   } else {
     for (int g = 0; g < DNG; ++g) {
       if (cb0 + g >= ncb) break;
-      moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, cb0 + g, rc, r1, lds, q.q.m, q.rot != 0,
-                                                   q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr, z_cur);
+      moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS, ACC_OUT>(
+          p, w, cb0 + g, rc, r1, lds, q.q.m, q.rot != 0, q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr, z_cur,
+          ktqi_moe_ew(&q), ktqi_moe_ew_pitch(&q), ktqi_moe_ew_f32(&q), ktqi_moe_acc_i32(&q),
+          ktqi_moe_ovf(&q), ktqi_moe_M_tok(&q));
       if (g + 1 < DNG && cb0 + g + 1 < ncb) lds_barrier();
     }
   }
 }
 
-template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained, bool KS = false, int DNG = 1>
+template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained, bool KS = false, int DNG = 1, bool ACC_OUT = false>
 __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : (MT == 1 ? 8 : 6), (MATS == 2 && MT > 1) ? 4 : (MT == 1 ? 8 : 6))))
 ktqi_moe_gemm_kernel(KtqiMoe q) {
@@ -1867,7 +1888,7 @@ ktqi_moe_gemm_kernel(KtqiMoe q) {
   }
 #endif
   extern __shared__ float lds[];
-  ktqi_moe_gemm_body<R, NPW, MATS, MT, DIRECT, TOK_X, RELU2, KS, DNG>(q, lds, bx, by, bz);
+  ktqi_moe_gemm_body<R, NPW, MATS, MT, DIRECT, TOK_X, RELU2, KS, DNG, ACC_OUT>(q, lds, bx, by, bz);
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -3168,6 +3189,14 @@ template <class R>
 static const void* moe_fn(bool gate_up, bool up, bool decode, bool chain, bool ks = false, int dng = 1) {
   return chain ? moe_fn_ch<R, r4dchain>(gate_up, up, decode, ks, dng)
                : moe_fn_ch<R, R4dUnchained>(gate_up, up, decode, ks, dng);
+}
+
+template <class R>
+static const void* moe_f16_acc_fn(bool decode) {
+  constexpr int NPW = KTQI_MOE_NPW, MT = KTQI_MOE_MT;
+  return decode
+      ? (const void*)ktqi_moe_gemm_kernel<R, NPW, 1, 1, false, false, false, R4dUnchained, false, 1, true>
+      : (const void*)ktqi_moe_gemm_kernel<R, NPW, 1, MT, false, false, false, R4dUnchained, false, 1, true>;
 }
 
 // One op at rate policy R:

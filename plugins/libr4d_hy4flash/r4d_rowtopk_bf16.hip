@@ -481,7 +481,7 @@ extern "C" int r4d_rad_cast_rowtopk(const RadArgs* a, RadStream stream) {
         if (r4d_numel(pairs) < M * R * 2) return R4D_NO(RAD_E_SHAPE);
     }
 
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool ch = r4d_chain_ok(a, M, 64);
     return rowtopk_sharded_emit(r4d_addr(x), (long)(uintptr_t)a->scratch, r4d_addr(val),
                                 r4d_addr(idx), pairs ? r4d_addr(pairs) : 0,
                                 (int)M, (int)N, (int)R, RC, NCH, PT1, (int)off, stream, ch);

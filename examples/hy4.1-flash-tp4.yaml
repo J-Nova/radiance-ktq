@@ -6,8 +6,9 @@
 #
 # Notes:
 #   - `ktq_eblock` compresses the 118 GiB BF16 Engram tables bit-exactly to 81.15 GiB.
-#   - Set `plugin-options.ktqi.engram-placement: ram` on hosts with >= 128 GiB RAM (pass
-#     `--ulimit memlock=-1` in Docker), or `disk` to stream directly from NVMe (`--security-opt seccomp=unconfined`).
+#   - Set `plugin-options.hyv4flash.engram-placement: ram` and `plugin-options.ktqi.engram-placement: ram`
+#     on hosts with >= 128 GiB RAM (pass `--ulimit memlock=-1` in Docker), or `disk` to stream
+#     directly from NVMe (`--security-opt seccomp=unconfined`).
 #   - DFly2.1 uses block size 8 (depth 7) with coupled traversal verification.
 
 server:
@@ -33,5 +34,7 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 4096
     plugin-options:
+      hyv4flash:
+        engram-placement: ram
       ktqi:
         engram-placement: ram
