@@ -393,12 +393,15 @@ void test_ktq_v3_aq_and_fuse() {
     assert(aq_f16_rmsnorm == 10 && aq_f16_rmsnorm_res == 10 && aq_f16_sigmul == 5 &&
            aq_f16_clamp == 5);
 
-    /* Ensure wt_v does NOT take an AQ operand (reads valres_in). */
+    /* Ensure wt_v reads valres_in and takes optional aq_v (reads valres_in and aq). */
     int v_with_valres = 0;
     for (const auto& o : b.ops) {
         if (o.op == "ktqi_dense" && !o.reads.empty()) {
             if (b.bufs[o.reads[0] - 1].name == "valres_in") {
-                assert(o.reads.size() == 1);
+                assert(o.reads.size() == 4 &&
+                       b.bufs[o.reads[1] - 1].name == "aq" &&
+                       b.bufs[o.reads[2] - 1].name == "aq_f16" &&
+                       b.bufs[o.reads[3] - 1].name == "valres_in");
                 ++v_with_valres;
             }
         }
@@ -415,7 +418,8 @@ void test_ktq_v3_aq_and_fuse() {
         assert(issued_aq == want_aq && issued_clamp == want_clamp);
     };
 
-    /* T=1 (xb decode), T=8 (form="f16" AQ), T=32/64/128 (int8_verify AQ), T=512 (prefill AQ). */
+    /* T=1 (xb decode, aq_v skipped for allow_xb=false), T=8 (form="f16" AQ incl. aq_v),
+     * T=32/64/128 (int8_verify AQ), T=512 (prefill AQ). */
     const auto dec1 = rad_fake::kit(b, { 1 }, {});
     const auto v8   = rad_fake::kit(b, {}, { 8 });
     const auto p32  = rad_fake::kit(b, {}, { 32 });
@@ -426,11 +430,11 @@ void test_ktq_v3_aq_and_fuse() {
                                         { dec1.get(), v8.get(), p32.get(), p64.get(), p128.get(), p512.get() });
     CHECK_PASSES(b, v);
     check_counts(b, *v[0], 20, 0); /* T=1 xb */
-    check_counts(b, *v[1], 20, 0); /* T=8 form="f16" */
-    check_counts(b, *v[2], 20, 0); /* T=32 int8_verify */
-    check_counts(b, *v[3], 20, 0); /* T=64 int8_verify */
-    check_counts(b, *v[4], 20, 0); /* T=128 int8_verify */
-    check_counts(b, *v[5], 20, 0); /* T=512 prefill */
+    check_counts(b, *v[1], 25, 0); /* T=8 form="f16" (+5 aq_v) */
+    check_counts(b, *v[2], 25, 0); /* T=32 int8_verify (+5 aq_v) */
+    check_counts(b, *v[3], 25, 0); /* T=64 int8_verify (+5 aq_v) */
+    check_counts(b, *v[4], 25, 0); /* T=128 int8_verify (+5 aq_v) */
+    check_counts(b, *v[5], 25, 0); /* T=512 prefill (+5 aq_v) */
 
     /* High-rate (> 5.1 bpw, m=96 = 6.0 bpw): int8_verify off; T=32/128 use form="f16", T=512 uses int8 AQ. */
     {
@@ -449,9 +453,9 @@ void test_ktq_v3_aq_and_fuse() {
         const auto vh = rad_fake::run_passes(bhi, ricursive_ktq::step,
                                              { h32.get(), h128.get(), h512.get() });
         CHECK_PASSES(bhi, vh);
-        check_counts(bhi, *vh[0], 20, 0);
-        check_counts(bhi, *vh[1], 20, 0);
-        check_counts(bhi, *vh[2], 20, 0);
+        check_counts(bhi, *vh[0], 25, 0);
+        check_counts(bhi, *vh[1], 25, 0);
+        check_counts(bhi, *vh[2], 25, 0);
         for (auto& kv : V3_MAP) kv.second.m = 64;
     }
 
@@ -2459,7 +2463,7 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
     };
 
     /* 1. Pure cub (act="f16") trunk with use_valres=1 and clamped SwiGLU:
-     *    - M=1..128 uses KtqAq form="f16" (aq_in, aq_o, aq_down; 20 ktqi_actq, 0 ktqi_nt_prep).
+     *    - M=1..128 uses KtqAq form="f16" (aq_in, aq_v, aq_o, aq_down; 25 ktqi_actq, 0 ktqi_nt_prep).
      *    - M=129..512 uses KtqNtPrep (prep_in keeping h_buf=w.h for valres_lerp, prep_o sigmoid_mul,
      *      mlp.prep_in allow_single=true, prep_down swiglu_clamped; 20 ktqi_nt_prep, 0 standalone clamp/act_mul). */
     {
@@ -2510,7 +2514,7 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
                                             { p1.get(), p16.get(), p128.get(), p256.get() });
         CHECK_PASSES(b, v);
         for (int idx : { 0, 1, 2 }) {
-            assert(count_issued_op(b, *v[idx], "ktqi_actq") == 20);
+            assert(count_issued_op(b, *v[idx], "ktqi_actq") == 25);
             assert(count_issued_op(b, *v[idx], rad::ktq::kKtqiNtPrepOp) == 0);
             assert(count_issued_op(b, *v[idx], "swiglu_clamped") == 0);
             assert(count_issued_op(b, *v[idx], "valres_lerp") == 5);
@@ -2638,6 +2642,50 @@ void test_aq_f16_nt_prep_and_df2_repl_opt() {
     V3_MAP.clear();
 }
 
+void test_valres_aq_v_and_f16_weights() {
+    std::printf("[TEST] Valres wt_v KtqAq (pre=none, allow_xb=false) and aq_f16 allow_f16_weights parity...\n");
+    FORCE_TOK_KTQI = 0;
+    const int64_t n_layers = 2, E = 256, n_head = 8, n_kv = 2, ff = 512, vocab = 512;
+    MetaBuild mb;
+    mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+    mb.set("use_valres", "1");
+
+    auto add = [&](const char* pat, int l, int64_t r, int64_t c, int stk, int cb, const char* act) {
+        char buf[96];
+        std::snprintf(buf, sizeof buf, pat, l);
+        V3_MAP[buf] = V3Spec{ 64, cb, stk, 0, r, c };
+        mb.set(std::string("ktq.act.") + buf, act);
+    };
+    const int64_t qd = n_head * 128, kvd = n_kv * 128;
+    for (int l = 0; l < (int)n_layers; ++l) {
+        add("blk.%d.attn_q.weight", l, qd, E, 0, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.attn_k.weight", l, kvd, E, 0, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.attn_v.weight", l, kvd, E, 0, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.attn_gate.weight", l, qd, E, 0, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.attn_output.weight", l, E, qd, 0, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.ffn_gate_up.weight", l, 2 * ff, E, 1, KTQI_CB_MAD, "a8g128");
+        add("blk.%d.ffn_down.weight", l, E, ff, 0, KTQI_CB_MAD, "a8g128");
+    }
+    V3_MAP["output.weight"] = V3Spec{ 64, KTQI_CB_MAD, 0, 0, vocab, E };
+    mb.set("ktq.act.output.weight", "a8g128");
+    mb.refresh();
+
+    RadBuilder b{};
+    RadBuildCtx ctx = make_ctx(0, 1, 256);
+    assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+    const RecBuf* b_aqf16 = rad_fake::find_b(b, "aq_f16");
+    assert(b_aqf16 != nullptr);
+    assert(ricursive_ktq::g_models[0]->aq.allow_f16_weights);
+    assert(ricursive_ktq::g_models[0]->aq.name_f16 != nullptr);
+
+    const auto p1  = rad_fake::kit(b, { 1 }, {});
+    const auto p64 = rad_fake::kit(b, {}, { 64 });
+    const auto v = rad_fake::run_passes(b, ricursive_ktq::step, { p1.get(), p64.get() });
+    CHECK_PASSES(b, v);
+    V3_MAP.clear();
+}
+
 }  /* namespace */
 
 int main() {
@@ -2658,6 +2706,7 @@ int main() {
     test_r16_head_proj_span();
     test_int8_records();
     test_aq_f16_nt_prep_and_df2_repl_opt();
+    test_valres_aq_v_and_f16_weights();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_ktq_test: all checks passed\n");
     return 0;

@@ -337,7 +337,7 @@ struct AttnRicursive {
 
     rad_weight w_norm = 0, w_post_norm = 0, w_qn = 0, w_kn = 0, w_valres = 0;
     KtqDenseWeight wt_q{}, wt_k{}, wt_v{}, wt_g{}, wt_o{};
-    KtqAq aq_in{}, aq_o{};
+    KtqAq aq_in{}, aq_v{}, aq_o{};
     KtqNtPrep prep_in{}, prep_o{};
     KtqI8In i8_in{}, i8_v{}, i8_o{};
 
@@ -513,8 +513,6 @@ struct AttnRicursive {
                 RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h,
                                            { &wt_q, &wt_k }));
             }
-            RAD_ARCH_TRY(i8_v.declare(b, nm.f("blk.%d.attn_v_in", l), g.max_tok, g.n_embd, w.vr,
-                                      { &wt_v }));
         } else {
             if (use_gate) {
                 RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h,
@@ -532,17 +530,23 @@ struct AttnRicursive {
         op_k = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, aqi_decl, 1,
                              prepi_decl);
         if (use_valres) {
+            if (use_gate)
+                op_g = decl_ktq_proj(b, g.max_tok, q_dim, g.n_embd, g.dtype, wt_g, w.h, w.g,
+                                      aqi_decl, 2, prepi_decl);
             op_valres = rw(b, RAD_OP(b, "valres_lerp",
                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                                 RAD_INT("hidden", g.n_embd),
                                                 RAD_STR("dtype", g.dtype)),
                                      RAD_WEIGHTS(w_valres)),
                            { w.vr_seed, w.h }, { w.vr });
+            RAD_ARCH_TRY(aq_v.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0,
+                                       g.act_dtype, { &wt_v }, w.aq, w.vr, 0,
+                                       0, 0, /*allow_xb=*/false));
+            RAD_ARCH_TRY(i8_v.declare(b, nm.f("blk.%d.attn_v_in", l), g.max_tok, g.n_embd, w.vr,
+                                      { &wt_v }));
+            const KtqAq* aqv_decl = aq_v.any() ? &aq_v : nullptr;
             op_v = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_v, w.vr, w.v,
-                                  nullptr, 0);
-            if (use_gate)
-                op_g = decl_ktq_proj(b, g.max_tok, q_dim, g.n_embd, g.dtype, wt_g, w.h, w.g,
-                                      aqi_decl, 2, prepi_decl);
+                                  aqv_decl, 0);
         } else {
             op_v = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_v, w.h, w.v,
                                   aqi_decl, 2, prepi_decl);
@@ -690,15 +694,16 @@ struct AttnRicursive {
         i8_in.issue(c, T);
         issue_ktq_proj(c, op_q, T, wt_q, w.h, w.q, aqi, prepi);
         issue_ktq_proj(c, op_k, T, wt_k, w.h, w.k, aqi, prepi);
+        if (use_gate) issue_ktq_proj(c, op_g, T, wt_g, w.h, w.g, aqi, prepi);
         if (use_valres) {
             RAD_ISSUE_N(c, op_valres, T, brows(w.vr_seed, T), brows(w.h, T), RAD_W(w_valres),
                         brows(w.vr, T));
+            const KtqAq* aqv = aq_v.issue(c, T);
             i8_v.issue(c, T);
-            issue_ktq_proj(c, op_v, T, wt_v, w.vr, w.v, nullptr);
+            issue_ktq_proj(c, op_v, T, wt_v, w.vr, w.v, aqv, nullptr);
         } else {
             issue_ktq_proj(c, op_v, T, wt_v, w.h, w.v, aqi, prepi);
         }
-        if (use_gate) issue_ktq_proj(c, op_g, T, wt_g, w.h, w.g, aqi, prepi);
 
         if (op_qkr_store) {
             RAD_ISSUE_N(c, op_qkr_store, T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
@@ -1558,8 +1563,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         (s.use_gated_attention && (!m.b_g || !m.b_sig)))
         return RAD_E_INVAL;
 
-    const int in_planes = s.use_valres ? (s.use_gated_attention ? 3 : 2)
-                                       : (s.use_gated_attention ? 4 : 3);
+    const int in_planes = s.use_gated_attention ? 4 : 3;
     m.aq.name              = nm.f("aq");
     m.aq.rows              = T;
     m.aq.width             = ktq_aq_row_width({ { E, in_planes }, { q_dim, 1 }, { g.n_ff, 1 } });
@@ -1567,7 +1571,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.rows_xb           = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
     m.aq.width_xb          = ktq_aq_xb_row_width({ { E, in_planes }, { q_dim, 1 }, { g.n_ff, 1 } });
     m.aq.name_f16          = nm.f("aq_f16");
-    m.aq.rows_f16          = std::min<int64_t>(T, (int64_t)(KTQI_AQ_MIN_ROWS - 1));
+    int64_t f16_cap = std::max<int64_t>(ktq_aq_f16_max_rows(), (int64_t)(KTQI_FP8_MIN_ROWS - 1));
+#ifdef KTQI_I8_MIN_ROWS
+    f16_cap = std::max<int64_t>(f16_cap, (int64_t)(KTQI_I8_MIN_ROWS - 1));
+#endif
+    m.aq.rows_f16          = std::min<int64_t>(T, f16_cap);
     m.aq.width_f16         = ktq_aq_f16_row_width({ { E, in_planes }, { q_dim, 1 }, { g.n_ff, 1 } });
     m.aq.allow_f16_weights = true;
 
