@@ -301,11 +301,11 @@ static const RadKernelInfo k_rows[] = {
         .name = "ktqi_gemm_nt", .op = KTQI_OP_NT, .family = "gemm",
         .computes = "KTQ dense linear: the dense GEMM's arithmetic (a x suh / suh.1 rotated, trellis decode in "
                     "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill for f16; "
-                    "two-pass RDNA 4 FP8 E4M3 prefill from 129 rows for fp8t / fp8g<N>) with the "
+                    "two-pass RDNA 4 FP8 E4M3 / per-128 INT8 iu8 prefill for fp8t / fp8g<N> / i8t / i8g<N>) with the "
                     "decode at any rate m / 16 (integer K Plan<BITS>, fractional and sub-1 the plan table) in "
                     "codebook mad (K0.125 .. K8) or cub (K4.5 .. K8)",
-        .shape = "any M (FP8 from 129 rows); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps (cub 4.5 .. 8)",
-        .dtypes = "ktqi (rate=, codebook= mad | cub); act f16 | fp8t | fp8g128 | fp8g256 | fp8g512 | fp8g1024; a f16 or bf16; "
+        .shape = "any M (FP8 from 129 rows, I8 from KTQI_I8_MIN_ROWS); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps (cub 4.5 .. 8)",
+        .dtypes = "ktqi (rate=, codebook= mad | cub); act f16 | fp8t | fp8g128..1024 | i8t | i8g128..1024; a f16 or bf16; "
                   "y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_nt, .n_constraints = N_NT,

@@ -107,6 +107,18 @@ static inline int ktq_act_legacy_key(const char* weight, char* buf, size_t n) {
     return k > 0 && (size_t)k < n ? 0 : -1;
 }
 
+/* Minimum row count at which signed per-group INT8 two-pass / WMMA (i8t, i8g<N>) activates.
+ * Defaults to 129 (matching FP8 two-pass); KTQI_I8_MIN_ROWS in [17, 512] overrides both host
+ * declaration (KtqAq / KtqNtPrep) and ktqi scratch / launch thresholds in lockstep. */
+static inline int64_t ktq_i8_min_rows(void) {
+    const char* s = getenv("KTQI_I8_MIN_ROWS");
+    if (!s || !*s) return 129;
+    char* end = 0;
+    const long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < 17 || v > 512) return 129;
+    return (int64_t)v;
+}
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif
