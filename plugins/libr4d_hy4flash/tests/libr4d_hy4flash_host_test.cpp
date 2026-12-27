@@ -44,7 +44,6 @@ int     r4d_rad_cast_rowtopk(const RadArgs*, RadStream)                         
 int64_t r4d_rad_rowtopk_scratch(const RadArgs*)                                 { return 0; }
 int     r4d_rad_dequant_fp8(const RadArgs*, RadStream)                          { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_quant_act_fp8_grp(const RadArgs*, RadStream)                    { return RAD_E_UNSUPPORTED; }
-int     r4d_rad_had_quant_act_fp8(const RadArgs*, RadStream)                    { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_dfly_sel(const RadArgs*, RadStream)                             { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_q_split_rope(const RadArgs*, RadStream)                         { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_mla_attn_paged_sink(const RadArgs*, RadStream)                  { return RAD_E_UNSUPPORTED; }
@@ -105,14 +104,13 @@ TEST(exact_schema_row_and_priority_set) {
         "dsa_score",
         "dsa_query_i8",
         "hy4_kv_store",
-        "hy4_kv_store_streamed",
+        "kv_store_streamed",
         "hy4_qsa_select",
         "mla_row_norm_rope_store",
         "moe_gather_inv_i8g",
         "cast_row_topk",
         "dequant",
         "quant_act_fp8",
-        "had_quant_act_fp8",
         "ar_rmsnorm_ihc_junction",
         "mla_attn_paged_sink",
         "mla_attn_sel_sink",
@@ -157,7 +155,6 @@ TEST(exact_schema_row_and_priority_set) {
         "cast_rowtopk_f32",
         "dequant_fp8_bf16",
         "quant_act_fp8_grp",
-        "had_quant_act_fp8",
         "ar_rmsnorm_ihc_junction",
         "ar_rmsnorm_ihc_junction_host",
         "mla_attn_paged_sink_bf16",
@@ -195,7 +192,7 @@ TEST(band_safety_and_non_hy4_stock_isolation) {
         "grid_embed", "grid_embed_aa", "grid_embed_cpe", "grid_embed_sf",
         "gemm_nt_bias", "add", "mul", "mul_weight", "fill", "sigmoid",
         "logit_softcap", "scale", "silu_mul", "gelu_mul", "rope", "rope_rows",
-        "kv_store", "kv_store_streamed", "logits_gemm", "logit_rerank",
+        "kv_store", "logits_gemm", "logit_rerank",
         "attn_kv_sink", "ihc_pre", "ihc_post", "rmsnorm_ihc_junction", "gate_mul",
         "mla_kv_split", "engram_ids", "engram_ids_multi",
         "engram_norm", "engram_gate", "engram_gate_ihc_attn",
@@ -223,6 +220,11 @@ TEST(band_safety_and_non_hy4_stock_isolation) {
             CHECK(!str_has_token(gc->sval, "128"));
             CHECK(str_has_token(gc->sval, "16"));
             CHECK(str_has_token(gc->sval, "64"));
+        }
+        if (std::strcmp(k->op, "kv_store_streamed") == 0) {
+            const RadConstraint* kvdt = find_constraint(k, "kv_dtype");
+            REQUIRE(kvdt != nullptr && kvdt->op == RAD_C_IN && kvdt->sval != nullptr);
+            CHECK(std::strcmp(kvdt->sval, "i8") == 0);
         }
         if (std::strcmp(k->op, "ar_rmsnorm_ihc_junction") == 0) {
             const RadConstraint* ws = find_constraint(k, "world_size");
@@ -259,7 +261,7 @@ TEST(chaining_collective_and_concurrency_flags) {
             CHECK_EQ(p2p->ival, is_host ? 0 : 1);
         }
     }
-    CHECK_EQ(n_chained, 26);
+    CHECK_EQ(n_chained, 25);
     CHECK_EQ(n_coll, 4);
 }
 
@@ -319,6 +321,31 @@ TEST(new_shape_hooks_validate_operands) {
     CHECK_EQ(d.rank, 2u);
     CHECK_EQ(d.shape[0], 3);
     CHECK_EQ(d.shape[1], 5);
+
+    RadParam ps_kvs[] = {
+        RAD_INT("M", 4), RAD_INT("head_dim", 288), RAD_INT("n_head_kv", 1),
+        RAD_INT("block_size", 16), RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", 64),
+    };
+    CHECK_EQ(r4d_shape_kv_store_streamed(ps_kvs, 6, 6, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_I32);
+    CHECK_EQ(d.rank, 1u);
+    CHECK_EQ(d.shape[0], 1);
+
+    RadParam ps_mrf[] = {
+        RAD_INT("M", 5), RAD_INT("latent", 512), RAD_INT("rope_dim", 64),
+        RAD_F64("eps", 1e-6), RAD_F64("theta", 1e4), RAD_STR("mode", "imrope_gptj"),
+        RAD_STR("sections", "12 10 10"), RAD_INT("block_size", 16), RAD_STR("dtype", "bf16"),
+        RAD_STR("kv_dtype", "i8"),
+    };
+    CHECK_EQ(r4d_shape_mla_row_norm_rope_store(ps_mrf, 10, 2, &d), RAD_OK);
+    CHECK_EQ(d.rank, 2u);
+    CHECK_EQ(d.shape[0], 3);
+    CHECK_EQ(d.shape[1], 5);
+    CHECK_EQ(r4d_shape_mla_row_norm_rope_store(ps_mrf, 10, 4, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_I8);
+    CHECK_EQ(d.rank, 4u);
+    CHECK_EQ(d.shape[2], 16);
+    CHECK_EQ(d.shape[3], 656);
 }
 
 TEST(kfd_topology_parse_tolerates_non_numeric_lines) {

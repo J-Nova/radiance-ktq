@@ -752,16 +752,22 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
                                                 uint16_t* out, SinkMeta m) {
     const int t = threadIdx.x, head = blockIdx.y, r = blockIdx.x;
     const float* src = scratch + ((long)r * m.heads + head) * m.splits * PART;
-    float part_max[kMaxSplits], part_den[kMaxSplits];
-    float4 part[kMaxSplits];
+    float part_max[kMaxSplits] = {};
+    float part_den[kMaxSplits] = {};
+    float4 part[kMaxSplits] = {};
 #pragma unroll
-    for (int s = 0; s < kMaxSplits; ++s)
+    for (int s = 0; s < kMaxSplits; ++s) {
         if (s < m.splits) {
             part_max[s] = src[s * PART + D];
             part_den[s] = src[s * PART + D + 1];
             part[s] = part_den[s] > 0 ? *(const float4*)(src + s * PART + 4 * t)
                                       : make_float4(0, 0, 0, 0);
+        } else {
+            part_max[s] = -INFINITY;
+            part_den[s] = 0.0f;
+            part[s] = make_float4(0, 0, 0, 0);
         }
+    }
     float4 value = make_float4(0, 0, 0, 0);
     float acc_m = -INFINITY, den = 0;
 #pragma unroll

@@ -518,8 +518,8 @@ struct Engram {
         const rad_weight ws[8] = {
             key_g, query_g, val_g, branch, hc_attn.fn, hc_attn.scale, hc_attn.base, w_next
         };
-        const rad_op raw = optional_op(
-            b, rad_decl_op(b, "engram_gate_ihc_attn", ps.data(), (int)ps.size(), ws, 8));
+        const rad_op raw = rad_decl_op_optional(
+            b, "engram_gate_ihc_attn", ps.data(), (int)ps.size(), ws, 8);
         if (!raw) return RAD_OK;
         std::vector<rad_buf> rd = { w.key, w.val, w.mask, h };
         std::vector<rad_buf> wr = { h, xn };
@@ -574,8 +574,15 @@ struct Engram {
         const int64_t P = S - D;
         const RadOperand tok = praw(batch->token_ids, RAD_I32, T);
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
+        auto any_host_gather = [&]() -> bool {
+            if (!w.multi) return rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
+            if (w.all)
+                for (const Engram* eg : *w.all)
+                    if (rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST) return true;
+            return false;
+        };
         const int64_t A =
-            P > 0 && ahead_on() && !w.eblock_dev
+            P > 0 && ahead_on() && any_host_gather()
                 ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
                 : 0;
         if (w.multi) {
@@ -624,9 +631,10 @@ struct Engram {
             }
         }
         const RadOperand ids_k = w.multi ? brow_slice(w.ids, (int64_t)idx * T, T, H) : brows(w.ids, T);
+        const bool want_ah = A > 0 && rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
         const RadOperand ah_k =
-            A > 0 ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
-                  : RAD_NONE;
+            want_ah ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
+                    : RAD_NONE;
         t_ids.step(c, ids_k, T);
         if (host_table.active()) {
             host_table.issue(c, op_gather, T * H, ids_k, brows(w.raw, T), ah_k);

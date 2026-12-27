@@ -50,10 +50,9 @@ int     r4d_rad_moe_gather_inv_i8g(const RadArgs*, RadStream);
 int     r4d_rad_cast_rowtopk(const RadArgs*, RadStream);
 int64_t r4d_rad_rowtopk_scratch(const RadArgs*);
 
-/* Engram dequant, small-group FP8 quant, and rotated FP8 quant (r4d_quant_act_fp8.hip). */
+/* Engram dequant and small-group FP8 quant (r4d_quant_act_fp8.hip). */
 int     r4d_rad_dequant_fp8(const RadArgs*, RadStream);
 int     r4d_rad_quant_act_fp8_grp(const RadArgs*, RadStream);
-int     r4d_rad_had_quant_act_fp8(const RadArgs*, RadStream);
 
 /* DFly2.1 32-thread dfly_sel and aligned q_split_rope (r4d_dfly.hip). */
 int     r4d_rad_dfly_sel(const RadArgs*, RadStream);
@@ -84,12 +83,12 @@ int     r4d_shape_dsa_query_i8(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_dsa_score(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_kv_store(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_kv_store_streamed(const RadParam*, int, int operand, RadOpdDesc*);
+int     r4d_shape_mla_row_norm_rope_store(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_qsa_select(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_moe_gather_inv_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_row_topk(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_dequant_fp8(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_quant_act_fp8_grp(const RadParam*, int, int operand, RadOpdDesc*);
-int     r4d_shape_quant_act_fp8(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_rmsnorm_ihc_junction(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_mla_attn_paged_sink(const RadParam*, int, int operand, RadOpdDesc*);
 int     r4d_shape_mla_attn_sel_sink(const RadParam*, int, int operand, RadOpdDesc*);
