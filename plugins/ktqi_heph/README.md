@@ -24,12 +24,12 @@ The idea of storing MXFP4 experts as a grid-aligned trellis is from "HEPH: 3-bit
 | `moe_heph_down` | 1 to 64 | weights decoded in registers, chained |
 | | above 64 | as up |
 
-Operands and parameters: [`common/heph/heph_abi.h`](../../common/heph/heph_abi.h). Weights are 768 columns wide (up) and 1,024, 2,048 or 4,096 (down).
+Operands and parameters: [`common/heph/heph_abi.h`](../../common/heph/heph_abi.h). Weights are 768 or 1,536 columns wide (up: NemoChonk-Nano-95B and NemoChonk-Flash-422B) and 896, 1,024, 1,792, 2,048, 3,584, 4,096 or 7,168 (down: whole-expert EP and TP2/TP4/TP8 width slices of both models).
 
-- **A quarter of an expert:** exponents have one byte a row and 2,048 columns, so a rank that holds 1,024 columns loads that segment and the down op's layout hook keeps the byte and the rank's own 8 bytes of fields (`heph_exps_slice`). Nothing is lost and the file does not change. Weights narrower than 1,024 columns have no kernel yet.
+- **Width slicing without format change:** exponents have one byte a row and 2,048 columns in the `heph.d1/mxfp4/e2s2048` file. A Nano-95B quarter slice (`1,024`) extracts its segment byte and 8 field bytes (`heph_exps_slice`); Flash-422B slices (`3,584`, `1,792`, `896` out of `7,168`) repack into lossless 256- or 128-column device sub-segments (`heph_exps_subseg_slice`) in the down op's layout hook so straddling 2,048-column boundaries never loses precision and the file does not change.
 - **Every row is written.** Rows of dropped slots and past the last expert's are zero.
 - **NaN:** an E8M0 byte of 255 gives NaN in the outputs that use it, as in MXFP4.
-- **Rates:** `HEPH_UP_SETS`, `HEPH_DOWN_SETS` and `HEPH_PREFILL_RATES` in `heph_dev.h` list what is built, now K 2.25, 2.5, 3, 3.25, 3.5, 3.75 and 4 (raw) for up and K 2, 2.5, 2.75, 3, 3.25, 3.5, 3.75 and 4 for down. An entry with several rates is a kernel that serves a layer mixing them in one launch (to 64 rows; prefill launches once a rate). A launch without a kernel is refused.
+- **Rates:** `HEPH_UP_SETS`, `HEPH_DOWN_SETS` and `HEPH_PREFILL_RATES` in `heph_dev.h` list what is built: all 9 quarter-step rates K 2, 2.25, 2.5, 2.75, 3, 3.25, 3.5, 3.75 and 4 (raw) for both up and down across decode and prefill. An entry with several rates is a kernel that serves a layer mixing them in one launch (to 64 rows; prefill launches once a rate). A launch without a kernel is refused.
 
 ## Usage
 

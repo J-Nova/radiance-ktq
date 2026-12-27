@@ -167,6 +167,36 @@ static inline int heph_exps_slice(int64_t rows, int64_t cols, int64_t c0, int64_
     return 0;
 }
 
+/* Device sub-segment width for non-2048-aligned width slices (e.g. Flash-422B 7168 sliced to 3584, 1792, or 896):
+ * gcd(n, HEPH_SEG) >= subseg so every sub-segment lies inside one on-disk 2048-column segment without loss. */
+HEPH_CX int64_t heph_dev_seg(int64_t cols) {
+    return cols % 1024 == 0 ? HEPH_SEG : (cols % 256 == 0 ? 256 : 128);
+}
+HEPH_CX int64_t heph_dev_exp_bytes(int64_t cols) {
+    const int64_t seg = heph_dev_seg(cols);
+    return seg == HEPH_SEG ? heph_exp_bytes(cols) : (cols / seg) * (1 + seg / 128);
+}
+/* Inverse of heph_exp_bytes(cols) for cols % 128 == 0; returns 0 when eb is not a valid row byte count. */
+HEPH_CX int64_t heph_exp_src_cols(int64_t eb) {
+    const int64_t q = eb / (1 + HEPH_SEG / 128), rem = eb % (1 + HEPH_SEG / 128);
+    return eb <= 0 || rem == 1 ? 0 : q * HEPH_SEG + (rem ? (rem - 1) * 128 : 0);
+}
+/* Lossless device-side exps slice for non-1024-multiple pieces (896, 1792, 3584 out of 7168) across 2048 boundaries. */
+static inline int heph_exps_subseg_slice(int64_t rows, int64_t cols, int64_t c0, int64_t n, const uint8_t* exps, uint8_t* out) {
+    const int64_t eb = heph_exp_bytes(cols), seg = heph_dev_seg(n), f = seg / 128;
+    int64_t r, s;
+    if (cols % 128 || c0 % seg || n % seg || HEPH_SEG % seg || c0 < 0 || n <= 0 || c0 + n > cols) return -1;
+    for (r = 0; r < rows; ++r)
+        for (s = 0; s < n; s += seg) {
+            const int64_t col = c0 + s;
+            const uint8_t* src = exps + r * eb + (col / HEPH_SEG) * (1 + HEPH_SEG / 128);
+            *out++ = src[0];
+            memcpy(out, src + 1 + (col % HEPH_SEG) / 128, (size_t)f);
+            out += f;
+        }
+    return 0;
+}
+
 /* The reference decoder. MXFP4 as a container holds it: codes [rows][cols / 2] (low nibble first), scales [rows][cols / 32] E8M0 bytes. c: null for raw. */
 static inline int heph_decode(const HephCode* c, int ring, int64_t rows, int64_t cols, const uint32_t* labels, const uint8_t* exps, uint8_t* codes, uint8_t* scales) {
     const int r4 = c ? c->r4 : HEPH_RAW;

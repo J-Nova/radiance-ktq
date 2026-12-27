@@ -27,9 +27,13 @@
 enum { HEPH_TABLES = 8, HEPH_X_ROWS = 64 };
 enum { HEPH_UP_X, HEPH_UP_A, HEPH_UP_AS, HEPH_UP_SORTED, HEPH_UP_OFFSET, HEPH_UP_W0, HEPH_UP_Q = HEPH_UP_W0 + 2 * HEPH_TABLES, HEPH_UP_S, HEPH_UP_N };
 enum { HEPH_DN_A, HEPH_DN_AS, HEPH_DN_SORTED, HEPH_DN_OFFSET, HEPH_DN_W0, HEPH_DN_Y = HEPH_DN_W0 + 2 * HEPH_TABLES, HEPH_DN_N };
-/* the widths the down op has kernels for, as a constraint's set and as a test */
-#define HEPH_DOWN_K "1024 2048 4096"
-static inline int heph_down_k_ok(long long K) { return K == 1024 || K == 2048 || K == 4096; }
+/* the widths the up and down ops have kernels for, as a constraint's set and as a test */
+#define HEPH_UP_KS "768 1536"
+static inline int heph_up_k_ok(long long K) { return K == 768 || K == 1536; }
+#define HEPH_DOWN_K "896 1024 1792 2048 3584 4096 7168"
+static inline int heph_down_k_ok(long long K) {
+    return K == 896 || K == 1024 || K == 1792 || K == 2048 || K == 3584 || K == 4096 || K == 7168;
+}
 /* the first expert of table t; t = HEPH_TABLES: n_expert */
 static inline int heph_table_at(int n_expert, int t) { return t * (n_expert / HEPH_TABLES) + (t < n_expert % HEPH_TABLES ? t : n_expert % HEPH_TABLES); }
 #endif

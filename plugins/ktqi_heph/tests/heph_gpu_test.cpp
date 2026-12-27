@@ -75,7 +75,7 @@ struct Weights {
     std::vector<uint32_t> lab; std::vector<uint8_t> exps, codes, scales;      /* pool experts in a row */
     int declared = 0, col = 0;      /* above 0: `exps` is what the layout hook stored, and a launch is told rows of so many bytes */
     long lw() const { return N * heph_row_words(K, r4); }
-    long eb() const { return N * heph_exp_bytes(K); }
+    long eb() const { return N * (declared && HEPH_SEG % K != 0 ? heph_dev_exp_bytes(K) : heph_exp_bytes(K)); }
 };
 static Weights make_weights(int r4, bool up, int N, int K, int pool, int kind) {      /* kind: 0 plain scales, 1 one scale a row, 2 with the bytes 0 and 255 */
     Weights w{ r4, r4 == HEPH_RAW ? 1 : up ? HEPH_UP_RING : HEPH_DOWN_RING, N, K, pool, {}, {}, {}, {} };
@@ -258,7 +258,7 @@ static void sums(const Plugin& P, bool up, const std::vector<int>& r, int N, int
 /* The K columns from col on of experts of 2,048, by the way a rank of four gets them: labels cut as they lie, exponents through the plugin's hooks. */
 static Weights hooked(const Plugin& P, const Weights& s, int K, int col) {
     Weights w{ s.r4, s.ring, s.N, K, s.pool, {}, {}, {}, {} }; w.declared = (int)heph_exp_bytes(s.K); w.col = col;
-    const RadKernelInfo* k = P.get("heph_down"); RadEncoding enc{}; if (heph_encoding_make(s.r4, s.ring, s.N, 4096, &enc) != RAD_OK) exit(3);
+    const RadKernelInfo* k = P.get("heph_down"); RadEncoding enc{}; if (heph_encoding_make(s.r4, s.ring, s.N, s.K, &enc) != RAD_OK) exit(3);
     int sel = -1; for (int i = 0; i < (int)enc.n_planes; ++i) if (!strcmp(enc.plane[i].role, "exps")) sel = i;
     const RadParam p[] = { RAD_INT("K", K), RAD_INT("col", col) }; const long rw = heph_row_words(s.K, s.r4), at = col / 128 * s.r4, cw = heph_row_words(K, s.r4);
     for (int e = 0; e < s.pool; ++e) {
@@ -304,6 +304,26 @@ static int test(const Plugin& P) {
         if (!up) for (auto& r : sets(up, false)) for (int col : { 0, 1024 }) for (auto& b : { std::pair<int, int>{ 4, 16 }, { 24, 64 }, { 64, 64 }, { 65, 4096 }, { 1200, 4096 } }) for (int edges = 0; edges < 2; ++edges) served(P, r[0], col, b.first, b.second, b.first <= 64, edges);
         for (auto& r : sets(up, true)) for (int M : { 1, 3, 16, 64, 200 }) for (int edges = 0; edges < 2; ++edges) sums(P, up, r, 256, K0, M, M & 1, edges, true, 100);
     }
+    /* NemoChonk-Flash-422B shapes (latent 1536, intermediate 7168 and WS2=3584 / WS4=1792 / WS8=896 straddling slices). */
+    for (int r4 : { 8, 9, 11, 12, 14, 15, 16 }) {
+        for (int M : { 1, 3, 16, 33, 64, 65, 300 })
+            sums(P, true, { r4 }, 256, 1536, M, M <= 64 && (M & 1), M & 2, true, 64);
+        for (int K : { 896, 1792, 3584, 7168 })
+            for (int M : { 1, 4, 24, 64, 65, 300 })
+                sums(P, false, { r4 }, 256, K, M, M <= 64 && (M & 1), true, true, 64);
+    }
+    for (int K : { 896, 1792, 3584 })
+        for (int col : { 0, K, 2 * K })
+            if (col + K <= 7168)
+                for (int M : { 4, 24, 64, 65, 300 }) {
+                    std::vector<Weights> v;
+                    v.push_back(hooked(P, make_weights(13, false, 256, 7168, 4, 2), K, col));
+                    Bank W(std::move(v), 64, true);
+                    Step s; random_step(s, M, 10, false, K, 64, true, M > 64 ? 16 : 64);
+                    Out o; room(o, s, 256);
+                    Tally t; if (run(P, W, s, o, M <= 64) == RAD_OK) { HC(hipDeviceSynchronize()); t = judge(W, s, o, 16, 1); }
+                    say("flash-ws", false, { 13 }, 256, K, M, "sliced", t);
+                }
     puts(g_ok ? "PASS" : "FAIL"); return g_ok ? 0 : 1;
 }
 
