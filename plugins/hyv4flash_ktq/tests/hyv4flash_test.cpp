@@ -1290,6 +1290,12 @@ void test_dfly_coupled_and_short_block() {
     assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
     assert(b.drafter_short == 4);
     assert(rad_fake::count_op(b, "mtp_couple_propose") == 5);
+    for (int k = 0; k < 5; ++k) {
+        const RecOp* cp = rad_fake::find_op(b, "mtp_couple_propose", k);
+        assert(cp && cp->reads.size() == 3 && cp->writes.size() == (k + 1 < 5 ? 4u : 3u));
+    }
+    const auto& df_c = hyv4flash::models[rad_build_slot(&ctx)]->df;
+    for (const auto& st : df_c.steps) assert(st.op_tok == 0 && st.op_prev == 0);
     assert(rad_fake::find_b(b, "mtp_couple_draws") != nullptr);
     assert(rad_fake::find_b(b, "mtp_couple_state") != nullptr);
 
@@ -1306,6 +1312,11 @@ void test_dfly_coupled_and_short_block() {
     auto v_short = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_short.get() });
     CHECK_PASSES(b, v_short);
     assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v_short[1]), "mtp_couple_propose") == 3);
+    for (int k = 0; k < 3; ++k) {
+        const rad_fake::RecIssue* ci = rad_fake::issue_of(b, *v_short[1], "mtp_couple_propose", k);
+        assert(ci && ci->opd.size() == 7 && ci->opd[5].kind == RAD_OPK_BUF &&
+               ci->opd[6].kind == (k + 1 < 3 ? RAD_OPK_BUF : RAD_OPK_NONE));
+    }
 }
 
 void test_mixed_strided_sidx_and_engram() {
@@ -1777,6 +1788,10 @@ void test_dfly21_hy41_manifest_and_forward() {
         assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
         assert(b.drafter.depth == 7 && b.drafter.block == 7 && b.drafter_short == 4);
         assert(rad_fake::count_op(b, "mtp_couple_propose") == 7);
+        for (int k = 0; k < 7; ++k) {
+            const RecOp* cp = rad_fake::find_op(b, "mtp_couple_propose", k);
+            assert(cp && cp->reads.size() == 3 && cp->writes.size() == (k + 1 < 7 ? 4u : 3u));
+        }
 
         auto d_full = rad_fake::query_pass(b, 2, 7, 7);
         auto d_short = rad_fake::query_pass(b, 2, 4, 4);
@@ -1790,10 +1805,20 @@ void test_dfly21_hy41_manifest_and_forward() {
         auto vf = rad_fake::run_passes(b, hyv4flash::step, { d_full.get() }, rank, 2);
         CHECK_PASSES(b, vf);
         assert(rad_fake::count_issued(rad_fake::issued_ops(b, *vf[0]), "mtp_couple_propose") == 7);
+        for (int k = 0; k < 7; ++k) {
+            const rad_fake::RecIssue* ci = rad_fake::issue_of(b, *vf[0], "mtp_couple_propose", k);
+            assert(ci && ci->opd.size() == 7 && ci->opd[5].kind == RAD_OPK_BUF &&
+                   ci->opd[6].kind == (k + 1 < 7 ? RAD_OPK_BUF : RAD_OPK_NONE));
+        }
 
         auto vs = rad_fake::run_passes(b, hyv4flash::step, { d_short.get() }, rank, 2);
         CHECK_PASSES(b, vs);
         assert(rad_fake::count_issued(rad_fake::issued_ops(b, *vs[0]), "mtp_couple_propose") == 4);
+        for (int k = 0; k < 4; ++k) {
+            const rad_fake::RecIssue* ci = rad_fake::issue_of(b, *vs[0], "mtp_couple_propose", k);
+            assert(ci && ci->opd.size() == 7 && ci->opd[5].kind == RAD_OPK_BUF &&
+                   ci->opd[6].kind == (k + 1 < 4 ? RAD_OPK_BUF : RAD_OPK_NONE));
+        }
     }
 
     /* 4. DFly2.1 without slot_scale (num_slots=0) serves cleanly and passes lint_step. */
@@ -2229,7 +2254,7 @@ void test_cub_dfly21_and_dfly2_ktqi_head_rerank() {
 }
 
 void test_probe_ar_slots_bounded_and_kv_fp8() {
-    std::printf("[TEST] probe() ar_slots_bounded=1 + kv_fp8_ok=1 and RAD_F8E4M3 KV cache...\n");
+    std::printf("[TEST] probe() ar_slots_bounded=1 + kv_fp8_ok=0, RAD_F8E4M3 refusal, and cub + i8 KV...\n");
     Hy4Meta hm;
     RadModelMeta* meta = hm.build(false, true, false);
     hm.m.n_vocab = 512;
@@ -2239,39 +2264,51 @@ void test_probe_ar_slots_bounded_and_kv_fp8() {
     RadArchProbe pr{};
     assert(hyv4flash::probe(meta, &pr) == RAD_OK);
     assert(pr.ar_slots_bounded == 1);
-    assert(pr.kv_fp8_ok == 1);
+    assert(pr.kv_fp8_ok == 0);
     assert(pr.chain_pays == RAD_CHAIN_ALWAYS);
+
+    /* RAD_F8E4M3 is refused matching stock v2.13.0 (libr4d_hy4flash serves i8 and bf16 only). */
+    {
+        RadBuilder b_fp8{};
+        b_fp8.kv_block = 4;
+        add_cub_trunk_moe_head_encs(b_fp8, 512, false, true);
+        RadBuildCtx c_fp8 = rad_fake::spec_ctx(0, 2, 5);
+        c_fp8.kv_dtype = RAD_F8E4M3;
+        int rc = RAD_OK;
+        stderr_of([&] { rc = hyv4flash::declare(&b_fp8, meta, &c_fp8); });
+        assert(rc == RAD_E_UNSUPPORTED);
+    }
 
     RadBuilder b{};
     b.kv_block = 4;
     add_cub_trunk_moe_head_encs(b, 512, false, true);
 
     RadBuildCtx ctx = rad_fake::spec_ctx(0, 2, 5);
-    ctx.kv_dtype = RAD_F8E4M3;
+    ctx.kv_dtype = RAD_I8;
     assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
     assert(b.asked_undeclared.empty());
 
     const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
-    assert(mdl.s.kv_fp8);
+    assert(mdl.s.kv_i8);
     assert(mdl.kv_sparse != 0 && mdl.kv_sliding != 0);
     const auto& g_sparse = b.kv_groups[mdl.kv_sparse - 1].d;
     const auto& g_sliding = b.kv_groups[mdl.kv_sliding - 1].d;
-    assert(g_sparse.dtype == RAD_F8E4M3);
-    assert(g_sparse.head_dim == 328);
+    assert(g_sparse.dtype == RAD_I8);
+    assert(g_sparse.head_dim == 326);
     assert(rad_kv_row_elems(g_sparse.dtype, g_sparse.head_dim) == 656);
     assert(g_sliding.dtype == RAD_BF16);
     assert(g_sliding.head_dim == 288);
 
-    bool found_fp8_store = false, found_fp8_sel = false;
+    bool found_i8_store = false, found_i8_sel = false;
     for (const auto& op : b.ops) {
         if (op.op == "hy4_kv_store" && !op.optional &&
-            rad_fake::pstr(&op, "kv_dtype") == "fp8_e4m3" && rad_fake::pint(&op, "rope_dim") == 64)
-            found_fp8_store = true;
-        if (op.op == "mla_attn_sel_sink" && rad_fake::pstr(&op, "kv_dtype") == "fp8_e4m3" &&
+            rad_fake::pstr(&op, "kv_dtype") == "i8" && rad_fake::pint(&op, "rope_dim") == 64)
+            found_i8_store = true;
+        if (op.op == "mla_attn_sel_sink" && rad_fake::pstr(&op, "kv_dtype") == "i8" &&
             rad_fake::pstr(&op, "kv_rot") == "wht128")
-            found_fp8_sel = true;
+            found_i8_sel = true;
     }
-    assert(found_fp8_store && found_fp8_sel);
+    assert(found_i8_store && found_i8_sel);
 
     auto dec = rad_fake::kit(b, { 1, 1 }, {});
     auto pf = rad_fake::kit(b, {}, { 16 }, 0);
@@ -2283,7 +2320,7 @@ void test_probe_ar_slots_bounded_and_kv_fp8() {
     CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, 0, 2));
     CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_qry.get() }, 0, 2));
 
-    /* Unsupported KV dtype (RAD_I4R) and non-128 sparse kv_lora_rank under RAD_F8E4M3 are refused. */
+    /* Unsupported KV dtype (RAD_I4R) and non-128 sparse kv_lora_rank under RAD_I8 are refused. */
     {
         RadBuilder b_i4r{};
         b_i4r.kv_block = 4;
@@ -2301,7 +2338,7 @@ void test_probe_ar_slots_bounded_and_kv_fp8() {
         RadBuilder b_bad{};
         b_bad.kv_block = 4;
         RadBuildCtx bad_ctx = rad_fake::build_ctx(0, 1);
-        bad_ctx.kv_dtype = RAD_F8E4M3;
+        bad_ctx.kv_dtype = RAD_I8;
         int rc = RAD_OK;
         stderr_of([&] { rc = hyv4flash::declare(&b_bad, bad_meta, &bad_ctx); });
         assert(rc == RAD_E_UNSUPPORTED);

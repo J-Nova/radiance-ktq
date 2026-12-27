@@ -1195,9 +1195,9 @@ struct Dfly {
             d.op_kv_norm = decl_rmsnorm(b, Md, L, dfly_eps, d.kv_norm, row, row);
             d.op_k_rope = decl_rope_gptj(b, Md, 1, RO, s.theta_sparse, row, sec);
             RAD_ARCH_TRY(d.t_row.declare(b, nm, Md, "dfly.attn_kv_row", li, RAD_BF16, L + RO, row));
-            /* X-07 / FP8: draft rows go into the trunk's sparse group, so they follow its row form. */
-            const bool kq8 = s.kv_i8 || s.kv_fp8;
-            const char* kv_dt = s.kv_fp8 ? s.kv_fp8_str : "i8";
+            /* X-07: draft rows go into the trunk's sparse group, so they follow its row form. */
+            const bool kq8 = s.kv_i8;
+            const char* kv_dt = "i8";
             d.op_store = kq8
                 ? mk(b, "hy4_kv_store",
                      { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
@@ -1838,30 +1838,35 @@ struct Dfly {
                                     {}, {}, { cidx });
                     HY4_NEED(st.op_csab, "iota (period)");
                 }
+                const bool write_prev = (enable_hc || enable_lc) && k + 1 < depth;
+                const std::initializer_list<rad_buf> wr_prev = { cidx, couple_state, tokens, prev };
+                const std::initializer_list<rad_buf> wr_tok = { cidx, couple_state, tokens };
+                const auto& wr = write_prev ? wr_prev : wr_tok;
                 if (q_temp == 1.0) {
                     st.op_couple = mk(b, "mtp_couple_propose",
                                       { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
                                         RAD_INT("round", k + 1), RAD_INT("max_rounds", depth) },
-                                      {}, { cidx, cval, couple_draws }, { cidx, couple_state });
+                                      {}, { cidx, cval, couple_draws }, wr);
                 } else {
                     st.op_couple = mk(b, "mtp_couple_propose",
                                       { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
                                         RAD_INT("round", k + 1), RAD_INT("max_rounds", depth),
                                         RAD_F64("q_temp", q_temp) },
-                                      {}, { cidx, cval, couple_draws }, { cidx, couple_state });
+                                      {}, { cidx, cval, couple_draws }, wr);
                 }
                 HY4_NEED(st.op_couple, "mtp_couple_propose");
+            } else {
+                st.op_tok = decl_copy(b, S, 1, RAD_I32, cidx, tokens);
+                if ((enable_hc || enable_lc) && k + 1 < depth)
+                    st.op_prev = decl_copy(b, S, 1, RAD_I32, cidx, prev);
             }
-            st.op_tok = decl_copy(b, S, 1, RAD_I32, cidx, tokens);
-            if ((enable_hc || enable_lc) && k + 1 < depth)
-                st.op_prev = decl_copy(b, S, 1, RAD_I32, cidx, prev);
             if (enable_hc || enable_lc) {
                 HY4_NEED(k == 0 || st.op_pe, "embed_lookup");
                 HY4_NEED(st.op_en, "rmsnorm");
                 HY4_NEED(c_g.ok() && c_u.ok() && c_d.ok() && (st.op_silu_split || st.op_silu),
                          "gemm_nt / silu_mul");
                 HY4_NEED((st.op_silu_split || (st.op_gcp && st.op_ucp)) &&
-                             (k + 1 == depth || st.op_prev),
+                             (coupled || k + 1 == depth || st.op_prev),
                          "cast");
             }
             if (enable_hc) HY4_NEED(st.op_add, "add");
@@ -1869,7 +1874,7 @@ struct Dfly {
             else HY4_NEED(st.op_head, "logits_gemm");
             HY4_NEED(st.op_lc_fused || st.op_ctopk || (st.op_lcast && st.op_topk),
                      "cast and row_topk (bf16)");
-            HY4_NEED(st.op_tok, "cast");
+            HY4_NEED(coupled || st.op_tok, "cast");
         }
         if (sabotage && !coupled) {
             op_sabotage = mk(b, "fill",
@@ -2393,12 +2398,16 @@ struct Dfly {
                 if (st.op_csab) RAD_ISSUE_N(c, st.op_csab, n * R, bcol_at(cidx, 0, R, 0, R, n));
                 RAD_ISSUE_N(c, st.op_couple, n, brows(cidx, n), brows(cval, n),
                             praw(batch->seq_ids, RAD_I32, batch->n_seq),
-                            brows(couple_draws, n), RAD_B(couple_state));
+                            brows(couple_draws, n), RAD_B(couple_state),
+                            bcol(tokens, k, 1, n),
+                            ((enable_hc || enable_lc) && k + 1 < rounds)
+                                ? brows(prev, n) : RAD_NONE);
+            } else {
+                RAD_ISSUE_N(c, st.op_tok, n, bcol(cidx, 0, 1, n), bcol(tokens, k, 1, n));
+                /* The next round's embedding reads `prev`; the last round has no reader. */
+                if ((enable_hc || enable_lc) && k + 1 < rounds)
+                    RAD_ISSUE_N(c, st.op_prev, n, bcol(cidx, 0, 1, n), brows(prev, n));
             }
-            RAD_ISSUE_N(c, st.op_tok, n, bcol(cidx, 0, 1, n), bcol(tokens, k, 1, n));
-            /* The next round's embedding reads `prev`; the last round has no reader. */
-            if ((enable_hc || enable_lc) && k + 1 < rounds)
-                RAD_ISSUE_N(c, st.op_prev, n, bcol(cidx, 0, 1, n), brows(prev, n));
         }
         if (op_sabotage) RAD_ISSUE_N(c, op_sabotage, n, brows(tokens, n));
         t_tokens.step(c, brows(tokens, n), n);

@@ -388,8 +388,8 @@ struct Attn {
          * block size claims it. X-07: a sparse layer's row is the rotated int8 row under
          * --kv-cache-dtype i8 (routed through hy4_kv_store to avoid schema conflict with stock
          * libr4d kv_store). */
-        const bool kq8 = (s.kv_i8 || s.kv_fp8) && !sliding;
-        const char* kv_dt = s.kv_fp8 ? s.kv_fp8_str : "i8";
+        const bool kq8 = s.kv_i8 && !sliding;
+        const char* kv_dt = "i8";
         op_store = kq8
             ? mk(b, "hy4_kv_store",
                  { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
@@ -510,8 +510,8 @@ struct Attn {
                         RAD_STR("dtype", "bf16") },
                       { kv_b }, { in_ }, { out_ });
         };
-        const bool kq8 = (s.kv_i8 || s.kv_fp8) && !sliding;
-        const char* kv_dt = s.kv_fp8 ? s.kv_fp8_str : "i8";
+        const bool kq8 = s.kv_i8 && !sliding;
+        const char* kv_dt = "i8";
         op_absorb = kq8
             ? mk(b, "mla_project_kv",
                  { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("k_dim", N),

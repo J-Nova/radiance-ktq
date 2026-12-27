@@ -84,12 +84,10 @@ struct Shape {
      * components). */
     std::string mrope_sparse, mrope_sliding;
     bool mrope = false;
-    /* X-07 / FP8 (--kv-cache-dtype i8 or fp8): the sparse latent cache holds the rotated 8-bit
-     * row ([L codes | L/128 f32 scales | R bf16 rope], 656 B at L=512, R=64); sliding, indexer,
+    /* X-07 (--kv-cache-dtype i8): the sparse latent cache holds the rotated int8 row
+     * ([L codes | L/128 f32 scales | R bf16 rope], 656 B at L=512, R=64); sliding, indexer,
      * tail, and Engram groups keep their declared dtypes. */
     bool kv_i8 = false;
-    bool kv_fp8 = false;
-    const char* kv_fp8_str = "fp8_e4m3";
 
     /* This rank's share (set by split_ranks; at one rank the whole). The attention's
      * heads are whole and contiguous a rank (q_nope, q_rope, kv_b, attn_gate and the sinks by
