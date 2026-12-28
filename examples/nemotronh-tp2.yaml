@@ -20,6 +20,7 @@ models:
     tp-wire: wht6
     max-model-len: 65536
     max-num-batched-tokens: 4096
+    checkpoint-policy: tip-only
     max-num-seqs: 8
     kv-cache-dtype: bf16
     # Optional uncoupled LiLiCorr speculation (do NOT set draft-coupling: on):

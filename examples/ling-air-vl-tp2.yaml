@@ -28,6 +28,7 @@ models:
     tp-wire: exact
     max-model-len: 65536
     max-num-batched-tokens: 2048
+    checkpoint-policy: tip-only
     max-num-seqs: 8
     kv-cache-dtype: bf16
     # Optional serial MTP speculation:

@@ -34,6 +34,7 @@ models:
     prefill-span: 2
     max-model-len: 1048576
     max-num-batched-tokens: 4096
+    checkpoint-policy: tip-only
     max-num-seqs: 8
     kv-cache-dtype: i8
     state-cache-dtype: f16

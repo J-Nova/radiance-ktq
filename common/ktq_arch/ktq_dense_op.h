@@ -228,31 +228,84 @@ inline int ktq_act_of(const char* name, char* out) {
     return ktq_apply_prefill_env(name, out);
 }
 
+/* Single-plane shared-suh metadata check: returns 1/0 for explicit true/false on `key`, -1 if absent. */
+inline int ktq_shared_suh_tri(const char* key) {
+    const RadModelMeta* m = ktq_act_meta();
+    if (!m || !key || !*key) return -1;
+    const char* v = rad_meta_gets(m, key, nullptr);
+    if (!v || !*v) return -1;
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0)
+        return 1;
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0)
+        return 0;
+    return -1;
+}
+
 /* Single-plane shared-suh metadata check: returns true when the container explicitly declares
  * identical suh sign vectors for `site` (e.g. "ktq.shared_suh.blk.0.attn_qkv" or global
  * "ktq.shared_suh" / "ktq.shared_suh.*" set to "1" / "true" / "on"). */
 inline bool ktq_shared_suh_of(const char* site) {
-    const RadModelMeta* m = ktq_act_meta();
-    if (!m) return false;
-    auto parse_bool = [](const char* v) -> int {
-        if (!v || !*v) return -1;
-        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0)
-            return 1;
-        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0)
-            return 0;
-        return -1;
-    };
     if (site && *site) {
         char key[320];
         if (std::snprintf(key, sizeof key, "ktq.shared_suh.%s", site) < (int)sizeof key) {
-            const int r = parse_bool(rad_meta_gets(m, key, nullptr));
+            const int r = ktq_shared_suh_tri(key);
             if (r >= 0) return r == 1;
         }
     }
-    const int r1 = parse_bool(rad_meta_gets(m, "ktq.shared_suh", nullptr));
+    const int r1 = ktq_shared_suh_tri("ktq.shared_suh");
     if (r1 >= 0) return r1 == 1;
-    const int r2 = parse_bool(rad_meta_gets(m, "ktq.shared_suh.*", nullptr));
-    return r2 == 1;
+    return ktq_shared_suh_tri("ktq.shared_suh.*") == 1;
+}
+
+/* Automatic fleet-wide shared-suh resolution for a multi-consumer group `ws` (no stacked w_suh1).
+ * Precedence: per-weight ktq.shared_suh.<w->name> -> canonical site key (blk.<L>.attn_qkv or
+ * blk.<L>.ffn_gate_up) -> global ktq.shared_suh / ktq.shared_suh.*. */
+inline bool ktq_shared_suh_group(std::initializer_list<const KtqDenseWeight*> ws) {
+    if (ws.size() < 2) return false;
+    bool all_explicit_on = true;
+    const char* first_name = nullptr;
+    for (const KtqDenseWeight* w : ws) {
+        if (!w || w->w_suh1) return false;
+        if (!first_name && w->name && w->name[0]) first_name = w->name;
+        if (w->name && w->name[0]) {
+            char key[320];
+            if (std::snprintf(key, sizeof key, "ktq.shared_suh.%s", w->name) < (int)sizeof key) {
+                const int r = ktq_shared_suh_tri(key);
+                if (r == 0) return false;
+                if (r != 1) all_explicit_on = false;
+            } else {
+                all_explicit_on = false;
+            }
+        } else {
+            all_explicit_on = false;
+        }
+    }
+    if (all_explicit_on) return true;
+    if (first_name) {
+        const char* qdot = std::strstr(first_name, ".attn_q");
+        if (qdot) {
+            char key[320];
+            const size_t pfx = (size_t)(qdot - first_name);
+            if (pfx + 32 < sizeof key) {
+                std::snprintf(key, sizeof key, "ktq.shared_suh.%.*s.attn_qkv", (int)pfx, first_name);
+                const int r = ktq_shared_suh_tri(key);
+                if (r >= 0) return r == 1;
+            }
+        }
+        const char* fdot = std::strstr(first_name, ".ffn_gate");
+        if (fdot) {
+            char key[320];
+            const size_t pfx = (size_t)(fdot - first_name);
+            if (pfx + 32 < sizeof key) {
+                std::snprintf(key, sizeof key, "ktq.shared_suh.%.*s.ffn_gate_up", (int)pfx, first_name);
+                const int r = ktq_shared_suh_tri(key);
+                if (r >= 0) return r == 1;
+            }
+        }
+    }
+    const int g1 = ktq_shared_suh_tri("ktq.shared_suh");
+    if (g1 >= 0) return g1 == 1;
+    return ktq_shared_suh_tri("ktq.shared_suh.*") == 1;
 }
 
 /* Declared names outlive the declare that made them (rad_arch.h Names); the helpers here have no Names in hand. The engine's
@@ -822,6 +875,7 @@ struct KtqAq {
         bool all_i8g128 = true;
         bool all_f16 = true;
         bool any_suh1 = false;
+        const bool eff_shared_suh = shared_suh_in || ktq_shared_suh_group(ws);
         for (const KtqDenseWeight* w : ws) {
             if (!w) return RAD_OK;
             all_a8 = all_a8 && ktq_aq_weight(*w);
@@ -831,7 +885,7 @@ struct KtqAq {
             all_f16 = all_f16 && ktq_aq_f16_weight(*w);
             if (!all_a8 && !all_f16) return RAD_OK;
             if (w->w_suh1) any_suh1 = true;
-            if (shared_suh_in && !any_suh1) {
+            if (eff_shared_suh && !any_suh1) {
                 if (n == 0) s[n++] = w->w_suh;
             } else {
                 if (n + (w->w_suh1 ? 2 : 1) > KTQI_AQ_MAX_PLANES) return RAD_OK;
@@ -840,7 +894,7 @@ struct KtqAq {
             }
         }
         if (n == 0) return RAD_OK;
-        shared_suh = shared_suh_in && !any_suh1;
+        shared_suh = eff_shared_suh && !any_suh1;
         for (int i = n; i < KTQI_AQ_MAX_PLANES; ++i) s[i] = s[0];   /* weights fill their slots in order: s0 stands in */
         std::vector<rad_weight> wts(s, s + KTQI_AQ_MAX_PLANES);
         if (norm) wts.push_back(gain);
@@ -1378,6 +1432,7 @@ struct KtqNtPrep {
         int64_t hi = max_tok;
         int64_t lo = ktq_nt_prep_min_t();
 
+        const bool eff_shared_suh = shared_suh_in || ktq_shared_suh_group(ws);
         if (f16_planes >= min_p && f16_planes <= KTQI_AQ_MAX_PLANES) {
             use_f16_only = true;
             non_prep = (na8 > 0) || any_other;
@@ -1387,7 +1442,7 @@ struct KtqNtPrep {
                 sel_ws[n_sel++] = f16_ws[i];
                 if (f16_ws[i]->w_suh1) any_suh1 = true;
             }
-            if (shared_suh_in && !any_suh1 && nf16 > 0) {
+            if (eff_shared_suh && !any_suh1 && nf16 > 0) {
                 s[n++] = f16_ws[0]->w_suh;
                 shared_suh = true;
             } else {
@@ -1410,7 +1465,7 @@ struct KtqNtPrep {
                 sel_ws[n_sel++] = w;
                 if (w->w_suh1) any_suh1 = true;
             }
-            if (shared_suh_in && !any_suh1 && n_sel > 0) {
+            if (eff_shared_suh && !any_suh1 && n_sel > 0) {
                 s[n++] = sel_ws[0]->w_suh;
                 shared_suh = true;
             } else {
@@ -1799,7 +1854,9 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
         const bool aq      = wt.is_ktqi && site && site->any();
         const bool prep_on = wt.is_ktqi && prep && prep->serves(&wt);
         if (aq && prep_on && site->planes != prep->planes) return 0;
-        const int p_idx = (!aq && prep_on && prep->n_members > 0) ? prep->plane_of(&wt) : aq_plane;
+        const bool shared_plane = (aq && site->shared_suh) || (prep_on && prep->shared_suh);
+        const int p_idx = shared_plane ? 0
+                        : ((!aq && prep_on && prep->n_members > 0) ? prep->plane_of(&wt) : aq_plane);
         const int n_planes = aq ? site->planes : (prep_on ? prep->planes : 0);
         if (n_planes > 0 && (p_idx < 0 || p_idx + (wt.w_suh1 ? 1 : 0) >= n_planes)) return 0;
         const int iv = (aq && site->op != 0 && site->min_rows > KTQI_AQ_I8V_MIN_ROWS)

@@ -32,5 +32,6 @@ models:
     max-model-len: 200000
     max-num-seqs: 8
     max-num-batched-tokens: 4096
+    checkpoint-policy: tip-only
     # Optional: uncomment to disable vision and save VRAM for text-only serving.
     # mm-max-patches: 0

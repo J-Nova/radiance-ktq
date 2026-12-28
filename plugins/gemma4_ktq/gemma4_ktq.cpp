@@ -2890,6 +2890,7 @@ struct Gemma4Head {
            op_norm = 0, op_logits = 0, op_logits_span = 0, op_logits_gather = 0, op_cap = 0;
     int64_t head_span_rows = 0, logits_vocab = 0;
     bool    sharded_gather = false;
+    bool    head_softcap_fused = false;
 
     int  declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, const Geom& trunk,
                  const ClassGeom& cs, const ClassGeom& cg, rad_kvgroup kv_s, rad_kvgroup kv_g,
@@ -3415,8 +3416,19 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
         if (!b_logits_span) return RAD_E_INVAL;
     }
     const rad_buf mtp_lout = need_sharded_gather ? b_logits_span : logits;
+    bool cap_fused = false;
     if (wt_lm.is_ktq) {
-        op_logits = rad::ktq::decl_ktq_proj(b, rows, mtp_vocab, n, g.dtype, wt_lm, b_hd, mtp_lout);
+        if (softcap > 0.0 && wt_lm.is_ktqi) {
+            op_logits = rad::ktq::decl_ktq_proj(b, rows, mtp_vocab, n, g.dtype, wt_lm, b_hd, mtp_lout,
+                                                nullptr, 0, nullptr, softcap);
+            if (op_logits && rad_op_resolved(b, op_logits)) {
+                cap_fused = true;
+            } else {
+                op_logits = 0;
+            }
+        }
+        if (!op_logits)
+            op_logits = rad::ktq::decl_ktq_proj(b, rows, mtp_vocab, n, g.dtype, wt_lm, b_hd, mtp_lout);
         if (wt_lm.replicated && wt_lm.r16 && g.world > 1 && rad_op_declared(b, "all_gather")) {
             const int64_t V = g.n_vocab_all, Vr = V / g.world;
             if (V % (128 * g.world) == 0 && (Vr / 8) % 4 == 0) {
@@ -3424,7 +3436,8 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                 b_logits_span = decl_b(b, nm.f("mtp.logits_span"), RAD_F32, {srows, Vr});
                 if (!b_logits_span) return RAD_E_INVAL;
                 op_logits_span = rad::ktq::decl_ktq_proj_span(b, srows, Vr, n, wt_lm, g.rank * Vr,
-                                                              V, b_hd, b_logits_span);
+                                                              V, b_hd, b_logits_span,
+                                                              cap_fused ? softcap : 0.0);
                 op_logits_gather = rw(b, RAD_OP(b, "all_gather",
                                                 RAD_PARAMS(RAD_INT("world_size", g.world),
                                                            RAD_RANGE("numel", Vr, srows * Vr),
@@ -3459,13 +3472,14 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
         if (!op_logits_gather || !rad_op_resolved(b, op_logits_gather))
             return RAD_E_UNSUPPORTED;
     }
-    if (softcap > 0.0)
+    head_softcap_fused = cap_fused;
+    if (softcap > 0.0 && !head_softcap_fused)
         op_cap = rw(b, RAD_OP(b, "logit_softcap",
                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", logits_vocab),
                                  RAD_F64("cap", softcap), RAD_STR("dtype", "f32")),
                       RAD_NOWEIGHTS),
                     {logits}, {logits});
-    if (!op_norm || !op_logits || (softcap > 0.0 && !op_cap)) return RAD_E_INVAL;
+    if (!op_norm || !op_logits || (softcap > 0.0 && !head_softcap_fused && !op_cap)) return RAD_E_INVAL;
     /* post_projection last: h' is the next round's input, read by the head's first op
      * (op_hcopy). Declared here, its buffer lives across the whole head, so nothing in a pass can
      * overwrite it before the next round reads it. */
@@ -4355,6 +4369,7 @@ struct Model {
     rad_op op_embed = 0, op_embed_ar = 0, op_final = 0, op_gather = 0,
            op_logits = 0, op_logits_span = 0, op_logits_gather = 0, op_cap = 0;
     int64_t head_span_rows = 0, head_vocab = 0;
+    bool    head_softcap_fused = false;
     /* A quantised token table (G4TokTable; w_tok is then its first plane): every rank gathers,
      * rank 0 scales, every other rank writes zeros over its rows (op_embed_zero), and the
      * all-reduce stays. */
@@ -5818,9 +5833,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                           RAD_NOWEIGHTS),
                          {m.b_h}, {m.b_hout});
+        bool cap_fused = false;
         if (m.wt_lm.is_ktq) {
-            m.op_logits = rad::ktq::decl_ktq_proj(b, g.max_logit_rows, m.head_vocab, g.n_embd,
-                                                  g.dtype, m.wt_lm, m.b_hout, m.b_logits);
+            if (softcap > 0.0 && m.wt_lm.is_ktqi) {
+                m.op_logits = rad::ktq::decl_ktq_proj(b, g.max_logit_rows, m.head_vocab, g.n_embd,
+                                                      g.dtype, m.wt_lm, m.b_hout, m.b_logits,
+                                                      nullptr, 0, nullptr, softcap);
+                if (m.op_logits && rad_op_resolved(b, m.op_logits)) {
+                    cap_fused = true;
+                } else {
+                    m.op_logits = 0;
+                }
+            }
+            if (!m.op_logits)
+                m.op_logits = rad::ktq::decl_ktq_proj(b, g.max_logit_rows, m.head_vocab, g.n_embd,
+                                                      g.dtype, m.wt_lm, m.b_hout, m.b_logits);
             if (m.wt_lm.replicated && m.wt_lm.r16 && g.world > 1 &&
                 rad_op_declared(b, "all_gather")) {
                 const int64_t V = g.n_vocab_all, Vr = V / g.world;
@@ -5830,7 +5857,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     if (!m.b_logits_span) return RAD_E_INVAL;
                     m.op_logits_span = rad::ktq::decl_ktq_proj_span(b, srows, Vr, g.n_embd, m.wt_lm,
                                                                     g.rank * Vr, V, m.b_hout,
-                                                                    m.b_logits_span);
+                                                                    m.b_logits_span,
+                                                                    cap_fused ? softcap : 0.0);
                     m.op_logits_gather = rw(b, RAD_OP(b, "all_gather",
                                                       RAD_PARAMS(RAD_INT("world_size", g.world),
                                                                  RAD_RANGE("numel", Vr, srows * Vr),
@@ -5855,7 +5883,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               RAD_WEIGHTS(m.w_lm)),
                              {m.b_hout}, {m.b_logits});
         }
-        if (softcap > 0.0) {
+        m.head_softcap_fused = cap_fused;
+        if (softcap > 0.0 && !m.head_softcap_fused) {
             if (rad_op_declared(b, "logit_softcap")) {
                 m.op_cap = RAD_OP_OPT(b, "logit_softcap",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", m.head_vocab),
@@ -6018,7 +6047,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              g.rank, g.world, (long long)g.n_layer, (long long)n_global,
              (long long)(g.n_layer - n_global), (long long)sliding_win,
               (long long)g.n_head, (long long)g.head_dim, (long long)g.n_head, (long long)head_g,
-             m.op_cap ? "soft-capped logits" : "no logit soft-cap");
+             (m.op_cap || m.head_softcap_fused) ? "soft-capped logits" : "no logit soft-cap");
     if (m.moe)
         rad_note(b, "routed arm: %lld local experts from %lld of %lld, top %lld, %lld wide (KTQ, "
                     "gelu_tanh), the dense arm %lld wide a rank; passes of %lld tokens",

@@ -3126,6 +3126,36 @@ void test_tp4_sizing_declare_op_sequence() {
     std::printf("  -> OK\n");
 }
 
+void test_fleet_shared_suh_auto_collapse() {
+    std::printf("[TEST] Fleet-wide ktq.shared_suh auto-collapses multi-consumer aq/prep to 1 plane...\n");
+    fill_ktq_trunk(48);
+    /* 1. Global ktq.shared_suh=1 with per-layer override blk.1.attn_qkv=0. */
+    {
+        MetaKV mk = muse_meta();
+        mk.set("ktq.act.*", "a8g128");
+        mk.set("ktq.shared_suh", "1");
+        mk.set("ktq.shared_suh.blk.1.attn_qkv", "0");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 512;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        const auto& gm = museglimmer_ktq::g_model[0];
+        assert(gm.layers[0].aq_attn.any() && gm.layers[0].aq_attn.shared_suh && gm.layers[0].aq_attn.planes == 1);
+        assert(gm.layers[1].aq_attn.any() && !gm.layers[1].aq_attn.shared_suh && gm.layers[1].aq_attn.planes == 4);
+        /* Verify all 4 layer-0 attention consumers read aq_plane=0 of aq_planes=1. */
+        for (rad_op op_id : { gm.layers[0].op_q, gm.layers[0].op_gate, gm.layers[0].op_k, gm.layers[0].op_v }) {
+            const RecOp& op = b.ops[(size_t)(op_id - 1)];
+            assert(param_i(op, "aq_planes", -1) == 1);
+            assert(param_i(op, "aq_plane", -1) == 0);
+        }
+        auto pk = kit(b, {}, { 192 });
+        auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
+        assert(passes.size() == 1 && passes[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(passes))) == 0);
+    }
+    std::printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -3152,6 +3182,7 @@ int main() {
     test_shape_probe_preserves_live_slot();
     test_qkv_norm_rope_kv_store_fallback();
     test_tp4_sizing_declare_op_sequence();
+    test_fleet_shared_suh_auto_collapse();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }

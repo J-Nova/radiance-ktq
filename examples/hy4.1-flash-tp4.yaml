@@ -33,6 +33,7 @@ models:
     max-model-len: 131072
     max-num-seqs: 8
     max-num-batched-tokens: 4096
+    checkpoint-policy: tip-only
     plugin-options:
       hyv4flash:
         engram-placement: ram

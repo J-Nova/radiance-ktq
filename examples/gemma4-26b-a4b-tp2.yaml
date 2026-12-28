@@ -26,6 +26,7 @@ models:
     tp-wire: wht6
     max-model-len: 262144
     max-num-batched-tokens: 4096
+    checkpoint-policy: tip-only
     max-num-seqs: 8
     kv-cache-dtype: i8
     # Enabled for -dflash containers (keep draft-coupling unset for DFlash1):

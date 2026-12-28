@@ -4846,6 +4846,46 @@ int main() {
         g_v3.clear();
         printf("  -> OK\n");
     }
+    {
+        printf("[TEST] Issue #649: ktqi_dense v11 fused softcap on Gemma 4 KTQ lm_head (TP1 & TP2)...\n");
+        for (int world : { 1, 2 }) {
+            fill_container(0, 12, 64);
+            g_v3.push_back({ "output.weight", 80, KTQI_CB_MAD, 0, kVocab, kEmbd, 1, 0 });
+            RadModelMeta meta = base_meta();
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, world);
+            ctx.max_tok = 512;
+            assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+            const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+            assert(gm.head_softcap_fused);
+            assert(gm.op_cap == 0);
+            assert(count_op(b, "logit_softcap") == 0);
+            const RecOp& lo = b.ops[(size_t)(gm.op_logits - 1)];
+            assert(lo.op == "ktqi_dense");
+            bool saw_cap = false;
+            for (const auto& p : lo.params)
+                if (std::strcmp(p.name, "softcap") == 0 && p.fval == 30.0) saw_cap = true;
+            assert(saw_cap);
+            if (world == 2) {
+                assert(gm.op_logits_span != 0);
+                const RecOp& ls = b.ops[(size_t)(gm.op_logits_span - 1)];
+                bool saw_span_cap = false;
+                for (const auto& p : ls.params)
+                    if (std::strcmp(p.name, "softcap") == 0 && p.fval == 30.0) saw_span_cap = true;
+                assert(saw_span_cap);
+            }
+            for (int T : { 1, 16 }) {
+                RadBatch bt = T == 1 ? decode_batch() : prefill_batch();
+                bt.n_tok = T;
+                RadCtx c; c.b = &b; c.rank = 0; c.world = world; c.batch = &bt;
+                gemma4_ktq::step(&c, &bt);
+                assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+                assert(count_issued(b, c, "logit_softcap") == 0);
+            }
+        }
+        g_v3.clear();
+        printf("  -> OK\n");
+    }
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

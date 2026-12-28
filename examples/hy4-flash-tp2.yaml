@@ -32,6 +32,7 @@ models:
     max-model-len: 65536
     max-num-seqs: 8
     max-num-batched-tokens: 2048
+    checkpoint-policy: tip-only
     checkpoint-interval: 1984
     prefix-cache-mib: 16384
     ngram-placement: ram

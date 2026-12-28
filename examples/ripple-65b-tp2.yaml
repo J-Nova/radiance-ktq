@@ -22,6 +22,7 @@ models:
     max-model-len: 131072
     max-num-seqs: 8
     max-num-batched-tokens: 4096
+    checkpoint-policy: tip-only
     # DFlash2 trained block is 16 (depth 15); stock Radiance supports draft-coupling up to depth 15.
     num-speculative-tokens: auto
     draft-window: adaptive

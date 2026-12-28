@@ -23,7 +23,8 @@ models:
     kv-cache-dtype: i8
     max-model-len: 262144
     max-num-seqs: 8
-    max-num-batched-tokens: 2048
+    max-num-batched-tokens: 4096
+    checkpoint-policy: tip-only
     num-speculative-tokens: 6
     draft-window: adaptive
     vision-tower-placement: ram
