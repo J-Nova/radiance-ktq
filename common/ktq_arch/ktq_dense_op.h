@@ -695,6 +695,7 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
                     return RAD_E_SHAPE;
             }
         }
+        out->name = ktq_name(name);
     } else {
         out->is_ktq = false;
         if (n_parts > 0 && parts) {
