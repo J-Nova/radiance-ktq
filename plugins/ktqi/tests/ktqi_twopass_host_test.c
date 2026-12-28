@@ -3322,6 +3322,13 @@ static void test_narrow_ks_and_nt_prep(void) {
               "V: Gemma4-31B m562 TP2 global k (512x5376, m=88, T=1) relaxes medium min_blocks=2 -> ks=21 (84 WGs)");
         check(ktqi_ks_slices_cb_for_test(7, 1024, 2048, 88, KTQI_CB_MAD) == 8,
               "V: Gemma4 Assistant o/down (1024x2048, m=88, T=7) relaxes medium min_blocks=2 -> ks=8 (64 WGs)");
+        /* q1 split-cap (perf/museglimmer-q1-split-cap): m <= 16 caps K-split at 4. */
+        check(ktqi_ks_slices_cb_for_test(1, 256, 6656, 16, KTQI_CB_MAD) == 4,
+              "V: q1 (m=16) 256x6656 T=1 capped ks=26 -> 4");
+        check(ktqi_ks_slices_cb_for_test(7, 2048, 6656, 16, KTQI_CB_MAD) == 4,
+              "V: q1 (m=16) 2048x6656 T=7 capped ks=8 -> 4");
+        check(ktqi_ks_slices_cb_for_test(1, 256, 6656, 32, KTQI_CB_MAD) == 26,
+              "V: m=32 (2.0 bpw) 256x6656 T=1 uncapped ks=26");
         unsetenv("KTQI_PLAIN_DEC");
         ktqi_ks_env_reload_for_test();
         check(ktqi_plain_dec_mode() == 0, "V: KTQI_PLAIN_DEC default NT loads (0)");
