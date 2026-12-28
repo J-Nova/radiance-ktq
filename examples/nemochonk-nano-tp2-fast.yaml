@@ -1,19 +1,16 @@
-# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h382) on 2x RDNA 4 32 GiB
+# mistralai/NemoChonk-Nano-95B-A7B-Preview KTQ-v1 HEPH (m357) on 2x RDNA 4 32 GiB
 # All-VRAM TP2 Max-Speed Full 1M Context Profile (1,048,576 context, batch=4096, tp-wire=wht6, Vision in RAM).
 #
-# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h382.rad (50.70 GiB)
-#   - Same hybrid KTQ-v1 + native MXFP4 weights, IQ8R trunk, and 98K 2-bit MTP shortlist as tp2-1m.yaml.
-#   - Switches TP2 all-reduce wire from lossless exact to 6-bit WHT (tp-wire: wht6) for +7-8% faster
-#     prompt processing while keeping True 1M (1,051,984 FP8 KV tokens) in all-VRAM via gpu-headroom-mib: 64.
-#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.9+
-#   - Use examples/nemochonk-nano-tp2-1m.yaml if you want lossless tp-wire: exact.
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-m357.rad (51.5 GB / 47.94 GiB, 21.8 GiB weights/card)
+#   - Same HEPH trellis MXFP4 experts (heph.d1/mxfp4/e2s2048), GPTQ int8 trunk, and 98K 2-bit MTP shortlist
+#     as examples/nemochonk-nano-tp2-1m.yaml.
+#   - Uses compressed all-reduce wire tp-wire: wht6 for faster prompts (5 to 8 % faster on PCIe 4.0 x16).
+#     Quality trade-off: on long texts wht6 raised m332's KL by 26 % (0.0043 to 0.0055), about as much as
+#     stepping down to the next smaller file. Use examples/nemochonk-nano-tp2-1m.yaml (tp-wire: exact) for
+#     lowest KL.
+#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.10+ (recommended r0.7.13).
+#   - server.kernels is omitted so Radiance auto-loads ktqi_heph, libr4d_nemochonk, ktqi, and stock kernels.
 #   - Non-P2P rigs (no direct PCIe peer access): set p2p: off (host-mailbox AR twins select automatically).
-#
-# Verified live on 2x R9700 (31.86 GiB/card, 230 W, Radiance v2.12.1 + r0.7.6,
-# BetterBench 26.12.2.2, cold prefix cache, temp=1.0, coupled MTP 1..4, tp-wire=wht6, moe-h-a8=on):
-#   - Combined b=1 decode: 265.6 tok/s (update p50 9.5 ms / p99 11.8 ms, TTFT p50 42 ms)
-#   - Concurrency c=8: 713.2 tok/s (106.9 per-req, 392/392 OK)
-#   - Cold-cache prefill: 12,109 (8K) / 12,445 (64K) / 11,728 (128K) tok/s
 
 server:
   host: "127.0.0.1"
@@ -23,8 +20,8 @@ memory:
   gpu-headroom-mib: 64
 
 models:
-  nemochonk-nano-95b-h382-fast:
-    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h382.rad
+  nemochonk-nano-95b-m357-fast:
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-m357.rad
     tp: 2
     p2p: on
     tp-wire: wht6
