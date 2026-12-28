@@ -4874,16 +4874,19 @@ static void test_cub_suite() {
                              " n_tok=" + std::to_string(n_tok) + " rc=" + std::to_string(d0.rc));
                         continue;
                     }
-                    const Err eh = cmp(d0.h, rh, c, c.W, false);
+                    const bool h_is_f16 = !case_uses_h_a8(c, "auto");
+                    const Err eh = h_is_f16 ? cmp(d0.h, rh, c, c.W, false) : Err{};
                     const Err ey = cmp(d0.y, ry, c, c.D, true);
                     /* Decode (n_tok <= 8) stays lossless F16 (<0.004/0.008); prefill (n_tok >= 48) uses
-                     * 1-pass fixed-grid cub->i8 (KTQI_CUB_A8_WS), matching mad I8 prefill tolerance. */
+                     * 1-pass fixed-grid cub->i8 (KTQI_CUB_A8_WS), matching mad I8 prefill tolerance.
+                     * When h_a8 is active (h_rot == 1 prefill), h holds packed int8+scales so only y is compared. */
                     const double h_lim = n_tok <= 8 ? 0.004 : 0.04;
                     const double y_lim = n_tok <= 8 ? 0.008 : 0.06;
-                    if (eh.nbad || ey.nbad || eh.zbad || ey.zbad ||
-                        eh.rel_rms() > h_lim || ey.rel_rms() > y_lim) {
+                    if ((h_is_f16 && (eh.nbad || eh.zbad || eh.rel_rms() > h_lim)) ||
+                        ey.nbad || ey.zbad || ey.rel_rms() > y_lim) {
                         fail(std::string("cub parity mismatch vs moe_ref m=") + std::to_string(m) +
                              " n_tok=" + std::to_string(n_tok) +
+                             " h_rot=" + std::to_string(h_rot) +
                              " eh=" + std::to_string(eh.rel_rms()) +
                              " ey=" + std::to_string(ey.rel_rms()));
                     }
