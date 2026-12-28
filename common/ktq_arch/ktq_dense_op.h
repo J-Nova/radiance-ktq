@@ -950,9 +950,12 @@ struct KtqAq {
         else if (h_buf)      rad::arch::rw(b, o, { x_buf }, { aq_buf, h_buf });
         else                 rad::arch::rw(b, o, { x_buf }, { aq_buf });
         op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
+        const int64_t i8_min = ktq_kernel_opts().int8_verify
+                                   ? (int64_t)KTQI_AQ_I8V_MIN_ROWS
+                                   : ktq_i8_min_rows();
         min_rows = all_a8g128 ? ktq_aq_min_rows()
-                 : all_i8g128 ? ktq_i8_min_rows()
-                              : std::max<int64_t>(ktq_aq_min_rows(), ktq_i8_min_rows());
+                 : all_i8g128 ? i8_min
+                              : std::max<int64_t>(ktq_aq_min_rows(), i8_min);
         this->max_tok = max_tok; this->K = K; this->x_width = pair_x ? 2 * K : K;
         this->eps = eps; this->wadd = wadd;
         /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad a8g128 */

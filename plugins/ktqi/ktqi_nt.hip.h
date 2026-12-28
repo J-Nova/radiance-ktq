@@ -959,11 +959,12 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
           for (int e = 0; e < 8; e++) out[t][0][e] = fmaf(-kRbBiasF, corr[t], out[t][0][e]);
     }
   }
+  const float ws = (R::CBV == KTQI_DEV_CB_CUB) ? KTQI_CUB_A8_WS : KTQI_A8_WS;
 #pragma unroll
   for (int t = 0; t < MT; t++)
     if (t * 16 < nrows)
 #pragma unroll
-      for (int j = 0; j < NPW; j++) out[t][j] *= KTQI_A8_WS;
+      for (int j = 0; j < NPW; j++) out[t][j] *= ws;
 
   if constexpr (KS) {   // nt_pass's (absolute rows, a counter a column block and workgroup row)
     const int T = p.T;
@@ -1554,8 +1555,6 @@ static const void* nt_i8_fn_ch(int mt, bool ks, bool xl) {
 }
 template <class R>
 static const void* nt_i8_fn(int mt, bool ks, bool xl, bool chain) {
-  if constexpr (R::CBV == KTQI_DEV_CB_CUB) return nullptr;   // no int8 grid
-  else
   return chain ? nt_i8_fn_ch<R, r4dchain>(mt, ks, xl) : nt_i8_fn_ch<R, R4dUnchained>(mt, ks, xl);
 }
 

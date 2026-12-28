@@ -943,16 +943,20 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     const int aq_on = aq && aq->data && rad_param_geti(a->p, a->n_p, "aq_planes", 0) > 0;
     /* Pre-rotated f16 activation planes from ktqi_nt_prep (aq->dtype == RAD_F16): serves act f16 at any T >= 1
      * (decode, slab, and T2 prefill), and A8 modes in their f16 band below a8_min_rows when not in int8_verify. */
-    const int i8v_band = int8_verify_on(a) && act_a8g128(a) && !q.r16 &&
+    const int i8v_act = (cb == KTQI_CB_MAD && act_a8g128(a)) ||
+                        ((cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) && act_i8g128(a));
+    const int i8v_band = int8_verify_on(a) && i8v_act && !q.r16 &&
                          q.g.T >= KTQI_AQ_I8V_MIN_ROWS && q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
     const int aq_f16 = aq_on && aq->dtype == RAD_F16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
                        (kind == KTQ_ACT_F16 ||
-                        (act_is_twopass(kind) && q.g.T < twopass_min_rows(kind)) ||
+                        (act_is_twopass(kind) && q.g.T < twopass_min_rows(kind) && !i8v_band) ||
                         (!act_is_twopass(kind) && q.g.T < a8_min_rows() && !i8v_band));
     /* version 4: a mad a8g128 launch of 1 .. KTQI_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && !aq_f16 && cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
-    /* INT8 VERIFY: from KTQI_AQ_I8V_MIN_ROWS rows below the A8 threshold aq is the int8 form, read by nt_pass_i8 */
-    const int aq_i8 = aq_on && !aq_f16 && !aq_xb && i8v_band && cb == KTQI_CB_MAD && q.g.T < a8_min_rows();
+    /* INT8 VERIFY: from KTQI_AQ_I8V_MIN_ROWS rows below the two-pass/A8 threshold aq is the int8 form, read by nt_pass_i8 */
+    const int aq_i8 = aq_on && !aq_f16 && !aq_xb && i8v_band &&
+                      ((cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T < a8_min_rows()) ||
+                       ((cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) && kind == KTQ_ACT_I8G && q.g.T < twopass_min_rows(kind)));
     const int aq_twopass_i8 = aq_on && !aq_f16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
                               kind == KTQ_ACT_I8G && q.g.T >= twopass_min_rows(kind) && !q.r16 && !q.cnt;
     if (aq_on && !aq_f16 && !aq_xb && !aq_i8 && !aq_twopass_i8 &&
@@ -1065,8 +1069,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         }
     }
     if (!q.g.xr) return RAD_E_INVAL;
-    q.i8 = kind == KTQ_ACT_A8G && act_a8g128(a) && int8_verify_on(a) && !q.r16 && q.g.T >= KTQI_AQ_I8V_MIN_ROWS &&
-           q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
+    q.i8 = i8v_band;
     nt_wcache_prepare(a, &q, kind, s);
     return launch_nt(&q, s);
 }

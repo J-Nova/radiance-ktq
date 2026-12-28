@@ -1359,6 +1359,48 @@ static void test_fp8() {
             go(ci, "F cub i8g128 rate K" + rate_s(m) + " unfused");
             test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
         }
+        // Issue #658: 1-pass in-register cub int8_verify (nt_pass_i8, T = 17..128) keeps T <= 16
+        // exact bit-for-bit FP16 and delivers tight INT8 WMMA parity at M = 17, 48, 64, 128.
+        for (int m : { 72, 80, 96, 128 }) {
+            Weight wv = make_weight(m, KTQI_CB_CUB, 256, 512, true);
+            const std::string rs = rate_s(m);
+            Params pv(2048, 256, 512, rs.c_str(), "cub", "i8g128");
+            pv.p.push_back(RAD_INT("int8_verify", 1));
+            Params pf(2048, 256, 512, rs.c_str(), "cub", "f16");
+            Dev dv, dfv;
+            store_weight(RF, wv, pv, &dv);
+            store_weight(RF, wv, pf, &dfv);
+            for (int M : { 1, 16, 17, 48, 64, 128 }) {
+                const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+                Xin x;
+                make_x(r, 512, &x);
+                test_pin(KTQI_PIN_T2_OFF, 1);
+                Out ov = launch(RF, pv, wv, dv, r, x, false);
+                Out of = launch(RF, pf, wv, dfv, r, x, false);
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                ++n;
+                if (M <= 16) {
+                    bad += !expect(ov.rc == RAD_OK && of.rc == RAD_OK && ov.y == of.y,
+                                   "F cub i8v K" + rs + " M " + std::to_string(M) + ": exact f16 parity");
+                } else {
+                    const size_t nel = (size_t)M * 256;
+                    std::vector<double> ref(nel);
+                    double se = 0.0, sr = 0.0;
+                    for (size_t i = 0; i < nel; ++i) {
+                        const double fv = out_val(ov.y, RAD_BF16, i);
+                        const double ff = out_val(of.y, RAD_BF16, i);
+                        ref[i] = ff;
+                        se += (fv - ff) * (fv - ff);
+                        sr += ff * ff;
+                    }
+                    const double rel = sr > 0.0 ? std::sqrt(se / sr) : 0.0;
+                    const double cs = cosine_sim(ov.y, RAD_BF16, ref);
+                    bad += !expect(ov.rc == RAD_OK && of.rc == RAD_OK && rel < 0.04 && cs > 0.999,
+                                   "F cub i8v K" + rs + " M " + std::to_string(M) +
+                                   " rel=" + std::to_string(rel) + " cos=" + std::to_string(cs));
+                }
+            }
+        }
         for (auto g : std::initializer_list<std::pair<const char*, int64_t>>{
                  { "i8t", 1024 }, { "i8g256", 256 }, { "i8g512", 512 } }) {
             Fp8Case ci;

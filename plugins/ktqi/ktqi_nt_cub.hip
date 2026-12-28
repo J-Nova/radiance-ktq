@@ -9,7 +9,7 @@
 
 extern "C" int ktqi_launch_nt_cub(const KtqiGemm* a, int npw, void* stream) {
   constexpr int CB = KTQI_DEV_CB_CUB;
-  if (!ktqi_cb_rate_ok(KTQI_CB_CUB, a->m) || a->i8 || a->i8x) return RAD_E_DTYPE;
+  if (!ktqi_cb_rate_ok(KTQI_CB_CUB, a->m)) return RAD_E_DTYPE;
   switch (a->m) {
     case 80: return ktqi_launch_t<RateInt<5, CB>>(a, npw, stream);
     case 96: return ktqi_launch_t<RateInt<6, CB>>(a, npw, stream);
