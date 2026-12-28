@@ -488,7 +488,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t kv_dim = g.kv_dim();
 
     const KtqKernelOpts kopts = ktq_kernel_opts_build(
-        b, "museglimmer_ktq", (int)g.n_layer,
+        b, meta, "museglimmer_ktq", (int)g.n_layer,
         { "blk.%d.attn_q.weight", "blk.%d.attn_gate.weight", "blk.%d.attn_k.weight",
           "blk.%d.attn_v.weight", "blk.%d.attn_output.weight",
           "blk.%d.ffn_gate_up.weight", "blk.%d.ffn_down.weight" },
@@ -2826,6 +2826,22 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     return RAD_OK;
 }
 
+static const char* const kOptAutoOnOffVals[] = { "auto", "on", "off" };
+
+static const RadOptionSpec kOptions[] = {
+    { "int8-verify", RAD_OPT_ENUM, "auto", kOptAutoOnOffVals, 3,
+      "int8 verify activations (auto follows ktq_kernel_opts default, on forces 1, off forces 0)" },
+};
+
+inline int option_count() {
+    return (int)(sizeof(kOptions) / sizeof(kOptions[0]));
+}
+
+inline const RadOptionSpec* option_at(int i) {
+    const int n = option_count();
+    return (i >= 0 && i < n) ? &kOptions[i] : nullptr;
+}
+
 static const RadChatFormat* chat_format(const RadModelMeta*) {
     return museglimmer_ktq::muse_chat_format();
 }
@@ -2833,6 +2849,12 @@ static const RadChatFormat* chat_format(const RadModelMeta*) {
 }  /* namespace museglimmer_ktq */
 
 #ifndef RAD_ARCH_NO_EXPORTS
+extern "C" int rad_plugin_option_count(void) {
+    return museglimmer_ktq::option_count();
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return museglimmer_ktq::option_at(i);
+}
 RAD_ARCH_PROBE(museglimmer_ktq)
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN_CLAIMS(museglimmer_ktq, "0.1.0",
