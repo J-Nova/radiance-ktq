@@ -2,6 +2,41 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.13.0-r0.7.12 (2026-12-28)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and existing legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Restored full prompt-processing speed on newer hybrid KTQ-v1 models:** Newer high-bit models (such as the latest Muse Glimmer 1.5 30B tiers) now use the fast single-pass INT8 prefill path out of the box with no extra environment variables. Prompt processing catches back up to earlier `mad`-based quants across single-card and two-card setups while keeping token generation in lossless FP16.
+- **Zero manual tuning required and full override compatibility:** Default serving configs automatically pick up the faster prefill path, while explicit FP8 and FP16 prefill overrides continue to work unchanged.
+
+### Performance
+
+- **Single-pass fixed-grid `cub` `i8g128` prefill parity (PR #647; Closes #645):**
+  - Routed `cub` `i8g128` prefill (`M >= 129`) directly through `a8_launch` in `plugins/ktqi/nt.c` (with matching scratch sizing in `ktqi_nt_scratch`), replacing the two-pass per-128-K scale `fp8_launch` fallback with a 1-pass fixed-grid `cub -> int8` decoder (`KTQI_CUB_A8_INV_W_BITS = 0x57EB`, `clip = 3.50`, 3 packed FP16 ops in `ktqi_fin8<KTQI_DEV_CB_CUB>`, `0/65536` mismatches vs host RNE) and fused `ktqi_a8_gemmd` at full `waves_per_eu(6,6)` across both `NW = 2` and `NW = 3` (`0` VGPR spills, `0` private scratch, `0` waterfalls).
+  - Added `r4dchain` wrappers to `ktqi_a8_wdec8_kernel`, `ktqi_a8_gemm_kernel`, and `ktqi_a8_gemm_64_kernel` with `q.chain` propagation in `a8_launch` (`33/33` chained kernels clean).
+  - Kept decode and speculative verification (`T <= 128`) in 100% lossless FP16 `cub` and preserved explicit `RADIANCE_KTQ_PREFILL=fp8g128` and `f16` overrides.
+  - Verified live on Muse Glimmer 1.5 30B `v2.3 m595` (`cub`, 2x R9700 TP2, `230 W`, `exact`, `i8` KV, `4K` batch, zero env vars): `2K / 4K / 8K / 16K / 32K / 64K` prompt prefill rises from `3,541 / 3,418 / 3,426 / 3,455 / 3,352 / 3,128` to `4,265 / 4,034 / 4,020 / 4,066 / 3,922 / 3,632 tok/s` (`+16.1%` to `+20.4%` vs `r0.7.11`, matching and slightly edging out `v2.2 mad` `3,618 tok/s` at `64K`); TP1 `2K..64K` prefill rises `+10.7%` to `+15.2%` (`2,110 -> 2,335 tok/s` at `64K`).
+  - Dual-corpus KLD (`v2.3 m595`, `bf16` KV, `4K` batch): `wikitext-2` `0.001813` (`+0.000240` vs `r0.7.11`, PPL `7.7969` vs `7.7949`); `eval160` `0.018930` (`+0.000555`, PPL `6.6794` vs `6.6863`, max `12.97` vs `15.07`).
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.13.0` SDK (Plugin ABI 53, `gfx1201`, `/opt/rocm-repeatable` LLVM 24 `RAD_HIP_VOPD_REPEATABLE=ON`):**
+  - `24/24` shipped OOT plugins + `59/59` (`100%`) `ctest -L host` suites + `104/104` Python tool tests pass; `tools/lint_repo.py --privacy` and `tools/validate_ci_configs.py` (`27` examples, `3` workflows, `28` recipes) clean; `rad-info --plugins` (`0` load errors) and `rad-schemas` (`0` disagree); `tools/chain_scalar_audit_oot.py --check` (`3,230` chained kernels, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire); `tools/spill_audit_oot.py --check --check-scratch --check-waterfall` (`6,098/6,098` strict OOT kernels across all `10` pure OOT kernel binaries `0` spills, `0` private scratch, `0` waterfalls; `0` VGPR spills across `543` `libr4d_hy4flash.so` kernels).
+- **Live RDNA 4 (`gfx1201`) GPU suites and hardware gates (`stilldeadcode/radiance:2.13.0`):**
+  - `19/19` (`100%`) `ctest -L gpu` suites pass on AMD Radeon AI PRO R9700, plus live TP1 and TP2 `BetterBench 26.12.2.2` verification on Muse Glimmer 1.5 30B `v2.3 m545` (`230 W`, `i8` KV, zero env vars, `0` `RAD_E_` errors).
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py`):**
+  - `11` `gfx1201` kernel binaries, `85` unique ELF objects, `6,833` kernels, `170` functions, `29,233,881/29,233,881` (`100.0%`) instructions decoded, `0` errors, `0` incomplete (`0` warnings across `9/11` binaries including `ktqi.so` with `3,248` kernels and `17,360,310/17,360,310` instructions; `6` advisory LLVM 24 `[REVIEW]` notices on unmodified `libr4d_hy4flash`/`libr4d_nemochonk` all-reduce kernels).
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.13.0`):**
+  - Verified on `radiance-ktq-2.13.0-r0.7.12-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@keptn42](https://git.stilldeadco.de/keptn42): Implemented the 1-pass fixed-grid `cub` `i8g128` prefill path with `waves_per_eu(6,6)` fused GEMM and kernel-chaining wrappers (PR #647, Closes #645), verified dual-corpus KLD and live TP1/TP2 BetterBench parity, and packaged `ktq-2.13.0-r0.7.12`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.11...ktq-2.13.0-r0.7.12
+
 ## ktq-2.13.0-r0.7.11 (2026-12-27)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and existing legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion and no YAML changes are required.
