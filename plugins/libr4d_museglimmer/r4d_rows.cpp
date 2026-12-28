@@ -440,22 +440,22 @@ static const RadConstraint cMuseSandwichNormRot[] = {
 };
 
 static const RadConstraint cMuseAttnGateGqa16Bf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnGateGqa16I8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cMuseAttnGateGqa8Bf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnGateGqa8I8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };

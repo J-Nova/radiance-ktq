@@ -1818,7 +1818,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.head_w               = head_is_ktqi ? 0 : m.w_lm_head;
             o.rerank_bf16          = true;
             o.kv_repl_ok           = true;
-            /* TP>=4 by default (TP2 opt-in via =1): replicate the drafter layers (and
+            /* Opt-in via RADIANCE_MUSE_DF2_REPL=1 (default off): replicate the drafter layers (and
              * their KV) on every rank instead of sharding heads/FFN. Confirmed in
              * arch/common/rad_arch.h drafter_geom(..., repl_layers=true): dg.n_head =
              * n_head_all (32), dg.n_head_kv = n_head_kv_all (8), dg.n_ff = n_ff_all
@@ -1831,7 +1831,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * (dg.world is unchanged), so only the few drafter layers cost ~3x the
              * sharded VRAM per rank (~0.37 GiB/layer at Glimmer geometry, codes+scales)
              * and the KV pool holds all 8 KV heads per rank. Exact: every rank computes
-             * the identical unsharded row. TP1 is always false; =0 restores sharded. */
+             * the identical unsharded row. TP1 is always false; default 0 stays sharded. */
             o.repl_layers          = (g.world > 1) && muse_env_on("RADIANCE_MUSE_DF2_REPL", false);
             o.check_embd           = true;
             o.short_block          = true;

@@ -1911,8 +1911,10 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre, bool w
      * 4/6-bit), else numel/8 -- a provable 1-bit/elem lower bound for plugin-private
      * dtypes (KTQI_DT_TILES(_R16), rad_dtype_bits==0), so it can never over-read any
      * quant format (KTQ tiles are u32 words: numel/8 is far below the true size). */
-    const char* hop1_env = std::getenv("RADIANCE_MUSE_AR_HOP1_PF");
-    const int hop1_pf = !(hop1_env && (*hop1_env == '0' || std::strcmp(hop1_env, "off") == 0));
+    static const int hop1_pf = []() {
+        const char* env = std::getenv("RADIANCE_MUSE_AR_HOP1_PF");
+        return !(env && (*env == '0' || std::strcmp(env, "off") == 0));
+    }();
     const void* pf_ptr = nullptr;
     uint32_t pf_bytes = 0u;
     if (hop1_pf && with_pre) {

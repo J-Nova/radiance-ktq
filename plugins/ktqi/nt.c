@@ -135,7 +135,7 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
  *   KTQI_NARROW_MIN_BLOCKS (1..16, default 2): min K blocks/slice when cbs <= 2 (4 restores legacy)
  *   KTQI_DEC_MIN_BLOCKS    (2..16, default 6): min K blocks/slice for wide decode N/128 >= 16
  *   KTQI_KS_OVERRIDE       (1..32, default 0): force global K-split slices (1 disables K-split)
- *   KTQI_TP4_KS_OPT        (0..1, default 1): TP4 narrow-shape K-split opt (T<=2: s=1 for
+ *   KTQI_TP4_KS_OPT        (0..1, default 0): opt-in TP4 narrow-shape K-split opt (T<=2: s=1 for
  *                          cb>=128 such as the 50512-row LM head, min_blocks 4->2 for cb<=13)
  *   KTQI_T2_CHUNK_MB       (16..192, default 192): T2 decoded weight chunk bytes (lower e.g. 32 saves 160 MiB VRAM for KV)
  *   KTQI_T2_GROUP          (0..128, default 0=auto): T2 M-block swizzle group size (auto targets <= 512 rows and <= 24 MiB activations)
@@ -175,7 +175,7 @@ static int g_f16_bm128 = 1;
 static int g_alds_min_rows = KTQI_ALDS_DEFAULT_MIN_ROWS;
 static int g_wcache = 0;
 static int g_plain_dec = 0;
-static int g_tp4_ks_opt = 1;
+static int g_tp4_ks_opt = 0;
 
 static int ks_parse_t2_bm(void) {
     const char* s = getenv("KTQI_T2_BM");
@@ -246,7 +246,7 @@ static void ks_env_load(void) {
                      ks_parse_env_int("KTQI_PLAIN_DEC", 0, 2, 0),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_tp4_ks_opt,
-                     ks_parse_env_int("KTQI_TP4_KS_OPT", 0, 1, 1),
+                     ks_parse_env_int("KTQI_TP4_KS_OPT", 0, 1, 0),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_env_ready, 1, __ATOMIC_RELEASE);
 }

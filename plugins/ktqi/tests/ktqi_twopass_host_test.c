@@ -3286,21 +3286,21 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(1, 256, 2048) == 8, "V: Qwen4 TP2 attn_k/v (256x2048) -> ks=8");
         check(ktqi_ks_slices_for_test(1, 256, 5376) == 21, "V: Gemma4-31B TP4 attn_k/v (256x5376) -> ks=21");
         check(ktqi_ks_slices_for_test(1, 256, 4096) == 16, "V: Ling TP2 attn_k/v (256x4096) -> ks=16");
-        check(ktqi_ks_slices_for_test(1, 1024, 5120) == 20, "V: Qwen3.8 attn_k (1024x5120, cb=8) TP4_KS_OPT min_blocks 4->2 ks=20");
+        check(ktqi_ks_slices_for_test(1, 1024, 5120) == 10, "V: Qwen3.8 attn_k (1024x5120, cb=8) unchanged ks=10");
         check(ktqi_ks_slices_for_test(1, 5120, 6144) == 8, "V: Qwen3.8 attn_o (5120x6144, cb=40) unchanged ks=8");
-        check(ktqi_ks_slices_for_test(1, 34816, 5120) == 1, "V: Qwen3.8 gate_up cb=272 T=1 TP4_KS_OPT s=1");
-        /* Wave15 TP4: LM head N=50512 (cb=395) T<=2 -> s=1 (no ks_bytes / 2nd pass);
-         * narrow cb<=13 T<=2 -> min_blocks 2; T=3 unaffected. */
-        check(ktqi_ks_slices_for_test(1, 50512, 6656) == 1, "V: TP4 LM head (50512x6656) T=1 -> ks=1");
-        check(ktqi_ks_slices_for_test(2, 50512, 6656) == 1, "V: TP4 LM head (50512x6656) T=2 -> ks=1");
-        check(ktqi_ks_slices_for_test(3, 50512, 6656) == 1, "V: TP4 LM head T=3 (cliff step-down) ks=1");
-        check(ktqi_ks_slices_for_test(1, 1024, 6656) == 26, "V: TP4 q (1024x6656) T=1 min_blocks 2 -> ks=26");
-        setenv("KTQI_TP4_KS_OPT", "0", 1);
+        check(ktqi_ks_slices_for_test(1, 34816, 5120) == 2, "V: Qwen3.8 gate_up unchanged ks=2");
+        /* Wave15 TP4 opt-in (KTQI_TP4_KS_OPT=1): LM head N=50512 (cb=395) T<=2 -> s=1;
+         * narrow cb<=13 T<=2 -> min_blocks 2; default 0 leaves TP1/TP2 shapes untouched. */
+        setenv("KTQI_TP4_KS_OPT", "1", 1);
         ktqi_ks_env_reload_for_test();
-        check(ktqi_ks_slices_for_test(1, 34816, 5120) == 2, "V: KTQI_TP4_KS_OPT=0 restores gate_up ks=2");
-        check(ktqi_ks_slices_for_test(1, 1024, 5120) == 10, "V: KTQI_TP4_KS_OPT=0 restores attn_k ks=10");
+        check(ktqi_ks_slices_for_test(1, 50512, 6656) == 1, "V: KTQI_TP4_KS_OPT=1 TP4 LM head (50512x6656) T=1 -> ks=1");
+        check(ktqi_ks_slices_for_test(2, 50512, 6656) == 1, "V: KTQI_TP4_KS_OPT=1 TP4 LM head (50512x6656) T=2 -> ks=1");
+        check(ktqi_ks_slices_for_test(3, 50512, 6656) == 1, "V: KTQI_TP4_KS_OPT=1 TP4 LM head T=3 (cliff step-down) ks=1");
+        check(ktqi_ks_slices_for_test(1, 1024, 6656) == 26, "V: KTQI_TP4_KS_OPT=1 TP4 q (1024x6656) T=1 min_blocks 2 -> ks=26");
         unsetenv("KTQI_TP4_KS_OPT");
         ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 34816, 5120) == 2, "V: default KTQI_TP4_KS_OPT=0 keeps gate_up ks=2");
+        check(ktqi_ks_slices_for_test(1, 1024, 5120) == 10, "V: default KTQI_TP4_KS_OPT=0 keeps attn_k ks=10");
         check(ktqi_ks_slices_for_test(1, 6656, 2048) == 5, "V: Muse TP2 o_proj (6656x2048, T=1) relaxes under-filled min_blocks=3 -> ks=5 (260 WGs)");
         check(ktqi_ks_slices_for_test(1, 6656, 1024) == 2, "V: Muse TP4 o_proj (6656x1024, T=1) relaxes under-filled min_blocks=3 -> ks=2 (104 WGs)");
         check(ktqi_ks_slices_for_test(7, 2048, 5376) == 7, "V: Gemma4-31B TP2 SWA k/v (2048x5376, T=7 verify) keeps min_blocks=6 -> ks=7");
