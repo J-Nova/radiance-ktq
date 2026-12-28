@@ -303,10 +303,21 @@ __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
     constexpr int BLK_U4    = 16 * KEY_BYTES / 16;    /* 512 (bf16) or 260 (i8) */
     constexpr int NB        = kBK / 16;               /* 2 paged blocks per tile */
 
-    __shared__ uint4 s_kv[NPT * kThreads];
-    __shared__ int   s_scan[kWaves];
-    __shared__ int   s_res[2];
-    __shared__ int   s_tpar[TREE ? 64 : 1];
+    /* Union disjoint-lifetime find_tile/tree init scratch with s_kv so BF16 KV fits exactly
+     * 16,384 B (4 WGs/WGP on RDNA 4, up from 16,680 B = 3 WGs/WGP). */
+    union SharedKV {
+        uint4 kv[NPT * kThreads];
+        struct {
+            int scan[kWaves];
+            int res[2];
+            int tpar[TREE ? 64 : 1];
+        } init;
+    };
+    __shared__ SharedKV s_u;
+    uint4* const s_kv   = s_u.kv;
+    int*   const s_scan = s_u.init.scan;
+    int*   const s_res  = s_u.init.res;
+    int*   const s_tpar = s_u.init.tpar;
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int tile = (int)blockIdx.x, kh = (int)blockIdx.y, z = (int)blockIdx.z;
@@ -553,12 +564,18 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
     __shared__ int      s_res[2];
     __shared__ int      s_tpar[TREE ? 64 : 1];
 
-    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int tile = (int)blockIdx.x, kh = (int)blockIdx.y, z = (int)blockIdx.z;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int tile = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int kh   = __builtin_amdgcn_readfirstlane((int)blockIdx.y);
+    const int z    = __builtin_amdgcn_readfirstlane((int)blockIdx.z);
 
     int s = -1, lt = 0;
     if (A.cu) {
         find_tile<kWBQ>(A.cu, A.n_seq, tile, s_scan, s_res, s, lt);
+        s  = __builtin_amdgcn_readfirstlane(s);
+        lt = __builtin_amdgcn_readfirstlane(lt);
     } else {
         s = tile / A.tps;
         lt = tile - s * A.tps;
@@ -570,6 +587,9 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
         else      { tokb = s * A.q_len; qlen = A.q_len; }
         ctx = A.seqused[s];
     }
+    tokb = __builtin_amdgcn_readfirstlane(tokb);
+    qlen = __builtin_amdgcn_readfirstlane(qlen);
+    ctx  = __builtin_amdgcn_readfirstlane(ctx);
     const int pfirst = lt * kWBQ;
     const int npos   = s >= 0 ? imax(0, imin(kWBQ, qlen - pfirst)) : 0;
     if (A.n_split > 1 && kh == 0 && z == 0 && tid == 0) {
