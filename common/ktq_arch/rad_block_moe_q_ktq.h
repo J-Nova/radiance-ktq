@@ -3467,7 +3467,8 @@ inline int MoeQKTQ::declare_ktqi_up_mod4(RadBuilder* b, Names& nm, int l,
     std::vector<rad_weight> tab;
     auto tables_u4 = [&](const KtqiMoeBank::Cohort& co, bool first_proj) {
         tab.clear();
-        const int n_t = first_proj ? (co.h_rot ? 4 : 3) : 3;
+        /* Keep dn[1] in rad_decl_op() for schema WTAB alignment even when co.h_rot == 0. */
+        const int n_t = first_proj ? 4 : 3;
         int64_t off_q = 0;
         for (int q = 0; q < 4; ++q) {
             const int64_t nq = ktqi_moe_class_entries(co.len, 4, q);

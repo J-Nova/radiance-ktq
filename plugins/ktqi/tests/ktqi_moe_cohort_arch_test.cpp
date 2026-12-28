@@ -501,6 +501,9 @@ void test_cub_and_mixed_mad_cub_moe_cohorts() {
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
         assert(moe.ktq_bank.cohorts.size() == 1);
         assert(moe.ktq_bank.cohorts[0].h_rot == 0);
+        /* #655: rad_decl_op() must keep dn[1] in weights[] for schema WTAB alignment even when h_rot == 0. */
+        const rad_fake::RecOp* ro_gu_mix = b.op_of(moe.ktq_bank.cohorts[0].op_gu);
+        assert(ro_gu_mix != nullptr && ro_gu_mix->w.size() == (size_t)(5 * 4));
         moe.declare_ktqi_down_gather(&b);
         assert(moe.op_dn_gather != 0);
         const rad_fake::RecOp* ro_dng = b.op_of(moe.op_dn_gather);
@@ -511,6 +514,17 @@ void test_cub_and_mixed_mad_cub_moe_cohorts() {
         ctx_pf.b = &b; ctx_pf.batch = &k_pf->b; ctx_pf.rank = 0; ctx_pf.world = 1;
         moe.step(&ctx_pf, &k_pf->b);
         assert(rad_fake::count_issued(rad_fake::issued_ops(b, ctx_pf), "moe_ktq_down_gather") == 1);
+        /* issue() must still omit dn_suh (RAD_NONE) when h_rot == 0. */
+        const KtqiMoePos* pgu_mix = ktqi_moe_positions(KTQI_MOE_GATE_UP);
+        int saw_gu_mix = 0;
+        for (const RecIssue& io : ctx_pf.issues) {
+            if (io.op == moe.ktq_bank.cohorts[0].op_gu) {
+                ++saw_gu_mix;
+                for (int q = 0; q < 2; ++q)
+                    assert(io.opd[(size_t)pgu_mix->plane[q][KTQI_MP_DN_SUH]].kind == RAD_OPK_NONE);
+            }
+        }
+        assert(saw_gu_mix == 1);
         assert(rad_fake::report_lint(rad_fake::lint_step(b, { &ctx_pf })) == 0);
     }
 
@@ -549,10 +563,23 @@ void test_cub_and_mixed_mad_cub_moe_cohorts() {
         assert(std::strcmp(moe.ktq_bank.cohorts[1].cb[0], "mad") == 0);
         assert(std::strcmp(moe.ktq_bank.cohorts[1].cb[1], "mad") == 0);
         assert(moe.ktq_bank.cohorts[1].h_rot == 1);
+        /* #655: both h_rot == 0 and h_rot == 1 cohorts keep 5 tables per expert in rad_decl_op(). */
+        assert(b.op_of(moe.ktq_bank.cohorts[0].op_gu)->w.size() == (size_t)(5 * 2));
+        assert(b.op_of(moe.ktq_bank.cohorts[1].op_gu)->w.size() == (size_t)(5 * 2));
         auto k = rad_fake::kit(b, { 8 }, {});
         RadCtx ctx{};
         ctx.b = &b; ctx.batch = &k->b; ctx.rank = 0; ctx.world = 1;
         moe.step(&ctx, &k->b);
+        const KtqiMoePos* pgu2 = ktqi_moe_positions(KTQI_MOE_GATE_UP);
+        for (const RecIssue& io : ctx.issues) {
+            if (io.op == moe.ktq_bank.cohorts[0].op_gu) {
+                for (int q = 0; q < 2; ++q)
+                    assert(io.opd[(size_t)pgu2->plane[q][KTQI_MP_DN_SUH]].kind == RAD_OPK_NONE);
+            } else if (io.op == moe.ktq_bank.cohorts[1].op_gu) {
+                for (int q = 0; q < 2; ++q)
+                    assert(io.opd[(size_t)pgu2->plane[q][KTQI_MP_DN_SUH]].kind == RAD_OPK_WTAB);
+            }
+        }
         assert(rad_fake::report_lint(rad_fake::lint_step(b, { &ctx })) == 0);
     }
     std::printf("  -> OK\n");

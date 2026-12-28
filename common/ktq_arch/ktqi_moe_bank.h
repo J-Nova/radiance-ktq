@@ -357,7 +357,10 @@ struct KtqiMoeBank {
         const auto tables = [&](const Cohort& co, bool first_proj) {
             tab.clear();
             const int own_t = first_proj ? (ungated ? 3 : 4) : 3;
-            const int n_t = (first_proj && co.h_rot) ? (own_t + 1) : own_t;
+            /* Always include dn[1] in rad_decl_op() so weights[] aligns with every schema WTAB slot
+             * even when co.h_rot == 0 (core rad_builder divides weights evenly across all WTAB slots);
+             * issue() still passes RAD_NONE when h_rot == 0. */
+            const int n_t = first_proj ? (own_t + 1) : own_t;
             const int64_t half = co.len / 2;
             for (int q = 0; q < 2; ++q) {
                 for (int t = 0; t < n_t; ++t) {
@@ -531,7 +534,8 @@ struct KtqiMoeBank {
         std::vector<rad_weight> tab;
         const auto tables = [&](const Cohort& co, bool first_proj) {
             tab.clear();
-            const int n_t = first_proj ? (co.h_rot ? 5 : 4) : 3;
+            /* Keep dn[1] in rad_decl_op() for schema WTAB alignment even when co.h_rot == 0. */
+            const int n_t = first_proj ? 5 : 3;
             int64_t off_q = 0;
             for (int q = 0; q < 4; ++q) {
                 const int64_t nq = ktqi_moe_class_entries(co.len, 4, q);
