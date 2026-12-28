@@ -303,14 +303,9 @@ extern "C" int ktqi_fp8_wdec(const KtqiFp8Args* a, void* stream) {
 // ============================================================================= fused FP8 / INT8 GEMM (gemmd)
 template <class R, uint32_t PWA, bool I8 = false>
 static __device__ __forceinline__ void ktqi_fp8_gemmd_body(ktqi_fp8_tile::Tile p, KtqiFp8Args a, unsigned* ctl) {
-  uint32_t bx = blockIdx.x, by = blockIdx.y;
-#ifdef __HIP_DEVICE_COMPILE__
-  asm volatile("" : "+s"(bx), "+s"(by));
-#endif
-  if (by >= p.gn) return;
   constexpr int kWaves = (int)(PWA * ktqi_fp8_tile::kPWW);
   uint32_t bm, bn;
-  ktqi_fp8_tile::raster(bx, by, bm, bn, p.gn, p.group_m);
+  if (!ktqi_fp8_tile::raster1d(bm, bn, p.gm, p.gn, p.group_m)) return;
   unsigned* const c = ctl + 3u * bn;
   __shared__ unsigned s_v;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
@@ -340,7 +335,7 @@ static __device__ __forceinline__ void ktqi_fp8_gemmd_body(ktqi_fp8_tile::Tile p
   __threadfence();
   ktqi_fp8_tile::ktq_fp8_body_at<PWA, I8>(p, bm, bn);
   __syncthreads();
-  if (threadIdx.x == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
+  if (threadIdx.x == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == p.gm - 1u) {
     __hip_atomic_store(c, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 2, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -402,16 +397,17 @@ static int fp8_gemmd_go(const KtqiFp8Args* a, unsigned* ctl, void* stream) {
   p.C = 0.08838834764831845f;
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);
-  if (gn > 65535u) return RAD_E_SHAPE;
+  const uint64_t total = (uint64_t)gm128 * (uint64_t)gn;
+  if (total == 0ull || total > 0x7FFFFFFFull) return RAD_E_SHAPE;
+  p.gm = gm128;
   p.gn = gn;
   KtqiFp8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&p, &q, &ctl};
-  // Always dispatch the 8-wave PWA=2 kernel (0 VGPR spills) to avoid the gfx1201 CWSR preemption
-  // fault seen on 4-wave PWA=1 >192-VGPR kernels under TP4 overlap streams.
-  unsigned gn_pad = ktqi_cliff_rows(gn, gm128, kPWaves);
-  if (gn_pad > 65535u) gn_pad = gn;
-  const dim3 grid(gm128, gn_pad);
+  // Always dispatch the 8-wave PWA=2 kernel on a 1D grid (0 VGPR spills, zero ttmp7/blockIdx.y)
+  // to avoid gfx1201 CWSR preemption and TTMP7 2D-grid faults (Radiance 2.14.0 parity).
+  const unsigned grid_x = ktqi_cliff_rows((unsigned)total, 1u, kPWaves);
+  const dim3 grid(grid_x, 1u, 1u);
   const void* fn128 = a->i8 ? (const void*)ktqi_fp8_gemmd_kernel<R, true>
                             : (const void*)ktqi_fp8_gemmd_kernel<R, false>;
   return hipLaunchKernel(fn128, grid, dim3(kPWaves * kWave), args, 0,

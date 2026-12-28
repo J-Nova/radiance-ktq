@@ -90,6 +90,7 @@ static const RadOperandSpec oMoeGemmQ[] = {
 static const RadParamSpec pIndexScore[] = {
     P_INT("M"), P_INT("heads"), P_INT("dim"), P_INT("ratio"), P_INT("width"),
     P_F64("wscale"), P_STR("dtype"), P_INTO("row_part"), P_STRO("key_format"),
+    P_INTO("block"),
 };
 static const RadOperandSpec oIndexScore[] = {
     { "q",           RAD_OPD_IN,  0 },
@@ -99,6 +100,7 @@ static const RadOperandSpec oIndexScore[] = {
     { "positions",   RAD_OPD_IN,  0 },
     { "cu_seqlens",  RAD_OPD_IN,  0 },
     { "score",       RAD_OPD_OUT, 0 },
+    { "keep",        RAD_OPD_IN,  1 },
 };
 
 static const RadParamSpec pIndexTopk[] = {

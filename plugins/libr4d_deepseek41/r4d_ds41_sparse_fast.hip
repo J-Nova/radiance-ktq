@@ -75,9 +75,10 @@ struct SpScoreArgs {
     const int*           bt;
     const int*           pos;
     const int*           cu;
+    const int*           keep;
     float*               sc;
-    long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0;
-    int  nbt, S, M, Mv, C, ratio, cbs, slot;
+    long qr, wr, wc, btr, btc, nblk, ps, cs, kr, kcs, sr, scs, row0;
+    int  nbt, S, M, Mv, C, ratio, cbs, slot, block, bshift;
     float wscale;
 };
 
@@ -99,11 +100,19 @@ __global__ __launch_bounds__(256) void ds41_index_score_fp8_fast_kernel(SpScoreA
     const bool row_live = m < a.Mv;
     long blk = -1;
     if (row_live && j < a.C) {
-        const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
-        const long bt_idx = (j * a.ratio) / a.cbs;
-        if (j < reach && bt_idx < a.nbt) {
-            const int seq = a.S > 1 ? sp_seq_of_row(a.cu, a.cs, a.S, a.row0 + m) : 0;
-            blk = (long)a.bt[(long)seq * a.btr + bt_idx * a.btc];
+        bool kept = true;
+        if (a.keep) {
+            const uint32_t b = a.bshift >= 0 ? (uint32_t)j >> a.bshift
+                                             : (uint32_t)j / (uint32_t)a.block;
+            kept = (((uint32_t)a.keep[m * a.kr + (long)(b >> 5) * a.kcs] >> (b & 31u)) & 1u) != 0u;
+        }
+        if (kept) {
+            const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
+            const long bt_idx = (j * a.ratio) / a.cbs;
+            if (j < reach && bt_idx < a.nbt) {
+                const int seq = a.S > 1 ? sp_seq_of_row(a.cu, a.cs, a.S, a.row0 + m) : 0;
+                blk = (long)a.bt[(long)seq * a.btr + bt_idx * a.btc];
+            }
         }
     }
     const bool valid = blk >= 0 && blk < a.nblk;
@@ -588,10 +597,12 @@ extern "C" int r4d_rad_ds41_index_score_fp8(const RadArgs* a, RadStream stream) 
     if (!a || a->n_t < 7 || !a->t) return R4D_NO(RAD_E_INVAL);
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
     const RadTensor &pos = a->t[4], &cu = a->t[5], &sc = a->t[6];
+    const RadTensor* keep = (a->n_t >= 8 && a->t[7].data) ? &a->t[7] : nullptr;
     const long long H     = r4d_geti_or(a, "heads", 0);
     const long long Dm    = r4d_geti_or(a, "dim", 0);
     const long long ratio = r4d_geti_or(a, "ratio", 0);
     const long long part  = r4d_geti_or(a, "row_part", -1);
+    const long long block = r4d_geti_or(a, "block", 0);
     const float wscale    = (float)r4d_getf(a, "wscale", 0.0);
     const int kf          = rad_kvf_parse(r4d_gets(a, "key_format"));
     if (kf != RAD_KVF_E4M3_UE8M0_32 || H != 32 || Dm != 128 || ratio < 1 || ratio > 2)
@@ -609,10 +620,14 @@ extern "C" int r4d_rad_ds41_index_score_fp8(const RadArgs* a, RadStream stream) 
         !r4d_contig(&kc) || bt.rank != 2 || bt.shape[0] < 1 || bt.shape[1] < 1 ||
         r4d_numel(&pos) < q_rows || r4d_numel(&cu) < 2 ||
         sc.rank != 2 || sc.shape[0] < 1 || sc.shape[0] > 48 ||
-        (part < 0 && sc.shape[0] != q_rows) || sc.shape[1] < 1)
+        (part < 0 && sc.shape[0] != q_rows) || sc.shape[1] < 1 ||
+        (keep && (block < 1 || block > INT_MAX || keep->rank != 2 ||
+                  keep->shape[0] != sc.shape[0] ||
+                  keep->shape[1] != sp_keep_words(sc.shape[1], block))))
         return R4D_NO(RAD_E_SHAPE);
     if (q.dtype != RAD_BF16 || w.dtype != RAD_BF16 || kc.dtype != RAD_F8E4M3 ||
-        bt.dtype != RAD_I32 || pos.dtype != RAD_I32 || cu.dtype != RAD_I32 || sc.dtype != RAD_F32)
+        bt.dtype != RAD_I32 || pos.dtype != RAD_I32 || cu.dtype != RAD_I32 || sc.dtype != RAD_F32 ||
+        (keep && keep->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
 
     const long ps = sp_lin_stride(pos), cs = sp_lin_stride(cu);
@@ -635,6 +650,7 @@ extern "C" int r4d_rad_ds41_index_score_fp8(const RadArgs* a, RadStream stream) 
     s.bt     = (const int*)bt.data;
     s.pos    = (const int*)pos.data + r0 * ps;
     s.cu     = (const int*)cu.data;
+    s.keep   = keep ? (const int*)keep->data : nullptr;
     s.sc     = (float*)sc.data;
     s.row0   = row0;
     s.qr     = (long)q_ld;
@@ -645,6 +661,8 @@ extern "C" int r4d_rad_ds41_index_score_fp8(const RadArgs* a, RadStream stream) 
     s.nblk   = (long)kc.shape[0];
     s.ps     = ps;
     s.cs     = cs;
+    s.kr     = keep ? (long)keep->stride[0] : 0;
+    s.kcs    = keep ? (long)keep->stride[1] : 0;
     s.sr     = (long)sc.stride[0];
     s.scs    = (long)sc.stride[1];
     s.nbt    = (int)bt.shape[1];
@@ -655,6 +673,10 @@ extern "C" int r4d_rad_ds41_index_score_fp8(const RadArgs* a, RadStream stream) 
     s.ratio  = (int)ratio;
     s.cbs    = (int)kc.shape[2];
     s.slot   = (int)(kslots / ratio);
+    s.block  = keep ? (int)block : 1;
+    s.bshift = -1;
+    for (int sh = 0; sh < 31; ++sh)
+        if ((1LL << sh) == (long long)s.block) s.bshift = sh;
     s.wscale = wscale;
 
     const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);

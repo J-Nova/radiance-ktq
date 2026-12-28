@@ -761,7 +761,58 @@ void test_sparse(const Plugin& pl, hipStream_t stream) {
                 std::fprintf(stderr, "  index_score detail: inf_ok=%d max_e=%.6f\n", (int)inf_ok, max_e);
             check(inf_ok && max_e < 0.05f, "index_score_fp8 matches CPU");
         }
-        std::printf("  [PASS] index_score FP8 streamed 8-key (S=2, ratio=2, cbs=16, chain 0/1)\n");
+        /* Also test ABI 54 optional keep bitmask + block parameter (masked-out blocks -> -inf). */
+        {
+            const int block = 8;
+            const int kw = ((width + block - 1) / block + 31) / 32;
+            std::vector<int32_t> hkeep((size_t)M * kw, 0);
+            for (int m = 0; m < M; ++m) {
+                uint32_t mask = 0u;
+                for (int b = 0; b < (width + block - 1) / block; ++b)
+                    if (((b + m) % 3) != 0) mask |= (1u << (b & 31));
+                hkeep[(size_t)m * kw] = (int32_t)mask;
+            }
+            DevBuf<int32_t> dkeep(hkeep.size());
+            dkeep.upload(hkeep);
+            dsc.zero();
+            RadTensor ts[8] = {
+                make_t2(dq.ptr, RAD_BF16, M, H * D),
+                make_t2(dw.ptr, RAD_BF16, M, H),
+                make_t4(dc.ptr, RAD_F8E4M3, nblk, 1, cbs, slot),
+                make_t2(dbt.ptr, RAD_I32, 2, max_b),
+                make_t1(dpos.ptr, RAD_I32, M),
+                make_t1(dcu.ptr, RAD_I32, 3),
+                make_t2(dsc.ptr, RAD_F32, M, width),
+                make_t2(dkeep.ptr, RAD_I32, M, kw),
+            };
+            RadParam ps[] = {
+                RAD_INT("M", M), RAD_INT("heads", H), RAD_INT("dim", D), RAD_INT("ratio", ratio),
+                RAD_INT("width", width), RAD_F64("wscale", wscale), RAD_STR("dtype", "bf16"),
+                RAD_INT("row_part", 0), RAD_STR("key_format", "e4m3_ue8m0_32"),
+                RAD_INT("block", block), RAD_INT("chain", 1),
+            };
+            RadArgs args{}; args.t = ts; args.n_t = 8; args.p = ps; args.n_p = 11;
+            check(ks->launch(&args, stream) == RAD_OK, "index_score with keep launch ok");
+            HIP_OK(hipStreamSynchronize(stream));
+            auto got = dsc.download();
+            float max_e = 0.0f;
+            bool inf_ok = true;
+            for (int m = 0; m < M; ++m) {
+                for (int j = 0; j < width; ++j) {
+                    const int b = j / block;
+                    const bool kept = (((uint32_t)hkeep[(size_t)m * kw + (b >> 5)] >> (b & 31)) & 1u) != 0u;
+                    const float exp_v = kept ? ref[(size_t)m * width + j] : -std::numeric_limits<float>::infinity();
+                    const float g_v = got[(size_t)m * width + j];
+                    if (std::isinf(exp_v)) {
+                        if (!(std::isinf(g_v) && g_v < 0.0f)) inf_ok = false;
+                    } else {
+                        max_e = std::max(max_e, std::fabs(g_v - exp_v));
+                    }
+                }
+            }
+            check(inf_ok && max_e < 0.05f, "index_score_fp8 with keep matches CPU");
+        }
+        std::printf("  [PASS] index_score FP8 streamed 8-key (S=2, ratio=2, cbs=16, keep/block, chain 0/1)\n");
         std::fflush(stdout);
     }
 

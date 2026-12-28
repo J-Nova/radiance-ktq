@@ -232,7 +232,7 @@ __device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
             for (int t = b0; t < e0; ++t) orow[(long)t * g.op] = 0;
         return;
     }
-    if (read >= g.slots || fac >= g.slots) return;
+    if (read >= g.slots || fac >= g.slots || (g.anchor && read == fac)) return;
 
     const bool warm = !g.init || g.init[s] != 0;
     const int n = g.n;
@@ -373,7 +373,7 @@ __device__ __forceinline__ void gdp_replay_rsplit_body(NemoGdpArgs g) {
     if (e0 <= b0) return;
     const long anc = g.sidx[(long)s * g.is0];
     const long fac = g.sidx[(long)s * g.is0 + 3L * g.is1];
-    if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots) return;
+    if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots || anc == fac) return;
 
     const bool warm = !g.init || g.init[s] != 0;
     const int n = g.n;
@@ -477,7 +477,7 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
             for (int t = b0; t < e0; ++t) orow[(long)t * g.op] = 0;
         return;
     }
-    if (anc >= g.slots || fac >= g.slots) return;
+    if (anc >= g.slots || fac >= g.slots || anc == fac) return;
 
     const bool warm = !g.init || g.init[s] != 0;
     const int n = g.n;
@@ -699,7 +699,7 @@ __device__ __forceinline__ void gdp_update_flat_body(NemoGdpArgs g) {
             for (int t = b0; t < e0; ++t) orow[(long)t * g.op] = 0;
         return;
     }
-    if (read >= g.slots || fac >= g.slots) return;
+    if (read >= g.slots || fac >= g.slots || (g.anchor && read == fac)) return;
 
     const bool warm = !g.init || g.init[s] != 0;
     const int n = g.n;
@@ -843,7 +843,7 @@ __device__ __forceinline__ void gdp_replay_flat_body(NemoGdpArgs g) {
     if (e0 <= b0) return;
     const long anc = g.sidx[(long)s * g.is0];
     const long fac = g.sidx[(long)s * g.is0 + 3L * g.is1];
-    if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots) return;
+    if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots || anc == fac) return;
 
     const bool warm = !g.init || g.init[s] != 0;
     const int n = g.n;
@@ -941,7 +941,7 @@ __device__ __forceinline__ void gdp_anchor_fused_flat_body(NemoGdpArgs g) {
             for (int t = b0; t < e0; ++t) orow[(long)t * g.op] = 0;
         return;
     }
-    if (anc >= g.slots || fac >= g.slots) return;
+    if (anc >= g.slots || fac >= g.slots || anc == fac) return;
 
     const bool warm = !g.init || g.init[s] != 0;
     const int n = g.n;
@@ -1167,7 +1167,7 @@ __device__ __forceinline__ void gdp_update_flat_r32_body(NemoGdpArgs g) {
             for (int t = b0; t < e0; ++t) orow[(long)t * g.op] = 0;
         return;
     }
-    if (read >= g.slots || fac >= g.slots) return;
+    if (read >= g.slots || fac >= g.slots || (g.anchor && read == fac)) return;
 
     const bool warm = !g.init || g.init[s] != 0;
     const int n = g.n;
@@ -1289,7 +1289,7 @@ __device__ __forceinline__ void gdp_replay_flat_r32_body(NemoGdpArgs g) {
     if (e0 <= b0) return;
     const long anc = g.sidx[(long)s * g.is0];
     const long fac = g.sidx[(long)s * g.is0 + 3L * g.is1];
-    if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots) return;
+    if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots || anc == fac) return;
 
     const bool warm = !g.init || g.init[s] != 0;
     const int n = g.n;
@@ -1366,7 +1366,7 @@ __device__ __forceinline__ void gdp_anchor_fused_flat_r32_body(NemoGdpArgs g) {
             for (int t = b0; t < e0; ++t) orow[(long)t * g.op] = 0;
         return;
     }
-    if (anc >= g.slots || fac >= g.slots) return;
+    if (anc >= g.slots || fac >= g.slots || anc == fac) return;
 
     const bool warm = !g.init || g.init[s] != 0;
     const int n = g.n;
@@ -1912,7 +1912,7 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
     [[maybe_unused]] int coff = 0;
     if (!dead) {
         const int slots = LEAN ? trip.slots : ki->slots;
-        bool bad = anc >= slots || ((CHECKED || ki->anchor) && fac >= slots) ||
+        bool bad = anc >= slots || ((CHECKED || ki->anchor) && (fac >= slots || anc == fac)) ||
                    (FUSE_CONV && cslot >= (LEAN ? trip.cslots : ki->cslots));
         if constexpr (FUSE_CONV) {
             coff = hd.acc - 1;
@@ -4513,8 +4513,8 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         if (idx->rank != 2 || idx->shape[0] < N || idx->shape[1] < 1 || !fits_i32(idx->shape[1]))
             return R4D_NO(RAD_E_SHAPE);
         if (!fits_i32(idx->stride[0]) || !fits_i32(idx->stride[1])) return R4D_NO(RAD_E_STRIDE);
-        if ((acc && (r4d_numel(acc) < N || acc->stride[acc->rank - 1] != 1)) ||
-            (init && (r4d_numel(init) < N || init->stride[init->rank - 1] != 1)))
+        if ((acc && (r4d_numel(acc) < N || !r4d_contig(acc))) ||
+            (init && (r4d_numel(init) < N || !r4d_contig(init))))
             return R4D_NO(RAD_E_SHAPE);
 
         const long long conv_dim = H * K + H * n * K + H * n * V;
@@ -4772,8 +4772,8 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         !al16(st->data))
         return R4D_NO(RAD_E_STRIDE);
     if (idx->rank != 2 || idx->shape[0] < N || idx->shape[1] < 1) return R4D_NO(RAD_E_SHAPE);
-    if ((acc && (r4d_numel(acc) < N || acc->stride[acc->rank - 1] != 1)) ||
-        (init && (r4d_numel(init) < N || init->stride[init->rank - 1] != 1)))
+    if ((acc && (r4d_numel(acc) < N || !r4d_contig(acc))) ||
+        (init && (r4d_numel(init) < N || !r4d_contig(init))))
         return R4D_NO(RAD_E_SHAPE);
 
     g.q = (const uint16_t*)q->data;  g.k = (const uint16_t*)k->data;

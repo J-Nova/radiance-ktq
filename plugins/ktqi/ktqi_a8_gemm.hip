@@ -62,15 +62,16 @@ extern "C" int ktqi_a8_gemm(const KtqiA8Args* a, void* stream) {
   p.sa_ms = a->a_ld ? (uint64_t)a->sa_ms : (uint64_t)a->M * (a->K / 128);
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);
-  if (gn > 65535u) return RAD_E_SHAPE;
+  const uint64_t total = (uint64_t)gm128 * (uint64_t)gn;
+  if (total == 0ull || total > 0x7FFFFFFFull) return RAD_E_SHAPE;
+  p.gm = gm128;
   p.gn = gn;
   const bool ch = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
   void* args[] = {&p};
-  // Always dispatch the 8-wave PWA=2 kernel (0 VGPR spills) to avoid the gfx1201 CWSR preemption
-  // fault seen on 4-wave PWA=1 >192-VGPR kernels (same fix as ktqi_fp8_gemm.hip in PR #628/#643).
-  unsigned gn_pad = cliff_rows(gn, gm128, kPWaves);
-  if (gn_pad > 65535u) gn_pad = gn;
-  const dim3 grid(gm128, gn_pad);
+  // Always dispatch the 8-wave PWA=2 kernel on a 1D grid (0 VGPR spills, zero ttmp7/blockIdx.y)
+  // to avoid gfx1201 CWSR preemption and TTMP7 2D-grid faults (Radiance 2.14.0 parity).
+  const unsigned grid_x = cliff_rows((unsigned)total, 1u, kPWaves);
+  const dim3 grid(grid_x, 1u, 1u);
   const void* fn128 = ch ? (const void*)ktqi_a8_gemm_kernel<r4dchain>
                          : (const void*)ktqi_a8_gemm_kernel<R4dUnchained>;
   return hipLaunchKernel(fn128, grid, dim3(kPWaves * kWave), args, 0, (hipStream_t)stream) ==

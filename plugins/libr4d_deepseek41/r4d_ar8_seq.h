@@ -75,7 +75,7 @@ __device__ __forceinline__ void r4d_ar8_seq_take_nbt(unsigned int* __restrict__ 
 
 __device__ __forceinline__ void r4d_ar8_drain(int drain) {
     if (drain == 1) __threadfence_system();
-    else if (drain == 3) {
+    else {
 #if defined(__GFX12__)
         asm volatile("s_wait_storecnt 0x0" ::: "memory");
 #else
