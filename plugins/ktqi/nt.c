@@ -946,20 +946,26 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     const int i8v_act = (cb == KTQI_CB_MAD && act_a8g128(a)) ||
                         ((cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) && act_i8g128(a));
     /* Keep T <= 17 (single-stream DFlash2 16-node verify tree) lossless FP16 on i8g128;
-     * start 1-pass int8_verify at T >= 18 for multi-sequence concurrency. */
+     * start 1-pass int8_verify at T >= 18 for multi-sequence concurrency.
+     * On mad a8g128, extend nt_pass_i8 up to KTQI_I8V_MAX_ROWS (224) to avoid two-pass wdec8
+     * HBM write+read at L = 129..224; on i8g128 keep KTQI_KS_MAX_ROWS (128) so M >= 129 takes
+     * 1-pass gemmd in a8_launch. */
     const int64_t i8v_min = act_a8g128(a) ? (int64_t)KTQI_AQ_I8V_MIN_ROWS
                                           : (int64_t)(KTQI_AQ_I8V_MIN_ROWS + 1);
+    const int64_t i8v_hi = (cb == KTQI_CB_MAD && act_a8g128(a))
+                               ? (ktqi_pins[KTQI_PIN_A8_MIN_ROWS] > 0 ? (a8_min_rows() - 1) : KTQI_I8V_MAX_ROWS)
+                               : (int64_t)KTQI_KS_MAX_ROWS;
     const int i8v_band = int8_verify_on(a) && i8v_act && !q.r16 &&
-                         q.g.T >= i8v_min && q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
+                         q.g.T >= i8v_min && q.g.T <= i8v_hi && !q.cnt;
     const int aq_f16 = aq_on && aq->dtype == RAD_F16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
                        (kind == KTQ_ACT_F16 ||
                         (act_is_twopass(kind) && q.g.T < twopass_min_rows(kind) && !i8v_band) ||
                         (!act_is_twopass(kind) && q.g.T < a8_min_rows() && !i8v_band));
     /* version 4: a mad a8g128 launch of 1 .. KTQI_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && !aq_f16 && cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
-    /* INT8 VERIFY: from KTQI_AQ_I8V_MIN_ROWS rows below the two-pass/A8 threshold aq is the int8 form, read by nt_pass_i8 */
+    /* INT8 VERIFY: from i8v_min up to i8v_hi aq is the int8 form, read by nt_pass_i8 */
     const int aq_i8 = aq_on && !aq_f16 && !aq_xb && i8v_band &&
-                      ((cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T < a8_min_rows()) ||
+                      ((cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G) ||
                        ((cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) && kind == KTQ_ACT_I8G && q.g.T < twopass_min_rows(kind)));
     const int aq_twopass_i8 = aq_on && !aq_f16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
                               kind == KTQ_ACT_I8G && q.g.T >= twopass_min_rows(kind) && !q.r16 && !q.cnt;
@@ -1028,7 +1034,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
                 return fp8_launch(a, s);
             }
         } else {
-            if (q.g.T >= a8_min_rows() && !q.r16 && !q.cnt) return a8_launch(a, s);
+            if (q.g.T >= a8_min_rows() && !q.r16 && !q.cnt && !(i8v_band && cb == KTQI_CB_MAD)) return a8_launch(a, s);
         }
         if (q.r16 && a->scratch_bytes < region_bytes(q.g.T, q.g.cls[0].cols)) {
             /* R16 weights have no A8 tile store, so launches at or above a8_min_rows() take nt_pass.

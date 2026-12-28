@@ -23,6 +23,9 @@ extern "C" {
  * of KTQR4D_NT_MT tiles: the speculative verify's rows, up to the A8 path's threshold) */
 #define KTQI_KS_MAX_ROWS 128
 #define KTQI_KS_SLAB_ROWS 64   /* the staged-slab form's rows a workgroup (16 KTQR4D_NT_MT, ktqi_nt.hip.h) */
+/* Upper row bound for INT8 VERIFY (nt_pass_i8 BM=128): at M=129..224 streaming compressed weights twice
+ * (gy=2, skipping empty 16-row tiles) beats two-pass wdec8 HBM write+read by 6..17% on RDNA 4. */
+#define KTQI_I8V_MAX_ROWS 224
 
 typedef struct KtqiGemm {
     Ktqr4dDenseGemm g; /* cls[0] the weight: codes = the record in tile order (k-major, nt.c's relayout) */

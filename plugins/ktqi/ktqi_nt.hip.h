@@ -1637,12 +1637,11 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   // to avoid streaming and decoding weights twice per step (disable F16 BM=128 via KTQI_F16_BM128=0).
   const bool i8 = qa->i8 && npw == 2 && rg == 1 && mt >= 2 && mt <= 4;
   if (qa->i8x && !i8) return RAD_E_SHAPE;   // a producer's int8 rows: no bf16 rows to fall back on
-  const bool i8_bm128 = i8 && a->T > 64 && a->T <= 128;
-  // On F16 nt_pass at 65..128 rows, BM=128 (NPW=1, MT=8) wins on unsplit wide vocab heads (ksn==1),
-  // short-K projections (K <= 3072), and high-rate / cub weights (where streaming + decoding weights
-  // twice across two BM=64 slabs costs far more than 2-WG/CU occupancy), while low-rate K-split mad
-  // shapes (ksn > 1, K > 3072, m < 72) keep BM=64 (NPW=2, MT=4).
-  const bool f16_bm128 = !i8 && npw == 2 && rg == 1 && a->T > 64 && a->T <= 128 &&
+  const bool i8_bm128 = i8 && a->T > 64;
+  // On F16 nt_pass, BM=128 (NPW=1, MT=8) runs 8 unconditional FP16 tiles, so BM=64 (MT=3, gy=2, 6 tiles,
+  // 4 waves/WG) wins at T = 65..96 (-8..11% on cub f16), while BM=128 wins at T = 97..128 on unsplit wide
+  // vocab heads (ksn<=1), short-K projections (K <= 3072), and high-rate / cub weights.
+  const bool f16_bm128 = !i8 && npw == 2 && rg == 1 && a->T > 96 && a->T <= 128 &&
                          ktqi_f16_bm128_on() &&
                          (qa->ksn <= 1 || K <= 3072 || R::CBV == KTQI_DEV_CB_CUB || qa->m >= 72);
   const int eff_npw = (i8_bm128 || f16_bm128) ? 1 : npw;

@@ -968,7 +968,9 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   KtqiA8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&p, &q, &ctl};
-  if (gm128 * gn < 64u) {
+  /* At M <= 192, 64x128 (gm64 <= 3 -> 192 padded rows) eliminates 25% wasted WMMAs and balances
+   * CU waves over 128x128 (gm128 = 2 -> 256 padded rows, -5.4..6.3% on gfx1201). */
+  if (gm128 * gn < 64u || a->M <= 192) {
     const unsigned gm64 = (unsigned)((a->M + 63) / 64);
     unsigned gn_pad = ktqi_cliff_rows(gn, gm64, kPWW);
     if (gn_pad > 65535u) gn_pad = gn;
