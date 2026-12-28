@@ -1567,7 +1567,8 @@ __device__ __forceinline__ void nemo_gemm_8a8_prefill_body(
     const uint32_t m_blks = (M + kBM - 1u) / kBM;
     const uint32_t n_blks = N / kPfBN;
     const uint32_t total_blks = m_blks * n_blks;
-    const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+    /* Pure 1D grid (blockIdx.x / ttmp9 only) to match Radiance 2.14.0 gfx12 TTMP7 2D-grid fix. */
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
     if (lin >= total_blks) return;
 
     const uint32_t tid  = threadIdx.x;
@@ -1584,12 +1585,9 @@ __device__ __forceinline__ void nemo_gemm_8a8_prefill_body(
         const uint32_t gm    = min(m_blks - first, kGrpM);
         bm = first + r % gm;
         bn = r / gm;
-    } else if (gridDim.y == 1u && n_blks > 1u) {
+    } else {
         bm = lin % m_blks;
         bn = lin / m_blks;
-    } else {
-        bm = blockIdx.x;
-        bn = blockIdx.y;
     }
     bm = __builtin_amdgcn_readfirstlane(bm);
     bn = __builtin_amdgcn_readfirstlane(bn);

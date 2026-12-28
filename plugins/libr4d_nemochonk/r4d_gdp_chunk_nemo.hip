@@ -1911,7 +1911,7 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_SHAPE);
     if (!chunk_fits_i32(idx->stride[0]) || !chunk_fits_i32(idx->stride[1]))
         return R4D_NO(RAD_E_STRIDE);
-    if (init && (r4d_numel(init) < N || init->stride[init->rank - 1] != 1))
+    if (init && (r4d_numel(init) < N || !r4d_contig(init)))
         return R4D_NO(RAD_E_SHAPE);
 
     const GdpScrLayout L = gdp_scr_layout(H, T, n);

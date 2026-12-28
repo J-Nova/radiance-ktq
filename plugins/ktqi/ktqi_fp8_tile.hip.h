@@ -158,6 +158,7 @@ struct Tile {
     uint64_t a_ld, a_ms, sa_ld, sa_ms;
     uint32_t M, K, N;
     uint32_t c0, nc;
+    uint32_t gm;
     uint32_t gn;
     uint32_t mats;
     uint32_t y_pitch;
@@ -212,21 +213,26 @@ static __host__ __device__ __forceinline__ uint32_t fp8_group_m(uint32_t K, uint
     return gm < kGroupM ? kGroupM : (gm > 32u ? 32u : gm);
 }
 
-__device__ __forceinline__ void raster(uint32_t bx, uint32_t by, uint32_t& bm, uint32_t& bn,
-                                       uint32_t gn, uint32_t group_m = kGroupM) {
+// Pure 1D grid (blockIdx.x / ttmp9 only) to match Radiance 2.14.0's gfx12 TTMP7 2D-grid fix.
+// Returns false for cliff-padding blocks past gm_total * gn.
+__device__ __forceinline__ bool raster1d(uint32_t& bm, uint32_t& bn, uint32_t gm_total,
+                                         uint32_t gn, uint32_t group_m = kGroupM) {
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    if (lin >= gm_total * gn) return false;
     const uint32_t gm_cap = __builtin_amdgcn_readfirstlane(group_m >= 1u ? group_m : kGroupM);
-    bm = bx;
-    bn = by;
-    if (gridDim.x > gm_cap) {
+    if (gm_total > gm_cap) {
         const uint32_t per = gm_cap * gn;
-        const uint32_t lin = by * gridDim.x + bx;
         const uint32_t first = (lin / per) * gm_cap, r = lin % per;
-        const uint32_t gm = min(gridDim.x - first, gm_cap);
+        const uint32_t gm = min(gm_total - first, gm_cap);
         bm = first + r % gm;
         bn = r / gm;
+    } else {
+        bm = lin % gm_total;
+        bn = lin / gm_total;
     }
     bm = __builtin_amdgcn_readfirstlane(bm);
     bn = __builtin_amdgcn_readfirstlane(bn);
+    return true;
 }
 
 template <uint32_t V>
@@ -542,13 +548,8 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
 
 template <uint32_t PWA = kPWA, bool I8 = false>
 __device__ __forceinline__ void ktq_fp8_body(const Tile& p) {
-    uint32_t bx = blockIdx.x, by = blockIdx.y;
-#ifdef __HIP_DEVICE_COMPILE__
-    asm volatile("" : "+s"(bx), "+s"(by));
-#endif
-    if (by >= p.gn) return;
     uint32_t bm, bn;
-    raster(bx, by, bm, bn, p.gn, p.group_m);
+    if (!raster1d(bm, bn, p.gm, p.gn, p.group_m)) return;
     ktq_fp8_body_at<PWA, I8>(p, bm, bn);
 }
 

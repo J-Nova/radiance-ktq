@@ -182,8 +182,10 @@ extern "C" int r4d_shape_ds41_index_score(const RadParam* p, int n_p, int opd, R
     const int64_t Dm    = sh_pint(p, n_p, "dim");
     const int64_t ratio = sh_pint(p, n_p, "ratio", 1);
     const int64_t W     = sh_pint(p, n_p, "width");
+    const int64_t block = sh_pint(p, n_p, "block", 8);
     const int kf        = rad_kvf_parse(sh_pstr(p, n_p, "key_format"));
-    if (M <= 0 || H <= 0 || Dm <= 0 || ratio <= 0 || W <= 0) return RAD_E_SHAPE;
+    if (M <= 0 || H <= 0 || Dm <= 0 || ratio <= 0 || W <= 0 || block <= 0) return RAD_E_SHAPE;
+    const int64_t kw    = ((W + block - 1) / block + 31) / 32;
     switch (opd) {
         case 0: set2d(out, RAD_BF16, M, H * Dm); return RAD_OK;
         case 1: set2d(out, RAD_BF16, M, H); return RAD_OK;
@@ -198,6 +200,7 @@ extern "C" int r4d_shape_ds41_index_score(const RadParam* p, int n_p, int opd, R
         case 4: set1d(out, RAD_I32, M); return RAD_OK;
         case 5: set1d(out, RAD_I32, 2); return RAD_OK;
         case 6: set2d(out, RAD_F32, M, W); return RAD_OK;
+        case 7: set2d(out, RAD_I32, M, kw); return RAD_OK;
         default: return RAD_E_SHAPE;
     }
 }

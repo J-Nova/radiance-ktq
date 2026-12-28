@@ -251,7 +251,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
     }
     r4d_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)bk, sq);
     if (drain == 1) __threadfence_system();
-    else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    else asm volatile("s_wait_storecnt 0x0" ::: "memory");
     __syncthreads();
     if (tid == 0) {
         if (drain == 2) __threadfence_system();

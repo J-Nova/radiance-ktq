@@ -859,10 +859,9 @@ extern "C" int ktqi_a8_wdec8(const KtqiA8Args* a, void* stream) {
 // branches leave the compiler no thread-0 path to split off.
 template <class R, uint32_t PWA>
 static __device__ __forceinline__ void ktqi_a8_gemmd_body(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
-  if (blockIdx.y >= p.gn) return;
   constexpr int kWaves = (int)(PWA * ktqi_8a8::kPWW);
   uint32_t bm, bn;
-  ktqi_8a8::raster(bm, bn, p.gn, p.group_m);
+  if (!ktqi_8a8::raster1d(bm, bn, p.gm, p.gn, p.group_m)) return;
   unsigned* const c = ctl + 3u * bn;
   __shared__ unsigned s_v;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
@@ -892,7 +891,7 @@ static __device__ __forceinline__ void ktqi_a8_gemmd_body(ktqi_8a8::Tile p, Ktqi
   __threadfence();   // every wave's acquire: the tile's plane as the decoders wrote it
   ktqi_8a8::ktq_8a8_body_at<PWA>(p, bm, bn);
   __syncthreads();
-  if (threadIdx.x == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
+  if (threadIdx.x == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == p.gm - 1u) {
     __hip_atomic_store(c, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 2, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -957,16 +956,17 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   p.sa_ms = a->a_ld ? (uint64_t)a->sa_ms : (uint64_t)a->M * (a->K / 128);
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);
-  if (gn > 65535u) return RAD_E_SHAPE;
+  const uint64_t total = (uint64_t)gm128 * (uint64_t)gn;
+  if (total == 0ull || total > 0x7FFFFFFFull) return RAD_E_SHAPE;
+  p.gm = gm128;
   p.gn = gn;
   KtqiA8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&p, &q, &ctl};
-  // Always dispatch the 8-wave PWA=2 kernel (0 VGPR spills) to avoid the gfx1201 CWSR preemption
-  // fault seen on 4-wave PWA=1 >192-VGPR kernels (same fix as ktqi_fp8_prep.hip in PR #628/#643).
-  unsigned gn_pad = ktqi_cliff_rows(gn, gm128, kPWaves);
-  if (gn_pad > 65535u) gn_pad = gn;
-  const dim3 grid(gm128, gn_pad);
+  // Always dispatch the 8-wave PWA=2 kernel on a 1D grid (0 VGPR spills, zero ttmp7/blockIdx.y)
+  // to avoid gfx1201 CWSR preemption and TTMP7 2D-grid faults (Radiance 2.14.0 parity).
+  const unsigned grid_x = ktqi_cliff_rows((unsigned)total, 1u, kPWaves);
+  const dim3 grid(grid_x, 1u, 1u);
   return hipLaunchKernel((const void*)ktqi_a8_gemmd_kernel<R>, grid, dim3(kPWaves * kWave), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

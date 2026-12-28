@@ -354,15 +354,37 @@ void test_claims(const std::string& so) {
         /* 8. > 256K (512K / 1M) sparse indexer opd_shape and scratch size checks. */
         if (const RadKernelInfo* k = find_row("ds41_index_score_fp8_fast")) {
             const int64_t W = 1048577;
+            const int64_t blk = 64;
+            const int64_t exp_kw = ((W + blk - 1) / blk + 31) / 32;
             RadParam ps[] = {
                 RAD_INT("M", 48), RAD_INT("heads", 32), RAD_INT("dim", 128), RAD_INT("ratio", 1),
                 RAD_INT("width", W), RAD_F64("wscale", 0.01), RAD_STR("dtype", "bf16"),
-                RAD_STR("key_format", "e4m3_ue8m0_32"),
+                RAD_STR("key_format", "e4m3_ue8m0_32"), RAD_INT("block", blk),
             };
-            RadOpdDesc d_sc{};
-            check(k->opd_shape(ps, 8, 6, &d_sc) == RAD_OK && d_sc.dtype == RAD_F32 &&
+            RadOpdDesc d_sc{}, d_keep{};
+            check(k->opd_shape(ps, 9, 6, &d_sc) == RAD_OK && d_sc.dtype == RAD_F32 &&
                       d_sc.shape[0] == 48 && d_sc.shape[1] == W,
                   "ds41_index_score_fp8_fast opd_shape(1M) score");
+            check(k->opd_shape(ps, 9, 7, &d_keep) == RAD_OK && d_keep.dtype == RAD_I32 &&
+                      d_keep.shape[0] == 48 && d_keep.shape[1] == exp_kw,
+                  "ds41_index_score_fp8_fast opd_shape(1M) keep");
+            bool has_block_param = false, has_keep_opd = false;
+            if (sc_fn && sa_fn) {
+                for (int si = 0; si < sc_fn(); ++si) {
+                    const RadOpSchema* s = sa_fn(si);
+                    if (!s || std::strcmp(s->op, "index_score") != 0) continue;
+                    for (int pi = 0; pi < s->n_params; ++pi)
+                        if (std::strcmp(s->params[pi].key, "block") == 0 &&
+                            s->params[pi].type == RAD_P_INT && s->params[pi].required == 0)
+                            has_block_param = true;
+                    for (int oi = 0; oi < s->n_operands; ++oi)
+                        if (std::strcmp(s->operands[oi].name, "keep") == 0 &&
+                            s->operands[oi].role == RAD_OPD_IN && s->operands[oi].optional == 1)
+                            has_keep_opd = true;
+                }
+            }
+            check(has_block_param && has_keep_opd,
+                  "index_score schema exposes ABI 54 optional block param and keep operand");
         }
         if (const RadKernelInfo* k = find_row("ds41_index_topk_512_fast")) {
             const int64_t W = 1048577;
