@@ -1625,7 +1625,10 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.mtp_moe_shape, mc, m.mtp_moe_wire,
                                    Ml5Mtp::kPre,
                                    m.mtp_moe_is_probed ? &m.mtp_moe_probed : nullptr));
-    m.mtp.join_ahead.declare(b, g, m.mtp_moe.fc1, m.mtp.ahead_off);
+    /* Do not issue join_ahead (mtp.blk.72.ffn_latent_in.weight, 2.25 MiB) via r4dchain_prefetch:
+     * it overlaps mqa_sparse_h256_kernel + attn_output + mtp_ar_join on lane 0 and triggers the
+     * deterministic device-1 bit-44 GPU memory fault tracked in Issue #672. */
+    m.mtp.join_ahead.declare(b, g, m.mtp_moe.fc1, /*off=*/true);
     m.mtp_moe.fc2_ahead.declare(b, g, m.mtp_moe.fc2, m.mtp.ahead_off);
     const bool can_fuse_head_ar = (g.world > 1) && m.mtp_moe.shared.sharded;
     RAD_ARCH_TRY(m.mtp.declare_head(b, m.mtp_moe.fc2_sharded, can_fuse_head_ar));

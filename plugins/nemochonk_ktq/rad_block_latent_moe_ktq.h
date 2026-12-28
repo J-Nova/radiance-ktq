@@ -1516,7 +1516,10 @@ private:
         if (batch) moe.step(c, batch, sop);
         else       moe.step_rows(c, T, nullptr, nullptr, nullptr, sop);
         if (tap_n > 0) lat_tap_capture_route_and_write(c, tap_n);
-        if (op_lat_gather_ar && moe.gather_lat_ar_takes(T)) {
+        const bool has_lat_gather_ar = op_lat_gather_ar && moe.gather_lat_ar_takes(T);
+        const bool has_lat_ar = !has_lat_gather_ar && (op_lat_ar || ln_takes_ar(T));
+        if (has_lat_gather_ar || has_lat_ar) fc2_ahead.step(c, T);
+        if (has_lat_gather_ar) {
             RAD_ISSUE_N(c, op_lat_gather_ar, T,
                         brows(w.moe.edn, T * s.top_k),
                         brows(w.moe.ew, T),
@@ -1530,7 +1533,6 @@ private:
                 RAD_ISSUE_N(c, op_lat_ar, T * s.latent, brows(w.lat.x, T), RAD_NONE);
             step_ln_nq(c, T);
         }
-        fc2_ahead.step(c, T);
         fc2.step(c, w.ln, w.out, T);
         if (op_fc2_ar) RAD_ISSUE_N(c, op_fc2_ar, T * s.embd, brows(w.out, T), RAD_NONE);
         if (use_side) sd.flush();

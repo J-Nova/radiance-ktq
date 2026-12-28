@@ -2957,6 +2957,8 @@ void test_finding_b_mtp_seq_ffn_x_and_liveness() {
         assert(has_buf(jo->writes, m.act.x));
         /* Chronological liveness: join AR/fused op declared strictly AFTER mtp_sdsa.wo. */
         assert(join_op > m.mtp_sdsa.wo.op);
+        /* Issue #672: join_ahead must stay disabled on MTP to avoid the device-1 bit-44 fault. */
+        assert(m.mtp.join_ahead.op == 0);
 
         if (world == 4) {
             assert(m.mtp_sdsa.op_ar == 0);
@@ -3005,14 +3007,24 @@ void test_finding_b_mtp_seq_ffn_x_and_liveness() {
         nemochonk_ktq::step(&c, &batch);
         assert(c.step_fail.empty());
         bool saw_join = false;
-        for (const auto& is : c.issues) {
+        int idx_fc2_ahead = -1, idx_lat_ar = -1, idx_fc2 = -1;
+        for (int ii = 0; ii < (int)c.issues.size(); ++ii) {
+            const auto& is = c.issues[(size_t)ii];
             if (is.op == join_op) {
                 saw_join = true;
                 assert(is.opd.size() == 8);
                 assert(is.opd[7].kind == RAD_OPK_BUF && is.opd[7].handle == m.act.x);
             }
+            if (m.mtp_moe.fc2_ahead.op && is.op == m.mtp_moe.fc2_ahead.op && idx_fc2_ahead < 0)
+                idx_fc2_ahead = ii;
+            if ((is.op == m.mtp_moe.op_lat_gather_ar || is.op == m.mtp_moe.op_lat_ar) && idx_lat_ar < 0)
+                idx_lat_ar = ii;
+            if (is.op == m.mtp_moe.fc2.op && idx_fc2 < 0)
+                idx_fc2 = ii;
         }
         assert(saw_join);
+        if (idx_fc2_ahead >= 0 && idx_lat_ar >= 0) assert(idx_fc2_ahead < idx_lat_ar);
+        if (idx_fc2_ahead >= 0 && idx_fc2 >= 0) assert(idx_fc2_ahead < idx_fc2);
         assert(report_lint(lint_step(b, { &c })) == 0);
     }
 
