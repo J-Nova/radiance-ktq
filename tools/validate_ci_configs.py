@@ -205,8 +205,9 @@ ALLOWED_MEMORY_KEYS = {
 }
 
 ALLOWED_MODEL_KEYS = {
-    "aliases", "aligner", "autodiagnose", "busy-prefill-chunk", "calib-corpus", "calib-dir",
-    "calib-layers", "cards", "chat-template-kwargs", "checkpoint-dir",
+    "aliases", "aligner", "autodiagnose", "balance", "busy-prefill-chunk", "calib-corpus",
+    "calib-dir", "calib-layers", "capabilities", "cards", "chat-template-kwargs",
+    "checkpoint-dir",
     "checkpoint-draft-window", "checkpoint-dtype", "checkpoint-interval",
     "checkpoint-io", "checkpoint-policy", "checkpoint-slots",
     "checkpoint-staging-slots", "control-vector",
@@ -215,7 +216,7 @@ ALLOWED_MODEL_KEYS = {
     "default-max-tokens", "deterministic", "diagnose", "diagnose-baseline",
     "diagnose-concurrency", "diagnose-corpus", "diagnose-prefill",
     "diagnose-runs", "diagnose-tokens", "draft-coupling", "draft-depth",
-    "draft-depth-lag", "draft-depth-load", "draft-depth-load-calib",
+    "draft-depth-lag", "draft-depth-lawless", "draft-depth-load", "draft-depth-load-calib",
     "draft-depth-load-from", "draft-depth-load-jump-ms",
     "draft-depth-load-late", "draft-depth-load-min", "draft-depth-load-round-ms",
     "draft-depth-load-row-ms", "draft-depth-load-tok-ms", "draft-depth-max",
@@ -228,7 +229,7 @@ ALLOWED_MODEL_KEYS = {
     "dry-multiplier", "dry-penalty-last-n", "dry-sequence-breakers",
     "dspark-walk", "embedding-placement", "expert-pin-top", "expert-profile",
     "expert-split", "expert-stats", "flex", "frequency-penalty",
-    "generation-config", "handoff-min-tokens", "handoff-mixed-quant",
+    "generation-config", "grammar-mask-mib", "handoff-min-tokens", "handoff-mixed-quant",
     "handoff-p2p-mib", "handoff-pool-mib", "host-pool-mib",
     "image-gen-max-pixels", "image-gen-max-refs", "image-max-pixels",
     "image-min-pixels", "image-tokens", "keep-token", "kld-corpus", "kld-lora",
@@ -242,14 +243,15 @@ ALLOWED_MODEL_KEYS = {
     "model", "model-revision", "ngram-placement", "no-prefix-cache",
     "num-speculative-tokens", "override-chat-template", "p2p", "park",
     "per-card-budget", "pin",
-    "placement", "plugin-options", "pool", "preempt-wait-ms", "prefill-interleave",
+    "placement", "plugin-options", "pool", "pool-spill", "preempt-wait-ms", "prefill-interleave",
     "prefill-model", "prefill-room-gate", "prefill-span", "prefill-span-first",
-    "prefill-span-min", "prefill-span-pass", "prefill-tail-snapshot",
+    "prefill-span-min", "prefill-span-pass", "prefill-staging", "prefill-tail-snapshot",
     "prefix-cache-mib", "prefix-cache-save", "prefix-cache-ttl", "prefix-resume",
-    "presence-penalty", "priority", "profile-ops", "reasoning-effort",
+    "preload", "presence-penalty", "priority", "profile-ops", "reasoning-effort",
     "reasoning-effort-map", "reasoning-format", "repeat-last-n",
-    "repetition-penalty", "rope-scaling", "sched-max-wait-ms", "sched-policy",
-    "shard-attn", "shard-trunk", "spec-ngram", "spec-ngram-max",
+    "repetition-penalty", "reply-snapshot", "request-defaults", "rope-scaling",
+    "sched-max-wait-ms", "sched-policy",
+    "shard-attn", "shard-trunk", "spec-ngram", "spec-ngram-cost", "spec-ngram-max",
     "spec-ngram-min", "state-cache-dtype", "temp", "thinking-token-budget",
     "top-k", "top-p", "tp", "tp-attn-split", "tp-wire", "tp-wire-min-kb",
     "ttl", "typical-p", "video-fps", "video-max-frame-tokens",
@@ -384,8 +386,8 @@ def validate_example_yaml(path: Path) -> list[str]:
             if not isinstance(mcfg, dict):
                 errors.append(f"{path}: models.{model_name} must be a mapping")
                 continue
-            if "model" not in mcfg:
-                errors.append(f"{path}: models.{model_name} is missing required 'model' key")
+            if "model" not in mcfg and "pool" not in mcfg:
+                errors.append(f"{path}: models.{model_name} is missing required 'model' or 'pool' key")
             elif isinstance(mcfg["model"], str):
                 mval = mcfg["model"].strip()
                 if mval.startswith(DISALLOWED_MODEL_PATH_PREFIXES):
