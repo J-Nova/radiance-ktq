@@ -2,6 +2,65 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.14.0-r0.7.15 (2026-12-29)
+
+> **Radiance v2.14.0 (Plugin ABI 54) release:** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Upgrade your Radiance image to `stilldeadcode/radiance:2.14.0` together with this plugin tarball. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
+
+### Highlights
+
+- **Full support for stock Radiance `v2.14.0` (Plugin ABI 54):** Rebuilds and updates all 24 plugins (`11` RDNA 4 kernel libraries, `12` architecture plugins, and `1` quantizer) for `stilldeadcode/radiance:2.14.0`, carrying forward upstream architecture bugfixes across NemoChonk, Hy4.1-flash, DeepSeek-V4.1-Flash, Muse Glimmer, Gemma 4, and Qwen 4.
+- **RDNA 4 `gfx12` TTMP7 2D-grid fault fix across all 64 OOT prefill GEMMs:** Flattens 2D prefill grids to 1D across `ktqi` and `libr4d_nemochonk` to match Radiance `v2.14.0`'s `gfx12` TTMP7 safety fix (`0/64` `ttmp7` hits in binary ISA verification).
+- **Stronger multi-user Muse Glimmer throughput and zero-fault NemoChonk HEPH on `v2.14.0`:** Live two-card BetterBench on Muse Glimmer 1.5 30B `v2.3 m545` gains `+10.4%` at `c=2` and `+5.0%` at `c=4` with parity across decode and `2K..64K` prefill, while NemoChonk-Nano `m382` (HEPH) hits `304.9 tok/s` combined decode, `800.6 tok/s` at `c=8`, and `13,864 tok/s` at `16K` prefill with zero faults.
+- **New community serving presets and 1-bit K-split tuning:** Adds calibrated Muse Glimmer 1.5 30B TP4 and 2xTP2 Native Pool example configs plus a 4-slice `q1` (1-bit) `ktqi` K-split cap from `@goodman-b`, and updates NemoChonk-Nano TP2/TP4 examples to default HEPH `m357`/`m382`.
+
+### Added
+
+- **Radiance `v2.14.0` (Plugin ABI 54) port across build, tooling, and all 24 plugins (PR #684, Closes #682):**
+  - Bumped CMake (`find_package(radiance 54)`), Docker (`Dockerfile.overlay`, `tools/smoke_docker_oot.sh`), CI workflows, manifest/config validators (`tools/generate_plugin_manifest.py`, `tools/validate_ci_configs.py`), and docs (`README.md`, `docs/BUILD.md`, `docs/FEATURE_PARITY.md`) to Radiance `v2.14.0` / ABI 54.
+  - Added `v2.14.0` pool and adaptive draft-depth keys to `tools/validate_ci_configs.py` (`29` examples, `3` workflows, `28` recipes validated).
+- **Calibrated Muse Glimmer TP4 / 2xTP2 Native Pool presets and NemoChonk-Nano HEPH defaults (PRs #675, #680):**
+  - Added `examples/museglimmer-1.5-30b-tp4.yaml` and `examples/museglimmer-1.5-30b-2xtp2.yaml` (`PR #680`, `@goodman-b`).
+  - Updated `examples/nemochonk-nano-tp2-1m.yaml`, `examples/nemochonk-nano-tp2-640k.yaml`, `examples/nemochonk-nano-tp2-fast.yaml`, and `examples/nemochonk-nano-tp4-allvram.yaml` to default HEPH `m357`/`m382` containers and `expert-split: experts` on TP4 (`PR #675`).
+
+### Performance
+
+- **Capped `q1` (1-bit) `ktqi` K-split at 4 slices (PR #679, `@goodman-b`):**
+  - Limited `ktqi` 1-bit (`q1`) K-split to at most 4 slices to avoid over-splitting narrow 1-bit decode GEMMs, backed by 3 host unit tests.
+- **DeepSeek-V4.1 ABI 54 `index_score` `keep`/`block` support and `r4d_cliff_rows` parity (PR #685, Closes #683):**
+  - Extended `libr4d_deepseek41` `index_score` schema, shape checks, and RDNA 4 kernels with ABI 54 `block` and optional `keep:in?` unkept-block skipping (`rad-schemas` `0` disagree vs stock `v2.14.0`), plus host and GPU tests.
+  - Ported `r4d_cliff_rows` grid rounding into `libr4d_qwen4_prefill`.
+
+### Fixed
+
+- **Flattened all 64 OOT prefill GEMM grids for `gfx12` TTMP7 safety and ported `v2.14.0` kernel guards (PR #685, Closes #683):**
+  - Converted 2D prefill launch grids to 1D across all 64 prefill GEMM instances in `plugins/ktqi/` (`a8`/`fp8` `gemm` and `gemmd`) and `plugins/libr4d_nemochonk/` (`nemo_gemm_8a8_prefill`), verified `0/64` `ttmp7` instructions in binary ISA output.
+  - Ported `v2.14.0` safety guards: `read==fac`/`anc==fac` and `!r4d_contig(acc/init)` checks in `libr4d_nemochonk` `r4d_gdp`, and store-drain `else` branches in `libr4d_deepseek41` and `libr4d_hy4flash` all-reduce kernels.
+- **Ported ABI 54 guards and six upstream `v2.14.0` architecture bugfixes (PR #684, Closes #682):**
+  - Wired `gdn_kkt_solve` `head_ratio` in `qwen35_ktq` and `qwen4_ktq`, added `rad_build_slot < 0` guards in `nemochonk_ktq`, `nemotron35_decision_ktq`, and `nemotron35_embed_ktq`, added `RAD_OP_OPT` / `rad_decl_op_optional` on optional MoE ops in `rad_block_moe_q_ktq.h`, and synced `dflash_meta_geti("block_size")`, `top_w <= 0` fallback, and `(uint32_t)RAD_F32` in `rad_block_dflash2_ktq.h`.
+  - Ported six upstream `v2.14.0` arch fixes: `nemochonk_ktq` `<rad_gdp_anchor.h>` (`tmax=14`), `hyv4flash` drop stale `!l.j_mid` guard before `kv_stage_next()`, `deepseek41_ktq` `Ds41Vision::present(meta)`, `museglimmer_ktq` `rad_ctx_draft_head(ctx)` and short `layer_types` refusal, `gemma4_ktq` `meta_text_geti(..., "draft.")`, and `qwen4_ktq` `num_mtp_layers` fallback.
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.14.0` SDK (Plugin ABI 54, `gfx1201`, `/opt/rocm-repeatable` LLVM 24 `RAD_HIP_VOPD_REPEATABLE=ON`):**
+  - `24/24` shipped OOT plugins + `59/59` (`100%`) `ctest -L host` suites + `104/104` Python tool tests pass; `tools/lint_repo.py --privacy` (`566` files) and `tools/validate_ci_configs.py` (`29` examples, `3` workflows, `28` recipes) clean; `rad-info --plugins` (`24/24` OOT plugins loaded, `0` errors) and `rad-schemas` (`159` shared ops across all `11` kernel plugins vs stock `v2.14.0`, `0` disagree).
+  - `tools/spill_audit_oot.py --check --check-scratch --check-waterfall`: `0` spills / `0` private scratch / `0` waterfalls across all `10` pure OOT kernel binaries (`3,384` `ktqi.so`, `441` `ktqi_heph.so`, `993` `libr4d_nemochonk.so`, `616` `libr4d_gemma4.so`, `410` `libr4d_qwen4moe.so`, `266` `libr4d_museglimmer.so`, `244` `libr4d_deepseek41.so`, `48` `libr4d_bailing.so`, `18` `libr4d_ricursive.so`, `10` `libr4d_qwen4_prefill.so`; `libr4d_hy4flash.so` retains only the pre-existing Clang 24 `ar_ihc_junction` SGPR spills).
+  - `tools/chain_scalar_audit_oot.py --check`: `3,363` chained kernels, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire; TTMP7 ISA check `0/64` across all `64` prefill GEMMs.
+  - `tools/radisa_audit_oot.py`: full 11-binary `gfx1201` suite (`7,165` kernels, `31,723,599/31,723,599` instructions decoded, `0` errors, `0` incomplete; `9/11` binaries `0` warnings).
+- **Live RDNA 4 (`gfx1201`) GPU suites and BetterBench `26.12.2.2` verification (`stilldeadcode/radiance:2.14.0`, `2x R9700`, `230 W`):**
+  - `19/19` (`100%`) `ctest -L gpu` suites pass (`1,299.7s`, including `ktqi_heph_gpu_test`, `libr4d_nemochonk_gpu_test`, `libr4d_deepseek41_gpu_test`, `libr4d_museglimmer_gpu_test`, `ktqi_rerank`, `ktqi_moe`, `ktqi_twopass`).
+  - Muse Glimmer 1.5 30B `v2.3 m545` TP2 (`1M`, `i8` KV, `tp-wire: exact`, `draft-verify: traversal`, `0` errors): `179.3 tok/s` combined decode (`TTFT p50 133 ms`, `update p99 29.6 ms`), `c=1/2/4/8` `164.4 / 282.5 / 366.3 / 411.3 tok/s` (`+2.4% / +10.4% / +5.0%` at `c=1..4` vs `r0.7.13`), `2K..64K` prefill `3,764 / 4,173 / 4,287 / 4,187 / 3,961 tok/s`.
+  - Muse Glimmer 1.5 30B `v2.3 m595` TP2 (`1M`, `i8` KV, `tp-wire: exact`, `draft-verify: traversal`, `0` errors): `173.7 tok/s` combined decode (`TTFT p50 137 ms`), `c=1/2/4/8` `152.1 / 258.5 / 337.2 / 400.4 tok/s`, `2K..64K` prefill `3,681 / 4,139 / 4,262 / 4,160 / 3,936 tok/s`.
+  - NemoChonk-Nano-95B `m382` (HEPH) TP2 (`1M`, `fp8` KV, `mtp-kv-fp8: true`, `tp-wire: exact`, `draft-verify: traversal`, `draft-depth: adaptive`, `0` faults / `0` errors): `304.9 tok/s` combined decode (`TTFT p50 38 ms`, `update p99 9.9 ms`), `c=1/2/4/8` `289.8 / 443.9 / 599.2 / 800.6 tok/s`, `2K..64K` prefill `11,470 / 13,411 / 13,864 / 13,859 / 13,732 tok/s`.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.14.0`):**
+  - Verified on `radiance-ktq-2.14.0-r0.7.15-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@goodman-b](https://git.stilldeadco.de/goodman-b): Capped `q1` (1-bit) `ktqi` K-split at 4 slices with host unit tests (PR #679) and contributed calibrated Muse Glimmer 1.5 30B TP4 and 2xTP2 Native Pool serving presets (PR #680).
+- [@keptn42](https://git.stilldeadco.de/keptn42): Ported all 24 plugins, build, tooling, and shared architecture blocks to Radiance `v2.14.0` (Plugin ABI 54) with six upstream architecture bugfixes (PR #684, Closes #682), ported `libr4d_deepseek41` `index_score` `keep`/`block`, `gfx12` TTMP7 1D prefill grids across 64 GEMM instances, and `v2.14.0` kernel safety parity (PR #685, Closes #683), updated NemoChonk-Nano examples to default HEPH `m357`/`m382` (PR #675), verified full host/GPU CTests, ISA/schema audits, and live `v2.14.0` BetterBenches, and packaged `ktq-2.14.0-r0.7.15`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.14...ktq-2.14.0-r0.7.15
+
 ## ktq-2.13.0-r0.7.14 (2026-12-28)
 
 > **Hotfix drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and existing legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion and no YAML changes are required.
