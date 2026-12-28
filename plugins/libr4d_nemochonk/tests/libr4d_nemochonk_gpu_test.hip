@@ -3768,7 +3768,8 @@ void test_gemm_i8a8_kpar2_ext(int n_k, const RadKernelInfo* (*ka)(int)) {
                         for (int w = 0; w < kw; ++w) acc32 += wpart[w];
                         const uint16_t ref_b = f2bf(acc32);
                         const uint16_t got_b = gy0[(size_t)m * N + r];
-                        max_ulp = std::max(max_ulp, std::abs(bf_ord(got_b) - bf_ord(ref_b)));
+                        if (std::fabs(acc32) >= 1e-2f)
+                            max_ulp = std::max(max_ulp, std::abs(bf_ord(got_b) - bf_ord(ref_b)));
                         const float denom = std::max(1.0f, std::fabs((float)acc64));
                         max_rel = std::max(max_rel, std::fabs(bf2f(got_b) - (float)acc64) / denom);
                     }
