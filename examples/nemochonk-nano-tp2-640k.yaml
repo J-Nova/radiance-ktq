@@ -1,16 +1,16 @@
-# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h406) on 2x RDNA 4 32 GiB
-# All-VRAM TP2 Quality Profile (512K context, higher MXFP4 retention, Vision in RAM).
+# mistralai/NemoChonk-Nano-95B-A7B-Preview KTQ-v1 HEPH (m382) on 2x RDNA 4 32 GiB
+# All-VRAM TP2 Max-Quality Full 1M Context Profile (lossless tp-wire=exact, Vision in RAM).
 #
-# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h406.rad (53.07 GiB)
-#   - 24 most-sensitive routed MoE layers kept byte-exact native MXFP4
-#   - 5 least-sensitive routed MoE layers quantized to KTQ-v1 (mad)
-#   - IQ8R int8 trunk + int8 LM head + IQ8R MTP layer 72 + BF16 Pixtral Vision in RAM
-#   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist + exact logit_rerank_i8
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-m382.rad (54.3 GB / 50.56 GiB, 23.1 GiB weights/card)
+#   - 28 routed MoE layers encoded with HEPH trellis MXFP4 (heph.d1/mxfp4/e2s2048, uniform 3.75 bpw)
+#   - GPTQ int8 dense trunk and LM head + BF16 Pixtral Vision in RAM + 98,304-row 2-bit MTP draft head
+#   - Fits up to 1.10M FP8 KV tokens (or 679K BF16 KV tokens) across all sessions on 2x 32 GiB cards
+#   - Replaces legacy h406 (57.0 GB) with lower KL (0.00045 over floor vs 0.00174) and faster decode.
 #
 # Runtime requirement:
-#   Official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.9+:
+#   Official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.10+ (recommended r0.7.13):
 #
-#   docker run --rm --init --network host --group-add 44 --group-add 992 \
+#   docker run --rm --init --network host --group-add $(stat -c %g /dev/kfd) \
 #     --device /dev/kfd --device /dev/dri --ipc host --shm-size=8g \
 #     --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
 #     -v /path/to/ktq-home:/home_oot:ro \
@@ -21,20 +21,21 @@
 #     stilldeadcode/radiance:2.13.0 \
 #     --config /config/radiance.yaml
 #
-# Verified on 2x R9700 (230 W, Radiance v2.12.1 + r0.7.6, BetterBench 26.12.2.2, coupled MTP 1..4):
-#   - Combined b=1 decode: 266.0 tok/s, Concurrency c=8: 706.8 tok/s (108.1 per-req)
-#   - Prefill: 12,452 (8K) / 12,919 (16K) / 12,815 (64K) / 12,171 (128K) tok/s
-#   - Need full 1M (1,048,576) context? Use examples/nemochonk-nano-tp2-1m.yaml (exact) or
-#     examples/nemochonk-nano-tp2-fast.yaml (wht6) with h382.
+# Notes:
+#   - server.kernels is omitted so Radiance auto-loads ktqi_heph, libr4d_nemochonk, ktqi, and stock kernels.
+#   - For exact bf16 KV (up to 679K tokens), set kv-cache-dtype: bf16 and max-model-len: 524288.
 #   - Non-P2P rigs: set p2p: off (host-mailbox AR twins select automatically).
 
 server:
   host: "127.0.0.1"
   port: 8080
 
+memory:
+  gpu-headroom-mib: 64
+
 models:
-  nemochonk-nano-95b-h406:
-    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h406.rad
+  nemochonk-nano-95b-m382:
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-m382.rad
     tp: 2
     p2p: on
     tp-wire: exact
@@ -62,7 +63,7 @@ models:
     prefill-tail-snapshot: off
     checkpoint-slots: 32
     checkpoint-dtype: bf16
-    max-model-len: 524288
+    max-model-len: 1048576
     max-num-seqs: 8
     max-num-batched-tokens: 4096
     temp: 1.0
