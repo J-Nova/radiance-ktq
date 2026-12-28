@@ -1370,7 +1370,7 @@ static void test_fp8() {
             Dev dv, dfv;
             store_weight(RF, wv, pv, &dv);
             store_weight(RF, wv, pf, &dfv);
-            for (int M : { 1, 16, 17, 48, 64, 128 }) {
+            for (int M : { 1, 17, 18, 48, 64, 128 }) {
                 const Run r{M, RAD_BF16, RAD_BF16, 0, false};
                 Xin x;
                 make_x(r, 512, &x);
@@ -1379,7 +1379,7 @@ static void test_fp8() {
                 Out of = launch(RF, pf, wv, dfv, r, x, false);
                 test_pin(KTQI_PIN_T2_OFF, 0);
                 ++n;
-                if (M <= 16) {
+                if (M <= 17) {
                     bad += !expect(ov.rc == RAD_OK && of.rc == RAD_OK && ov.y == of.y,
                                    "F cub i8v K" + rs + " M " + std::to_string(M) + ": exact f16 parity");
                 } else {

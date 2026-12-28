@@ -945,8 +945,12 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
      * (decode, slab, and T2 prefill), and A8 modes in their f16 band below a8_min_rows when not in int8_verify. */
     const int i8v_act = (cb == KTQI_CB_MAD && act_a8g128(a)) ||
                         ((cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) && act_i8g128(a));
+    /* Keep T <= 17 (single-stream DFlash2 16-node verify tree) lossless FP16 on i8g128;
+     * start 1-pass int8_verify at T >= 18 for multi-sequence concurrency. */
+    const int64_t i8v_min = act_a8g128(a) ? (int64_t)KTQI_AQ_I8V_MIN_ROWS
+                                          : (int64_t)(KTQI_AQ_I8V_MIN_ROWS + 1);
     const int i8v_band = int8_verify_on(a) && i8v_act && !q.r16 &&
-                         q.g.T >= KTQI_AQ_I8V_MIN_ROWS && q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
+                         q.g.T >= i8v_min && q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
     const int aq_f16 = aq_on && aq->dtype == RAD_F16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
                        (kind == KTQ_ACT_F16 ||
                         (act_is_twopass(kind) && q.g.T < twopass_min_rows(kind) && !i8v_band) ||
