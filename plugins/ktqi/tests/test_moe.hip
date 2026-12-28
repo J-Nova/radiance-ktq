@@ -1930,9 +1930,8 @@ static void test_down_gather_suite() {
         RNG = 0xD6000000ull ^ (uint64_t)(m * 97 + W * 13 + M * 29 + hc * 7 + (ew_f32 ? 1 : 0) + (with_sh ? 2 : 0) + cb_kind * 41);
         Case c = make_case(m, W, D, ne, k, M, 1, 1, drop_every ? 1 : 0, drop_every, 1);
         c.cb = cb_kind;
-        if (cb_kind == KTQI_CB_CUB) c.h_rot = 0;
         const int64_t T = c.rt.T;
-        set_env_opt("KTQI_MOE_MODE", cb_kind == KTQI_CB_CUB ? "f16" : "i8");
+        set_env_opt("KTQI_MOE_MODE", "i8");
         set_env_opt("KTQI_MOE_FORM", nullptr);
         const DevRun ref_dn = run_dev(c, false, false, nullptr, false);
         if (ref_dn.rc != RAD_OK) { fail(std::string(name) + ": ref down rc"); return; }
@@ -2104,9 +2103,10 @@ static void test_down_gather_suite() {
     run_dng_case("DNG bm128 M256",           72, 1024, 512, 16, 4, 256, true,  true,  true,  4, true,  1.0f, 9);
     // Finalize w32<8> 2048-wave cliff: M=2048, N=768 -> (2048+7)/8 = 256 WGs * 8 waves = 2048 waves -> padded to 257.
     run_dng_case("DNG cliff fin w32 M2048",  48, 256, 768,   8, 2, 2048, true, false, false, 0, true,  1.0f, 5);
-    // KTQI_CB_CUB (K4.5..K8.0) moe_ktq_down_gather for Hy4.1-Flash hc=4 HyperConn + shared expert.
+    // KTQI_CB_CUB (K4.5..K8.0) moe_ktq_down_gather for Hy4.1-Flash hc=4 HyperConn + shared expert (I8 prefill + h_rot=1 + bm128).
     run_dng_case("DNG cub K4.5 hc4 M70",     72, 256, 512,  16, 4,  70, true,  true,  false, 4, true,  1.0f, 0, KTQI_CB_CUB);
     run_dng_case("DNG cub K5.5 hc4 y=0 M129",88, 512, 1024, 16, 4, 129, true,  true,  false, 4, false, 1.0f, 7, KTQI_CB_CUB);
+    run_dng_case("DNG cub K6.0 bm128 M256",  96, 1024, 512, 16, 4, 256, true,  true,  true,  4, true,  1.0f, 9, KTQI_CB_CUB);
 
     set_env_opt("KTQI_MOE_MODE", nullptr);
     std::printf("D down_gather: %ld cases (incl. hc=4, shared, drops, overflow, bit-exact repeat); worst rel_rms y %.3g hc %.3g\n",
@@ -4856,10 +4856,10 @@ static void run_bench() {
 }
 
 static void test_cub_suite() {
-    std::printf("[CUB] testing KTQI_CB_CUB routed MoE (K4.5..K8.0, gated & ungated, decode & prefill, chain=0/1)...\n");
+    std::printf("[CUB] testing KTQI_CB_CUB routed MoE (K4.5..K8.0, gated & ungated, lossless F16 decode & I8 prefill, chain=0/1)...\n");
     for (int m : { 72, 80, 92, 128 }) {
         for (bool ungated : { false, true }) {
-            for (int n_tok : { 1, 8, 48 }) {
+            for (int n_tok : { 1, 8, 48, 128 }) {
                 for (int h_rot : { 0, 1 }) {
                     Case c = make_case(m, 256, 512, 8, 2, n_tok, h_rot, 1, 0, 16, 1, true, ungated);
                     c.cb = KTQI_CB_CUB;
@@ -4871,14 +4871,21 @@ static void test_cub_suite() {
                     const DevRun d0 = run_dev(c, false, false, nullptr, false);
                     if (d0.rc != RAD_OK) {
                         fail(std::string("cub run_dev failed m=") + std::to_string(m) +
-                             " rc=" + std::to_string(d0.rc));
+                             " n_tok=" + std::to_string(n_tok) + " rc=" + std::to_string(d0.rc));
                         continue;
                     }
                     const Err eh = cmp(d0.h, rh, c, c.W, false);
                     const Err ey = cmp(d0.y, ry, c, c.D, true);
+                    /* Decode (n_tok <= 8) stays lossless F16 (<0.004/0.008); prefill (n_tok >= 48) uses
+                     * 1-pass fixed-grid cub->i8 (KTQI_CUB_A8_WS), matching mad I8 prefill tolerance. */
+                    const double h_lim = n_tok <= 8 ? 0.004 : 0.04;
+                    const double y_lim = n_tok <= 8 ? 0.008 : 0.06;
                     if (eh.nbad || ey.nbad || eh.zbad || ey.zbad ||
-                        eh.rel_rms() > 0.004 || ey.rel_rms() > 0.008) {
-                        fail("cub parity mismatch vs moe_ref");
+                        eh.rel_rms() > h_lim || ey.rel_rms() > y_lim) {
+                        fail(std::string("cub parity mismatch vs moe_ref m=") + std::to_string(m) +
+                             " n_tok=" + std::to_string(n_tok) +
+                             " eh=" + std::to_string(eh.rel_rms()) +
+                             " ey=" + std::to_string(ey.rel_rms()));
                     }
                     if (n_tok <= 8) {
                         const DevRun d1 = run_dev(c, false, false, nullptr, true);
@@ -4889,6 +4896,15 @@ static void test_cub_suite() {
                 }
             }
         }
+    }
+    /* Explicit KTQI_MOE_MODE=dot must be refused for cub with RAD_E_UNSUPPORTED. */
+    {
+        set_env_opt("KTQI_MOE_MODE", "dot");
+        Case c = make_case(80, 256, 512, 8, 2, 4, 1);
+        c.cb = KTQI_CB_CUB;
+        const DevRun d = run_dev(c, false, false, nullptr, false);
+        set_env_opt("KTQI_MOE_MODE", nullptr);
+        if (d.rc != RAD_E_UNSUPPORTED) fail("cub dot mode should return RAD_E_UNSUPPORTED");
     }
     /* K4.0 (m=64) cub must be refused with RAD_E_DTYPE. */
     {

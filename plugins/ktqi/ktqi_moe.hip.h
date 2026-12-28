@@ -2742,7 +2742,7 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
           for (int e = 0; e < 8; e++) out[t][j][e] = fmaf(-kRbBiasF, corr[t], out[t][j][e]);
   }
 
-  const float ws = KTQI_A8_WS;
+  const float ws = (R::CBV == KTQI_DEV_CB_CUB) ? KTQI_CUB_A8_WS : KTQI_A8_WS;
 #pragma unroll
   for (int t = 0; t < MT; t++)
     if (t * KTQ_BLOCK < nrows)
