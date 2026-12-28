@@ -1444,6 +1444,7 @@ struct KtqNtPrep {
             use_f16_only = true;
             non_prep = (na8 > 0) || any_other;
             if (any_twopass) hi = std::min<int64_t>(hi, twopass_lim - 1);
+            if (aq_site && aq_site->op) hi = std::min<int64_t>(hi, aq_site->min_rows - 1);
             bool any_suh1 = false;
             for (int i = 0; i < nf16; ++i) {
                 sel_ws[n_sel++] = f16_ws[i];
