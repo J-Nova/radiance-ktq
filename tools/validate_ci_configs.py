@@ -388,7 +388,7 @@ def validate_example_yaml(path: Path) -> list[str]:
                 continue
             if "model" not in mcfg and "pool" not in mcfg:
                 errors.append(f"{path}: models.{model_name} is missing required 'model' or 'pool' key")
-            elif isinstance(mcfg["model"], str):
+            elif isinstance(mcfg.get("model"), str):
                 mval = mcfg["model"].strip()
                 if mval.startswith(DISALLOWED_MODEL_PATH_PREFIXES):
                     errors.append(
