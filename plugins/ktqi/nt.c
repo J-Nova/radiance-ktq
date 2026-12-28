@@ -998,7 +998,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         q.i8_so = np * K - p0 * K + p0 * nkb * 4;
         q.i8_ms = nkb * 4;
         ktqi_wcache_clobber(a->scratch, 0, region_bytes(T, K) + ((q.ksn > 1 && q.part) ? (int64_t)q.ksn * T * q.g.y_cols * 4 : 0));
-        return ktqi_launch_nt_mad(&q, KTQI_NPW, s);
+        return launch_nt(&q, s);
     }
     if (aq_xb) {
         const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
