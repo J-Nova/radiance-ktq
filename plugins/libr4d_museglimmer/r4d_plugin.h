@@ -117,6 +117,9 @@ int r4d_unrelayout_muse_attn_gate_tree_rot(const RadParam* p, int n_p, int opera
                                            const RadEncoding* enc, const int* sel,
                                            const void* src, int64_t src_bytes,
                                            const RadTensor* planes, int n_sel);
+int r4d_layout_muse_ar_sandwich_norm(const RadParam* p, int n_p, int operand,
+                                     const RadEncoding* enc, const int* sel,
+                                     const RadTensor* planes, int n_sel, RadLayout* out);
 int r4d_layout_muse_ar_sandwich_norm_rot(const RadParam* p, int n_p, int operand,
                                          const RadEncoding* enc, const int* sel,
                                          const RadTensor* planes, int n_sel, RadLayout* out);

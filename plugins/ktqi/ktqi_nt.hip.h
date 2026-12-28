@@ -1569,14 +1569,18 @@ static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false, boo
 extern "C" int ktqi_plain_dec_mode(void);
 
 // Plain (not nontemporal) weight loads for an nt_pass launch: on cub (integer and fractional K4.5..K8.0),
-// plain cached loads at T <= 16 share 128-B cache lines across waves and retain leading tiles warmed in
+// plain cached loads at T <= 32 share 128-B cache lines across waves and retain leading tiles warmed in
 // the 64 MiB Infinity Cache by TP decode prefetch_beside (KTQI_PLAIN_DEC=0 restores NT; 2 enables plain
-// loads for all fractional mad rates at T <= 16 as well).
+// loads for all fractional mad rates at T <= 16 as well). Cache-hint only: PL toggles kAux, i.e. the
+// nontemporal aux flag on buffer loads / __builtin_nontemporal_load vs a plain deref (NT_LOAD above);
+// the loaded words, plan decode, and accumulation order are identical, so bits are unchanged. The
+// T <= 32 window covers the verify band (c=8..c=16, T=17..32) that previously fell back to NT while
+// nt_slab_mt re-decoded weights per slab; mad behaviour is untouched (pmode >= 2, T <= 16 below).
 template <class R>
 static bool ktqi_plain_loads(int m, int64_t T) {
   const int pmode = ktqi_plain_dec_mode();
   if constexpr (R::CBV == KTQI_DEV_CB_CUB) {
-    if (pmode > 0 && T <= 16) return true;
+    if (pmode > 0 && T <= 32) return true;
     return R::FRAC && T > 32;
   }
   if (!R::FRAC) return false;

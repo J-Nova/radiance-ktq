@@ -260,6 +260,7 @@ static const RadOperandSpec oMuseArSandwichNorm[] = {
     { "w_post", RAD_OPD_WEIGHT, 0 },
     { "w_pre",  RAD_OPD_WEIGHT, 0 },
     { "h_out",  RAD_OPD_OUT,    0 },
+    { "pf_w",   RAD_OPD_WEIGHT, 1 },  /* Wave 17: optional next-GEMM weight, hop-1 warm */
 };
 
 static const RadParamSpec pMuseSandwichNormRot[] = {
@@ -295,6 +296,7 @@ static const RadOperandSpec oMuseArSandwichNormRot[] = {
     { "s3",     RAD_OPD_WEIGHT, 0 },
     { "aq_out", RAD_OPD_OUT,    0 },
     { "h_out",  RAD_OPD_OUT,    1 },
+    { "pf_w",   RAD_OPD_WEIGHT, 1 },  /* Wave 17: optional next-GEMM weight, hop-1 warm */
 };
 
 /* Matches stock ABI 53 abi/rad_op_schemas.h logit_softcap schema verbatim. */
@@ -438,22 +440,22 @@ static const RadConstraint cMuseSandwichNormRot[] = {
 };
 
 static const RadConstraint cMuseAttnGateGqa16Bf16[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnGateGqa16I8[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cMuseAttnGateGqa8Bf16[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnGateGqa8I8[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -544,32 +546,32 @@ static const RadConstraint cMuseAttnPagedGqa8WinI8[] = {
  * upgrades stock scalar attn_window_h128_gqa16 (and unchained M>64 c=5..8 launches) to chained
  * Split-KV + WMMA kWR=128 (4x less KV cache HBM bandwidth). */
 static const RadConstraint cMuseAttnPagedGqa16BidirBf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnPagedGqa16BidirI8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cMuseAttnPagedGqa8BidirBf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnPagedGqa8BidirI8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cMuseAttnPagedGqa4BidirBf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnPagedGqa4BidirI8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 4),
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 0), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -716,7 +718,7 @@ static const RadKernelInfo kKernels[] = {
     /* 6..9: Trunk chained split-KV attention + fused sigmoid gate (gqa=16 TP1/TP2, gqa=8 TP4) */
     { "muse_attn_paged_gate_h128_gqa16_bf16", "muse_attn_paged_gate", "attn",
       "Chained split-KV paged causal attention + fused sigmoid output gate (gqa=16, bf16 KV)",
-      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..32, bf16 KV",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
       "Closes all 52 trunk chaining drains and eliminates standalone sigmoid_mul at decode/verify",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseAttnGateGqa16Bf16), NOTUNE,
@@ -725,7 +727,7 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged_gate, nullptr, nullptr, 0 },
     { "muse_attn_paged_gate_h128_gqa16_i8", "muse_attn_paged_gate", "attn",
       "Chained split-KV paged causal attention + fused sigmoid output gate (gqa=16, i8 KV)",
-      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..32, i8 KV",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
       "Closes all 52 trunk chaining drains and eliminates standalone sigmoid_mul at decode/verify",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseAttnGateGqa16I8), NOTUNE,
@@ -734,8 +736,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged_gate, nullptr, nullptr, 0 },
     { "muse_attn_paged_gate_h128_gqa8_bf16", "muse_attn_paged_gate", "attn",
       "Chained split-KV paged causal attention + fused sigmoid output gate (gqa=8 TP4, bf16 KV)",
-      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..32, bf16 KV",
-      "Chained split-KV + fused sigmoid gate for TP4 decode/verify up to q_len=32",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "Chained split-KV + fused sigmoid gate for TP4 decode/verify up to q_len=64",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseAttnGateGqa8Bf16), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gate_gqa8_bf16,
@@ -743,8 +745,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged_gate, nullptr, nullptr, 0 },
     { "muse_attn_paged_gate_h128_gqa8_i8", "muse_attn_paged_gate", "attn",
       "Chained split-KV paged causal attention + fused sigmoid output gate (gqa=8 TP4, i8 KV)",
-      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..32, i8 KV",
-      "Chained split-KV + fused sigmoid gate for TP4 decode/verify up to q_len=32",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "Chained split-KV + fused sigmoid gate for TP4 decode/verify up to q_len=64",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseAttnGateGqa8I8), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gate_gqa8_i8,
@@ -983,7 +985,7 @@ static const RadKernelInfo kKernels[] = {
     /* 34..39: DFlash-2 bidirectional (causal=0) drafter attention (gqa=16, gqa=8, gqa=4) */
     { "muse_attn_paged_h128_gqa16_bidir_bf16", "attn_paged", "attn",
       "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=16, bf16 KV)",
-      "head_dim=128, gqa=16, block_size=16, causal=0, window >= 0, q_len 1..32, bf16 KV",
+      "head_dim=128, gqa=16, block_size=16, causal=0, window >= 0, q_len 1..64, bf16 KV",
       "Accelerates DFlash-2 query pass with WMMA 4x KV reuse and full c=1..8 chaining",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
       ROW(cMuseAttnPagedGqa16BidirBf16), NOTUNE,
@@ -992,7 +994,7 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     { "muse_attn_paged_h128_gqa16_bidir_i8", "attn_paged", "attn",
       "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=16, i8 KV)",
-      "head_dim=128, gqa=16, block_size=16, causal=0, window >= 0, q_len 1..32, i8 KV",
+      "head_dim=128, gqa=16, block_size=16, causal=0, window >= 0, q_len 1..64, i8 KV",
       "Accelerates DFlash-2 query pass with WMMA 4x KV reuse and full c=1..8 chaining",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
       ROW(cMuseAttnPagedGqa16BidirI8), NOTUNE,
@@ -1001,7 +1003,7 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     { "muse_attn_paged_h128_gqa8_bidir_bf16", "attn_paged", "attn",
       "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=8 TP4, bf16 KV)",
-      "head_dim=128, gqa=8, block_size=16, causal=0, window >= 0, q_len 1..32, bf16 KV",
+      "head_dim=128, gqa=8, block_size=16, causal=0, window >= 0, q_len 1..64, bf16 KV",
       "Accelerates TP4 DFlash-2 query pass with WMMA 2x KV reuse and full c=1..8 chaining",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA8,
       ROW(cMuseAttnPagedGqa8BidirBf16), NOTUNE,
@@ -1010,7 +1012,7 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     { "muse_attn_paged_h128_gqa8_bidir_i8", "attn_paged", "attn",
       "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=8 TP4, i8 KV)",
-      "head_dim=128, gqa=8, block_size=16, causal=0, window >= 0, q_len 1..32, i8 KV",
+      "head_dim=128, gqa=8, block_size=16, causal=0, window >= 0, q_len 1..64, i8 KV",
       "Accelerates TP4 DFlash-2 query pass with WMMA 2x KV reuse and full c=1..8 chaining",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA8,
       ROW(cMuseAttnPagedGqa8BidirI8), NOTUNE,
@@ -1019,7 +1021,7 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     { "muse_attn_paged_h128_gqa4_bidir_bf16", "attn_paged", "attn",
       "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=4, bf16 KV)",
-      "head_dim=128, gqa=4, block_size=16, causal=0, window >= 0, q_len 1..32, bf16 KV",
+      "head_dim=128, gqa=4, block_size=16, causal=0, window >= 0, q_len 1..64, bf16 KV",
       "Accelerates Glimmer 1.5 30B DFlash-2 (gqa=4 TP1/TP2/TP4) with WMMA 16x KV reuse and c=1..8 chaining",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
       ROW(cMuseAttnPagedGqa4BidirBf16), NOTUNE,
@@ -1028,7 +1030,7 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     { "muse_attn_paged_h128_gqa4_bidir_i8", "attn_paged", "attn",
       "Chained split-KV + WMMA bidirectional drafter attention (head_dim=128, gqa=4, i8 KV)",
-      "head_dim=128, gqa=4, block_size=16, causal=0, window >= 0, q_len 1..32, i8 KV",
+      "head_dim=128, gqa=4, block_size=16, causal=0, window >= 0, q_len 1..64, i8 KV",
       "Accelerates Glimmer 1.5 30B DFlash-2 (gqa=4 TP1/TP2/TP4) with WMMA 16x KV reuse and c=1..8 chaining",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
       ROW(cMuseAttnPagedGqa4BidirI8), NOTUNE,
@@ -1082,7 +1084,8 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseArSandwichNorm), NOTUNE,
       r4d_rad_muse_ar_init, r4d_rad_muse_ar_fini,
-      r4d_rad_muse_ar_sandwich_norm, nullptr, nullptr, nullptr,
+      r4d_rad_muse_ar_sandwich_norm, nullptr,
+      r4d_layout_muse_ar_sandwich_norm, nullptr,
       r4d_shape_muse_ar_sandwich_norm, nullptr, nullptr, 0 },
     { "muse_ar_post_norm_add_4rank_bf16", "muse_ar_post_norm_add", "ar",
       "Chained TP4 collective AR (exact one-shot / two-shot) + post-RMSNorm + residual add",
@@ -1100,7 +1103,8 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseArSandwichNorm4), NOTUNE,
       r4d_rad_muse_ar_init, r4d_rad_muse_ar_fini,
-      r4d_rad_muse_ar_sandwich_norm, nullptr, nullptr, nullptr,
+      r4d_rad_muse_ar_sandwich_norm, nullptr,
+      r4d_layout_muse_ar_sandwich_norm, nullptr,
       r4d_shape_muse_ar_sandwich_norm, nullptr, nullptr, 0 },
     { "muse_ar_sandwich_norm_rot_2rank_bf16", "muse_ar_sandwich_norm_rot", "ar",
       "Chained TP2 collective AR (exact/wht6) + sandwich norm + multi-plane suh FWHT128 -> aq_f16",
