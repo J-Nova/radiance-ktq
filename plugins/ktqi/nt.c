@@ -566,6 +566,13 @@ static int ks_slices(int64_t T, int64_t N, int64_t K, int m, int cb_kind) {
     }
     if (s > nkb / min_blocks) s = nkb / min_blocks;
     if (s > 32) s = 32;
+    /* q1 split-cap: 1-bit (m <= 16, i.e. <= 1.0 bpw; m is rate*16) weights decode
+     * one sudot4 row per workgroup pass, so the wide-grid rule over-splits K
+     * (up to 26 slices on 256x6656) and the extra partial-sum reductions cost
+     * more than the fill they buy. Cap q1 launches at 4 slices; each slice
+     * still sums its whole K range, so results are bit-identical. Explicit
+     * KTQI_KS_OVERRIDE / test pins returned above and still win. */
+    if (m > 0 && m <= 16 && s > 4) s = 4;
     /* Guard every final slice count against the RDNA 4 2048-wave cliff ([2017..2048] mod 2048),
      * e.g. Gemma 4 12B down_proj (cbs=30, s=17 -> 2040 waves -> step down to s=16, 1920 waves). */
     while (s > 1 && cbs > 0) {
