@@ -5442,17 +5442,21 @@ static void test_fp8_host(void) {
             ag.scratch_bytes = scg;
             n_moe = n_moe_cub = 0;
             check(rgu->launch(&ag, NULL) == RAD_OK && n_moe_cub == 1 && n_moe == 0 &&
-                  last_moe.moe_mode == KTQI_MOE_MODE_F16 && last_moe.q.cb == KTQI_CB_CUB &&
-                  last_moe.q.g.h_rot == 1,
-                  "CUB MoE: gate_up K5.0 M=256 dispatches ktqi_launch_moe_cub in F16 mode without h_a8");
+                  last_moe.moe_mode == KTQI_MOE_MODE_I8 && last_moe.q.cb == KTQI_CB_CUB &&
+                  last_moe.q.g.h_rot == 1 && last_moe.h_a8 == 1,
+                  "CUB MoE: gate_up K5.0 M=256 dispatches ktqi_launch_moe_cub in I8 prefill mode with h_a8");
             /* cub below K4.5 refused with RAD_E_DTYPE */
             pg[5] = RAD_STR("dtype", "4");
             check(rgu->launch(&ag, NULL) == RAD_E_DTYPE, "CUB MoE: K4.0 cub refused with RAD_E_DTYPE");
             pg[5] = RAD_STR("dtype", "5");
-            /* explicit I8 mode refused on cub */
+            /* explicit DOT mode refused on cub; explicit I8 accepted */
+            setenv("KTQI_MOE_MODE", "dot", 1);
+            ktqi_moe_env_reload();
+            check(rgu->launch(&ag, NULL) == RAD_E_UNSUPPORTED, "CUB MoE: KTQI_MOE_MODE=dot refused on cub");
             setenv("KTQI_MOE_MODE", "i8", 1);
             ktqi_moe_env_reload();
-            check(rgu->launch(&ag, NULL) == RAD_E_UNSUPPORTED, "CUB MoE: KTQI_MOE_MODE=i8 refused on cub");
+            check(rgu->launch(&ag, NULL) == RAD_OK && last_moe.moe_mode == KTQI_MOE_MODE_I8,
+                  "CUB MoE: KTQI_MOE_MODE=i8 accepted on cub");
             unsetenv("KTQI_MOE_MODE");
             ktqi_moe_env_reload();
             free(ag.scratch);
@@ -5491,9 +5495,8 @@ static void test_fp8_host(void) {
             ad.scratch_bytes = scd;
             n_moe = n_moe_cub = 0;
             check(rdn->launch(&ad, NULL) == RAD_OK && n_moe_cub == 1 &&
-                  last_moe.moe_mode == KTQI_MOE_MODE_F16 && last_moe.h_a8 == 0 &&
-                  last_moe.q.g.xr == h,
-                  "CUB MoE: down K5.0 h_rot=1 reads rotated f16 h in place without prep scratch");
+                  last_moe.moe_mode == KTQI_MOE_MODE_I8 && last_moe.h_a8 == 1,
+                  "CUB MoE: down K5.0 M=256 h_rot=1 dispatches I8 prefill with h_a8");
             free(ad.scratch);
             free(x); free(h); free(y); free(sorted); free(off);
             free(rec_gu); free(suh_gu); free(suh1_gu); free(svh_gu);
