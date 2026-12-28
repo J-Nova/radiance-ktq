@@ -438,6 +438,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        "sliding_attention", &full));
     const int64_t interval = 4;
     if ((int64_t)full.size() < g.n_layer) {
+        if (kinds && *kinds) {
+            fprintf(stderr, "radiance: museglimmer_ktq: layer_types named %zu layer(s) for a "
+                            "%lld-layer model\n",
+                    full.size(), (long long)g.n_layer);
+            return RAD_E_UNSUPPORTED;
+        }
         full.assign((size_t)g.n_layer, 0);
         for (int64_t l = 0; l < g.n_layer; ++l) full[(size_t)l] = is_full_attention(l, interval);
     } else {
@@ -608,7 +614,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nt_prep.width        = ktq_nt_prep_row_width({ {g.n_embd, 4} });
 
     /* Drafter taps declared before the layers so lifetimes span the trunk. */
-    if (ctx->max_spec > 0 && m.taps.read(meta, g.n_layer) > 0) {
+    if (rad_ctx_draft_head(ctx) && m.taps.read(meta, g.n_layer) > 0) {
         RAD_ARCH_TRY(m.taps.declare(b, nm, g, g.max_tok, m.b_x, g.act_dtype));
         if (m.taps.n <= 0) {
             fprintf(stderr, "radiance: museglimmer_ktq: draft.target_layer_ids names no layer of "

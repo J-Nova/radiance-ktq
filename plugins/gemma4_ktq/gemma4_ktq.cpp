@@ -6026,7 +6026,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (has_assistant(meta))
             head_groups = meta_text_geti(meta, "num_hidden_layers", 0, "draft.") + 1;
         else if (dflash_kind(meta) == 1)
-            head_groups = rad_meta_geti(meta, "draft.num_hidden_layers", 0);
+            head_groups = meta_text_geti(meta, "num_hidden_layers", 0, "draft.");
         else if (dflash_kind(meta) == 2) {
             char k[160];
             std::snprintf(k, sizeof k, "%snum_hidden_layers", drafter_layer_prefix(meta));
