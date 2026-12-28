@@ -5158,16 +5158,17 @@ static void test_fp8_host(void) {
               "FP8: cub M=129 routes to fused FP8 two-pass prefill");
         free_ops(&o);
 
-        /* cub + i8g128: M=128 takes exact f16 nt_cub, M=129 takes fused INT8 (iu8) two-pass prefill. */
+        /* cub + i8g128: M=128 takes exact f16 nt_cub, M=129 routes directly to fixed-grid a8_launch. */
         rc = run(rf, 2048, 128, 512, 512, "8", 128, "cub", "i8g128", 1, RAD_BF16, -1, &o);
-        check(rc == RAD_OK && n_nt_cub == 1 && n_fp8_actq == 0 && last_nt.cb == KTQI_CB_CUB && last_nt.g.raw == 0,
+        check(rc == RAD_OK && n_nt_cub == 1 && n_actq == 0 && n_fp8_actq == 0 && last_nt.cb == KTQI_CB_CUB && last_nt.g.raw == 0,
               "I8G: cub M=128 routes to exact f16 nt_cub");
         free_ops(&o);
 
         rc = run(rf, 2048, 129, 512, 512, "8", 128, "cub", "i8g128", 1, RAD_BF16, -1, &o);
-        check(rc == RAD_OK && n_nt_cub == 0 && n_fp8_actq == 1 && n_fp8_gemmd == 1 && n_fp8_wdec == 1 &&
-              n_fp8_gemm == 1 && last_fp8_actq.cb == KTQI_CB_CUB && last_fp8_actq.mats == 2 && last_fp8_actq.i8 == 1,
-              "I8G: cub M=129 routes to fused INT8 two-pass prefill");
+        check(rc == RAD_OK && n_nt_cub == 0 && n_fp8_actq == 0 && n_fp8_gemm == 0 &&
+              n_actq == 1 && n_wdec == 1 && n_gemm == 1 && last_actq.cb == KTQI_CB_CUB && last_actq.mats == 2 &&
+              last_actq.group == 128,
+              "I8G: cub M=129 routes directly to fixed-grid a8_launch");
         free_ops(&o);
 
         /* mad + i8g128: M=128 stays on exact f16 nt_mad, M=129 routes directly to zero-requant a8_launch
@@ -5248,12 +5249,14 @@ static void test_fp8_host(void) {
             oq.scratch = amalloc((size_t)sb_wc);
             a.scratch = oq.scratch;
             reset_calls();
-            check(rf->launch(&a, 0) == RAD_OK && n_fp8_actq == 0 && n_fp8_gemm == 1 &&
-                  (const char*)fp8_gemm_log[0].aq == (const char*)aq + K &&
-                  (const char*)fp8_gemm_log[0].sa == (const char*)aq + np * K + 4 * (K / 128) &&
-                  fp8_gemm_log[0].a_ld == rb && fp8_gemm_log[0].a_ms == K &&
-                  fp8_gemm_log[0].sa_ld == rb / 4 && fp8_gemm_log[0].sa_ms == K / 128,
-                  "I8G: cub i8g128 consumes strided producer KTQI_OPD_AQ without fp8_actq");
+            check(rf->launch(&a, 0) == RAD_OK && n_fp8_actq == 0 && n_fp8_gemm == 0 &&
+                  n_actq == 0 && n_wdec == 1 && n_gemm == 1 &&
+                  (const char*)gemm_log[0].aq == (const char*)aq + K &&
+                  (const char*)gemm_log[0].sa == (const char*)aq + np * K + 4 * (K / 128) &&
+                  gemm_log[0].a_ld == rb && gemm_log[0].a_ms == K &&
+                  gemm_log[0].sa_ld == rb / 4 && gemm_log[0].sa_ms == K / 128 &&
+                  gemm_log[0].cb == KTQI_CB_CUB,
+                  "I8G: cub i8g128 consumes strided producer KTQI_OPD_AQ directly via a8_launch");
             /* fp8g128 and i8g256 refuse producer RAD_U8 KTQI_OPD_AQ */
             pp[5] = (RadParam)RAD_STR("act", "fp8g128");
             reset_calls();
@@ -5284,9 +5287,10 @@ static void test_fp8_host(void) {
             oc.scratch = amalloc((size_t)ac.scratch_bytes);
             ac.scratch = oc.scratch;
             reset_calls();
-            check(rf->launch(&ac, 0) == RAD_OK && n_nt_cub == 0 && n_fp8_actq == 1 && n_fp8_gemm == 1 &&
-                  last_fp8_actq.i8 == 1 && last_fp8_actq.chain == 1 && fp8_gemm_log[0].chain == 1,
-                  "I8G: KTQI_I8_MIN_ROWS=65 routes M=65 chain=1 to chained INT8 two-pass");
+            check(rf->launch(&ac, 0) == RAD_OK && n_nt_cub == 0 && n_fp8_actq == 0 && n_fp8_gemm == 0 &&
+                  n_actq == 1 && n_wdec == 1 && n_gemm == 1 &&
+                  last_actq.cb == KTQI_CB_CUB && last_actq.chain == 1 && gemm_log[0].chain == 1,
+                  "I8G: KTQI_I8_MIN_ROWS=65 routes M=65 chain=1 to chained a8_launch");
             free_ops(&oc);
             unsetenv("KTQI_I8_MIN_ROWS");
             ktqi_ks_env_reload_for_test();
@@ -5599,13 +5603,17 @@ static void test_issue_621_wcache_suballoc_overlap(void) {
                     check(rf->launch(seq[si], NULL) == RAD_OK, "Issue621: sub-allocated launch OK");
                 }
             }
-            if (opt == 0) {
-                check(ktqi_wcache_hits_for_test() == 0 && ktqi_wcache_misses_for_test() == 0 &&
-                      n_fp8_wdec == 8 && n_fp8_gemm == 8,
-                      "Issue621: default KTQI_WCACHE=0 decodes fresh weights on all 8 launches");
-            } else {
-                check(ktqi_wcache_hits_for_test() == 0 && n_fp8_wdec == 8 && n_fp8_gemm == 8,
-                      "Issue621: KTQI_WCACHE=1 invalidates cross-offset attn_v slot after attn_qg overwrite");
+            {
+                const int nw = ai == 0 ? n_wdec : n_fp8_wdec;
+                const int ng = ai == 0 ? n_gemm : n_fp8_gemm;
+                if (opt == 0) {
+                    check(ktqi_wcache_hits_for_test() == 0 && ktqi_wcache_misses_for_test() == 0 &&
+                          nw == 8 && ng == 8,
+                          "Issue621: default KTQI_WCACHE=0 decodes fresh weights on all 8 launches");
+                } else {
+                    check(ktqi_wcache_hits_for_test() == 0 && nw == 8 && ng == 8,
+                          "Issue621: KTQI_WCACHE=1 invalidates cross-offset attn_v slot after attn_qg overwrite");
+                }
             }
 
             ktqi_wcache_freed(arena, s_max);

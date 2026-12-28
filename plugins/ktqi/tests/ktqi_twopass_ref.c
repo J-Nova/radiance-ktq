@@ -24,20 +24,28 @@ static int chunk_ok(const KtqiView* v, int64_t c0, int64_t nc) {
            c0 % 16 == 0 && nc % 16 == 0 && c0 + nc <= v->rows;
 }
 
-float ktqi_ref_a8_ws(int cb) { (void)cb; return KTQI_A8_WS; }   /* the A8 plane's step (4 K_INV; mad's grid) */
+float ktqi_ref_a8_ws(int cb) { return cb == KTQI_CB_CUB ? KTQI_CUB_A8_WS : KTQI_A8_WS; }
 
 int ktqi_ref_i8plane(const KtqiView* v, int64_t c0, int64_t nc, int8_t* out) {
-    uint16_t val[256];
+    uint16_t val[256], st[256];
     int tr[256], tc[256], p;
     int64_t tn, tk;
-    if (!chunk_ok(v, c0, nc) || v->cb != KTQI_CB_MAD || !out) return -1;
+    const float inv_w_cub = ktq_half_to_float((uint16_t)KTQI_CUB_A8_INV_W_BITS);
+    if (!chunk_ok(v, c0, nc) || (v->cb != KTQI_CB_MAD && v->cb != KTQI_CB_CUB) || !out) return -1;
+    if (v->cb == KTQI_CB_CUB && !ktqi_cb_rate_ok(KTQI_CB_CUB, v->m)) return -1;
     for (p = 0; p < 256; ++p) ktq_pos_to_tile(p, &tr[p], &tc[p]);
     for (tn = c0 / 16; tn < (c0 + nc) / 16; ++tn)
         for (tk = 0; tk < v->cols / 16; ++tk) {
-            tile_values(v, tn, tk, val);
+            const int64_t rw = v->cols / 16 * (v->m / 2);
+            ktqi_decode_tile(v->record + tn * rw + tk * (v->m / 2), v->m, v->cb, val, st);
             for (p = 0; p < 256; ++p) {   /* position p is W_hat[k = 16 tk + r][n = 16 tn + c] */
                 const int64_t n = 16 * tn + tc[p] - c0, k = 16 * tk + tr[p];
-                out[ktqi_i8plane_off(n, k, v->cols)] = (int8_t)ktqi_a8_wq(ktq_half_to_float(val[p]));
+                if (v->cb == KTQI_CB_CUB) {
+                    const float w = ktq_half_to_float(ktqi_cub_w(st[p]));
+                    out[ktqi_i8plane_off(n, k, v->cols)] = (int8_t)ktqi_a8_wq_cub(w, inv_w_cub);
+                } else {
+                    out[ktqi_i8plane_off(n, k, v->cols)] = (int8_t)ktqi_a8_wq(ktq_half_to_float(val[p]));
+                }
             }
         }
     return 0;

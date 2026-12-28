@@ -76,7 +76,7 @@ static __device__ __forceinline__ unsigned ktqi_fin16x(unsigned h0, unsigned h1)
 // mad's int8 indices of two hashes as (n0 | n1 << 16), n = q + 128 = S + 2 in [2, 254] (ktqi_pack8 makes bytes).
 template <int CB>
 static __device__ __forceinline__ unsigned ktqi_fin8(unsigned h0, unsigned h1) {
-  static_assert(CB == KTQI_DEV_CB_MAD, "the int8 indices are mad's");
+  static_assert(CB == KTQI_DEV_CB_MAD, "the int8 indices are mad's or cub's");
   return sad_hi(h1, sad_lo(h0, 0x00020002u));
 }
 
@@ -95,6 +95,18 @@ static __device__ __forceinline__ v2h ktqi_cub_w2(unsigned h0, unsigned h1) {
   const _Float16 s1 = __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_S1);
   const v2h a = v * (v2h){s1, s1}, a2 = a * a;
   return __builtin_elementwise_fma(a2, a, a);
+}
+// cub fixed-grid int8 indices: in fp16 [1024, 2047], 1 ULP == 1.0 exactly, so fma(w, inv_w, 1152.0) clamped to
+// [1025, 1279] yields exact RNE integers 1152 + q in [1025, 1279] (low byte = q + 128 for ktqi_pack8).
+template <>
+__device__ __forceinline__ unsigned ktqi_fin8<KTQI_DEV_CB_CUB>(unsigned h0, unsigned h1) {
+  const v2h w = ktqi_cub_w2(h0, h1);
+  const _Float16 inv_w = __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_A8_INV_W_BITS);
+  const v2h y = __builtin_elementwise_fma(w, (v2h){inv_w, inv_w}, (v2h){(_Float16)1152.0f, (_Float16)1152.0f});
+  const v2h c = __builtin_elementwise_minnum(
+      __builtin_elementwise_maxnum(y, (v2h){(_Float16)1025.0f, (_Float16)1025.0f}),
+      (v2h){(_Float16)1279.0f, (_Float16)1279.0f});
+  return __builtin_bit_cast(unsigned, c);
 }
 template <>
 __device__ __forceinline__ unsigned ktqi_fin16x<KTQI_DEV_CB_CUB, true>(unsigned h0, unsigned h1) {

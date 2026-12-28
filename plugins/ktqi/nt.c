@@ -706,6 +706,7 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
     q.softcap = (float)ktqi_softcap(a->p, a->n_p);   /* version 11 */
     q.cb = g.cb;
+    q.chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0 && T <= KTQI_CHAIN_MAX_M;
     /* AQ (version 3): the producer quantised the rows (ktqi_actq), this weight's planes at aq_plane of aq_planes */
     const RadTensor* aq = a->n_t > KTQI_OPD_AQ ? rad_arg_in(a, KTQI_OPD_AQ) : 0;
     const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
@@ -1013,9 +1014,9 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     if (kind != KTQ_ACT_F16) {
         if (act_is_twopass(kind)) {
             if (q.g.T >= twopass_min_rows(kind) && !q.r16 && !q.cnt) {
-                /* mad weights sit on the exact int8 grid: skip FP16 decode and re-quantisation
-                 * by routing i8g128 directly to a8_launch (identical ext_aq layout and int8 math). */
-                if (cb == KTQI_CB_MAD && act_i8g128(a)) return a8_launch(a, s);
+                /* mad and cub route i8g128 directly to a8_launch (1-pass int8 decode, fused gemmd,
+                 * zero per-block weight scales in the K loop). */
+                if ((cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) && act_i8g128(a)) return a8_launch(a, s);
                 return fp8_launch(a, s);
             }
         } else {
@@ -1107,7 +1108,7 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
                 const int64_t pair_need = KTQI_WCACHE_FLOOR + ktqi_fp8_align(wc_gu + wc_dn);
                 if (pair_need <= fp8_chunk_bytes() && pair_need > total) total = pair_need;
             }
-            if (g.cb == KTQI_CB_MAD && g.act.kind == KTQ_ACT_I8G && g.act.group == 128) {
+            if ((g.cb == KTQI_CB_MAD || g.cb == KTQI_CB_CUB) && g.act.kind == KTQ_ACT_I8G && g.act.group == 128) {
                 KtqiA8Plan a8p;
                 if (ktqi_a8_plan(g.M, g.N, g.K, stacked, grp, a8_chunk_bytes(), min_r, &a8p) != 0)
                     return -1;

@@ -46,6 +46,10 @@ extern "C" {
 #define KTQI_A8_MIN_ROWS 129
 #define KTQI_A8_CHUNK_BYTES (208LL << 20)    /* the int8 plane of one column chunk, at most (fits 40960 x 5120 in one chunk) */
 #define KTQI_A8_WS 0.027069091796875f        /* 4 K_INV = 4 x 0x1EEE = 1.732421875 x 2^-6, exact in f32 */
+/* cub fixed-grid int8 prefill (clip 3.50, dual-corpus eval160 + wikitext-2 optimum; KTQI_CUB_S = 3.4921875):
+ * inv_w = fp16(127 * KTQI_CUB_S / 3.50) = 126.6875 (0x57EB), ws = KTQI_CUB_S / 126.6875. */
+#define KTQI_CUB_A8_INV_W_BITS 0x57EBu
+#define KTQI_CUB_A8_WS (3.4921875f / 126.6875f)
 #define KTQI_A8_ALIGN 256
 
 /* Test pins move both (ktqi_pin.h: KTQI_PIN_A8_MIN_ROWS, KTQI_PIN_A8_CHUNK_MB, for a test's multi-chunk launch at
@@ -151,6 +155,14 @@ KTQI_A8_HD int ktqi_a8_q(float v, float inv) {
 
 /* A decoded int8-grid value (as f32) -> its int8 grid index (the test references and the plane's writers). */
 KTQI_A8_HD int ktqi_a8_wq(float v) { return (int)rintf(v * (1.0f / KTQI_A8_WS)); }
+
+/* Fixed-grid int8 weight index for cub unscaled w = a^3 + a (f32 from fp16), matching device FP16 FMA + clamp
+ * [1025, 1279] bit for bit across all 65,536 states when inv_w_f32 is the exact fp16 value of inv_w_bits. */
+KTQI_A8_HD int ktqi_a8_wq_cub(float w, float inv_w_f32) {
+    float q = w * inv_w_f32;
+    q = q < -127.0f ? -127.0f : q > 127.0f ? 127.0f : q;
+    return (int)rintf(q);
+}
 
 #ifdef __cplusplus
 }  /* extern "C" */

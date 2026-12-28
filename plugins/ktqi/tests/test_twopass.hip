@@ -1178,7 +1178,9 @@ static bool fp8_case(const Fp8Case& c, const std::string& tag, double* worst_rel
     Out o = launch(RF, pa, w, d, c.r, x, c.planes);
     if (!expect(o.rc == RAD_OK, tag + ": launch returned " + std::to_string(o.rc))) return false;
     const int M = c.r.M;
+    const bool is_a8_route = (std::strcmp(c.act, "i8g128") == 0) && (c.cb == KTQI_CB_MAD || c.cb == KTQI_CB_CUB);
     const KtqiFp8Plan p = fp8_plan_of(M, w, c.group);
+    const KtqiA8Plan pa8 = a8_plan(M, w, 128);
     bool ok = true;
     if (M >= a8_min_rows()) {
         const bool is_i8g = std::strncmp(c.act, "i8", 2) == 0;
@@ -1196,36 +1198,47 @@ static bool fp8_case(const Fp8Case& c, const std::string& tag, double* worst_rel
         std::vector<uint8_t> wq((size_t)c.N * c.K);
         std::vector<float> ws((size_t)c.N * (c.K / 128));
         KtqiView v = w.view();
-        if (is_i8g) ktqi_ref_i8g_wdec(&v, 0, c.N, (int8_t*)wq.data(), ws.data());
+        if (is_a8_route) ktqi_ref_i8plane(&v, 0, c.N, (int8_t*)wq.data());
+        else if (is_i8g) ktqi_ref_i8g_wdec(&v, 0, c.N, (int8_t*)wq.data(), ws.data());
         else ktqi_ref_fp8_wdec(&v, 0, c.N, wq.data(), ws.data());
         if (c.planes) {
             const char* s = o.scratch.data();
-            ok &= expect(!std::memcmp(s + p.sa_off, sa.data(), sa.size() * 4), tag + ": twopass sa scales differ");
+            const int64_t aq_off = is_a8_route ? pa8.aq_off : p.aq_off;
+            const int64_t sa_off = is_a8_route ? pa8.sa_off : p.sa_off;
+            const int64_t w_off  = is_a8_route ? pa8.w_off  : p.w_off;
+            const int64_t chunk  = is_a8_route ? pa8.chunk  : p.chunk;
+            ok &= expect(!std::memcmp(s + sa_off, sa.data(), sa.size() * 4), tag + ": twopass sa scales differ");
             size_t aq_diff = 0;
             for (size_t i = 0; i < aq.size(); ++i)
-                if ((uint8_t)s[p.aq_off + i] != aq[i]) ++aq_diff;
+                if ((uint8_t)s[aq_off + i] != aq[i]) ++aq_diff;
             ok &= expect(aq_diff == 0, tag + ": twopass aq differs in " + std::to_string(aq_diff) + " bytes");
-            if (p.chunk >= c.N) {
-                ok &= expect(!std::memcmp(s + p.ws_off, ws.data(), ws.size() * 4), tag + ": twopass ws scales differ");
+            if (chunk >= c.N) {
+                if (!is_a8_route)
+                    ok &= expect(!std::memcmp(s + p.ws_off, ws.data(), ws.size() * 4), tag + ": twopass ws scales differ");
                 size_t wq_diff = 0;
                 for (size_t i = 0; i < wq.size(); ++i)
-                    if ((uint8_t)s[p.w_off + i] != wq[i]) ++wq_diff;
+                    if ((uint8_t)s[w_off + i] != wq[i]) ++wq_diff;
                 ok &= expect(wq_diff == 0, tag + ": twopass wq differs in " + std::to_string(wq_diff) + " bytes");
             } else {
-                const int64_t c0 = (c.N - 1) / p.chunk * p.chunk, nc = c.N - c0;
+                const int64_t c0 = (c.N - 1) / chunk * chunk, nc = c.N - c0;
                 std::vector<uint8_t> last_w((size_t)(nc * c.K));
                 std::vector<float> last_ws((size_t)(nc * (c.K / 128)));
-                if (is_i8g) ktqi_ref_i8g_wdec(&v, c0, nc, (int8_t*)last_w.data(), last_ws.data());
+                if (is_a8_route) ktqi_ref_i8plane(&v, c0, nc, (int8_t*)last_w.data());
+                else if (is_i8g) ktqi_ref_i8g_wdec(&v, c0, nc, (int8_t*)last_w.data(), last_ws.data());
                 else ktqi_ref_fp8_wdec(&v, c0, nc, last_w.data(), last_ws.data());
-                ok &= expect(!std::memcmp(s + p.ws_off, last_ws.data(), last_ws.size() * 4), tag + ": last chunk ws differs");
+                if (!is_a8_route)
+                    ok &= expect(!std::memcmp(s + p.ws_off, last_ws.data(), last_ws.size() * 4), tag + ": last chunk ws differs");
                 size_t wq_diff = 0;
                 for (size_t i = 0; i < last_w.size(); ++i)
-                    if ((uint8_t)s[p.w_off + i] != last_w[i]) ++wq_diff;
+                    if ((uint8_t)s[w_off + i] != last_w[i]) ++wq_diff;
                 ok &= expect(wq_diff == 0, tag + ": last chunk wq differs in " + std::to_string(wq_diff) + " bytes");
             }
         }
         std::vector<double> ref((size_t)M * c.N);
-        if (is_i8g) {
+        if (is_a8_route) {
+            ktqi_ref_a8_gemm_cb((const int8_t*)aq.data(), sa.data(), (const int8_t*)wq.data(),
+                                w.svh.data(), mats, M, c.N, c.K, c.cb, ref.data());
+        } else if (is_i8g) {
             ktqi_ref_i8g_gemm((const int8_t*)aq.data(), sa.data(), (const int8_t*)wq.data(), ws.data(),
                               w.svh.data(), mats, M, c.N, c.K, ref.data());
         } else {
