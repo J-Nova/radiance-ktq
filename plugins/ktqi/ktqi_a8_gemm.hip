@@ -28,15 +28,6 @@ void ktqi_a8_gemm_kernel(ktqi_8a8::Tile p) {
   if constexpr (CH::on) r4d_chain_done();
 }
 
-// 64x128 (4-wave) tile for narrow N at small/medium M where 128x128 under-fills the 64 CUs.
-template <class CH = R4dUnchained>
-__global__ __launch_bounds__(ktqi_8a8::kPWW * ktqi_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
-void ktqi_a8_gemm_64_kernel(ktqi_8a8::Tile p) {
-  if constexpr (CH::on) r4d_chain_wait();
-  ktqi_8a8::ktq_8a8_body<1>(p);
-  if constexpr (CH::on) r4d_chain_done();
-}
-
 extern "C" int ktqi_a8_gemm(const KtqiA8Args* a, void* stream) {
   using namespace ktqi_8a8;
   // aq's row pitch a_ld: the tile reads the rows 16 bytes at a time (ktqi_8a8.hip.h stage8_load), so a pitch
@@ -75,18 +66,8 @@ extern "C" int ktqi_a8_gemm(const KtqiA8Args* a, void* stream) {
   p.gn = gn;
   const bool ch = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
   void* args[] = {&p};
-  /* At M <= 192, 64x128 (gm64 <= 3 -> 192 padded rows) eliminates 25% wasted WMMAs and balances
-   * CU waves over 128x128 (gm128 = 2 -> 256 padded rows, -5.4..6.3% on gfx1201). */
-  if (gm128 * gn < 64u || a->M <= 192) {
-    const unsigned gm64 = (unsigned)((a->M + 63) / 64);
-    unsigned gn_pad = cliff_rows(gn, gm64, kPWW);
-    if (gn_pad > 65535u) gn_pad = gn;
-    const dim3 grid64(gm64, gn_pad);
-    const void* fn64 = ch ? (const void*)ktqi_a8_gemm_64_kernel<r4dchain>
-                          : (const void*)ktqi_a8_gemm_64_kernel<R4dUnchained>;
-    return hipLaunchKernel(fn64, grid64, dim3(kPWW * kWave), args, 0,
-                           (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
-  }
+  // Always dispatch the 8-wave PWA=2 kernel (0 VGPR spills) to avoid the gfx1201 CWSR preemption
+  // fault seen on 4-wave PWA=1 >192-VGPR kernels (same fix as ktqi_fp8_gemm.hip in PR #628/#643).
   unsigned gn_pad = cliff_rows(gn, gm128, kPWaves);
   if (gn_pad > 65535u) gn_pad = gn;
   const dim3 grid(gm128, gn_pad);

@@ -905,12 +905,6 @@ void ktqi_a8_gemmd_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
   ktqi_a8_gemmd_body<R, 2>(p, a, ctl);
 }
 
-template <class R>
-__global__ __launch_bounds__(ktqi_8a8::kPWW * ktqi_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
-void ktqi_a8_gemmd_64_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
-  ktqi_a8_gemmd_body<R, 1>(p, a, ctl);
-}
-
 // The fused GEMM's counters: a block of KTQI_A8D_CTL a (device, stream, output), zero from module load.
 // Keyed by output too: ktqi_gemm_nt_a8 is marked rad_kernel_concurrent() == 1, so two non-overlapping launches
 // on one stream write two outputs and must never share a counter block.
@@ -968,16 +962,8 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   KtqiA8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&p, &q, &ctl};
-  /* At M <= 192, 64x128 (gm64 <= 3 -> 192 padded rows) eliminates 25% wasted WMMAs and balances
-   * CU waves over 128x128 (gm128 = 2 -> 256 padded rows, -5.4..6.3% on gfx1201). */
-  if (gm128 * gn < 64u || a->M <= 192) {
-    const unsigned gm64 = (unsigned)((a->M + 63) / 64);
-    unsigned gn_pad = ktqi_cliff_rows(gn, gm64, kPWW);
-    if (gn_pad > 65535u) gn_pad = gn;
-    const dim3 grid64(gm64, gn_pad);
-    return hipLaunchKernel((const void*)ktqi_a8_gemmd_64_kernel<R>, grid64, dim3(kPWW * kWave), args, 0,
-                           (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
-  }
+  // Always dispatch the 8-wave PWA=2 kernel (0 VGPR spills) to avoid the gfx1201 CWSR preemption
+  // fault seen on 4-wave PWA=1 >192-VGPR kernels (same fix as ktqi_fp8_prep.hip in PR #628/#643).
   unsigned gn_pad = ktqi_cliff_rows(gn, gm128, kPWaves);
   if (gn_pad > 65535u) gn_pad = gn;
   const dim3 grid(gm128, gn_pad);
