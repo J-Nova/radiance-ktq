@@ -680,6 +680,11 @@ void test_attention(const std::map<std::string, const RadKernelInfo*>& by_name) 
     test_attn_case(by_name.at("g4_attn_qrow_h512_gqa2_i8"),     512,  2, 1, 7,  512, 0, true,  true);
     /* 32-wave R=128/R=256 FlashAttention prefill path across h512 & windowed h256, bf16 & i8 KV, split-KV & unsplit. */
     test_attn_case(by_name.at("g4_attn_qrow_h512_gqa8_i8"),     512,  8, 2, 96,  256, 0,   true,  true);
+    /* Fresh prefill (qlen == ctx) regression for Issue #660: diagonal 16-key blocks where
+     * interior diverges across even/odd query positions within a wave on i8 KV. */
+    test_attn_case(by_name.at("g4_attn_qrow_h512_gqa8_i8"),     512,  8, 2, 96,   96, 0,   true,  true);
+    test_attn_case(by_name.at("g4_attn_qrow_h512_gqa4_i8"),     512,  4, 1, 96,   96, 0,   true,  true);
+    test_attn_case(by_name.at("g4_attn_qrow_h512_gqa16_i8"),    512, 16, 1, 96,   96, 0,   true,  true);
     test_attn_case(by_name.at("g4_attn_paged_h512_gqa8_i8"),    512,  8, 1, 160, 768, 0,   true,  false);
     test_attn_case(by_name.at("g4_attn_qrow_h512_gqa16_i8"),    512, 16, 1, 96,  640, 0,   true,  true);
     test_attn_case(by_name.at("g4_attn_qrow_h512_gqa16_bf16"),  512, 16, 1, 96,  640, 0,   false, true);

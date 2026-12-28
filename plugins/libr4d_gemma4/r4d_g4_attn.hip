@@ -1668,23 +1668,28 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
                 sacc[7] = (sl == 0) ? (sacc[7] + b0.w) : (b0.w + sacc[7]);
             }
 
+            /* Wave-uniform K-scale broadcast and score scaling BEFORE lane-divergent if(interior)
+             * so RDNA 4 ds_bpermute (__shfl) never reads inactive lanes (EXEC=0 -> 0.0f scale). */
+            if constexpr (KV8 == 2) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const unsigned scw = __shfl(sc_lane, 8 * h + e, 32);
+                    const float ks = (float)__builtin_bit_cast(
+                        _Float16, (unsigned short)(scw & 0xffffu));
+                    sacc[e] *= (ks * sscale);
+                }
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) sacc[e] *= sscale;
+            }
+
             float mx = -__builtin_inff();
             const bool interior = rval && tok && k0 >= lo && (k0 + 16) <= hi_sp &&
                                   (!A.causal || (k0 + 15) <= posq) &&
                                   (A.window <= 0 || (posq - k0) < A.window);
             if (interior) {
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    if constexpr (KV8 == 2) {
-                        const unsigned scw = __shfl(sc_lane, 8 * h + e, 32);
-                        const float ks = (float)__builtin_bit_cast(
-                            _Float16, (unsigned short)(scw & 0xffffu));
-                        sacc[e] *= (ks * sscale);
-                    } else {
-                        sacc[e] *= sscale;
-                    }
-                    mx = __builtin_fmaxf(mx, sacc[e]);
-                }
+                for (int e = 0; e < 8; ++e) mx = __builtin_fmaxf(mx, sacc[e]);
             } else {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -1692,14 +1697,7 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
                     bool vis = rval && tok && kk >= lo && kk < hi_sp;
                     if (A.causal) vis = vis && (kk <= posq);
                     if (A.window > 0) vis = vis && (posq - kk < A.window);
-                    if constexpr (KV8 == 2) {
-                        const unsigned scw = __shfl(sc_lane, 8 * h + e, 32);
-                        const float ks = (float)__builtin_bit_cast(
-                            _Float16, (unsigned short)(scw & 0xffffu));
-                        sacc[e] = vis ? sacc[e] * (ks * sscale) : -__builtin_inff();
-                    } else {
-                        sacc[e] = vis ? sacc[e] * sscale : -__builtin_inff();
-                    }
+                    if (!vis) sacc[e] = -__builtin_inff();
                     mx = __builtin_fmaxf(mx, sacc[e]);
                 }
             }
