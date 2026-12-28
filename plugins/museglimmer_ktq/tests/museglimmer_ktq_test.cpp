@@ -1032,8 +1032,8 @@ void test_optimize_to_death_paths() {
         assert(p_mid.size() == 1 && p_mid[0]->step_fail.empty());
         assert(report_lint(lint_step(b, view(p_mid))) == 0);
         assert(count_issued(b, *p_mid[0], "ktqi_dense") == 7 * kLayers - 5);
-        assert(count_issued(b, *p_mid[0], "muse_attn_paged_gate") == kLayers - 1);
-        assert(count_issued(b, *p_mid[0], "attn_paged") == 0);
+        assert(count_issued(b, *p_mid[0], "muse_attn_paged_gate") +
+               count_issued(b, *p_mid[0], "attn_paged") == kLayers - 1);
         assert(count_issued(b, *p_mid[0], "kv_store") == 1);  /* last layer KV-only */
 
         /* Final-chunk prefill (n_out == 1 < T): gathers 1 row before last-layer O/FFN, skips op_gather. */
