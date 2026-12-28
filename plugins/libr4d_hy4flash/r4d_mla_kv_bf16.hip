@@ -362,6 +362,7 @@ template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, typename C
 __global__ __launch_bounds__(ABSORB ? NW * 32 : kvp_threads(false)) void kv_project_wmma(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ g, uint16_t* __restrict__ y, KvProjectMeta m) {
+    if constexpr (CH::on) r4d_chain_flush_scalar();
     kvp_body<ABSORB, MB, NC, VEC, GATE, ROT, CH, NW>(x, w, g, y, m);
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -671,6 +672,7 @@ template <int MB, typename CH>
 __global__ __launch_bounds__(kQThreads) void kv_expand_gate_quant(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ g,
     signed char* __restrict__ q, float* __restrict__ sc, uint16_t* __restrict__ y, KvQuantMeta m) {
+    if constexpr (CH::on) r4d_chain_flush_scalar();
     kvq_body<MB, CH>(x, w, g, q, sc, y, m);
     if constexpr (CH::on) r4d_chain_done();
 }
