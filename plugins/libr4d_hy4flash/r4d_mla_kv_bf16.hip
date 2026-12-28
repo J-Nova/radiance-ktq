@@ -179,6 +179,24 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
             for (int r = 0; r < MB; ++r) b[q][r] = kvp_ld8<VEC>(xp[r] + k0);
         }
     };
+    /* The quarter's weight fragments (the `load`'s a half) and token fragments (its b half) on
+     * their own, so that a chained launch can ask for the weight before the acquire. */
+    auto wload = [&](v8s (&a)[KC][NC], int c) {
+#pragma unroll
+        for (int q = 0; q < KC; ++q) {
+            const int k0 = 16 * (c * KC + q);
+#pragma unroll
+            for (int n = 0; n < NC; ++n) a[q][n] = kvp_wfrag<ABSORB, VEC>(wb, m.wp, o0 + 16 * n, k0, lane);
+        }
+    };
+    auto xload = [&](v8s (&b)[KC][MB], int c) {
+#pragma unroll
+        for (int q = 0; q < KC; ++q) {
+            const int k0 = 16 * (c * KC + q);
+#pragma unroll
+            for (int r = 0; r < MB; ++r) b[q][r] = kvp_ld8<VEC>(xp[r] + k0);
+        }
+    };
     auto step = [&](const v8s (&a)[KC][NC], const v8s (&b)[KC][MB]) {
 #pragma unroll
         for (int q = 0; q < KC; ++q)
@@ -195,7 +213,13 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
      * wait, exactly where the plain form's single `load` has them -- and they are this block's only
      * read there, a vector load of its two rows, so the wait is the vector-cache one: no scalar
      * load crosses it. */
-    load(a0, b0, 0);
+    if constexpr (CH::on) {
+        wload(a0, 0);
+        r4d_chain_wait_vec();
+        xload(b0, 0);
+    } else {
+        load(a0, b0, 0);
+    }
 #pragma unroll 1
     for (int c = 0; c < NCH; c += 2) {
         load(a1, b1, c + 1);
@@ -338,7 +362,6 @@ template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, typename C
 __global__ __launch_bounds__(ABSORB ? NW * 32 : kvp_threads(false)) void kv_project_wmma(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ g, uint16_t* __restrict__ y, KvProjectMeta m) {
-    if constexpr (CH::on) r4d_chain_wait_vec();
     kvp_body<ABSORB, MB, NC, VEC, GATE, ROT, CH, NW>(x, w, g, y, m);
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -544,6 +567,23 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
             for (int r = 0; r < MB; ++r) b[qq][r] = kvp_ld8<true>(xp[r] + k0);
         }
     };
+    /* kvp_body's wload / xload, over one column tile a wave: the weight's fragments of the first
+     * chunk on their own, so a chained launch can ask for them before the acquire. */
+    auto wload = [&](v8s (&a)[KC], int c) {
+#pragma unroll
+        for (int qq = 0; qq < KC; ++qq) {
+            const int k0 = 16 * (c * KC + qq);
+            a[qq] = kvp_wfrag<false, true>(wb, m.wp, o0, k0, lane);
+        }
+    };
+    auto xload = [&](v8s (&b)[KC][MB], int c) {
+#pragma unroll
+        for (int qq = 0; qq < KC; ++qq) {
+            const int k0 = 16 * (c * KC + qq);
+#pragma unroll
+            for (int r = 0; r < MB; ++r) b[qq][r] = kvp_ld8<true>(xp[r] + k0);
+        }
+    };
     auto step = [&](const v8s (&a)[KC], const v8s (&b)[KC][MB]) {
 #pragma unroll
         for (int qq = 0; qq < KC; ++qq)
@@ -553,7 +593,13 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
     /* Chained, the weight's first chunk goes out before the acquire and the tokens' after it, as
      * kvp_body's do (a static weight's bytes; see the note there), and for the same reason the wait
      * is the vector-cache one. */
-    load(a0, b0, 0);
+    if constexpr (CH::on) {
+        wload(a0, 0);
+        r4d_chain_wait_vec();
+        xload(b0, 0);
+    } else {
+        load(a0, b0, 0);
+    }
 #pragma unroll 1
     for (int c = 0; c < NCH; c += 2) {
         load(a1, b1, c + 1);
@@ -625,7 +671,6 @@ template <int MB, typename CH>
 __global__ __launch_bounds__(kQThreads) void kv_expand_gate_quant(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ g,
     signed char* __restrict__ q, float* __restrict__ sc, uint16_t* __restrict__ y, KvQuantMeta m) {
-    if constexpr (CH::on) r4d_chain_wait_vec();
     kvq_body<MB, CH>(x, w, g, q, sc, y, m);
     if constexpr (CH::on) r4d_chain_done();
 }
