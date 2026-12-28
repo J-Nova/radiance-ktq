@@ -3268,6 +3268,7 @@ static void test_narrow_ks_and_nt_prep(void) {
         unsetenv("KTQI_T2_GROUP");
         unsetenv("KTQI_T2_BM");
         unsetenv("KTQI_F16_BM128");
+        unsetenv("KTQI_TP4_KS_OPT");
         ktqi_ks_env_reload_for_test();
 
         /* Muse-Glimmer narrow attn_k/v: TP1 (256x6656) and TP2/TP4 (128x6656) lift 13 -> 26 slices. */
@@ -3288,6 +3289,18 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(1, 1024, 5120) == 10, "V: Qwen3.8 attn_k (1024x5120, cb=8) unchanged ks=10");
         check(ktqi_ks_slices_for_test(1, 5120, 6144) == 8, "V: Qwen3.8 attn_o (5120x6144, cb=40) unchanged ks=8");
         check(ktqi_ks_slices_for_test(1, 34816, 5120) == 2, "V: Qwen3.8 gate_up unchanged ks=2");
+        /* Wave15 TP4 opt-in (KTQI_TP4_KS_OPT=1): LM head N=50512 (cb=395) T<=2 -> s=1;
+         * narrow cb<=13 T<=2 -> min_blocks 2; default 0 leaves TP1/TP2 shapes untouched. */
+        setenv("KTQI_TP4_KS_OPT", "1", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 50512, 6656) == 1, "V: KTQI_TP4_KS_OPT=1 TP4 LM head (50512x6656) T=1 -> ks=1");
+        check(ktqi_ks_slices_for_test(2, 50512, 6656) == 1, "V: KTQI_TP4_KS_OPT=1 TP4 LM head (50512x6656) T=2 -> ks=1");
+        check(ktqi_ks_slices_for_test(3, 50512, 6656) == 1, "V: KTQI_TP4_KS_OPT=1 TP4 LM head T=3 (cliff step-down) ks=1");
+        check(ktqi_ks_slices_for_test(1, 1024, 6656) == 26, "V: KTQI_TP4_KS_OPT=1 TP4 q (1024x6656) T=1 min_blocks 2 -> ks=26");
+        unsetenv("KTQI_TP4_KS_OPT");
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 34816, 5120) == 2, "V: default KTQI_TP4_KS_OPT=0 keeps gate_up ks=2");
+        check(ktqi_ks_slices_for_test(1, 1024, 5120) == 10, "V: default KTQI_TP4_KS_OPT=0 keeps attn_k ks=10");
         check(ktqi_ks_slices_for_test(1, 6656, 2048) == 5, "V: Muse TP2 o_proj (6656x2048, T=1) relaxes under-filled min_blocks=3 -> ks=5 (260 WGs)");
         check(ktqi_ks_slices_for_test(1, 6656, 1024) == 2, "V: Muse TP4 o_proj (6656x1024, T=1) relaxes under-filled min_blocks=3 -> ks=2 (104 WGs)");
         check(ktqi_ks_slices_for_test(7, 2048, 5376) == 7, "V: Gemma4-31B TP2 SWA k/v (2048x5376, T=7 verify) keeps min_blocks=6 -> ks=7");

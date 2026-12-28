@@ -135,6 +135,8 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
  *   KTQI_NARROW_MIN_BLOCKS (1..16, default 2): min K blocks/slice when cbs <= 2 (4 restores legacy)
  *   KTQI_DEC_MIN_BLOCKS    (2..16, default 6): min K blocks/slice for wide decode N/128 >= 16
  *   KTQI_KS_OVERRIDE       (1..32, default 0): force global K-split slices (1 disables K-split)
+ *   KTQI_TP4_KS_OPT        (0..1, default 0): opt-in TP4 narrow-shape K-split opt (T<=2: s=1 for
+ *                          cb>=128 such as the 50512-row LM head, min_blocks 4->2 for cb<=13)
  *   KTQI_T2_CHUNK_MB       (16..192, default 192): T2 decoded weight chunk bytes (lower e.g. 32 saves 160 MiB VRAM for KV)
  *   KTQI_T2_GROUP          (0..128, default 0=auto): T2 M-block swizzle group size (auto targets <= 512 rows and <= 24 MiB activations)
  *   KTQI_T2_BM             (64|128|auto, default auto): T2 M-tile height (auto selects 128 for T >= 512)
@@ -173,6 +175,7 @@ static int g_f16_bm128 = 1;
 static int g_alds_min_rows = KTQI_ALDS_DEFAULT_MIN_ROWS;
 static int g_wcache = 0;
 static int g_plain_dec = 0;
+static int g_tp4_ks_opt = 0;
 
 static int ks_parse_t2_bm(void) {
     const char* s = getenv("KTQI_T2_BM");
@@ -241,6 +244,9 @@ static void ks_env_load(void) {
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_plain_dec,
                      ks_parse_env_int("KTQI_PLAIN_DEC", 0, 2, 0),
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tp4_ks_opt,
+                     ks_parse_env_int("KTQI_TP4_KS_OPT", 0, 1, 0),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_env_ready, 1, __ATOMIC_RELEASE);
 }
@@ -511,6 +517,12 @@ static int ks_slices(int64_t T, int64_t N, int64_t K, int m, int cb_kind) {
         if (s > 32) s = 32;
         return s < 2 ? 1 : (int)s;
     }
+    /* TP4 narrow / LM-head decode (T<=2): a 50512-row LM head has cb=395 column blocks
+     * (>64 CUs), so K-splitting only adds a ks_bytes partial-sum buffer and a second
+     * reduction pass. One slice (s=1) is exact: ks_bytes() returns 0 and ks_attach()
+     * leaves the launch unsplit. Placed after the pin/override above so explicit
+     * KTQI_KS_OVERRIDE / test pins still win. */
+    if (__atomic_load_n(&g_tp4_ks_opt, __ATOMIC_RELAXED) && T <= 2 && cb >= 128) return 1;
     const int64_t wg = T > 16 ? KTQI_KS_WG_MT : KTQI_KS_WG;
     /* the workgroups of one slice: the column blocks, x the slab form's workgroup rows */
     const int64_t cbs = cb * (T > 16 ? (T + KTQI_KS_SLAB_ROWS - 1) / KTQI_KS_SLAB_ROWS : 1);
@@ -541,8 +553,14 @@ static int ks_slices(int64_t T, int64_t N, int64_t K, int m, int cb_kind) {
         }
     } else {
         min_blocks = 4;
-        if (hi_rate && T <= 8 && !__atomic_load_n(&g_ks_dec_min_explicit, __ATOMIC_RELAXED) &&
-            cbs * (nkb / min_blocks) < KTQI_KS_DEC_UNDERFILL_WGS) {
+        /* TP4 narrow decode (T<=2, cb<=13, e.g. q N=1024 / k,v N=128..512 at TP4): drop
+         * the medium-decode 4-block floor to 2, matching the cbs<=2 narrow rule above.
+         * Pure slice-count change: each slice still sums its whole K range, so the
+         * partial-sum reduction is bit-identical. */
+        if (__atomic_load_n(&g_tp4_ks_opt, __ATOMIC_RELAXED) && T <= 2 && cbs <= 13) {
+            min_blocks = 2;
+        } else if (hi_rate && T <= 8 && !__atomic_load_n(&g_ks_dec_min_explicit, __ATOMIC_RELAXED) &&
+                   cbs * (nkb / min_blocks) < KTQI_KS_DEC_UNDERFILL_WGS) {
             min_blocks = 2;
         }
     }

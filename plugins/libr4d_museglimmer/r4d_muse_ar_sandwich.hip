@@ -56,6 +56,20 @@ constexpr int      kArMaxBlocks4Rank   = 32;   /* 32 * 8 = 256 waves (keeps 2-GP
 constexpr int      kArMaxBlocksUnbound = 128;  /* 128 * 8 = 1024 waves (= kArMaxM, 1 block/row) */
 constexpr int      kMaxArPeers     = 3;
 constexpr int      kAr4TwoShotMinM = 5;   /* TP4: one-shot M<=4, two-shot 1.5x wire M>=5 */
+constexpr uint32_t kHop1PfCapBytes = 256u * 1024u; /* hop-1 warm cap (align16 down, << 64 MiB Infinity Cache) */
+/* Wave15 proposal check -- NO chunk-split of one row across blocks at M<=4:
+ * grid_blks already gives one 256-thread block per row (grid_blks=min(Mx,
+ * max_blocks)), and every sandwich variant fuses RMSNorm over the WHOLE row
+ * in that block: muse_ar_vec8_sandwich_tail() sums squares over all
+ * wpr=n>>3 uint4s of the row (tid + k*kArThr, q<wpr), wave-reduces and
+ * LDS-reduces across all kArWaves waves (lds_barrier / s_lds) before
+ * computing inv1 (post norm) and again ss2/inv2 (pre norm). Splitting one
+ * 6656-elem row across 4 blocks would need a global (cross-block) partial
+ * sum-of-squares reduction + barrier between the AR fold and each norm,
+ * plus a second pass to apply the norm -- strictly more latency than the
+ * single one-shot PCIe RTT it would save. Keep 1 block/row; kAr4TwoShotMinM
+ * untouched. (The non-sandwich DFlash2 ARs are separate; repl_layers, wave15,
+ * removes them on TP>1 instead.) */
 constexpr long     kWakeBytes      = 64;
 constexpr uint32_t kArThr          = 256u;
 constexpr uint32_t kArWaves        = kArThr / 32u;
@@ -514,6 +528,9 @@ struct MuseArTailCfg {
     uint32_t  wadd_bits;
     int       wp_f32;
     int       wg_f32;
+    uintptr_t pf_w;       /* optional next-GEMM weight warmed during TP4 hop-1 handshake */
+    uint32_t  pf_bytes;   /* host-clamped, 16B-aligned-down, <= kHop1PfCapBytes */
+    int       hop1_pf;    /* RADIANCE_MUSE_AR_HOP1_PF gate */
 };
 
 using MuseArTailLds = MuseArTailCfg;
@@ -529,7 +546,8 @@ __device__ __forceinline__ void muse_ar_store_tail(
     uint16_t* x, uint32_t x_ld, const void* w_post, const void* w_pre,
     uint16_t* h_out, uint32_t h_ld, const MuseArRotArgs& rot,
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
-    long long* gate, unsigned int* gate_ctr) {
+    long long* gate, unsigned int* gate_ctr,
+    const void* pf_w = nullptr, uint32_t pf_bytes = 0u, int hop1_pf = 0) {
     if (tid != 0u) return;
     s_tail->x             = reinterpret_cast<uintptr_t>(x);
     s_tail->x_ld          = x_ld;
@@ -539,6 +557,11 @@ __device__ __forceinline__ void muse_ar_store_tail(
     s_tail->wp_f32        = wp_f32;
     s_tail->gate          = reinterpret_cast<uintptr_t>(gate);
     s_tail->gate_ctr      = reinterpret_cast<uintptr_t>(gate_ctr);
+    s_tail->pf_w          = reinterpret_cast<uintptr_t>(pf_w);
+    s_tail->pf_bytes      = pf_bytes;
+    s_tail->hop1_pf       = hop1_pf;
+    s_tail->w_pre         = 0;  /* WITH_PRE-only below; hop1 warm must see a null guard */
+    s_tail->h_out         = 0;
     if constexpr (WITH_PRE) {
         s_tail->w_pre        = reinterpret_cast<uintptr_t>(w_pre);
         s_tail->h_out        = reinterpret_cast<uintptr_t>(h_out);
@@ -555,6 +578,32 @@ __device__ __forceinline__ void muse_ar_store_tail(
         s_tail->aq_ld  = rot.aq_ld;
         s_tail->planes = rot.planes;
     }
+}
+
+/* Wave 17: warm (read-only, discarded) the next GEMM's leading weight bytes plus this
+ * sandwich's own w_post/w_pre gains during the TP4 hop-1 PCIe handshake, when the block
+ * would otherwise idle. Pure L2/TLB warming: no LDS, flags, seq or arithmetic change,
+ * so every rank still folds the same wire values (lossless). All accesses are 16B-aligned
+ * uint4 loads strided by kArThr; host clamps pf_bytes to the actual weight bytes and
+ * 16B-aligns it down, and gain byte counts are n * elem_size aligned down to 16. */
+__device__ __forceinline__ void muse_ar_hop1_warm(const MuseArTailLds* s_tail, uint32_t tid,
+                                                  uint32_t n) {
+    if (!MUSE_TAIL_I32(s_tail, hop1_pf)) return;
+    auto warm16 = [&](const void* p, uint32_t bytes) {
+        if (!p || bytes < 16u || ((uintptr_t)p & 15u) != 0u) return;
+        const uint32_t nvec = bytes >> 4;
+        const uint4* v = reinterpret_cast<const uint4*>(p);
+        for (uint32_t q = tid; q < nvec; q += kArThr) {
+            uint4 t = v[q];
+            asm volatile("" : : "r"(t.x), "r"(t.y), "r"(t.z), "r"(t.w) : "memory");
+        }
+    };
+    const uint32_t pfb = MUSE_TAIL_U32(s_tail, pf_bytes);
+    if (pfb) warm16(MUSE_TAIL_PTR(const void*, s_tail, pf_w), pfb);
+    warm16(MUSE_TAIL_PTR(const void*, s_tail, w_post),
+           (uint32_t)(n * (uint32_t)(MUSE_TAIL_I32(s_tail, wp_f32) ? 4u : 2u)) & ~15u);
+    const void* const wpre = MUSE_TAIL_PTR(const void*, s_tail, w_pre);
+    if (wpre) warm16(wpre, (uint32_t)(n * (uint32_t)(MUSE_TAIL_I32(s_tail, wg_f32) ? 4u : 2u)) & ~15u);
 }
 
 /* Contiguous 128-element per-wave pre-RMSNorm + multi-plane suh + FWHT128 -> aq_f16 epilogue.
@@ -1362,7 +1411,8 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     MuseArPeers4 peers, int4* my_base, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int my_rank, int is_host,
-    long long* gate, unsigned int* gate_ctr) {
+    long long* gate, unsigned int* gate_ctr,
+    const void* pf_w = nullptr, uint32_t pf_bytes = 0u, int hop1_pf = 0) {
     extern __shared__ unsigned char s_dyn[];
     __shared__ unsigned int s_seq, s_slot;
     __shared__ long long    s_gate_word;
@@ -1404,7 +1454,7 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
     }
     muse_ar_store_tail<WITH_PRE, ROT>(
         &s_tail, tid, x, x_ld, w_post, w_pre, h_out, h_ld, rot,
-        post_eps, pre_eps, wadd, wp_f32, wg_f32, gate, gate_ctr);
+        post_eps, pre_eps, wadd, wp_f32, wg_f32, gate, gate_ctr, pf_w, pf_bytes, hop1_pf);
 
     r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot, TWO_SHOT ? (2u * my_rows) : my_rows);
 
@@ -1439,6 +1489,7 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                     }
                 }
                 muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq, [&]() {
+                    if (it == 0u) muse_ar_hop1_warm(&s_tail, tid, n);  /* first row only */
                     const uint4* const x4 = reinterpret_cast<const uint4*>(
                         MUSE_TAIL_PTR(uint16_t*, &s_tail, x) + (size_t)row * MUSE_TAIL_U32(&s_tail, x_ld));
 #pragma unroll
@@ -1481,7 +1532,8 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                         }
                     }
                 }
-                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq1, []() {});
+                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq1,
+                                   [&]() { if (it == 0u) muse_ar_hop1_warm(&s_tail, tid, n); });
 
 #pragma unroll
                 for (uint32_t k = 0; k < kArMaxVec; ++k) {
@@ -1540,7 +1592,8 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
 #pragma unroll
                     for (int p = 0; p < 3; ++p) lp.scratch[p][peer_row_off + q] = v;
                 }
-                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq, []() {});
+                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq,
+                                   [&]() { if (it == 0u) muse_ar_hop1_warm(&s_tail, tid, n); });
                 if (it + 1u == my_rows) {
                     r4d_ar_link_landed(MUSE_TAIL_PTR(long long*, &s_tail, gate), (tid == 0u) ? s_gate_word : 0LL,
                                        MUSE_TAIL_PTR(unsigned int*, &s_tail, gate_ctr), nb, tid);
@@ -1629,7 +1682,8 @@ __device__ __forceinline__ void muse_ar_sandwich_4rank_body(
                         lp.scratch[p][peer_row_off + q] = br4[q];
                     }
                 }
-                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq1, []() {});
+                muse_ar4_handshake(lp, l_my_flags, b, my_rank, sq1,
+                                   [&]() { if (it == 0u) muse_ar_hop1_warm(&s_tail, tid, n); });
 
                 const uint32_t my_q0 = (uint32_t)my_rank * slice_w;
                 const uint32_t my_q1 = my_q0 + slice_w;
@@ -1729,7 +1783,8 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_4rank_kernel(
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     MuseArPeers4 peers, int4* my_base, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int my_rank, int is_host,
-    long long* gate, unsigned int* gate_ctr) {
+    long long* gate, unsigned int* gate_ctr,
+    const void* pf_w, uint32_t pf_bytes, int hop1_pf) {
 #if defined(__HIP__) && defined(__GFX12__) && !defined(R4D_CHAIN_SURVEY_NO_SCALAR)
     if constexpr (CH::on) {
         r4d_chain_flush_scalar();
@@ -1749,7 +1804,7 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_4rank_kernel(
         x, br, w_post, w_pre, h_out, rot, M, n, x_ld, br_ld, h_ld,
         post_eps, pre_eps, wadd, wp_f32, wg_f32,
         peers, my_base, my_flags, seq_ctrs, slot_stride16, nbw, my_rank, is_host,
-        gate, gate_ctr);
+        gate, gate_ctr, pf_w, pf_bytes, hop1_pf);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -1849,6 +1904,34 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre, bool w
     const uint32_t rot_lds = (with_rot && n <= 16384LL) ? (uint32_t)(n * 2LL) : 0u;
     uint16_t* const h_ptr = has_h ? (uint16_t*)th->data : nullptr;
 
+    /* Wave 17 hop-1 prefetch: optional trailing pf_w (index 5 non-rot / 10 rot, absent in
+     * every pre-Wave-17 caller). Env kill-switch default ON; clamp to actual weight bytes
+     * and 16B-align down, capped at kHop1PfCapBytes. Never an error: absent/unusable pf_w
+     * -> pf_bytes 0. Byte bound: (numel*bits)/8 when rad_dtype_bits>0 (handles sub-byte
+     * 4/6-bit), else numel/8 -- a provable 1-bit/elem lower bound for plugin-private
+     * dtypes (KTQI_DT_TILES(_R16), rad_dtype_bits==0), so it can never over-read any
+     * quant format (KTQ tiles are u32 words: numel/8 is far below the true size). */
+    static const int hop1_pf = []() {
+        const char* env = std::getenv("RADIANCE_MUSE_AR_HOP1_PF");
+        return !(env && (*env == '0' || std::strcmp(env, "off") == 0));
+    }();
+    const void* pf_ptr = nullptr;
+    uint32_t pf_bytes = 0u;
+    if (hop1_pf && with_pre) {
+        const int pf_idx = with_rot ? 10 : 5;
+        const RadTensor* tpf = (a->n_t > pf_idx) ? r4d_opt(a, pf_idx) : nullptr;
+        if (tpf && tpf->data && ((uintptr_t)tpf->data & 15u) == 0u) {
+            const int bits = (int)rad_dtype_bits(tpf->dtype);
+            const long long numel = r4d_numel(tpf);
+            const long long wb = (bits > 0) ? (numel * (long long)bits) / 8LL : numel / 8LL;
+            if (wb >= 16) {
+                pf_ptr = tpf->data;
+                pf_bytes = (uint32_t)(wb < (long long)kHop1PfCapBytes
+                                          ? wb : (long long)kHop1PfCapBytes) & ~15u;
+            }
+        }
+    }
+
     if (in->world == 4) {
         if (!in->peer_scratch[1] || !in->peer_scratch[2]) return R4D_NO(RAD_E_STATE);
         MuseArPeers4 peers{};
@@ -1868,7 +1951,8 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre, bool w
              with_pre ? twg->data : nullptr, h_ptr, rot,                                       \
              (uint32_t)Mx, (uint32_t)n, (uint32_t)x_ld, (uint32_t)br_ld, (uint32_t)h_ld,       \
              post_eps, pre_eps, wadd, wp_f32, wg_f32,                                          \
-             peers, mb, mfl, sq, (int)in->slot16, cap_nbw, in->rank, in->host, gate_p, gctr_p)
+             peers, mb, mfl, sq, (int)in->slot16, cap_nbw, in->rank, in->host, gate_p, gctr_p, \
+             pf_ptr, pf_bytes, hop1_pf)
 #define DISPATCH_4R(P_, V_, R_)                                                                \
     do {                                                                                       \
         if (two_shot) rc = chain ? EMIT_4R(P_, V_, true, R_, r4dchain)  : EMIT_4R(P_, V_, true, R_, R4dUnchained);  \
