@@ -2,6 +2,66 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.13.0-r0.7.13 (2026-12-28)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and existing legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Fixed a silent `i8` KV-cache accuracy bug on Gemma 4 long-head prefill:** Fixes a GPU warp-shuffle bug that zeroed out key scales on diagonal prefill tiles when using `i8` KV cache on Gemma 4 512-dim full-attention layers. Fresh prefill now matches the reference output cleanly.
+- **Smoother short-prompt processing and faster Muse Glimmer attention:** Removes dispatch cliffs for medium-sized prompt batches across Gemma 4 and Muse Glimmer, fits Muse Glimmer attention cleanly into 16 KiB local memory for higher GPU occupancy, and updates the Muse Glimmer TP1 and TP2 example configs to lossless traversal draft verification.
+- **Faster concurrent serving on Muse Glimmer and NemoChonk:** Adds faster single-pass INT8 speculative verification for multi-user batches on Muse Glimmer (automatic on mid-bit quants, opt-in via YAML on high-bit quants so default accuracy stays lossless), adds opt-in four-card decode optimizations from `@goodman-b`, and stages multi-user NemoChonk expert activations through L2 cache for higher occupancy.
+- **Single-pass INT8 prefill for hybrid `cub` MoE models, fused Gemma 4 logit softcap, and cleaner Hy4.1-Flash MLA overlap:** Brings the fast single-pass INT8 prefill path to routed `cub` MoE experts while keeping token generation in lossless FP16, fuses Gemma 4 output-head softcapping and fleet-wide shared scale tables, standardizes `tip-only` checkpoints across 14 example configs, and overlaps Hy4.1-Flash attention weight loads with kernel chaining.
+
+### Added
+
+- **Muse Glimmer `int8-verify` plugin option and opt-in TP4 decode tuning (PRs #646, #659; Closes #658):**
+  - Exposed `int8-verify` (`auto` | `on` | `off`) in `museglimmer_ktq` (`PR #659`), defaulting to `auto` (`on` for `<= 5.10 bpw`, `off` on higher-bit quants) so high-bit tiers stay 100% lossless FP16 during verification while users serving heavy concurrency (`c=4..8`) can opt in via YAML.
+  - Added opt-in four-card TP4 decode controls from `@goodman-b` (`PR #646`): `RADIANCE_MUSE_DF2_REPL=1` (replicated DFlash-2 draft step on TP > 1), `RADIANCE_MUSE_AR_HOP1_PF=1` (TP4 all-reduce hop-1 prefetch), `KTQI_TP4_KS_OPT=1` (opt-in LM-head split tuning, default `0` to keep TP1/TP2 neutral), widened bidirectional/rotated gated attention `q_len` from `32` to `64`, and extended opt-in `KTQI_PLAIN_DEC` `cub` coverage to `T <= 32`.
+- **Updated Muse Glimmer TP1 and TP2 example configs:**
+  - Updated `examples/museglimmer-1.5-30b-tp1.yaml` and `examples/museglimmer-1.5-30b-tp2.yaml` to `v2.3` / `r0.7.13+`, switched both to `draft-verify: traversal`, added `embedding-placement: ram` to `tp1.yaml` and `embedding-placement: vram` to `tp2.yaml`, and documented opt-in `int8-verify: on`.
+
+### Performance
+
+- **Single-pass `cub` `int8_verify` (`T = 18..128`) and `ktqi` prefill cliff smoothing (PRs #659, #667; Closes #658, #661):**
+  - Added 1-pass in-register `cub` `nt_pass_i8` (`T = 18..128`, preserving `T <= 17` lossless FP16 for 16-node DFlash-2 tree fusion), fixed `aq_i8` routing through `launch_nt` so `cub` uses the `cub` codebook, and capped `KtqNtPrep` below active `KtqAq` `min_rows` (`PR #659`; live Muse Glimmer `v2.3` TP2 `int8-verify: on` `c=8` `1,387.3 -> 1,540.5 tok/s`, `+11.0%` at identical `98.1%` draft accept).
+  - Smoothed `ktqi` prefill dispatch cliffs (`PR #667`): gated `f16_bm128` to `T > 96 && T <= 128`, extended `mad a8g128` `int8_verify` to `M <= 224` (`KTQI_I8V_MAX_ROWS`) while keeping `cub i8g128` `M >= 129` on fast `gemmd`, and routed `a8_launch` `M <= 192` through `PWA=1` (`64x128`) (live TP2 Gemma 4 31B `L=129..192` `-11.4%` to `-17.4%` / `+21.0% tok/s`; Muse Glimmer `v2.3` `L=65..192` `-3.4%` to `-4.5%`).
+- **Muse Glimmer 16 KiB LDS attention fit and NemoChonk MXFP4-Up L2 scratch staging (PRs #666, #668; Closes #663, #664):**
+  - Overlapped disjoint `s_kv` and `find_tile`/`tpar` scratch inside `union SharedKV` in `plugins/libr4d_museglimmer/r4d_muse_attn_gate.hip` (`16,680 -> 16,384 B`, `4 WGs/WGP` = `+33%` occupancy, `0` kernels `> 16 KiB` in `gpu-lab lds`, `-1.3%` to `-2.9%` paged attention latency at 64K) (`PR #666`).
+  - Staged `M = 17..32`, `K >= 768` BF16 activations into L2-resident scratch in `plugins/libr4d_nemochonk/r4d_moe_mxfp4_decode.hip` (`30..54 KiB -> 3.6 KiB` static LDS, `4 WGs/CU`, bit-exact vs LDS fallback; microbench `-22.5%` to `-43.4%` on Nano and `-3.6%` to `-9.7%` on Flash; live NemoChonk-Nano TP2 `c=8` `1,553.8 -> 1,573.6 tok/s`) (`PR #668`).
+- **Single-pass `cub` MoE I8 prefill, Gemma 4 fused softcap + fleet `shared_suh`, and Hy4 MLA early weight loads (PRs #652, #653, #654; Closes #648, #649, #650):**
+  - Enabled 1-pass fixed-grid `cub -> int8` (`clip = 3.50`, `KTQI_CUB_A8_WS`) WMMA prefill for all routed MoE ops (`gate_up`, `up`, `down`, `down_gather`, ragged, `_mod4`) while keeping MoE decode lossless FP16 (`PR #652`).
+  - Wired fused ABI v11 `logit_softcap` into `gemma4_ktq`, rolled out automatic single-plane `ktq.shared_suh` across architecture plugins (fixing `KtqDenseWeight.name` propagation), and standardized `checkpoint-policy: tip-only` across 14 serving YAMLs (`PR #653`).
+  - Overlapped `r4d_mla_kv_bf16` early weight loads with `r4d_chain_wait_vec()` guarded by an opaque entry K$ flush (`kvp_chain_karg_ready()`) and added an `ar_ihc_junction` spin deadline (`PR #654`).
+
+### Fixed
+
+- **Fixed silent `i8` K-scale zeroing in Gemma 4 `h512` flash prefill (PR #665; Closes #660):**
+  - Hoisted `__shfl(sc_lane, ...)` above the lane-divergent `if (interior)` branch in `plugins/libr4d_gemma4/r4d_g4_attn.hip` (`g4_attn_h512_prefill_v2_body`), cutting standalone FP64 oracle error `138x` (`0.534 -> 0.0020..0.0039`), turning live Gemma 4 31B TP2 `gpu-lab invariance` (`prompt=2000`) from FAIL to PASS (`logprob_delta` `0.5287 -> 0.1204`), and adding 3 diagonal fresh-prefill GPU regression tests.
+- **Hardened host/GPU test suites and ASCII release-note tooling (PRs #669, #670):**
+  - Updated `ktqi_nt_prep_arch_test.cpp` to verify both `int8_verify == 1` (`min_rows == 18`) and `0` (`min_rows == 129`) on hybrid `cub`+`mad`, sanitized non-ASCII punctuation in `tools/release_notes_draft.py` (`PR #669`), and guarded near-zero BF16 cancellation ULP checks (`|acc32| >= 1e-2`) in `libr4d_nemochonk_gpu_test.hip` (`PR #670`).
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.13.0` SDK (Plugin ABI 53, `gfx1201`, `/opt/rocm-repeatable` LLVM 24 `RAD_HIP_VOPD_REPEATABLE=ON`):**
+  - `24/24` shipped OOT plugins + `59/59` (`100%`) `ctest -L host` suites + `104/104` Python tool tests pass; `tools/lint_repo.py --privacy` and `tools/validate_ci_configs.py` (`27` examples, `3` workflows, `28` recipes) clean; `rad-info --plugins` (`0` load errors) and `rad-schemas` (`436` shared ops, `0` disagree); `tools/chain_scalar_audit_oot.py --check` (`3,364` chained kernels, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire); `tools/spill_audit_oot.py --check --check-scratch --check-waterfall` (`6,450/6,450` strict OOT kernels across all `10` pure OOT kernel binaries `0` spills, `0` private scratch, `0` waterfalls; `0` VGPR spills across `543` `libr4d_hy4flash.so` kernels).
+- **Live RDNA 4 (`gfx1201`) GPU suites and BetterBench `26.12.2.2` verification (`stilldeadcode/radiance:2.13.0`):**
+  - `19/19` (`100%`) `ctest -L gpu` suites pass on AMD Radeon AI PRO R9700.
+  - Live `20`-pass `BetterBench 26.12.2.2` on Muse Glimmer 1.5 30B `v2.3 m545` (`230 W`, `i8` KV, `checkpoint-policy: tip-only`, `draft-verify: traversal`, zero prefill env vars, `0` `RAD_E_` errors):
+    - TP1 (`256K`, `ram` vision+embed): `109.9 tok/s` combined decode, `c=1/2/4/8` `97.0 / 159.2 / 219.5 / 262.5 tok/s` (`+6.8%` at `c=8` vs `r0.7.12`), `2K..64K` prefill `2,494 / 2,662 / 2,684 / 2,622 / 2,459 tok/s` (`+3.1%` at `64K` vs `r0.7.12`).
+    - TP2 (`exact`, `1M`, `vram` vision+embed): `181.8 tok/s` combined decode, `c=1/2/4/8` `160.6 / 255.8 / 348.9 / 418.5 tok/s`, `2K..64K` prefill `3,725 / 4,157 / 4,319 / 4,214 / 3,981 tok/s` (`+9.6%` at `64K` vs `r0.7.12`).
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py`):**
+  - `11` `gfx1201` kernel binaries, `85` unique ELF objects, `7,185` kernels, `170` functions, `31,890,454/31,890,454` (`100.0%`) instructions decoded, `0` errors, `0` incomplete (`0` warnings across `9/11` binaries including `ktqi.so` with `3,596` kernels and `20,007,776/20,007,776` instructions; `6` advisory LLVM 24 `[REVIEW]` notices on unmodified `libr4d_hy4flash`/`libr4d_nemochonk` all-reduce kernels).
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.13.0`):**
+  - Verified on `radiance-ktq-2.13.0-r0.7.13-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@goodman-b](https://git.stilldeadco.de/goodman-b): Authored Waves 14-17 Muse Glimmer and `ktqi` TP4 decode optimizations, including opt-in replicated DFlash-2 (`RADIANCE_MUSE_DF2_REPL=1`), TP4 AR hop-1 prefetch (`RADIANCE_MUSE_AR_HOP1_PF=1`), widened gated-attention `q_len` (`32 -> 64`), `cub` `KTQI_PLAIN_DEC` `T <= 32`, and opt-in `KTQI_TP4_KS_OPT` tuning (PR #646).
+- [@keptn42](https://git.stilldeadco.de/keptn42): Fixed the Gemma 4 `h512` `i8` KV K-scale diagonal shuffle bug (PR #665, Closes #660); implemented 1-pass `cub` MoE I8 prefill (PR #652, Closes #648), Gemma 4 fused `logit_softcap` + fleet `shared_suh` + 14 `tip-only` YAML updates (PR #653, Closes #649), Hy4 MLA early weight-load overlap + opaque K$ guard (PR #654, Closes #650), 1-pass `cub` `int8_verify` + `museglimmer_ktq` `int8-verify` option (PR #659, Closes #658), Muse Glimmer 16 KiB LDS attention fit (PR #666, Closes #663), `ktqi` prefill cliff smoothing (PR #667, Closes #661), and NemoChonk MXFP4-Up L2 scratch staging (PR #668, Closes #664); reviewed and integrated PR #646; hardened host/GPU tests and release tooling (PRs #669, #670); updated Muse Glimmer TP1/TP2 examples; and verified and packaged `ktq-2.13.0-r0.7.13`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.12...ktq-2.13.0-r0.7.13
+
 ## ktq-2.13.0-r0.7.12 (2026-12-28)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and existing legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion and no YAML changes are required.
