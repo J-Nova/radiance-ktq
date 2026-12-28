@@ -13,11 +13,11 @@ Out-of-tree **KTQ** (**Knapsack Trellis Quant**) plugins for unmodified stock [R
 
 ### 1. Prebuilt Release Tarball (`gfx1201`)
 
-Download `radiance-ktq-<ver>-r<rev>-linux-x86_64-gfx1201.tar.gz` (for example `radiance-ktq-2.13.0-r0.7.13-linux-x86_64-gfx1201.tar.gz`) from [Releases](https://git.stilldeadco.de/ktquant/radiance-ktq/releases), unpack it, and prepend it to `RADIANCE_HOME`:
+Download `radiance-ktq-<ver>-r<rev>-linux-x86_64-gfx1201.tar.gz` (for example `radiance-ktq-2.13.0-r0.7.14-linux-x86_64-gfx1201.tar.gz`) from [Releases](https://git.stilldeadco.de/ktquant/radiance-ktq/releases), unpack it, and prepend it to `RADIANCE_HOME`:
 
 ```bash
 mkdir -p ./oot-plugins
-tar -xzf radiance-ktq-2.13.0-r0.7.13-linux-x86_64-gfx1201.tar.gz --strip-components=1 -C ./oot-plugins
+tar -xzf radiance-ktq-2.13.0-r0.7.14-linux-x86_64-gfx1201.tar.gz --strip-components=1 -C ./oot-plugins
 
 # Docker (mount plugins onto unmodified stock Radiance):
 docker run --rm --entrypoint rad-info \

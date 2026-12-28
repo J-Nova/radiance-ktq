@@ -2,6 +2,45 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.13.0-r0.7.14 (2026-12-28)
+
+> **Hotfix drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and existing legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Fixes a two-card GPU memory fault on NemoChonk-Nano introduced in `r0.7.10`:** Disables the draft-layer weight prefetch that triggered a deterministic device-1 page fault on NemoChonk-Nano (`h382` and other Nano quants) and fixes the ordering of the second draft-layer prefetch so it hides behind the latent all-reduce instead of colliding with the following matrix multiply. Single-stream NemoChonk-Nano decode stays at full speed (`+0.8%` faster than `r0.7.13` in live two-card testing) with no `weight-prefetch: off` workaround needed.
+- **Eliminates a four-wave preemption page-fault hazard on INT8 prefill:** Removes the remaining four-wave INT8 prefill matrix variants that ran above 192 registers per thread on RDNA 4 and routes those shapes through the zero-spill eight-wave path (matching the `r0.7.11` fix for FP8 prefill), addressing device-1 memory faults seen on high-batch Muse Glimmer setups.
+
+### Fixed
+
+- **Fixed NemoChonk-Nano MTP weight-prefetch fault and `fc2_ahead` ordering (PR #676, Ref: #672):**
+  - Disabled `m.mtp.join_ahead` (`mtp.blk.72.ffn_latent_in.weight`, `2.25 MiB = 0x24000 int4s`) in `plugins/nemochonk_ktq/nemochonk_ktq.cpp`, eliminating the exact `r4dchain_prefetch` launch responsible for the deterministic device-1 bit-44 GPU memory fault (`0x7f -> 0x6f`, `written - pkt == 542`, `[gfxhub] page fault`, `TCP 0x8`, `PERMISSION_FAULTS: 0x3`) reported by `@Hero422` and `chillMute` since `r0.7.10` (`PR #603`).
+  - Moved `fc2_ahead.step(c, T)` strictly before `op_lat_gather_ar` / `op_lat_ar` (gated on an active latent all-reduce) in `plugins/nemochonk_ktq/rad_block_latent_moe_ktq.h` and added host regression assertions in `plugins/nemochonk_ktq/tests/nemochonk_ktq_test.cpp`.
+  - Verified live on NemoChonk-Nano `h382` TP2 (`2x R9700`): `c=1` `244.0 tok/s` (`+0.8%` vs `r0.7.13` `242.0 tok/s`, avoiding the `-5.8%` `231.4 tok/s` drop of `weight-prefetch: off`) plus a 120s `c=4` `9K`-context soak (`48` requests, `49,152` decode tokens, `~435K` prompt tokens, `0` faults, `0` `dmesg` errors).
+- **Removed 4-wave `PWA=1` `ktqi_a8_gemm_64` / `ktqi_a8_gemmd_64` kernels for `gfx1201` CWSR safety (PR #674, Closes #673):**
+  - Removed `ktqi_a8_gemm_64_kernel` and `ktqi_a8_gemmd_64_kernel` (`224..226 VGPRs`, `waves_per_eu(6,6)`) in `plugins/ktqi/ktqi_a8_gemm.hip` and `plugins/ktqi/ktqi_a8_prep.hip` and routed all `a8` prefill GEMMs through the zero-spill 8-wave `PWA=2` kernels (`ktqi_a8_gemm_kernel` / `ktqi_a8_gemmd_kernel`), matching the `PR #628` / `PR #643` `gfx1201` CWSR preemption fix and addressing the device-1 fault reported by `gearwave00001` on Muse Glimmer `m595`/`m695` (`8K` batch).
+  - Verified `0` `a8_gemm*_64` symbols remaining, bit-identical `bench_twopass` results (`+0.7%` to `+3.4%`), and `0` spills / `0` scratch / `0` waterfalls across all `3,384` `ktqi.so` kernels.
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.13.0` SDK (Plugin ABI 53, `gfx1201`, `/opt/rocm-repeatable` LLVM 24 `RAD_HIP_VOPD_REPEATABLE=ON`):**
+  - `24/24` shipped OOT plugins + `59/59` (`100%`) `ctest -L host` suites + `104/104` Python tool tests pass; `tools/lint_repo.py --privacy` and `tools/validate_ci_configs.py` (`27` examples, `3` workflows, `28` recipes) clean; `rad-info --plugins` (`0` load errors) and `rad-schemas` (`436` shared ops, `0` disagree); `tools/chain_scalar_audit_oot.py --check` (`3,363` chained kernels, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire); `tools/spill_audit_oot.py --check --check-scratch --check-waterfall` (`3,384/3,384` `ktqi.so` kernels and `6,430/6,430` strict OOT kernels across all `10` pure OOT binaries `0` spills, `0` private scratch, `0` waterfalls; `0` VGPR spills across `543` `libr4d_hy4flash.so` kernels).
+- **Live RDNA 4 (`gfx1201`) GPU verification (`stilldeadcode/radiance:2.13.0`):**
+  - `ktqi_gpu_test`, `ktqi_twopass`, `ktqi_twopass_nofuse`, and live NemoChonk-Nano `h382` TP2 `c=1` A/B + 120s `c=4` `9K`-context soak (`0` faults, `0` `dmesg` errors) pass on AMD Radeon AI PRO R9700.
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py`):**
+  - `ktqi.so` (`3,576` kernels, `0` errors, `0` warnings) and full 11-binary `gfx1201` suite (`7,165` kernels, `0` errors, `0` incomplete; same `6` pre-existing advisory LLVM 24 `[REVIEW]` notices on unmodified `libr4d_hy4flash`/`libr4d_nemochonk` all-reduce kernels).
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.13.0`):**
+  - Verified on `radiance-ktq-2.13.0-r0.7.14-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@Hero422](https://codeberg.org/Hero422): Reported the device-1 `r4dchain_prefetch` GPU memory fault dump on NemoChonk-Nano (`Issue #672`, addressed in PR #676).
+- `chillMute`: Reported the matching `r0.7.10`..`r0.7.13` `h382` device-1 fault and `dmesg` trace that confirmed the deterministic `0x24000` bit-44 signature (`Issue #672`, addressed in PR #676).
+- `gearwave00001`: Reported the device-1 `ktqi_a8_gemmd_64_kernel` fault on Muse Glimmer `m595`/`m695` (`Issue #673`, fixed in PR #674).
+- [@keptn42](https://git.stilldeadco.de/keptn42): Isolated `#2484 join_ahead` and fixed `fc2_ahead` placement in `nemochonk_ktq` (PR #676, Ref: #672), removed the 4-wave `PWA=1` `ktqi_a8_gemm*_64` CWSR hazard in `ktqi` (PR #674, Closes #673), verified audits, GPU tests, and live `h382` soak, and packaged `ktq-2.13.0-r0.7.14`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.13...ktq-2.13.0-r0.7.14
+
 ## ktq-2.13.0-r0.7.13 (2026-12-28)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.13.0` (Plugin ABI 53):** Targets unmodified `stilldeadcode/radiance:2.13.0` (Plugin ABI 53) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and existing legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion and no YAML changes are required.
