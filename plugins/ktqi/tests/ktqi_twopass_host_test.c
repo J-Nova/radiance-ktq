@@ -5443,7 +5443,7 @@ static void test_fp8_host(void) {
             n_moe = n_moe_cub = 0;
             check(rgu->launch(&ag, NULL) == RAD_OK && n_moe_cub == 1 && n_moe == 0 &&
                   last_moe.moe_mode == KTQI_MOE_MODE_I8 && last_moe.q.cb == KTQI_CB_CUB &&
-                  last_moe.q.g.h_rot == 1 && last_moe.h_a8 == 1,
+                  last_moe.q.g.h_rot == 3 && last_moe.h_a8 == 1,
                   "CUB MoE: gate_up K5.0 M=256 dispatches ktqi_launch_moe_cub in I8 prefill mode with h_a8");
             /* cub below K4.5 refused with RAD_E_DTYPE */
             pg[5] = RAD_STR("dtype", "4");
