@@ -2116,7 +2116,7 @@ static const RadKernelInfo kKernels[] = {
       "Replaces quant_act_fp8 + unchained 16K-WG up + relu2_clamped_quant_fp8 with 1 chained op",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cMoeMxUpRelu2Fp8), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_moe_mxfp4_up_relu2_fp8, nullptr,
+      nullptr, nullptr, r4d_rad_nemo_moe_mxfp4_up_relu2_fp8, r4d_scratch_nemo_moe_mxfp4_up_relu2_fp8,
       nullptr, nullptr, r4d_shape_nemo_moe_mxfp4_up_relu2_fp8, nullptr, nullptr, 0 },
     /* 29 */
     { "nemo_moe_mxfp4_down_decode", "moe_mxfp4_down_decode", "moe",

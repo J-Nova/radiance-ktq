@@ -2085,8 +2085,8 @@ void test_moe_mxfp4_decode(const RadKernelInfo* k_up, const RadKernelInfo* k_dn)
                     M, max_up_err, max_dn_rel, (int)(gq0 == gq1 && gsc0 == gsc1 && gy0 == gy1));
     }
 
-    /* Also verify M=16 (FP16 LDS K=768) and M=32 (packed E4M3 LDS K=768, T=320) width-split shapes. */
-    for (int M_hi : {16, 32}) {
+    /* Also verify M=16 (FP16 LDS K=768) and M=24,32 (L2-staged 4-WG/CU + LDS fallback K=768). */
+    for (int M_hi : {16, 24, 32}) {
         const int ne_h = 32, tk_h = 10, T_h = M_hi * tk_h;
         const int K_h = 768, N_h = 128; /* up: [N_h, K_h], down: [K_h, N_h] */
         const int nh0 = ne_h / 2, nh1 = ne_h / 2;
@@ -2112,9 +2112,22 @@ void test_moe_mxfp4_decode(const RadKernelInfo* k_up, const RadKernelInfo* k_dn)
         DevBuf<uint16_t> dx_h(hx_h);
         DevBuf<uint8_t> dw0_h(hw0_h), dw1_h(hw1_h), ds0_h(hs0_h), ds1_h(hs1_h);
         DevBuf<int32_t> dsor_h(hsor_h), doff_h(hoff_h);
-        DevBuf<uint8_t> dq0_h((size_t)T_h * N_h), dq1_h((size_t)T_h * N_h);
-        DevBuf<float> dsc0_h((size_t)T_h * (N_h / 32)), dsc1_h((size_t)T_h * (N_h / 32));
+        DevBuf<uint8_t> dq0_h((size_t)T_h * N_h), dq1_h((size_t)T_h * N_h), dq_fb((size_t)T_h * N_h);
+        DevBuf<float> dsc0_h((size_t)T_h * (N_h / 32)), dsc1_h((size_t)T_h * (N_h / 32)),
+                      dsc_fb((size_t)T_h * (N_h / 32));
         DevBuf<uint16_t> dy0_h((size_t)T_h * K_h), dy1_h((size_t)T_h * K_h);
+        int64_t up_sb = 0;
+        {
+            RadParam p_probe[] = {
+                RAD_INT("M", M_hi), RAD_INT("N", N_h), RAD_INT("K", K_h),
+                RAD_INT("n_expert", ne_h), RAD_INT("top_k", tk_h),
+                RAD_F64("limit", limit), RAD_INT("round", 1),
+                RAD_STR("dtype", "mxfp4a8"), RAD_INT("chain", 0),
+            };
+            RadArgs a_probe{ nullptr, 0, p_probe, 9, nullptr, 0 };
+            if (k_up->scratch) up_sb = k_up->scratch(&a_probe);
+        }
+        DevBuf<uint8_t> dup_scr((size_t)std::max<int64_t>(up_sb, 1));
         for (int ch = 0; ch < 2; ++ch) {
             RadTensor tup[] = {
                 mk_t(dx_h.ptr, RAD_BF16, {M_hi, K_h}),
@@ -2133,8 +2146,16 @@ void test_moe_mxfp4_decode(const RadKernelInfo* k_up, const RadKernelInfo* k_dn)
                 RAD_F64("limit", limit), RAD_INT("round", 1),
                 RAD_STR("dtype", "mxfp4a8"), RAD_INT("chain", ch),
             };
-            RadArgs aup{ tup, 9, pup, 9, nullptr, 0 };
-            check(k_up->launch(&aup, nullptr) == RAD_OK, "moe_mxfp4_up M=16/32 launch");
+            RadArgs aup{ tup, 9, pup, 9, up_sb > 0 ? (void*)dup_scr.ptr : nullptr, up_sb };
+            check(k_up->launch(&aup, nullptr) == RAD_OK, "moe_mxfp4_up M=16/24/32 launch");
+
+            if (ch == 0 && up_sb > 0) {
+                /* Verify bit-exact parity between L2-staged scratch path and null-scratch LDS fallback. */
+                tup[7] = mk_t(dq_fb.ptr, RAD_F8E4M3, {T_h, N_h});
+                tup[8] = mk_t(dsc_fb.ptr, RAD_F32, {T_h, N_h / 32});
+                RadArgs aup_fb{ tup, 9, pup, 9, nullptr, 0 };
+                check(k_up->launch(&aup_fb, nullptr) == RAD_OK, "moe_mxfp4_up LDS fallback launch");
+            }
 
             RadTensor tdn[] = {
                 mk_t(ch ? dq1_h.ptr : dq0_h.ptr, RAD_F8E4M3, {T_h, N_h}),
@@ -2153,13 +2174,18 @@ void test_moe_mxfp4_decode(const RadKernelInfo* k_up, const RadKernelInfo* k_dn)
                 RAD_STR("dtype", "mxfp4a8"), RAD_INT("chain", ch),
             };
             RadArgs adn{ tdn, 9, pdn, 7, nullptr, 0 };
-            check(k_dn->launch(&adn, nullptr) == RAD_OK, "moe_mxfp4_down M=16/32 launch");
+            check(k_dn->launch(&adn, nullptr) == RAD_OK, "moe_mxfp4_down M=16/24/32 launch");
         }
         HIPCHECK(hipDeviceSynchronize());
         auto gqh0 = dq0_h.to_host(), gqh1 = dq1_h.to_host();
         auto gsch0 = dsc0_h.to_host(), gsch1 = dsc1_h.to_host();
         auto gyh0 = dy0_h.to_host(), gyh1 = dy1_h.to_host();
-        check(gqh0 == gqh1 && gsch0 == gsch1 && gyh0 == gyh1, "moe_mxfp4 M=16/32 chain=0 == chain=1");
+        check(gqh0 == gqh1 && gsch0 == gsch1 && gyh0 == gyh1, "moe_mxfp4 M=16/24/32 chain=0 == chain=1");
+        if (up_sb > 0) {
+            auto gqfb = dq_fb.to_host();
+            auto gscfb = dsc_fb.to_host();
+            check(gqh0 == gqfb && gsch0 == gscfb, "moe_mxfp4_up L2-staged == LDS fallback bit-exact");
+        }
         float m_up = 0.0f, m_dn = 0.0f;
         for (int e = 0; e < ne_h; ++e) {
             const auto& hw = (e & 1) ? hw1_h : hw0_h;

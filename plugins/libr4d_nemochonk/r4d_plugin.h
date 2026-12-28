@@ -106,6 +106,7 @@ int  r4d_shape_nemo_sdsa_sparse_prep(const RadParam* p, int n_p, int operand, Ra
 
 /* Persistent chained direct-dot MXFP4 MoE decode kernels. */
 int  r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s);
+int64_t r4d_scratch_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a);
 int  r4d_shape_nemo_moe_mxfp4_up_relu2_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_moe_mxfp4_down_decode(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
