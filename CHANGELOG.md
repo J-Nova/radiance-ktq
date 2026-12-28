@@ -9,6 +9,7 @@ All notable changes to `radiance-ktq` are documented in this file.
 ### Highlights
 
 - **Restored full prompt-processing speed on newer hybrid KTQ-v1 models:** Newer high-bit models (such as the latest Muse Glimmer 1.5 30B tiers) now use the fast single-pass INT8 prefill path out of the box with no extra environment variables. Prompt processing catches back up to earlier `mad`-based quants across single-card and two-card setups while keeping token generation in lossless FP16.
+- **Fixed weight-table load errors on mixed-codebook MoE models:** Fixes a load-time shape mismatch that prevented mixed-codebook MoE layers (such as Hy4.1-Flash hybrid builds) from loading cleanly across all MoE architecture plugins.
 - **Zero manual tuning required and full override compatibility:** Default serving configs automatically pick up the faster prefill path, while explicit FP8 and FP16 prefill overrides continue to work unchanged.
 
 ### Performance
@@ -19,6 +20,11 @@ All notable changes to `radiance-ktq` are documented in this file.
   - Kept decode and speculative verification (`T <= 128`) in 100% lossless FP16 `cub` and preserved explicit `RADIANCE_KTQ_PREFILL=fp8g128` and `f16` overrides.
   - Verified live on Muse Glimmer 1.5 30B `v2.3 m595` (`cub`, 2x R9700 TP2, `230 W`, `exact`, `i8` KV, `4K` batch, zero env vars): `2K / 4K / 8K / 16K / 32K / 64K` prompt prefill rises from `3,541 / 3,418 / 3,426 / 3,455 / 3,352 / 3,128` to `4,265 / 4,034 / 4,020 / 4,066 / 3,922 / 3,632 tok/s` (`+16.1%` to `+20.4%` vs `r0.7.11`, matching and slightly edging out `v2.2 mad` `3,618 tok/s` at `64K`); TP1 `2K..64K` prefill rises `+10.7%` to `+15.2%` (`2,110 -> 2,335 tok/s` at `64K`).
   - Dual-corpus KLD (`v2.3 m595`, `bf16` KV, `4K` batch): `wikitext-2` `0.001813` (`+0.000240` vs `r0.7.11`, PPL `7.7969` vs `7.7949`); `eval160` `0.018930` (`+0.000555`, PPL `6.6794` vs `6.6863`, max `12.97` vs `15.07`).
+
+### Fixed
+
+- **Fixed mixed `cub`/`mad` MoE `h_rot=0` WTAB weight-table misalignment (PR #656; Closes #655):**
+  - Kept `dn[1]` (`down.suh`) in `rad_decl_op()` weight tables when `co.h_rot == 0` in `common/ktq_arch/ktqi_moe_bank.h` and `common/ktq_arch/rad_block_moe_q_ktq.h` (while keeping `issue()` passing `RAD_NONE` when `h_rot == 0`), eliminating `RAD_E_SHAPE` op-layout failures on mixed-codebook MoE layers across all MoE architecture plugins, with a new host regression test in `plugins/ktqi/tests/ktqi_moe_cohort_arch_test.cpp`.
 
 ### Verified
 
@@ -32,7 +38,7 @@ All notable changes to `radiance-ktq` are documented in this file.
   - Verified on `radiance-ktq-2.13.0-r0.7.12-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
 
 ### Contributors
-- [@keptn42](https://git.stilldeadco.de/keptn42): Implemented the 1-pass fixed-grid `cub` `i8g128` prefill path with `waves_per_eu(6,6)` fused GEMM and kernel-chaining wrappers (PR #647, Closes #645), verified dual-corpus KLD and live TP1/TP2 BetterBench parity, and packaged `ktq-2.13.0-r0.7.12`.
+- [@keptn42](https://git.stilldeadco.de/keptn42): Implemented the 1-pass fixed-grid `cub` `i8g128` prefill path with `waves_per_eu(6,6)` fused GEMM and kernel-chaining wrappers (PR #647, Closes #645), fixed mixed-codebook MoE `h_rot=0` weight-table alignment across all MoE architecture plugins (PR #656, Closes #655), verified dual-corpus KLD and live TP1/TP2 BetterBench parity, and packaged `ktq-2.13.0-r0.7.12`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
 Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.13.0-r0.7.11...ktq-2.13.0-r0.7.12
