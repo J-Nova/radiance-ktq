@@ -1,6 +1,6 @@
 # Runtime Plugin Options and Environment Variables
 
-This document lists all Plugin ABI 53 YAML `plugin-options:` and runtime, tuning, and diagnostic environment variables read by `radiance-ktq` plugins.
+This document lists all Plugin ABI 54 YAML `plugin-options:` and runtime, tuning, and diagnostic environment variables read by `radiance-ktq` plugins.
 Normal serving does not require setting any tuning variable; every option defaults to the validated production path.
 
 For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR_VISIBLE_DEVICES`), see [docs/BUILD.md](BUILD.md) and upstream [Radiance](https://git.stilldeadco.de/radiance/radiance-ro).
@@ -11,9 +11,9 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 - **Tuning:** Internal performance override for benchmarking or A/B sweeps; defaults are chosen automatically per model and hardware.
 - **Debug / Test:** Diagnostic or fault-injection hook for tests and development; never enable in production.
 
-## Plugin ABI 53 Per-Model Options (`plugin-options:` in `ktqi.so`)
+## Plugin ABI 54 Per-Model Options (`plugin-options:` in `ktqi.so`)
 
-Radiance `v2.13.0` (Plugin ABI 53) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports five MoE options and one for packed n-gram tables (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
+Radiance `v2.14.0` (Plugin ABI 54) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports five MoE options and one for packed n-gram tables (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
 
 | Option | Type | Default | Values | Env Fallback | Stability | Description |
 |---|---|---|---|---|---|---|
@@ -24,7 +24,7 @@ Radiance `v2.13.0` (Plugin ABI 53) supports per-model plugin options in YAML (`p
 | `moe-shared-suh` | enum | `auto` | `auto`, `on`, `off` | `KTQI_MOE_SHARED_SUH` | Tuning | Auto-detect layer-shared `suh == suh1` across routed experts on MoE I8 prefill. |
 | `engram-placement` | enum | `auto` | `auto`, `disk`, `ram` | `RADIANCE_KTQ_EBLOCK_PLACEMENT` | Supported | Serve `ktq_eblock` tables from `disk` (default) or pin in `ram` (`ngram-placement` does not apply to these tables). |
 
-## Plugin ABI 53 Per-Model Options (`plugin-options:` in `qwen4_ktq.so`)
+## Plugin ABI 54 Per-Model Options (`plugin-options:` in `qwen4_ktq.so`)
 
 `qwen4_ktq.so` exports three per-model options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/qwen4_ktq/qwen4_ktq_plugin.cpp`). Leaving an option at `auto` falls back to its environment variable.
 
@@ -34,7 +34,7 @@ Radiance `v2.13.0` (Plugin ABI 53) supports per-model plugin options in YAML (`p
 | `f32-residual` | enum | `auto` | `auto`, `on`, `off` | `RADIANCE_Q4_F32_RESID` | Supported | Keep HyperConn residual stream `h` and write gains in `f32` (requires `libr4d_qwen4moe.so`; off by default). |
 | `mtp-draft-head-q2` | enum | `on` | `auto`, `on`, `off` | none | Supported | Control 2-bit MTP draft head (`on` uses it when present, `auto` skips when unreranked at `world > 1`, `off` uses `lm_head`). |
 
-## Plugin ABI 53 Per-Model Options (`plugin-options:` in `nemochonk_ktq.so`)
+## Plugin ABI 54 Per-Model Options (`plugin-options:` in `nemochonk_ktq.so`)
 
 `nemochonk_ktq.so` exports five per-model options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/nemochonk_ktq/nemochonk_ktq.cpp`).
 

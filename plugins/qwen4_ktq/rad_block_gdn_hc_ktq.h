@@ -331,7 +331,8 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                                : std::initializer_list<rad_buf>{w.in, w.a, w.b},
                       {w.q, w.k, w.v, w.gdec, w.beta});
     op_kkt = rw(b, RAD_OP(b, "gdn_kkt_solve",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
+                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                               RAD_INT("head_ratio", cfg.n_head_v / cfg.n_head_k)),
                     RAD_NOWEIGHTS),
                 {w.k, w.beta, w.gdec}, {w.kkt});
     op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",

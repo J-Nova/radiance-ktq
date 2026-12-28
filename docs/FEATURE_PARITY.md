@@ -1,20 +1,20 @@
-# Stock Radiance v2.13.0 (ABI 53) Feature Parity Matrix
+# Stock Radiance v2.14.0 (ABI 54) Feature Parity Matrix
 
-This matrix compares unmodified stock Radiance `v2.13.0` (Plugin ABI 53) against the out-of-tree plugins in `radiance-ktq`.
+This matrix compares unmodified stock Radiance `v2.14.0` (Plugin ABI 54) against the out-of-tree plugins in `radiance-ktq`.
 
 Legend:
-- `YES`: Supported and verified on stock Radiance `v2.13.0` (ABI 53).
-- `CORE`: Requires upstream Radiance core support (no ABI 53 hook in stock `v2.13.0`).
+- `YES`: Supported and verified on stock Radiance `v2.14.0` (ABI 54).
+- `CORE`: Requires upstream Radiance core support (no ABI 54 hook in stock `v2.14.0`).
 - `N/A`: Does not apply to this architecture.
 
 ## 1. Architecture Plugin Feature Parity
 
-| Stock `v2.13.0` Feature | ABI 53 Hook / CLI Flag | `qwen35` | `qwen35moe` | `qwen4_ktq` | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` | `deepseek41_ktq` | `museglimmer_ktq` | `nemochonk_ktq` |
+| Stock `v2.14.0` Feature | ABI 54 Hook / CLI Flag | `qwen35` | `qwen35moe` | `qwen4_ktq` | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` | `deepseek41_ktq` | `museglimmer_ktq` | `nemochonk_ktq` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Tensor Parallelism | `--tp 1\|2\|4\|8` | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1..8) | YES (1/2/4) | YES (1/2/4/8) |
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | NO (stock) | YES | YES | YES | YES | YES | YES | YES |
-| ABI 53 Kernel Chaining | `chain_pays` | YES | YES | YES | YES | YES | YES | YES | YES | YES | YES | YES |
+| ABI 54 Kernel Chaining | `chain_pays` | YES | YES | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | KV Cache Quantization | `--kv-cache-dtype` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8` | `bf16` | `bf16/i8` | `bf16/i8` | `bf16/i8` | `bf16/fp8` | `bf16/i8` | `bf16/fp8` |
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES | N/A | N/A | N/A | YES | N/A | N/A | N/A | YES |
 | Mid-Chunk State Checkpoint | `ckpt_snap_ok` | YES | YES | YES | N/A | YES | YES | N/A | N/A | N/A | N/A | NO |
@@ -45,12 +45,11 @@ Notes:
 | Kernel Capability | Status | Summary |
 |---|---|---|
 | `ktqi` Dense (`cub` + `mad`, 1/8 steps) | YES | AQ v10 (`KTQI_IFACE_VERSION = 10`), `cub` (`K4.5..K8.0`) and `mad` (`K0.125..K8.0`), `i8g128` / `fp8g128` two-pass WMMA prefill, `KtqNtPrep`, `psplit`, `JOIN`/`JOIN3` fractional loads, 8 KiB LDS MAD GEMV, KS slab, per-model INT8 verify, 0-spill `gemmd`. See [`plugins/ktqi/README.md`](../plugins/ktqi/README.md). |
-| `ktqi` MoE (`gate_up`/`up`/`down`/`down_gather`/`_mod4`/`_ragged`) | YES | Width-sharded TP and EP, Ragged-KTQ-v1 (`KTQI_MOE_IFACE_VERSION = 8`), latent MoE dims, `relu2` ungated up, fused `h_a8` (`KTQI_MOE_H_A8=1`), shared `suh` prefill, `BM=128` down, `_mod4` ETP, ABI 53 `plugin-options:`, `SideOps`, and protected BF16 outlier experts. |
-| ABI 53 Kernel Chaining (`rad_kernel_chain`) | YES | Unbounded GPU kernel chaining enabled by default (`RADIANCE_CHAIN_UNBOUNDED=1`); `tools/chain_scalar_audit_oot.py --check` (`0` bad) covers all `11` packaged HIP kernel plugins (`ktqi.so`, `ktqi_heph.so` + `9` `libr4d_*` libraries). |
+| `ktqi` MoE (`gate_up`/`up`/`down`/`down_gather`/`_mod4`/`_ragged`) | YES | Width-sharded TP and EP, Ragged-KTQ-v1 (`KTQI_MOE_IFACE_VERSION = 8`), latent MoE dims, `relu2` ungated up, fused `h_a8` (`KTQI_MOE_H_A8=1`), shared `suh` prefill, `BM=128` down, `_mod4` ETP, ABI 54 `plugin-options:`, `SideOps`, and protected BF16 outlier experts. |
+| ABI 54 Kernel Chaining (`rad_kernel_chain`) | YES | Unbounded GPU kernel chaining enabled by default (`RADIANCE_CHAIN_UNBOUNDED=1`); `tools/chain_scalar_audit_oot.py --check` (`0` bad) covers all `11` packaged HIP kernel plugins (`ktqi.so`, `ktqi_heph.so` + `9` `libr4d_*` libraries). |
 | KTQ Embeddings & Rerank | YES | `embed_ktqi`, `embed_tq`, `embed_lookup_packed` (`ktq_hpack`), `embed_lookup_eblock` (`ktq_eblock`), and `ktqi_rerank` with `vocab_off` and legacy `exl3i` compatibility. |
 | Delta Kernel Plugins (`libr4d_*`) | YES | See each plugin README for exact ops and kernel counts: [`libr4d_bailing`](../plugins/libr4d_bailing/README.md), [`libr4d_deepseek41`](../plugins/libr4d_deepseek41/README.md), [`libr4d_gemma4`](../plugins/libr4d_gemma4/README.md), [`libr4d_hy4flash`](../plugins/libr4d_hy4flash/README.md), [`libr4d_museglimmer`](../plugins/libr4d_museglimmer/README.md), [`libr4d_nemochonk`](../plugins/libr4d_nemochonk/README.md), [`libr4d_qwen4moe`](../plugins/libr4d_qwen4moe/README.md), [`libr4d_qwen4_prefill`](../plugins/libr4d_qwen4_prefill/README.md), [`libr4d_ricursive`](../plugins/libr4d_ricursive/README.md). |
 
-## 3. Known Upstream Core Boundaries (Stock `v2.13.0`)
+## 3. Known Upstream Core Boundaries (Stock `v2.14.0`)
 
 1. **Runtime LoRA on `ktqi_dense`:** Stock `core/lora/lora.cpp` binds LoRA only to `gemm_nt*` ops. Plain BF16 projections remain LoRA-compatible, while LoRA on `ktqi_dense` requires an upstream `core/lora` update.
-2. **Hermes JSON-in-XML Tool Calls (`ricursive_ktq` / Ripple-65B):** Stock `v2.13.0` `core/text/chatfmt.cpp` lacks Hermes `TAG_WITH_JSON` tool parsing. `<think>` reasoning works; OpenAI `tools=[...]` awaits upstream `chatfmt.cpp` support.

@@ -1642,12 +1642,13 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
+    const int bslot = ctx ? rad_build_slot(ctx) : -1;
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
-        rad_build_slot(ctx) >= MAX_SLOTS)
+        (!ctx->shape_probe && (bslot < 0 || bslot >= MAX_SLOTS)))
         return RAD_E_INVAL;
     KtqActScope act_scope(meta, "nemochonk_ktq");
     const int world = ctx->world_size ? ctx->world_size : 1;
-    auto& slot = ctx->shape_probe ? probe_model : models[rad_build_slot(ctx)];
+    auto& slot = ctx->shape_probe ? probe_model : models[bslot];
     slot = std::make_unique<Model>();
     auto& m = *slot;
     auto& g = m.g;

@@ -36,8 +36,9 @@ struct Model : Ministral3TrunkKTQ {
 static Model g_model[RAD_MAX_SLOTS];
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
+    const int bslot = ctx ? rad_build_slot(ctx) : -1;
     if (!b || !meta || !ctx || ctx->max_seqs <= 0 || ctx->rank < 0 ||
-        rad_build_slot(ctx) >= RAD_MAX_SLOTS)
+        (!ctx->shape_probe && (bslot < 0 || bslot >= RAD_MAX_SLOTS)))
         return RAD_E_INVAL;
     if (ctx->rank != 0 || ctx->world_size > 1 || ctx->is_draft || ctx->max_spec > 0) {
         std::fprintf(stderr,
@@ -71,7 +72,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!std::isfinite(beta) || beta < 0 || original <= 0) return RAD_E_INVAL;
 
     static thread_local Model probe_model;
-    Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
+    Model& m = ctx->shape_probe ? probe_model : g_model[bslot];
     m = Model{};
     struct ProbeReset {
         Model* pm;

@@ -16,7 +16,7 @@ SRC="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX=""
 VERSION=""
 ARCH="linux-x86_64-gfx1201"
-IMAGE="stilldeadcode/radiance:2.13.0"
+IMAGE="stilldeadcode/radiance:2.14.0"
 WORK_DIR=""
 OUT_DIR=""
 PREV_TAG=""
@@ -33,10 +33,10 @@ Usage: release_oot.sh --version <tag> [options] [-- <extra-cmake-args...>]
 Prepare and verify a radiance-ktq release tarball without pushing tags or publishing.
 
 Options:
-  --version TAG      Release version tag (e.g. ktq-2.13.0-r0.7.8) [required]
-  --prefix DIR       Installed Radiance ABI 53 SDK prefix [required for live run]
+  --version TAG      Release version tag (e.g. ktq-2.14.0-r0.7.8) [required]
+  --prefix DIR       Installed Radiance ABI 54 SDK prefix [required for live run]
   --arch TAG         Release archive arch tag (default: linux-x86_64-gfx1201)
-  --image IMAGE      Stock Radiance image for smoke tests (default: stilldeadcode/radiance:2.13.0)
+  --image IMAGE      Stock Radiance image for smoke tests (default: stilldeadcode/radiance:2.14.0)
   --work-dir DIR     Temporary build/staging directory (default: ${TMPDIR:-/tmp}/release-oot-<version>)
   --out-dir DIR      Output directory for tarball, .sha256, and notes draft (default: <work-dir>/out)
   --prev-tag TAG     Previous git tag for contributor/changelog range (default: latest ktq-* or exl3-* tag)
@@ -92,7 +92,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$VERSION" ]; then
-  echo "ERROR: --version is required (e.g. ktq-2.13.0-r0.7.8)" >&2
+  echo "ERROR: --version is required (e.g. ktq-2.14.0-r0.7.8)" >&2
   usage >&2
   exit 2
 fi

@@ -1,28 +1,28 @@
 # Build, Test, and Packaging Guide
 
-This guide covers building `radiance-ktq` against a Radiance `v2.13.0` (Plugin ABI 53) SDK prefix, running verification gates, and packaging release tarballs.
+This guide covers building `radiance-ktq` against a Radiance `v2.14.0` (Plugin ABI 54) SDK prefix, running verification gates, and packaging release tarballs.
 
 ## Prerequisites
 
 - CMake `>= 3.24`, Ninja, and a C++20 compiler (GCC or Clang)
 - ROCm/HIP for RDNA 4 (`gfx1201`, `gfx1200`, or `gfx12-generic`) to build GPU kernel plugins (optional for host-only builds)
-- Installed **Radiance `v2.13.0`** SDK prefix containing `radianceConfig.cmake`, `rad_abi.h` (Plugin ABI 53), `rad-info`, and `rad-schemas`
+- Installed **Radiance `v2.14.0`** SDK prefix containing `radianceConfig.cmake`, `rad_abi.h` (Plugin ABI 54), `rad-info`, and `rad-schemas`
 
-### Obtaining a Radiance `v2.13.0` SDK Prefix
+### Obtaining a Radiance `v2.14.0` SDK Prefix
 
-**Option A: Extract `/opt/radiance` from `stilldeadcode/radiance:2.13.0` (fastest):**
+**Option A: Extract `/opt/radiance` from `stilldeadcode/radiance:2.14.0` (fastest):**
 
 ```bash
 mkdir -p /path/to/radiance-sdk
-cid="$(docker create stilldeadcode/radiance:2.13.0 /bin/true)"
+cid="$(docker create stilldeadcode/radiance:2.14.0 /bin/true)"
 docker export "$cid" | tar -x -C /path/to/radiance-sdk --strip-components=2 opt/radiance
 docker rm "$cid"
 ```
 
-**Option B: Build and install from upstream source (`v2.13.0`):**
+**Option B: Build and install from upstream source (`v2.14.0`):**
 
 ```bash
-git clone --branch v2.13.0 https://git.stilldeadco.de/radiance/radiance-ro.git radiance
+git clone --branch v2.14.0 https://git.stilldeadco.de/radiance/radiance-ro.git radiance
 cmake -S radiance -B radiance/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/path/to/radiance-sdk
@@ -35,13 +35,13 @@ See [docs/ENVIRONMENT.md](ENVIRONMENT.md) for runtime variables and [docs/GLOSSA
 
 ## Repository Layout
 
-- `cmake/`: Shared ABI 53 guard (`KtqOotHelpers.cmake`).
+- `cmake/`: Shared ABI 54 guard (`KtqOotHelpers.cmake`).
 - `common/ktqimport/`: KTQ wire format (with legacy `exl3i` compatibility), `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `ktqi` ABI (`KTQI_IFACE_VERSION = 10`, `KTQI_MOE_IFACE_VERSION = 8`).
 - `common/ktq_arch/`: Shared C++20 architecture helpers, fused dense/MoE/DFlash2 blocks, and kernel option resolvers.
-- `common/r4d_chain.h`: Shared ABI 53 GPU kernel chaining helpers.
+- `common/r4d_chain.h`: Shared ABI 54 GPU kernel chaining helpers.
 - `common/tests/`: Shared host unit test harness and claim stubs.
 - `plugins/`: One directory per plugin (`ktqi`, `ktqi_heph`, `ktquant`, `libr4d_bailing`, `libr4d_deepseek41`, `libr4d_gemma4`, `libr4d_hy4flash`, `libr4d_museglimmer`, `libr4d_nemochonk`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`, `bailing_ktq`, `deepseek41_ktq`, `gemma4_ktq`, `hyv4flash_ktq`, `museglimmer_ktq`, `nemochonk_ktq`, `nemotron35_decision_ktq`, `nemotron35_embed_ktq`, `nemotronh_ktq`, `qwen35_ktq`, `qwen4_ktq`, `ricursive_ktq`).
-- `examples/`: Serving YAMLs for unmodified stock Radiance `v2.13.0`.
+- `examples/`: Serving YAMLs for unmodified stock Radiance `v2.14.0`.
 - `tools/`: Recipe/level tools, `verify_oot.sh`, `package_release.sh`, `release_oot.sh`, `smoke_docker_oot.sh`, `gpu_gate_oot.sh`, and ISA/spill audits.
 
 ## Manual CMake Builds
@@ -141,16 +141,16 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 
 ## Docker Builds
 
-- **Runtime overlay (`Dockerfile.overlay`):** Layers a release tarball or plugin directory onto `stilldeadcode/radiance:2.13.0`.
-- **Source build (`Dockerfile.build`):** Compiles plugins inside an SDK builder image and copies `/opt/radiance-ktq-home` into `stilldeadcode/radiance:2.13.0`:
+- **Runtime overlay (`Dockerfile.overlay`):** Layers a release tarball or plugin directory onto `stilldeadcode/radiance:2.14.0`.
+- **Source build (`Dockerfile.build`):** Compiles plugins inside an SDK builder image and copies `/opt/radiance-ktq-home` into `stilldeadcode/radiance:2.14.0`:
 
 ```bash
 docker build -f Dockerfile.build \
-  --build-arg BUILDER_IMAGE=<your-radiance-v2.13.0-sdk-image> \
+  --build-arg BUILDER_IMAGE=<your-radiance-v2.14.0-sdk-image> \
   --build-arg RADIANCE_PREFIX=/usr/local \
-  --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.13.0 \
+  --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.14.0 \
   --build-arg GPU_TARGETS=gfx1201 \
-  -t radiance-ktq:2.13.0 .
+  -t radiance-ktq:2.14.0 .
 ```
 
 ## Verification and Release Packaging

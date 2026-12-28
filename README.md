@@ -7,7 +7,7 @@ A quantization and inference research project by Hero and keptn42
 [Releases](https://git.stilldeadco.de/ktquant/radiance-ktq/releases) | [Quantization Tooling](https://git.stilldeadco.de/ktquant/ktq-tooling) | [Radiance](https://git.stilldeadco.de/radiance/radiance-ro)
 
 Out-of-tree **KTQ** (**Knapsack Trellis Quant**) plugins for unmodified stock [Radiance](https://git.stilldeadco.de/radiance/radiance-ro) on AMD RDNA 4 (`gfx12`) GPUs.
-`main` targets stock Radiance **`v2.13.0`** (**Plugin ABI 53**) with zero core patches, full BF16 multimodal towers, speculative decoding, and backward compatibility with legacy EXL3-V3 `.rad` containers.
+`main` targets stock Radiance **`v2.14.0`** (**Plugin ABI 54**) with zero core patches, full BF16 multimodal towers, speculative decoding, and backward compatibility with legacy EXL3-V3 `.rad` containers.
 
 ## Quick Start
 
@@ -23,7 +23,7 @@ tar -xzf radiance-ktq-2.13.0-r0.7.14-linux-x86_64-gfx1201.tar.gz --strip-compone
 docker run --rm --entrypoint rad-info \
   -v "$(pwd)/oot-plugins:/plugins:ro" \
   -e RADIANCE_HOME=/plugins:/opt/radiance/share/radiance \
-  stilldeadcode/radiance:2.13.0 --plugins
+  stilldeadcode/radiance:2.14.0 --plugins
 
 # Local Radiance installation:
 RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
@@ -32,7 +32,7 @@ RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
 
 ### 2. Docker Overlay or Source Build
 
-Build a custom overlay image with `Dockerfile.overlay`, or compile from source against a Radiance `v2.13.0` SDK:
+Build a custom overlay image with `Dockerfile.overlay`, or compile from source against a Radiance `v2.14.0` SDK:
 
 ```bash
 ./install.sh --prefix /path/to/radiance-sdk --home ~/.local/share/radiance
@@ -96,7 +96,7 @@ The release tarball ships **24 plugins** (`11` RDNA 4 kernel libraries, `1` impo
 ## Documentation
 
 - **Getting Started:** [Build Guide](docs/BUILD.md) | [Serving Examples](examples/README.md) | [Conversion Recipes](plugins/ktquant/recipes/README.md)
-- **Reference:** [Plugin Options and Env Vars](docs/ENVIRONMENT.md) | [Stock `v2.13.0` Parity Matrix](docs/FEATURE_PARITY.md) | [Glossary](docs/GLOSSARY.md)
+- **Reference:** [Plugin Options and Env Vars](docs/ENVIRONMENT.md) | [Stock `v2.14.0` Parity Matrix](docs/FEATURE_PARITY.md) | [Glossary](docs/GLOSSARY.md)
 - **Contributing and Operations:** [Contributing and Tier Policy](CONTRIBUTING.md) | [CI and Release Automation](docs/AUTOMATION.md) | [Security Policy](SECURITY.md) | [Quantization Tooling (`ktq-tooling`)](https://git.stilldeadco.de/ktquant/ktq-tooling)
 
 ## Credits and License

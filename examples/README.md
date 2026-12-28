@@ -1,6 +1,6 @@
 # Ready-to-Use Serving Examples
 
-Copy the YAML file for your model family and set `model:` for your container. Run it on unmodified stock Radiance `v2.13.0` (`stilldeadcode/radiance:2.13.0`) with `radiance-ktq` (`ktq-2.13.0-r0.7.9+` / latest release).
+Copy the YAML file for your model family and set `model:` for your container. Run it on unmodified stock Radiance `v2.14.0` (`stilldeadcode/radiance:2.14.0`) with `radiance-ktq` (`ktq-2.14.0-r0.7.15+` / latest release).
 
 With an unpacked release tarball, prepend your OOT plugin directory to `RADIANCE_HOME`:
 
@@ -51,7 +51,7 @@ All examples omit `server.kernels:` so Radiance auto-loads every installed OOT k
 
 Notes:
 - For Qwen4 PLE in Docker, pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` so pinned host RAM and `io_uring` work cleanly.
-- Stock Radiance `v2.13.0` natively handles Hy4 vision and Jinja `str.format()` with zero template workarounds.
+- Stock Radiance `v2.14.0` natively handles Hy4 vision, Hermes/Llama3/Qwen3 JSON-object tool call templates, and Jinja `str.format()` with zero template workarounds.
 
 ## Qwen4-35B-A3B Speed & Efficiency Profiles (TP2, 2x R9700)
 
