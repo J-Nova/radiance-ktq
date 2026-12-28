@@ -1656,6 +1656,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * with value 0 is a different declaration from an absent one. */
     const bool rerank = (w_lm || op_rr_ext) && (dh_shard || g.world <= 1);
     if (!rerank) top_w = cfg.sel_topk;
+    else if (top_w <= 0) top_w = kRerankR;
     RAD_ARCH_TRY(dhead.topk.declare_topk(b, g, srows, head_rows(g), top_w, dlt, dh_shard,
                                          w.dlog, w.cand, w.unary, w.dpair));
     if (rerank && !op_rr_ext)
@@ -2237,7 +2238,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dc.n_taps      = o.n_taps;
     dc.block       = ctx->max_spec + 1;
     const long long trained = o.trained_blk > 0
-        ? o.trained_blk : rad_meta_geti(meta, "draft.dflash_config.block_size", 0);
+        ? o.trained_blk : dflash_meta_geti(meta, "block_size", 0, o.speculators);
     if (o.tree && *o.tree && trained > 1) {
         dc.block      = trained;
         dc.tree_nodes = ctx->max_spec;
@@ -2492,7 +2493,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
         }
     }
     if (o.on_wire) RAD_ARCH_TRY(o.on_wire(b, dg, qr, sr, *df, dw, o.on_wire_ctx));
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), df->w_thead ? RAD_F32 : dg.act_dtype,
+    dw.dlog    = decl_b(b, nm.f("df_dlog"), df->w_thead ? (uint32_t)RAD_F32 : dg.act_dtype,
                         {sr, Dflash2::head_rows(dg)});
 
     const int64_t tw = (df->w_lm || df->op_rr_ext) ? df->top_w : dc.sel_topk;

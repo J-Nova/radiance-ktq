@@ -1993,7 +1993,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!l.sliding && !l.ix.step(c, batch, lp, queries, rows, direct ? &so : nullptr)) return;
         if (!rows.n) {
             const auto* kb = kv_batch(batch, l.attn.kv);
-            if (!l.j_mid && kb && kb->stream) kv_stage_next(c, l.attn.kv, l.attn.layer);
+            if (kb && kb->stream) kv_stage_next(c, l.attn.kv, l.attn.layer);
             return;
         }
         if (!l.sliding) m.df.snap_step(c, (int)i, m.iw, lp.select, rows, direct);

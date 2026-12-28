@@ -2782,11 +2782,11 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 c.top_k == 16 && (g.n_embd % 256 == 0) &&
                                 std::strcmp(g.dtype, "bf16") == 0;
     if (want_gather_q8 && rad_op_declared(b, "moe_gather_inv_i8g")) {
-        op_gather = RAD_OP(b, "moe_gather_inv_i8g",
-                           RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
-                                      RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
-                                      RAD_INT("group", w.gather_g8)),
-                           RAD_NOWEIGHTS);
+        op_gather = RAD_OP_OPT(b, "moe_gather_inv_i8g",
+                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                          RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
+                                          RAD_INT("group", w.gather_g8)),
+                               RAD_NOWEIGHTS);
         if (op_gather) {
             const rad_buf grd[3] = { w.edn, w.ew, w.inv };
             const rad_buf gwr[3] = { w.gather_q8, w.gather_s8, w.h.x };
@@ -2799,11 +2799,17 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     for (int form = scatter_inv ? 0 : 1; form < 2 && !op_gather; ++form) {
         rad_buf grd[5] = { w.edn, w.ew, form ? w.sorted : w.inv, w.sout, w.sgate };
         rad_buf gwr[1] = { separate_fp32_combine ? w.moe : w.h.x };
-        op_gather = RAD_OP(b, form ? "moe_gather" : "moe_gather_inv",
-                           RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
-                                      RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
-                                      RAD_STR("act", gfold && !c.shared_ungated ? "sigmoid" : "none")),
-                           RAD_NOWEIGHTS);
+        op_gather = form
+            ? RAD_OP(b, "moe_gather",
+                     RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
+                                RAD_STR("act", gfold && !c.shared_ungated ? "sigmoid" : "none")),
+                     RAD_NOWEIGHTS)
+            : RAD_OP_OPT(b, "moe_gather_inv",
+                         RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                    RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
+                                    RAD_STR("act", gfold && !c.shared_ungated ? "sigmoid" : "none")),
+                         RAD_NOWEIGHTS);
         if (!op_gather) continue;
         gather_inv = !form;
         rad_op_reads (b, op_gather, grd, gfold ? 5 : 3);
@@ -3068,7 +3074,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         };
         const int n_fp = (int)(sizeof(fp) / sizeof(fp[0])) - (prot_list ? 0 : 1);
         const rad_weight fw[2] = { w_router, w_sgate };
-        op_router_fused = rad_decl_op(b, rg_op, fp, n_fp, fw, gate ? 2 : 1);
+        op_router_fused = rad_decl_op_optional(b, rg_op, fp, n_fp, fw, gate ? 2 : 1);
         if (op_router_fused) {
             const rad_buf rd[1] = { w.h.x };
             const rad_buf wr[7] = { w.logits, w.ids, w.ew, w.sorted, w.eoff, w.ecnt, w.sgate };

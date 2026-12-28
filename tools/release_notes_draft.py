@@ -235,7 +235,7 @@ def render_notes(
     prev_tag: str,
     head_ref: str = "HEAD",
     arch_tag: str = "linux-x86_64-gfx1201",
-    radiance_image: str = "stilldeadcode/radiance:2.13.0",
+    radiance_image: str = "stilldeadcode/radiance:2.14.0",
 ) -> str:
     rev_range = f"{prev_tag}..{head_ref}" if prev_tag else head_ref
     contributors = collect_contributor_details(repo, rev_range)
@@ -298,7 +298,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--prev-tag", default="")
     ap.add_argument("--head", default="HEAD")
     ap.add_argument("--arch", default="linux-x86_64-gfx1201")
-    ap.add_argument("--image", default="stilldeadcode/radiance:2.13.0")
+    ap.add_argument("--image", default="stilldeadcode/radiance:2.14.0")
     ap.add_argument("--out", default="")
     args = ap.parse_args(argv[1:])
 

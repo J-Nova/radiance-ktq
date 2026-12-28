@@ -4965,17 +4965,17 @@ void test_wave4_v212_arch_features() {
     {
         NanoMetaFixture fx(0);
         for (auto& kv : fx.kvs)
-            if (kv.first == "mtp.depth") kv.second = "10";
+            if (kv.first == "mtp.depth") kv.second = "16";
         fx.kk.clear(); fx.vv.clear();
         for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
         fx.meta.n_kv = (int)fx.kk.size();
         fx.meta.kv_key = fx.kk.data();
         fx.meta.kv_val = fx.vv.data();
 
-        assert(rad_gdp_anchor_tmax(128, 64, 3) == 8);
+        assert(rad_gdp_anchor_tmax(128, 64, 3) == 14);
         RadArchProbe pr{};
         assert(nemochonk_ktq::probe(&fx.meta, &pr) == RAD_OK);
-        assert(pr.draft_depth == 7);
+        assert(pr.draft_depth == 13);
         assert(pr.draft_depth_fixed == 0);
         assert(pr.kv_stream_ok == 1);
     }

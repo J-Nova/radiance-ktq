@@ -14,7 +14,7 @@ set(R4D_GPU_TARGETS "")
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_qwen4moe LANGUAGES CXX)
-  find_package(radiance 53 REQUIRED)
+  find_package(radiance 54 REQUIRED)
   rad_plugin_defaults()
 
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)

@@ -1521,7 +1521,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
         }
     }
-    const int64_t nextn = meta_int_q4(meta, "mtp_num_hidden_layers", 0);
+    const int64_t nextn = meta_int_q4(meta, "num_mtp_layers",
+                                      meta_int_q4(meta, "mtp_num_hidden_layers", 0));
     const bool want_df  = draft_on && m.n_taps > 0;
     const bool mtp_want = draft_on && nextn > 0 && m.n_taps == 0;
     const bool need_kv_full = (n_full > 0) || mtp_want;
@@ -3822,7 +3823,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
             }
         }
     }
-    if (out->draft_depth == 0 && meta_int_q4(meta, "mtp_num_hidden_layers", 0) > 0) {
+    if (out->draft_depth == 0 &&
+        meta_int_q4(meta, "num_mtp_layers", meta_int_q4(meta, "mtp_num_hidden_layers", 0)) > 0) {
         out->draft_depth   = 3;
     }
     return RAD_OK;
