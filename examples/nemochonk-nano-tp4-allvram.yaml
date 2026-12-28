@@ -1,20 +1,20 @@
-# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h382 / h406) on 4x RDNA 4 32 GiB
-# All-VRAM TP4 Max-Speed Full 1M Context Profile (1,048,576 context, batch=4096, tp-wire=wht6,
-# expert-split=width, FP8 KV + FP8 MTP KV, coupled adaptive MTP 1..4, Vision in RAM).
+# mistralai/NemoChonk-Nano-95B-A7B-Preview KTQ-v1 HEPH (m357 / m382) on 4x RDNA 4 32 GiB
+# All-VRAM TP4 Full 1M Context Profile (1,048,576 context, batch=4096, tp-wire=exact,
+# expert-split=experts, FP8 KV + FP8 MTP KV, coupled adaptive MTP 1..4, Vision in RAM).
 #
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
 #     radiance --config examples/nemochonk-nano-tp4-allvram.yaml
 #
 # Notes:
-#   - `server.kernels:` is omitted so Radiance auto-loads `libr4d_nemochonk` and `ktqi` ahead of
-#     stock `libr4d` under `RADIANCE_HOME`.
-#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.9+.
-#   - `expert-split: width` shards routed experts by intermediate width across all 4 ranks (all-VRAM).
-#   - With 128 GiB total VRAM across 4 cards, full 1M context and VRAM-resident embeddings fit with
-#     ample multi-session KV headroom.
-#   - Use `tp-wire: exact` if you want lossless TP4 collectives instead of 6-bit WHT (`wht6`).
-#   - Non-P2P rigs (no direct PCIe peer access): set `p2p: off` (host-mailbox AR twins select automatically).
+#   - server.kernels is omitted so Radiance auto-loads ktqi_heph, libr4d_nemochonk, ktqi, and stock kernels.
+#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.10+ (recommended r0.7.13).
+#   - expert-split: experts is required on TP4 for the default e2s2048 HEPH Nano containers (each card holds
+#     128 whole experts). Without this option the server rejects e2s2048 containers on TP4.
+#   - With 128 GiB total VRAM across 4 cards, full 1M context and VRAM-resident embeddings fit with ample
+#     multi-session KV headroom.
+#   - Use tp-wire: wht6 if you want faster prompts at slightly higher KL (+26 % long-text KL on m332).
+#   - Non-P2P rigs (no direct PCIe peer access): set p2p: off (host-mailbox AR twins select automatically).
 
 server:
   host: "127.0.0.1"
@@ -25,10 +25,10 @@ memory:
 
 models:
   nemochonk-nano-95b-tp4-allvram:
-    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h382.rad
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-m357.rad
     tp: 4
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     placement: all_vram
     host-pool-mib: 0
     kv-cache-dtype: fp8
@@ -62,7 +62,7 @@ models:
     reasoning-effort: high
     plugin-options:
       nemochonk_ktq:
-        expert-split: width
+        expert-split: experts
         mtp-kv-fp8: true
       ktqi:
         moe-h-a8: on
