@@ -654,10 +654,25 @@ void test_ktq_aq_hybrid_cub_i8g128_mad_a8g128() {
     assert(aq.declare(&b, max_tok, K, "rmsnorm", 1e-6, 1.0, RAD_BF16,
                       { &wq, &wgate, &wk, &wv }, &abuf, b_x, 0, w_g, b_h) == RAD_OK);
     assert(aq.op != 0 && aq.op_xb == 0 && aq.op_f16 != 0 && !aq.all_mad);
-    assert(aq.min_rows == 129 && aq.f16_min_rows == 1 && aq.f16_max_rows == 128);
+    assert(aq.min_rows == KTQI_AQ_I8V_MIN_ROWS + 1 && aq.f16_min_rows == 1 && aq.f16_max_rows == KTQI_AQ_I8V_MIN_ROWS);
     aq.declare_sandwich(&b, &abuf, b_x, b_res, w_g, w_post, 0, 1e-6, 1.0, true, 1e-8);
     assert(aq.op_sw != 0 && aq.op_xb_sw == 0 && aq.op_f16_sw != 0);
-    assert(aq.buf_at(1) == aq.aq_f16 && aq.buf_at(32) == aq.aq_f16 && aq.buf_at(129) == aq.aq);
+    assert(aq.buf_at(1) == aq.aq_f16 && aq.buf_at(KTQI_AQ_I8V_MIN_ROWS) == aq.aq_f16 &&
+           aq.buf_at(KTQI_AQ_I8V_MIN_ROWS + 1) == aq.aq && aq.buf_at(129) == aq.aq);
+
+    /* With int8_verify disabled, hybrid cub i8g128 + mad a8g128 keeps form=f16 through 128 rows. */
+    rad::ktq::KtqKernelOpts kopt_off{};
+    kopt_off.int8_verify = 0;
+    rad::ktq::KtqKernelOptsScope kopt_off_scope(&kopt_off);
+    KtqAqBuf abuf_off{ "aq_off", max_tok, ktq_aq_row_width({ { K, 4 } }), 0,
+                       "aq_off_xb", KTQI_AQ_XB_ISSUE_ROWS, ktq_aq_xb_row_width({ { K, 4 } }), 0,
+                       "aq_off_f16", 128, ktq_aq_f16_row_width({ { K, 4 } }), 0 };
+    KtqAq aq_off{};
+    assert(aq_off.declare(&b, max_tok, K, "rmsnorm", 1e-6, 1.0, RAD_BF16,
+                          { &wq, &wgate, &wk, &wv }, &abuf_off, b_x, 0, w_g, b_h) == RAD_OK);
+    assert(aq_off.op != 0 && aq_off.op_xb == 0 && aq_off.op_f16 != 0 && !aq_off.all_mad);
+    assert(aq_off.min_rows == 129 && aq_off.f16_min_rows == 1 && aq_off.f16_max_rows == 128);
+    assert(aq_off.buf_at(1) == aq_off.aq_f16 && aq_off.buf_at(32) == aq_off.aq_f16 && aq_off.buf_at(129) == aq_off.aq);
 
     unsetenv("RADIANCE_KTQ_PREFILL");
     std::printf("  -> OK\n");

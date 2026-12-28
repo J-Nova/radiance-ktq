@@ -38,7 +38,24 @@ KNOWN_HANDLES = {
     "dylan johnston": ("Dylan Johnston", "https://github.com/Dyluhn"),
     "glowsourceai": ("GlowsourceAI", "https://huggingface.co/GlowsourceAI"),
     "1337hero": ("1337hero", "https://huggingface.co/1337Hero"),
+    "goodman-b": ("goodman-b", "https://git.stilldeadco.de/goodman-b"),
+    "picoder": ("goodman-b", "https://git.stilldeadco.de/goodman-b"),
+    "phrost": ("phrost", "https://git.stilldeadco.de/phrost"),
 }
+
+_ASCII_REPLACEMENTS = (
+    ("\u2014", "-"),
+    ("\u2013", "-"),
+    ("\u00b7", "-"),
+    ("\u2022", "-"),
+    ("\u2026", "..."),
+)
+
+
+def _sanitize_ascii(text: str) -> str:
+    for src, dst in _ASCII_REPLACEMENTS:
+        text = text.replace(src, dst)
+    return text
 
 REPO_WEB_URL = "https://git.stilldeadco.de/ktquant/radiance-ktq"
 CONTRIBUTORS_DOC_URL = f"{REPO_WEB_URL}/src/branch/main/CONTRIBUTORS.md"
@@ -136,7 +153,7 @@ def collect_contributor_details(repo: Path, rev_range: str) -> list[tuple[str, i
             continue
         parts = rec.split("\x1f", 2)
         author_name = parts[0].strip() if len(parts) >= 1 else ""
-        subject = parts[1].strip() if len(parts) >= 2 else ""
+        subject = _sanitize_ascii(parts[1].strip()) if len(parts) >= 2 else ""
         body = parts[2] if len(parts) >= 3 else ""
 
         if author_name:
@@ -174,7 +191,7 @@ def collect_contributor_details(repo: Path, rev_range: str) -> list[tuple[str, i
         disp = display_for[k]
         cnt = counts.get(k, 0)
         url = url_for.get(k, "")
-        md = f"[@{disp}]({url})" if url and "codeberg.org" in url else (
+        md = f"[@{disp}]({url})" if url and ("codeberg.org" in url or "git.stilldeadco.de" in url) else (
             f"[{disp}]({url})" if url else disp
         )
         items.append((disp, cnt, md, subjects_for.get(k, [])))
@@ -203,6 +220,7 @@ def collect_commits(repo: Path, rev_range: str) -> dict[str, list[str]]:
         if len(parts) != 2:
             continue
         sha, subj = parts
+        subj = _sanitize_ascii(subj)
         m = re.match(r"^([a-z]+)(?:\([^)]+\))?!?:\s*(.+)$", subj)
         if m and m.group(1) in type_map:
             groups[type_map[m.group(1)]].append(f"- {subj} (`{sha}`)")
