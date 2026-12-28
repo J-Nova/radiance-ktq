@@ -358,11 +358,23 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
     }
 }
 
+#if defined(__HIP__) && defined(__GFX12__)
+__device__ __forceinline__ bool kvp_chain_karg_ready() {
+    unsigned ok;
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0\n\ts_mov_b32 %0, 1" : "=s"(ok) :: "memory");
+    return ok != 0u;
+}
+#else
+__device__ __forceinline__ bool kvp_chain_karg_ready() { return true; }
+#endif
+
 template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, typename CH, int NW = 4>
 __global__ __launch_bounds__(ABSORB ? NW * 32 : kvp_threads(false)) void kv_project_wmma(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ g, uint16_t* __restrict__ y, KvProjectMeta m) {
-    if constexpr (CH::on) r4d_chain_flush_scalar();
+    if constexpr (CH::on) {
+        if (!kvp_chain_karg_ready()) return;
+    }
     kvp_body<ABSORB, MB, NC, VEC, GATE, ROT, CH, NW>(x, w, g, y, m);
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -672,7 +684,9 @@ template <int MB, typename CH>
 __global__ __launch_bounds__(kQThreads) void kv_expand_gate_quant(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ g,
     signed char* __restrict__ q, float* __restrict__ sc, uint16_t* __restrict__ y, KvQuantMeta m) {
-    if constexpr (CH::on) r4d_chain_flush_scalar();
+    if constexpr (CH::on) {
+        if (!kvp_chain_karg_ready()) return;
+    }
     kvq_body<MB, CH>(x, w, g, q, sc, y, m);
     if constexpr (CH::on) r4d_chain_done();
 }
