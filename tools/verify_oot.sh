@@ -274,7 +274,7 @@ if [ "$EXPECT_HIP" -eq 1 ]; then
         python3 -B "$SRC/tools/spill_audit_oot.py" "${STRICT_SO[@]}" --check --check-scratch "${WATERFALL_ARGS[@]}"
       fi
       if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
-        python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels/libr4d_hy4flash.so"
+        python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels/libr4d_hy4flash.so" --check --check-scratch
       fi
     fi
   fi
