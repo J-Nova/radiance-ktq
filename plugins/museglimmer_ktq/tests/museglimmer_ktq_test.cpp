@@ -1199,10 +1199,10 @@ void test_optimize_to_death_paths() {
             assert(count_op(bdef, "ktqi_actq") >= 4 * kLayers);
         }
 
-        /* With KTQ_FUSE_AQ_F16=0 + RADIANCE_MUSE_PREFILL_PIPE=1: ktqi_nt_prep covers overlapped slices. */
+        /* With KTQ_FUSE_AQ_F16=0 + RADIANCE_MUSE_PREFILL_PIPE=512: ktqi_nt_prep covers overlapped slices. */
         setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         setenv("KTQ_FUSE_AQ_F16", "0", 1);
-        setenv("RADIANCE_MUSE_PREFILL_PIPE", "1", 1);
+        setenv("RADIANCE_MUSE_PREFILL_PIPE", "512", 1);
         RadBuilder b;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         assert(count_op(b, "ktqi_nt_prep") == 7 * kLayers - 2);
@@ -1643,7 +1643,7 @@ void test_mixed_iq8r_bf16_attn_and_act_mul_fallback() {
     {
         setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         setenv("KTQ_FUSE_AQ_F16", "0", 1);
-        setenv("RADIANCE_MUSE_PREFILL_PIPE", "1", 1);
+        setenv("RADIANCE_MUSE_PREFILL_PIPE", "512", 1);
         fill_ktq_trunk(48);
         MetaKV mk = muse_meta();
         RadBuilder b;
@@ -2123,8 +2123,9 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
         ctx2.max_tok = 512;
         ctx2.max_spec = 15;
 
-        /* 1a. Default (all fusions ON): decode T=16 (<= 128) uses muse_attn_paged_gate_rot + muse_ar_sandwich_norm_rot;
-         * prefill T=256 (> 128) exits aq_f16 to keep compact 2*K scratch stride (muse_sandwich_norm + ktqi_nt_prep). */
+        /* 1a. Default (all fusions ON): decode T=16 uses aq_f16; prefill T=256 writes rotated
+         * attention directly to nt_prep (eliminating standalone o_proj ktqi_nt_prep) while other
+         * f16 layers keep compact 2*K scratch stride via prep_attn/ffn/down. */
         fill_gqa16_f16(48);
         add_dflash2_i8_weights(1, 512, 32);
         RadBuilder bon;
@@ -2148,9 +2149,9 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
             auto p256 = run_passes(bon, museglimmer_ktq::step, { pk256.get() }, 0, 2);
             assert(p256.size() == 1 && p256[0]->step_fail.empty());
             assert(report_lint(lint_step(bon, view(p256))) == 0);
-            assert(count_issued(bon, *p256[0], "muse_attn_paged_gate") == kLayers - 1);
+            assert(count_issued(bon, *p256[0], "muse_attn_paged_gate") == 0);
             assert(count_issued(bon, *p256[0], "attn_paged") == 1);  /* last-layer fv_last_rows gathers 1 row before gating */
-            assert(count_issued(bon, *p256[0], "muse_attn_paged_gate_rot") == 0);
+            assert(count_issued(bon, *p256[0], "muse_attn_paged_gate_rot") == kLayers - 1);
             /* Prefill T=256 > 128 stays out of wide 4*E aq_f16: compact scratch + prep_attn/ffn/down.
              * Only the last-layer fv_last_rows (R=1) takes aq_o(f16) + muse_ar_sandwich_norm_rot + aq_down(f16). */
             assert(count_issued(bon, *p256[0], "muse_ar_sandwich_norm_rot") == 1);
@@ -3224,11 +3225,13 @@ void test_f16_prefill_opt_728() {
         assert(report_lint(lint_step(b, view(p))) == 0);
         assert(count_issued(b, *p[0], "silu_mul") == 0);
         assert(count_issued(b, *p[0], "muse_sigmoid_mul") == 0);
-        assert(count_issued(b, *p[0], "muse_attn_paged_gate") == kLayers - 1);
+        assert(count_issued(b, *p[0], "muse_attn_paged_gate_rot") == kLayers - 1);
+        assert(count_issued(b, *p[0], "muse_attn_paged_gate") == 0);
     }
 
-    /* 2. f16 pipe floor: auto=2048 on f16, explicit integer floor=4096, explicit 1=512,
-     * and gated attention fused in BOTH run_attend_rows (slice_attn=1) and run_attend_whole (0). */
+    /* 2. f16 pipe policy: auto disables overlap on pure f16_prefill (keeping 2048 floor),
+     * explicit 1/2048 enables overlap at 2048, explicit 512/4096 overrides floor, a8g128 keeps auto ON at 512,
+     * and gated+rot attention is fused in BOTH step(), run_attend_rows (slice_attn=1), and run_attend_whole (0). */
     {
         auto fill_gqa16_f16 = [&](int m_rate) {
             g_weights.clear();
@@ -3256,8 +3259,50 @@ void test_f16_prefill_opt_728() {
         ctx.max_spec = 15;
         ctx.tp_wire_lossy = 0;
 
+        /* Default (unset / auto) on pure f16_prefill disables trunk_overlap (single-pass full-T GEMMs). */
         setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
+        {
+            RadBuilder b;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            const auto& gm = museglimmer_ktq::g_model[0];
+            assert(gm.f16_prefill && !gm.overlap && gm.overlap_min_tok == 2048);
+            assert(b.concurrent.empty());
+
+            auto pk1024 = kit(b, {}, { 1024 });
+            pk1024->b.n_out = 0;
+            pk1024->b.out_ids = nullptr;
+            auto p1024 = run_passes(b, museglimmer_ktq::step, { pk1024.get() }, 0, 2);
+            assert(p1024.size() == 1 && p1024[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(p1024))) == 0);
+            assert(count_ov_ar(b, *p1024[0]) == 0);
+            assert(count_issued(b, *p1024[0], "silu_mul") == 0);
+            assert(count_issued(b, *p1024[0], "muse_attn_paged_gate_rot") == kLayers - 1);
+            assert(count_issued(b, *p1024[0], "muse_attn_paged_gate") == 0);
+            assert(count_issued(b, *p1024[0], "muse_sigmoid_mul") == 0);
+
+            auto pk2048 = kit(b, {}, { 2048 });
+            pk2048->b.n_out = 0;
+            pk2048->b.out_ids = nullptr;
+            auto p2048 = run_passes(b, museglimmer_ktq::step, { pk2048.get() }, 0, 2);
+            assert(p2048.size() == 1 && p2048[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(p2048))) == 0);
+            assert(count_ov_ar(b, *p2048[0]) == 0);
+            assert(count_issued(b, *p2048[0], "muse_attn_paged_gate_rot") == kLayers - 1);
+            assert(count_issued(b, *p2048[0], "muse_attn_paged_gate") == 0);
+        }
+
+        /* Explicit RADIANCE_MUSE_PREFILL_PIPE=auto on pure f16_prefill also disables trunk_overlap. */
+        setenv("RADIANCE_MUSE_PREFILL_PIPE", "auto", 1);
+        {
+            RadBuilder b;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            const auto& gm = museglimmer_ktq::g_model[0];
+            assert(gm.f16_prefill && !gm.overlap && gm.overlap_min_tok == 2048);
+        }
+
+        /* Explicit RADIANCE_MUSE_PREFILL_PIPE=2048 enables overlap at 2048 with gate_rot in slice_attn. */
+        setenv("RADIANCE_MUSE_PREFILL_PIPE", "2048", 1);
         {
             RadBuilder b;
             assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
@@ -3272,7 +3317,8 @@ void test_f16_prefill_opt_728() {
             assert(report_lint(lint_step(b, view(p1024))) == 0);
             assert(count_ov_ar(b, *p1024[0]) == 0);
             assert(count_issued(b, *p1024[0], "silu_mul") == 0);
-            assert(count_issued(b, *p1024[0], "muse_attn_paged_gate") == kLayers - 1);
+            assert(count_issued(b, *p1024[0], "muse_attn_paged_gate_rot") == kLayers - 1);
+            assert(count_issued(b, *p1024[0], "muse_attn_paged_gate") == 0);
             assert(count_issued(b, *p1024[0], "muse_sigmoid_mul") == 0);
 
             auto pk2048 = kit(b, {}, { 2048 });
@@ -3284,11 +3330,12 @@ void test_f16_prefill_opt_728() {
             assert(count_ov_ar(b, *p2048[0]) == 4 * (kLayers - 1));
             assert(count_issued(b, *p2048[0], "silu_mul") == 0);
             assert(count_issued(b, *p2048[0], "ktqi_nt_prep") == 6 * (kLayers - 1) + 1);
-            assert(count_issued(b, *p2048[0], "muse_attn_paged_gate") == 2 * (kLayers - 1));
+            assert(count_issued(b, *p2048[0], "muse_attn_paged_gate_rot") == 2 * (kLayers - 1));
+            assert(count_issued(b, *p2048[0], "muse_attn_paged_gate") == 0);
             assert(count_issued(b, *p2048[0], "muse_sigmoid_mul") == 0);
         }
 
-        /* Whole-attention path (RADIANCE_MUSE_SLICE_ATTN=0) also fuses op_attn_gate. */
+        /* Whole-attention path (RADIANCE_MUSE_SLICE_ATTN=0) also fuses op_attn_gate_rot. */
         setenv("RADIANCE_MUSE_SLICE_ATTN", "0", 1);
         {
             RadBuilder b;
@@ -3300,7 +3347,8 @@ void test_f16_prefill_opt_728() {
             assert(p2048.size() == 1 && p2048[0]->step_fail.empty());
             assert(report_lint(lint_step(b, view(p2048))) == 0);
             assert(count_ov_ar(b, *p2048[0]) == 4 * (kLayers - 1));
-            assert(count_issued(b, *p2048[0], "muse_attn_paged_gate") == kLayers - 1);
+            assert(count_issued(b, *p2048[0], "muse_attn_paged_gate_rot") == kLayers - 1);
+            assert(count_issued(b, *p2048[0], "muse_attn_paged_gate") == 0);
             assert(count_issued(b, *p2048[0], "attn_paged") == 0);
             assert(count_issued(b, *p2048[0], "muse_sigmoid_mul") == 0);
             assert(count_issued(b, *p2048[0], "silu_mul") == 0);
@@ -3326,16 +3374,40 @@ void test_f16_prefill_opt_728() {
             auto p4096 = run_passes(b, museglimmer_ktq::step, { pk4096.get() }, 0, 2);
             assert(p4096.size() == 1 && p4096[0]->step_fail.empty());
             assert(count_ov_ar(b, *p4096[0]) == 4 * (kLayers - 1));
-            assert(count_issued(b, *p4096[0], "muse_attn_paged_gate") == 2 * (kLayers - 1));
+            assert(count_issued(b, *p4096[0], "muse_attn_paged_gate_rot") == 2 * (kLayers - 1));
+            assert(count_issued(b, *p4096[0], "muse_attn_paged_gate") == 0);
             assert(count_issued(b, *p4096[0], "silu_mul") == 0);
         }
 
-        /* Explicit RADIANCE_MUSE_PREFILL_PIPE=1 keeps 512 floor on f16. */
+        /* Explicit RADIANCE_MUSE_PREFILL_PIPE=1 enables overlap at 2048 floor on f16. */
         setenv("RADIANCE_MUSE_PREFILL_PIPE", "1", 1);
         {
             RadBuilder b;
             assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
-            assert(museglimmer_ktq::g_model[0].overlap_min_tok == 2 * museglimmer_ktq::kMusePipeMinSlice);
+            assert(museglimmer_ktq::g_model[0].overlap &&
+                   museglimmer_ktq::g_model[0].overlap_min_tok == museglimmer_ktq::kMusePipeF16AutoMin);
+            auto pk1024 = kit(b, {}, { 1024 });
+            pk1024->b.n_out = 0;
+            pk1024->b.out_ids = nullptr;
+            auto p1024 = run_passes(b, museglimmer_ktq::step, { pk1024.get() }, 0, 2);
+            assert(p1024.size() == 1 && p1024[0]->step_fail.empty());
+            assert(count_ov_ar(b, *p1024[0]) == 0);
+
+            auto pk2048 = kit(b, {}, { 2048 });
+            pk2048->b.n_out = 0;
+            pk2048->b.out_ids = nullptr;
+            auto p2048 = run_passes(b, museglimmer_ktq::step, { pk2048.get() }, 0, 2);
+            assert(p2048.size() == 1 && p2048[0]->step_fail.empty());
+            assert(count_ov_ar(b, *p2048[0]) == 4 * (kLayers - 1));
+        }
+
+        /* Explicit RADIANCE_MUSE_PREFILL_PIPE=512 keeps 512 floor on f16. */
+        setenv("RADIANCE_MUSE_PREFILL_PIPE", "512", 1);
+        {
+            RadBuilder b;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            assert(museglimmer_ktq::g_model[0].overlap &&
+                   museglimmer_ktq::g_model[0].overlap_min_tok == 2 * museglimmer_ktq::kMusePipeMinSlice);
             auto pk1024 = kit(b, {}, { 1024 });
             pk1024->b.n_out = 0;
             pk1024->b.out_ids = nullptr;

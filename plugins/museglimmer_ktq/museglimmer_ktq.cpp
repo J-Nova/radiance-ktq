@@ -82,7 +82,7 @@ static void muse_pipe_policy(bool exact_wire, bool f16_prefill, bool* enable_out
     const int64_t base_min = 2 * kMusePipeMinSlice;
     const char* v = std::getenv("RADIANCE_MUSE_PREFILL_PIPE");
     if (!v || !*v || std::strcmp(v, "auto") == 0) {
-        *enable_out = exact_wire;
+        *enable_out = exact_wire && !f16_prefill;
         *min_tok_out = f16_prefill ? kMusePipeF16AutoMin : base_min;
         return;
     }
@@ -93,7 +93,7 @@ static void muse_pipe_policy(bool exact_wire, bool f16_prefill, bool* enable_out
     }
     if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0) {
         *enable_out = true;
-        *min_tok_out = base_min;
+        *min_tok_out = f16_prefill ? kMusePipeF16AutoMin : base_min;
         return;
     }
     char* e = nullptr;
@@ -109,7 +109,7 @@ static void muse_pipe_policy(bool exact_wire, bool f16_prefill, bool* enable_out
         return;
     }
     *enable_out = true;
-    *min_tok_out = base_min;
+    *min_tok_out = f16_prefill ? kMusePipeF16AutoMin : base_min;
 }
 
 /* Token embedding supporting BF16 (`embed_lookup`), host tables (`KtqHostTable`: i8/u8/i4/u4
@@ -312,8 +312,9 @@ struct MuseEmbed {
 struct Layer {
     int full = 0;
     int rope = 0;
-    bool attn_has_bf16 = false;
-    bool attn_prep_h   = false;
+    bool attn_has_bf16    = false;
+    bool attn_prep_h      = false;
+    bool attn_gate_rot_pf = false;
 
     rad_weight w_norm = 0, w_post = 0;
     rad_weight w_fnorm = 0, w_fpost = 0;
@@ -649,7 +650,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.allow_f16_weights = true;
     m.nt_prep.name         = nm.f("ktqi_nt_prep");
     m.nt_prep.rows         = g.max_tok;
-    m.nt_prep.width        = ktq_nt_prep_row_width({ {g.n_embd, 4}, {g.n_ff, 1} });
+    m.nt_prep.width        = ktq_nt_prep_row_width({ {g.n_embd, 4}, {g.n_ff, 1}, {q_dim, 1} });
 
     /* Drafter taps declared before the layers so lifetimes span the trunk. */
     if (rad_ctx_draft_head(ctx) && m.taps.read(meta, g.n_layer) > 0) {
@@ -1222,8 +1223,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!lay.op_o) return RAD_E_INVAL;
         if (lay.aq_o.aq_f16 != 0 && lay.wo.is_ktqi && !lay.wo.r16 &&
             ktq_f16_or_fp8_cb(lay.wo.codebook) && lay.wo.w_suh != 0 && !lay.wo.w_suh1) {
-            const int64_t attn_gate_rot_hi =
-                std::min<int64_t>(g.max_tok, std::min<int64_t>(kMuseAttnGateMaxQ, lay.aq_o.f16_max_rows));
+            const bool wo_f16_pf = std::strcmp(lay.wo.act, "f16") == 0 &&
+                                   m.nt_prep.rows >= g.max_tok && m.nt_prep.width >= q_dim &&
+                                   (!m.nt_prep.buf || m.nt_prep.alloc_rows >= g.max_tok);
+            const int64_t attn_gate_rot_hi = wo_f16_pf
+                ? g.max_tok
+                : std::min<int64_t>(g.max_tok, std::min<int64_t>(kMuseAttnGateMaxQ, lay.aq_o.f16_max_rows));
+            rad_buf gate_rot_pf_buf = 0;
             if (fuse_attn_gate_rot && attn_gate_rot_hi > 0) {
                 const rad_op ogr = RAD_OP_OPT(b, "muse_attn_paged_gate_rot",
                                               RAD_PARAMS(RAD_RANGE("q_len", 1, attn_gate_rot_hi),
@@ -1238,8 +1244,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                          RAD_STR("q_dtype", g.dtype),
                                                          RAD_STR("kv_dtype", g.kv_dtype)),
                                               RAD_WEIGHTS(lay.wo.w_suh));
-                if (ogr && rad_op_resolved(b, ogr))
-                    lay.op_attn_gate_rot = rw(b, ogr, {m.b_q, m.b_gate}, {lay.aq_o.aq_f16});
+                if (ogr && rad_op_resolved(b, ogr)) {
+                    if (wo_f16_pf && g.max_tok > lay.aq_o.f16_max_rows) {
+                        gate_rot_pf_buf = m.nt_prep.get(b, g.max_tok);
+                        if (!gate_rot_pf_buf) return RAD_E_INVAL;
+                        const rad_buf rbufs[2] = { m.b_q, m.b_gate };
+                        const rad_buf wbufs[2] = { lay.aq_o.aq_f16, gate_rot_pf_buf };
+                        rad_op_reads(b, ogr, rbufs, 2);
+                        rad_op_writes(b, ogr, wbufs, 2);
+                        lay.op_attn_gate_rot = ogr;
+                        lay.attn_gate_rot_pf = true;
+                    } else {
+                        lay.op_attn_gate_rot = rw(b, ogr, {m.b_q, m.b_gate}, {lay.aq_o.aq_f16});
+                    }
+                }
             }
             if (have_attn_gate_tree_rot && tree_hi > 0) {
                 const rad_op ogtr = RAD_OP_OPT(b, "muse_attn_paged_gate_tree_rot",
@@ -1260,6 +1278,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
             if ((lay.op_attn_gate_rot || lay.op_attn_gate_tree_rot) &&
                 rad_op_reads(b, lay.op_o, &m.b_gate, 1) < 0)
+                return RAD_E_INVAL;
+            if (gate_rot_pf_buf && rad_op_reads(b, lay.op_o, &gate_rot_pf_buf, 1) < 0)
                 return RAD_E_INVAL;
         }
 
@@ -1635,11 +1655,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* 2-lane TP2/TP4 prefill overlap: default ON only on exact wire; default OFF on lossy
-     * wht6/ti8 wires where 2-slice splits double trellis weight decodes and saturate 8-CU
-     * wht6_lane. On pure f16 MLP trunks, auto raises the runtime token floor to 2048 so
-     * mid-size prefill keeps single-pass full-T GEMMs. Keep the op graph invariant during
-     * shape_probe using the real step budget. */
+    /* 2-lane TP2/TP4 prefill overlap: default ON on exact wire for two-pass a8/i8 trunks;
+     * default OFF on lossy wht6/ti8 wires and on pure f16 MLP trunks (step() runs one full-T
+     * wdec + gemm pass with identical op fusions; RADIANCE_MUSE_PREFILL_PIPE=1 or 2048 opts in).
+     * Keep the op graph invariant during shape_probe using the real step budget. */
     bool any_ktq_mlp = false;
     bool all_f16_mlp = true;
     for (const Layer& lay : m.layers) {
@@ -2060,13 +2079,14 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
         return l.aq_o.op != 0 && !l.aq_o.f16_at(n) && l.aq_o.takes(n);
     };
 
-    auto run_attend_whole = [&](size_t li, bool can_fuse_gate) -> bool {
+    auto run_attend_whole = [&](size_t li, bool can_fuse_gate, rad_buf& rot_buf_out) -> int {
         const Layer& l = m.layers[li];
         const rad_kvgroup kg = l.full ? m.kv_full : m.kv_win;
         const RadKVGroupBatch* kvb = kv_batch(batch, kg);
         const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
         const int32_t* table = kvb ? kvb->block_table  : nullptr;
         const int32_t* used  = kvb ? kvb->seqused      : nullptr;
+        rot_buf_out = 0;
         if (l.op_qkrk) {
             RAD_ISSUE_N(c, l.op_qkrk, T,
                         brows(m.b_q, T), brows(m.b_k, T), brows(m.b_v, T),
@@ -2090,6 +2110,18 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                       brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
                       kv_cache(kg, (int)li));
         }
+        if (l.op_attn_gate_rot && can_fuse_gate && l.attn_gate_rot_pf &&
+            m.nt_prep.buf != 0 && T <= m.nt_prep.alloc_rows) {
+            rot_buf_out = m.nt_prep.buf;
+            RAD_ISSUE_N(c, l.op_attn_gate_rot, batch->max_q_len,
+                        brows(m.b_q, T), kv_cache(kg, (int)li),
+                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                        praw(used, RAD_I32, batch->n_seq),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(m.b_gate, T), brows(rot_buf_out, T), RAD_W(l.wo.w_suh));
+            return 2;
+        }
         if (l.op_attn_gate && can_fuse_gate) {
             RAD_ISSUE_N(c, l.op_attn_gate, batch->max_q_len,
                         brows(m.b_q, T), kv_cache(kg, (int)li),
@@ -2098,7 +2130,7 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                         RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         brows(m.b_gate, T), brows(m.b_attn, T));
-            return true;
+            return 1;
         }
         RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
                     brows(m.b_q, T), kv_cache(kg, (int)li),
@@ -2107,15 +2139,17 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                     RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(m.b_attn, T));
-        return false;
+        return 0;
     };
 
-    auto run_attend_rows = [&](size_t li, int64_t r0, int64_t n, RadOperand used_op) -> bool {
+    auto run_attend_rows = [&](size_t li, int64_t r0, int64_t n, RadOperand used_op,
+                               rad_buf& rot_buf_out) -> int {
         const Layer& l = m.layers[li];
         const rad_kvgroup kg = l.full ? m.kv_full : m.kv_win;
         const RadKVGroupBatch* kvb = kv_batch(batch, kg);
         const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
         const int32_t* table = kvb ? kvb->block_table  : nullptr;
+        rot_buf_out = 0;
         if (l.op_qkrk) {
             RAD_ISSUE_N(c, l.op_qkrk, n,
                         brow_slice(m.b_q, r0, n, q_dim),
@@ -2138,6 +2172,17 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                         praw(slot ? slot + r0 : nullptr, RAD_I32, n),
                         kv_cache(kg, (int)li));
         }
+        if (l.op_attn_gate_rot && !aq_o_wants_int8_or_xb(li, n) && l.attn_gate_rot_pf &&
+            m.nt_prep.buf != 0 && n <= m.nt_prep.alloc_rows) {
+            rot_buf_out = m.nt_prep.buf;
+            RAD_ISSUE_N(c, l.op_attn_gate_rot, n,
+                        brow_slice(m.b_q, r0, n, q_dim), kv_cache(kg, (int)li),
+                        praw2(table, RAD_I32, 1, kvb ? kvb->block_table_pitch : 0),
+                        used_op, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brow_slice(m.b_gate, r0, n, q_dim),
+                        brows(rot_buf_out, n), RAD_W(l.wo.w_suh));
+            return 2;
+        }
         if (l.op_attn_gate && !aq_o_wants_int8_or_xb(li, n)) {
             RAD_ISSUE_N(c, l.op_attn_gate, n,
                         brow_slice(m.b_q, r0, n, q_dim), kv_cache(kg, (int)li),
@@ -2145,18 +2190,28 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                         used_op, RAD_NONE, RAD_NONE, RAD_NONE,
                         brow_slice(m.b_gate, r0, n, q_dim),
                         brow_slice(m.b_attn, r0, n, q_dim));
-            return true;
+            return 1;
         }
         RAD_ISSUE_N(c, l.op_attn, n,
                     brow_slice(m.b_q, r0, n, q_dim), kv_cache(kg, (int)li),
                     praw2(table, RAD_I32, 1, kvb ? kvb->block_table_pitch : 0),
                     used_op, RAD_NONE, RAD_NONE, RAD_NONE,
                     brow_slice(m.b_attn, r0, n, q_dim));
-        return false;
+        return 0;
     };
 
-    auto run_o_slice = [&](size_t li, int64_t r0, int64_t n, bool gate_done) {
+    auto run_o_slice = [&](size_t li, int64_t r0, int64_t n, int gate_mode,
+                           rad_buf rot_buf = 0, int64_t rot_r0 = 0) {
         const Layer& l = m.layers[li];
+        if (gate_mode == 2 && rot_buf) {
+            RAD_ISSUE_N(c, l.op_o, n, brow_slice(m.b_gate, r0, n, q_dim),
+                        RAD_W(l.wo.w_codes), RAD_W(l.wo.w_suh), RAD_W(l.wo.w_svh),
+                        l.wo.w_suh1 ? RAD_W(l.wo.w_suh1) : RAD_NONE,
+                        brow_slice(m.b_h, r0, n, E),
+                        brow_slice(rot_buf, rot_r0, n, m.nt_prep.width));
+            return;
+        }
+        const bool gate_done = (gate_mode != 0);
         const KtqAq* aqo = nullptr;
         if (!gate_done) {
             aqo = l.aq_o.issue_rows(c, r0, n);
@@ -2328,14 +2383,15 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
             const KtqNtPrep* prep_b = nullptr;
             const KtqAq* aq_a = li > 0 ? join_ff(li - 1, a0, an, true, prep_a, hr_a) : nullptr;
             run_attn_in(li, a0, an, aq_a, prep_a, hr_a);
-            const bool gd_a = run_attend_rows(li, a0, an, used_of(kg, true));
-            run_o_slice(li, a0, an, gd_a);
+            rad_buf rot_a = 0, rot_b = 0;
+            const int gm_a = run_attend_rows(li, a0, an, used_of(kg, true), rot_a);
+            run_o_slice(li, a0, an, gm_a, rot_a, 0);
             if (li > 0) join_back();               /* previous layer FFN AR, slice B */
             reduce(ar_att, a0, an);
             const KtqAq* aq_b = li > 0 ? join_ff(li - 1, b0, bn, true, prep_b, hr_b) : nullptr;
             run_attn_in(li, b0, bn, aq_b, prep_b, hr_b);
-            const bool gd_b = run_attend_rows(li, b0, bn, used_of(kg, false));
-            run_o_slice(li, b0, bn, gd_b);
+            const int gm_b = run_attend_rows(li, b0, bn, used_of(kg, false), rot_b);
+            run_o_slice(li, b0, bn, gm_b, rot_b, 0);
             join_back();                           /* attention AR, slice A */
             reduce(ar_att, b0, bn);
             run_mlp_slice(li, a0, an);
@@ -2372,11 +2428,12 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
             const KtqAq* aq_b = join_ff(li - 1, b0, bn, true, prep_b, hr_b);
             run_attn_in(li, b0, bn, aq_b, prep_b, hr_b);
         }
-        const bool gd = run_attend_whole(li, !aq_o_wants_int8_or_xb(li, an) &&
-                                             !aq_o_wants_int8_or_xb(li, bn));
-        run_o_slice(li, a0, an, gd);
+        rad_buf rot_w = 0;
+        const int gm = run_attend_whole(li, !aq_o_wants_int8_or_xb(li, an) &&
+                                            !aq_o_wants_int8_or_xb(li, bn), rot_w);
+        run_o_slice(li, a0, an, gm, rot_w, a0);
         reduce(ar_att, a0, an);
-        run_o_slice(li, b0, bn, gd);
+        run_o_slice(li, b0, bn, gm, rot_w, b0);
         join_back();                           /* attention AR, slice A */
         reduce(ar_att, b0, bn);
         run_mlp_slice(li, a0, an);
@@ -2524,10 +2581,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
         /* Keep muse_attn_paged_gate[_rot] active for q_len <= 64: never let form="f16" aq_o
          * disable gated attention fusion (only int8/xb aq_o paths require separate attention). */
         const bool can_gate_rot = !fv_last_rows && l.aq_o.f16_buf_at(T);
+        const bool use_gate_rot_aq = !fv_last_rows && l.op_attn_gate_rot && l.aq_o.f16_buf_at(T) &&
+                                     (l.attn_gate_rot_pf || batch->max_q_len <= kMuseAttnGateMaxQ) &&
+                                     batch->max_q_len <= l.aq_o.f16_max_rows;
+        const bool use_gate_rot_pf = !fv_last_rows && l.op_attn_gate_rot && !use_gate_rot_aq &&
+                                     l.attn_gate_rot_pf && m.nt_prep.buf != 0 &&
+                                     T <= m.nt_prep.alloc_rows;
         const bool aq_o_wants_int8_or_xb = l.aq_o.op != 0 && !l.aq_o.f16_at(T) && l.aq_o.takes(T);
         const bool can_fuse_gate = !fv_last_rows && !aq_o_wants_int8_or_xb;
         bool       gate_done     = false;
         bool       gate_rot_done = false;
+        rad_buf    gate_rot_buf  = 0;
 
         if (tree_step) {
             const int64_t Td = batch->n_tok_decode, Sd = batch->n_seq_decode;
@@ -2565,6 +2629,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             praw(batch->spec_parent, RAD_I32, Td), RAD_W(l.wo.w_suh));
                 gate_done = true;
                 gate_rot_done = true;
+                gate_rot_buf = m.aq.buf_f16;
             } else if (l.op_attn_gate_tree && can_fuse_gate &&
                        batch->max_q_len_decode <= m.tree_hi) {
                 RAD_ISSUE_N(c, l.op_attn_gate_tree, batch->max_q_len_decode,
@@ -2585,15 +2650,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             praw(batch->cu_seqlens, RAD_I32, Sd + 1),
                             brows(m.b_attn, Td), praw(batch->spec_parent, RAD_I32, Td));
             }
-        } else if (l.op_attn_gate_rot && can_gate_rot && batch->max_q_len <= kMuseAttnGateMaxQ &&
-                   batch->max_q_len <= l.aq_o.f16_max_rows) {
+        } else if (use_gate_rot_aq || use_gate_rot_pf) {
+            gate_rot_buf = use_gate_rot_aq ? m.aq.buf_f16 : m.nt_prep.buf;
             RAD_ISSUE_N(c, l.op_attn_gate_rot, batch->max_q_len,
                         brows(m.b_q, T), kv_cache(kg, (int)li),
                         praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
                         praw(used, RAD_I32, batch->n_seq),
                         RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                        brows(m.b_gate, T), brows(m.aq.buf_f16, T), RAD_W(l.wo.w_suh));
+                        brows(m.b_gate, T), brows(gate_rot_buf, T), RAD_W(l.wo.w_suh));
             gate_done = true;
             gate_rot_done = true;
         } else if (l.op_attn_gate && can_fuse_gate) {
@@ -2636,7 +2701,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE_N(c, l.op_o, R, brows(m.b_gate, R),
                         RAD_W(l.wo.w_codes), RAD_W(l.wo.w_suh), RAD_W(l.wo.w_svh),
                         l.wo.w_suh1 ? RAD_W(l.wo.w_suh1) : RAD_NONE,
-                        brows(m.b_h, R), brows(m.aq.buf_f16, R));
+                        brows(m.b_h, R), brows(gate_rot_buf, R));
         } else {
             const KtqAq* aqo = nullptr;
             if (!gate_done) {

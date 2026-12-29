@@ -1381,6 +1381,13 @@ void test_attn_gate_rot_kernels(void* dl) {
         { "muse_attn_paged_gate_rot_h128_gqa8_bf16",       "muse_attn_paged_gate_h128_gqa8_bf16",        8, 1, 1, 16,   96,  64, 0, 0, 0 },
         { "muse_attn_paged_gate_rot_h128_gqa8_bf16",       "muse_attn_paged_gate_h128_gqa8_bf16",        8, 1, 1, 16, 2048,   0, 0, 0, 2 },
         { "muse_attn_paged_gate_rot_h128_gqa8_i8",         "muse_attn_paged_gate_h128_gqa8_i8",          8, 1, 2, 16,  192,  64, 1, 0, 2 },
+        /* FlashAttention prefill ROT=true: n_split=1, partial wave (qlen=129), window, and n_split>1 merge. */
+        { "muse_attn_paged_gate_rot_h128_gqa16_bf16",      "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1, 256,  512,  0, 0, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa16_i8",        "muse_attn_paged_gate_h128_gqa16_i8",        16, 1, 1, 256,  512, 64, 1, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa16_bf16",      "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1, 128, 2048,  0, 0, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa8_bf16",       "muse_attn_paged_gate_h128_gqa8_bf16",        8, 1, 1, 129,  256,  0, 0, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa8_i8",         "muse_attn_paged_gate_h128_gqa8_i8",          8, 1, 1, 256,  512, 64, 1, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa8_i8",         "muse_attn_paged_gate_h128_gqa8_i8",          8, 1, 1, 128, 2048,  0, 1, 0, 2 },
         { "muse_attn_paged_gate_tree_rot_h128_gqa16_bf16", "muse_attn_paged_gate_tree_h128_gqa16_bf16", 16, 1, 1, 17,   81,  64, 0, 1, 2 },
         { "muse_attn_paged_gate_tree_rot_h128_gqa16_i8",   "muse_attn_paged_gate_tree_h128_gqa16_i8",   16, 1, 1, 17, 1024,   0, 1, 1, 2 },
         { "muse_attn_paged_gate_tree_rot_h128_gqa8_bf16",  "muse_attn_paged_gate_tree_h128_gqa8_bf16",   8, 1, 1, 17,   81,  64, 0, 1, 2 },
