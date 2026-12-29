@@ -54,6 +54,7 @@ struct Ml5Mtp {
         bool       coupled = false;  /* --draft-coupling on: shortlist + mtp_couple_propose planes */
         bool       shortcut_moe = true; /* true: Nano shortcut MoE; false: Flash sequential MoE */
         int64_t    draft_vocab_parts = 2; /* local-rerank vocab partition count (2 = TP1/2, 8 = TP4/8) */
+        int        mtp_depth = kDepth;    /* params.json mtp.depth; caps serial neural MTP passes */
         const char* q2_opt = "on";   /* mtp-draft-head-q2 option: on | auto | off */
         rad::ktq::KtqHostTable tok_host{};
         /* External frequency shortlist (--draft-vocab): source head name and this rank's ids. */
@@ -126,6 +127,9 @@ struct Ml5Mtp {
     rad_op op_ktqi_rerank = 0;
     rad_weight ktqi_rr_w[3] = {};
     rad_op op_ids_remap = 0, op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
+    rad_op op_dgather_pre = 0, op_dmerge_pre = 0;
+    bool   rerank_pre_gather = false;
+    int    mtp_rounds = kDepth;
     rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
     mistrallarge5::ImageRows images{}; /* rad_block_vision.h (included first): the image rows (0: none) */
@@ -568,6 +572,10 @@ struct Ml5Mtp {
         w_draft_ids = 0;
         op_ids_remap = 0;
         op_ktqi_rerank = 0;
+        op_dgather_pre = 0;
+        op_dmerge_pre = 0;
+        rerank_pre_gather = false;
+        mtp_rounds = (w.mtp_depth > 0 && w.mtp_depth < (int)g.max_spec) ? w.mtp_depth : (int)g.max_spec;
         ktqi_rr_w[0] = ktqi_rr_w[1] = ktqi_rr_w[2] = 0;
         sl_head = 0;
         sl_logits = 0;
@@ -706,11 +714,14 @@ struct Ml5Mtp {
                 }
             }
             const char* re_env = std::getenv("RADIANCE_MTP_RERANK");
+            const bool rerank_allowed = !(re_env && re_env[0] == '0' && !re_env[1]);
             const bool parts_ok = sl ? (g.world <= 1)
                                      : ((shortlist_rows == 0) ||
                                         (w.draft_vocab_parts >= g.world &&
                                          (w.draft_vocab_parts % g.world) == 0));
-            if (!sl && shortlist_rows > 0 && !parts_ok && g.rank == 0) {
+            const bool can_pre_gather_ktqi = !sl && shortlist_rows > 0 && !parts_ok &&
+                                             head_is_ktqi && head_sharded && rerank_allowed;
+            if (!sl && shortlist_rows > 0 && !parts_ok && !can_pre_gather_ktqi && g.rank == 0) {
                 std::fprintf(stderr,
                              "radiance: nemochonk_ktq: WARNING: mtp.draft_vocab_parts=%lld is "
                              "incompatible with world_size=%d (requires >= world_size and "
@@ -718,10 +729,28 @@ struct Ml5Mtp {
                              "rerank is disabled\n",
                              (long long)w.draft_vocab_parts, g.world);
             }
-            const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]) && parts_ok;
+            const bool want_rerank = rerank_allowed && parts_ok;
             const bool head_dt_ok = (w.head_dtype == RAD_I8 || w.head_dtype == RAD_F8E4M3 ||
                                      w.head_dtype == RAD_BF16);
-            if (want_rerank && head_is_ktqi && (head_sharded || g.world <= 1)) {
+            if ((want_rerank || can_pre_gather_ktqi) && head_is_ktqi && (head_sharded || g.world <= 1)) {
+                if (can_pre_gather_ktqi) {
+                    op_dgather_pre = rw(b, RAD_OP(b, "all_gather",
+                                                  RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                             RAD_RANGE("numel", kCoupleR * 2,
+                                                                       g.max_seqs * kCoupleR * 2),
+                                                             RAD_STR("dtype", "f32"),
+                                                             RAD_INT("row", kCoupleR * 2)),
+                                                  RAD_NOWEIGHTS),
+                                        { dpairs }, { dgath });
+                    op_dmerge_pre = rw(b, RAD_OP(b, "row_topk_merge",
+                                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                            RAD_INT("R", kCoupleR),
+                                                            RAD_INT("world_size", g.world),
+                                                            RAD_STR("dtype", "f32")),
+                                                 RAD_NOWEIGHTS),
+                                       { dgath }, { didx, dval });
+                    if (!op_dgather_pre || !op_dmerge_pre) return RAD_E_INVAL;
+                }
                 const rad_op ro = rad::ktq::decl_ktqi_rerank(b, *w.ktq_head, g, g.max_seqs,
                                                              kCoupleR, head_sharded, ktqi_rr_w);
                 if (ro) {
@@ -730,6 +759,16 @@ struct Ml5Mtp {
                     rad_op_reads(b, ro, rd, 2);
                     rad_op_writes(b, ro, wr, head_sharded ? 3 : 2);
                     op_ktqi_rerank = ro;
+                    if (can_pre_gather_ktqi) {
+                        rerank_pre_gather = true;
+                        if (g.rank == 0) {
+                            std::fprintf(stderr,
+                                         "radiance: nemochonk_ktq: mtp.draft_vocab_parts=%lld < "
+                                         "world_size=%d: enabling cross-rank pre-gather exact "
+                                         "ktqi_rerank\n",
+                                         (long long)w.draft_vocab_parts, g.world);
+                        }
+                    }
                 }
             } else if (want_rerank && w.head && head_dt_ok && (head_sharded || g.world <= 1) &&
                        rad_op_declared(b, "logit_rerank")) {
@@ -755,10 +794,10 @@ struct Ml5Mtp {
                 if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
             }
             if (w.coupled) {
-                if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
+                if (mtp_rounds < 1 || mtp_rounds > RAD_MTP_COUPLE_MAX_ROUNDS) {
                     std::fprintf(stderr, "radiance: nemochonk_ktq: --draft-coupling on requires "
                                          "1..%d draft rounds (got %d)\n",
-                                 RAD_MTP_COUPLE_MAX_ROUNDS, g.max_spec);
+                                 RAD_MTP_COUPLE_MAX_ROUNDS, mtp_rounds);
                     return RAD_E_UNSUPPORTED;
                 }
                 if (!rad_op_declared(b, "mtp_couple_propose")) {
@@ -769,21 +808,21 @@ struct Ml5Mtp {
                 couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
                                       { g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
                 couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
-                                      { g.max_spec, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
+                                      { mtp_rounds, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
                                       RAD_BUF_PERSIST);
                 if (!couple_draws || !couple_state) return RAD_E_INVAL;
-                for (int rd = 1; rd <= g.max_spec; ++rd) {
+                for (int rd = 1; rd <= mtp_rounds; ++rd) {
                     op_couple[rd - 1] = rw(b, RAD_OP(b, "mtp_couple_propose",
                                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
                                                                 RAD_INT("n_vocab", g.n_vocab_all),
                                                                 RAD_INT("round", rd),
-                                                                RAD_INT("max_rounds", g.max_spec)),
+                                                                RAD_INT("max_rounds", mtp_rounds)),
                                                      RAD_NOWEIGHTS),
                                            { didx, dval, couple_draws }, { didx, couple_state });
                     if (!op_couple[rd - 1]) return RAD_E_INVAL;
                 }
             }
-            const rad_op last_op = w.coupled ? op_couple[g.max_spec - 1]
+            const rad_op last_op = w.coupled ? op_couple[mtp_rounds - 1]
                                  : head_sharded ? op_dmerge
                                  : op_ktqi_rerank ? op_ktqi_rerank
                                  : dhead.op_drerank ? dhead.op_drerank
@@ -848,7 +887,7 @@ struct Ml5Mtp {
             couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
                                   { g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
             couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
-                                  { g.max_spec, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
+                                  { mtp_rounds, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
                                   RAD_BUF_PERSIST);
             if (!didx || !dval || (head_sharded && (!dpairs || !dgath)) ||
                 !couple_draws || !couple_state)
@@ -888,17 +927,17 @@ struct Ml5Mtp {
                                { dgath }, { didx, dval });
                 if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
             }
-            for (int rd = 1; rd <= g.max_spec; ++rd) {
+            for (int rd = 1; rd <= mtp_rounds; ++rd) {
                 op_couple[rd - 1] = rw(b, RAD_OP(b, "mtp_couple_propose",
                                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
                                                             RAD_INT("n_vocab", g.n_vocab_all),
                                                             RAD_INT("round", rd),
-                                                            RAD_INT("max_rounds", g.max_spec)),
+                                                            RAD_INT("max_rounds", mtp_rounds)),
                                                  RAD_NOWEIGHTS),
                                        { didx, dval, couple_draws }, { didx, couple_state });
                 if (!op_couple[rd - 1]) return RAD_E_INVAL;
             }
-            if (rad_op_reads(b, op_couple[g.max_spec - 1], &hidden, 1) < 0) return RAD_E_INVAL;
+            if (rad_op_reads(b, op_couple[mtp_rounds - 1], &hidden, 1) < 0) return RAD_E_INVAL;
         }
         RadDrafterDecl dd{};
         dd.name = "mtp";
@@ -1102,6 +1141,10 @@ struct Ml5Mtp {
                 const RadOperand v_in  = head_sharded ? brows(dval, L)   : RAD_NONE;
                 const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;
                 RAD_ISSUE_N(c, op_ids_remap, L, RAD_W(w_draft_ids), brows(didx, L), v_in, p_out);
+            }
+            if (rerank_pre_gather) {
+                RAD_ISSUE_N(c, op_dgather_pre, L * kCoupleR * 2, brows(dpairs, L), brows(dgath, L));
+                RAD_ISSUE_N(c, op_dmerge_pre, L, brows(dgath, L), brows(didx, L), brows(dval, L));
             }
             if (op_ktqi_rerank) {
                 const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;

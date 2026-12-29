@@ -1561,6 +1561,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     w.coupled = !m.mtp_calib && ctx->draft_coupling != 0;
     w.shortcut_moe = m.mtp_shortcut_moe;
     w.draft_vocab_parts = m.draft_vocab_parts;
+    w.mtp_depth = (int)rad_meta_geti(meta, "mtp.depth", Ml5Mtp::kDepth);
     w.q2_opt = rad_param_gets(meta->options, meta->n_options, "mtp-draft-head-q2", "on");
     if (w.coupled && !m.draft_vocab.empty()) {
         RadEncoding de{};
