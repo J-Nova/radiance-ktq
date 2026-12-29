@@ -373,6 +373,7 @@ struct RgGeom {
     uint32_t M, K, n_expert, n_local, top_k, lg_ld;
     int32_t  norm, base;
     uint32_t sk, tpb, nrb, skg;
+    uint32_t gx, total_blks;
 };
 
 template <uint32_t MAXOWN, uint32_t NW>
@@ -386,13 +387,17 @@ __device__ __forceinline__ void router_gemm_topk_scatter_f32_body(
     float* const red = (float*)rg_smem;
     const uint32_t tid = threadIdx.x, wave = tid / kWave, lane = tid % kWave;
 
-    const bool      gb  = g.skg > 0 && blockIdx.x == g.nrb;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const uint32_t bx  = lin % g.gx;
+    const uint32_t by  = lin / g.gx;
+
+    const bool      gb  = g.skg > 0 && bx == g.nrb;
     const int       SK  = (int)(gb ? g.skg : g.sk);
     const uint32_t  nti = gb ? 1u : g.tpb;
     const int       N   = gb ? 1 : (int)g.n_expert;
-    const uint32_t  nt0 = gb ? 0u : blockIdx.x * g.tpb;
+    const uint32_t  nt0 = gb ? 0u : bx * g.tpb;
     const uint16_t* Wb  = gb ? Wg : W;
-    const int       m0  = (int)(blockIdx.y * 16u);
+    const int       m0  = (int)(by * 16u);
 
     const uint32_t items = nti * (uint32_t)SK;
     for (uint32_t it = wave; it < items; it += NW) {
@@ -424,7 +429,7 @@ __device__ __forceinline__ void router_gemm_topk_scatter_f32_body(
     if (tid == 0)
         s_arrived = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
-    if (s_arrived + 1u == gridDim.x * gridDim.y) {
+    if (s_arrived + 1u == g.total_blks) {
         if (tid == 0) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __threadfence();
 
@@ -745,7 +750,13 @@ extern "C" int r4d_rad_router_gemm_topk_scatter_f32(const RadArgs* a, RadStream 
     g.tpb      = (uint32_t)tpb;
     g.nrb      = (uint32_t)nrb;
     g.skg      = (uint32_t)skg;
-    const dim3 grid((unsigned)(nrb + (wg ? 1 : 0)), (unsigned)((M + 15) / 16));
+    const long long gx  = nrb + (wg ? 1LL : 0LL);
+    const long long gy  = (M + 15LL) / 16LL;
+    const long long tot = gx * gy;
+    if (tot < 1LL || tot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    g.gx         = (uint32_t)gx;
+    g.total_blks = (uint32_t)tot;
+    const dim3 grid((unsigned)tot);
 
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     int emit_rc = RAD_OK;
