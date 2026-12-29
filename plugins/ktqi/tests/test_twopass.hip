@@ -1178,7 +1178,7 @@ static bool fp8_case(const Fp8Case& c, const std::string& tag, double* worst_rel
     Out o = launch(RF, pa, w, d, c.r, x, c.planes);
     if (!expect(o.rc == RAD_OK, tag + ": launch returned " + std::to_string(o.rc))) return false;
     const int M = c.r.M;
-    const bool is_a8_route = (std::strcmp(c.act, "i8g128") == 0) && (c.cb == KTQI_CB_MAD || c.cb == KTQI_CB_CUB);
+    const bool is_a8_route = (std::strcmp(c.act, "i8g128") == 0) && (c.cb == KTQI_CB_MAD);
     const KtqiFp8Plan p = fp8_plan_of(M, w, c.group);
     const KtqiA8Plan pa8 = a8_plan(M, w, 128);
     bool ok = true;
@@ -1359,8 +1359,8 @@ static void test_fp8() {
             go(ci, "F cub i8g128 rate K" + rate_s(m) + " unfused");
             test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
         }
-        // Issue #658: 1-pass in-register cub int8_verify (nt_pass_i8, T = 17..128) keeps T <= 16
-        // exact bit-for-bit FP16 and delivers tight INT8 WMMA parity at M = 17, 48, 64, 128.
+        // Issue #700: cub i8g128 stays lossless exact f16 through T <= 128 even when int8_verify=1
+        // (avoids fixed-grid clip=3.50 truncation), and runs fused per-128-K scaled gemmd through M=2048/4096.
         for (int m : { 72, 80, 96, 128 }) {
             Weight wv = make_weight(m, KTQI_CB_CUB, 256, 512, true);
             const std::string rs = rate_s(m);
@@ -1379,27 +1379,21 @@ static void test_fp8() {
                 Out of = launch(RF, pf, wv, dfv, r, x, false);
                 test_pin(KTQI_PIN_T2_OFF, 0);
                 ++n;
-                if (M <= 17) {
-                    bad += !expect(ov.rc == RAD_OK && of.rc == RAD_OK && ov.y == of.y,
-                                   "F cub i8v K" + rs + " M " + std::to_string(M) + ": exact f16 parity");
-                } else {
-                    const size_t nel = (size_t)M * 256;
-                    std::vector<double> ref(nel);
-                    double se = 0.0, sr = 0.0;
-                    for (size_t i = 0; i < nel; ++i) {
-                        const double fv = out_val(ov.y, RAD_BF16, i);
-                        const double ff = out_val(of.y, RAD_BF16, i);
-                        ref[i] = ff;
-                        se += (fv - ff) * (fv - ff);
-                        sr += ff * ff;
-                    }
-                    const double rel = sr > 0.0 ? std::sqrt(se / sr) : 0.0;
-                    const double cs = cosine_sim(ov.y, RAD_BF16, ref);
-                    bad += !expect(ov.rc == RAD_OK && of.rc == RAD_OK && rel < 0.04 && cs > 0.999,
-                                   "F cub i8v K" + rs + " M " + std::to_string(M) +
-                                   " rel=" + std::to_string(rel) + " cos=" + std::to_string(cs));
-                }
+                bad += !expect(ov.rc == RAD_OK && of.rc == RAD_OK && ov.y == of.y,
+                               "F cub i8g128 K" + rs + " M " + std::to_string(M) + ": exact f16 parity");
             }
+        }
+        // Issue #700: large-M (2048, 4096) NW=3 (m=96, 108) cub i8g128 fused gemmd vs unfused parity.
+        for (int M : { 2048, 4096 }) {
+            if (QUICK && M > 2048) continue;
+            Fp8Case cl;
+            cl.m = 108; cl.cb = KTQI_CB_CUB; cl.N = 512; cl.K = 512; cl.Md = M; cl.stacked = true;
+            cl.act = "i8g128"; cl.group = 128;
+            cl.r = Run{M, RAD_BF16, RAD_BF16, 0, false}; cl.planes = true; cl.exact = false;
+            go(cl, "F cub i8g128 K6.75 M " + std::to_string(M) + " fused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
+            go(cl, "F cub i8g128 K6.75 M " + std::to_string(M) + " unfused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
         }
         for (auto g : std::initializer_list<std::pair<const char*, int64_t>>{
                  { "i8t", 1024 }, { "i8g256", 256 }, { "i8g512", 512 } }) {

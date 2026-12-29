@@ -654,11 +654,28 @@ void test_ktq_aq_hybrid_cub_i8g128_mad_a8g128() {
     assert(aq.declare(&b, max_tok, K, "rmsnorm", 1e-6, 1.0, RAD_BF16,
                       { &wq, &wgate, &wk, &wv }, &abuf, b_x, 0, w_g, b_h) == RAD_OK);
     assert(aq.op != 0 && aq.op_xb == 0 && aq.op_f16 != 0 && !aq.all_mad);
-    assert(aq.min_rows == KTQI_AQ_I8V_MIN_ROWS + 1 && aq.f16_min_rows == 1 && aq.f16_max_rows == KTQI_AQ_I8V_MIN_ROWS);
+    /* cub consumers stay in lossless form="f16" through T <= 128 (issue #700), even with int8_verify=1. */
+    assert(aq.min_rows == 129 && aq.f16_min_rows == 1 && aq.f16_max_rows == 128);
     aq.declare_sandwich(&b, &abuf, b_x, b_res, w_g, w_post, 0, 1e-6, 1.0, true, 1e-8);
     assert(aq.op_sw != 0 && aq.op_xb_sw == 0 && aq.op_f16_sw != 0);
     assert(aq.buf_at(1) == aq.aq_f16 && aq.buf_at(KTQI_AQ_I8V_MIN_ROWS) == aq.aq_f16 &&
-           aq.buf_at(KTQI_AQ_I8V_MIN_ROWS + 1) == aq.aq && aq.buf_at(129) == aq.aq);
+           aq.buf_at(KTQI_AQ_I8V_MIN_ROWS + 1) == aq.aq_f16 && aq.buf_at(128) == aq.aq_f16 &&
+           aq.buf_at(129) == aq.aq);
+
+    /* RADIANCE_KTQ_PREFILL=i8g128:ffn upgrades only FFN body weights, keeping attention exact f16. */
+    {
+        rad_fake::MetaKV mkv_f16(RadModelMeta{});
+        setenv("RADIANCE_KTQ_PREFILL", "i8g128:ffn", 1);
+        KtqActScope ffn_scope(mkv_f16.meta(), "test");
+        char act_q[KTQ_ACT_STR], act_gu[KTQ_ACT_STR], act_dn[KTQ_ACT_STR], act_lm[KTQ_ACT_STR];
+        assert(rad::ktq::ktq_act_of("blk.0.attn_q.weight", act_q) == RAD_OK && std::strcmp(act_q, "f16") == 0);
+        assert(rad::ktq::ktq_act_of("blk.0.ffn_gate_up.weight", act_gu) == RAD_OK && std::strcmp(act_gu, "i8g128") == 0);
+        assert(rad::ktq::ktq_act_of("blk.0.ffn_down.weight", act_dn) == RAD_OK && std::strcmp(act_dn, "i8g128") == 0);
+        assert(rad::ktq::ktq_act_of("output.weight", act_lm) == RAD_OK && std::strcmp(act_lm, "f16") == 0);
+        setenv("RADIANCE_KTQ_PREFILL", "i8g128:bad", 1);
+        assert(rad::ktq::ktq_act_of("blk.0.ffn_down.weight", act_dn) == RAD_E_FORMAT);
+        setenv("RADIANCE_KTQ_PREFILL", "i8g128", 1);
+    }
 
     /* With int8_verify disabled, hybrid cub i8g128 + mad a8g128 keeps form=f16 through 128 rows. */
     rad::ktq::KtqKernelOpts kopt_off{};

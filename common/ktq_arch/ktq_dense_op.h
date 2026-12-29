@@ -142,6 +142,12 @@ inline int ktq_check_not_ktqi(RadBuilder* b, const char* name, const char* tag =
     return RAD_OK;
 }
 
+inline bool ktq_is_ffn_weight(const char* name) {
+    if (!name) return false;
+    return std::strstr(name, "ffn_gate") != nullptr || std::strstr(name, "ffn_up") != nullptr ||
+           std::strstr(name, "ffn_down") != nullptr;
+}
+
 inline int ktq_apply_prefill_env(const char* name, char* out) {
     const char* pre_env_name = "RADIANCE_KTQ_PREFILL";
     const char* pre_env = std::getenv("RADIANCE_KTQ_PREFILL");
@@ -155,16 +161,40 @@ inline int ktq_apply_prefill_env(const char* name, char* out) {
     }
     if (std::strcmp(pre_env, "0") != 0 &&
         std::strcmp(pre_env, "off") != 0 && std::strcmp(pre_env, "f16") != 0) {
+        char mode_buf[32];
+        bool ffn_only = false;
+        const char* colon = std::strchr(pre_env, ':');
+        if (colon) {
+            if (std::strcmp(colon, ":ffn") != 0 || (size_t)(colon - pre_env) >= sizeof mode_buf) {
+                std::fprintf(stderr,
+                             "radiance: %s: %s='%s': expected i8t, i8g<N>, fp8t, or fp8g<N> (optional :ffn, or off)\n",
+                             ktq_log_tag(), pre_env_name, pre_env);
+                return RAD_E_FORMAT;
+            }
+            const size_t n = (size_t)(colon - pre_env);
+            std::memcpy(mode_buf, pre_env, n);
+            mode_buf[n] = '\0';
+            ffn_only = true;
+        } else {
+            if (std::strlen(pre_env) >= sizeof mode_buf) {
+                std::fprintf(stderr,
+                             "radiance: %s: %s='%s': expected i8t, i8g<N>, fp8t, or fp8g<N> (optional :ffn, or off)\n",
+                             ktq_log_tag(), pre_env_name, pre_env);
+                return RAD_E_FORMAT;
+            }
+            std::strcpy(mode_buf, pre_env);
+        }
         KtqAct a_env{};
-        if (ktq_act_parse(pre_env, &a_env) != 0 ||
+        if (ktq_act_parse(mode_buf, &a_env) != 0 ||
             (a_env.kind != KTQ_ACT_FP8T && a_env.kind != KTQ_ACT_FP8G &&
              a_env.kind != KTQ_ACT_I8T && a_env.kind != KTQ_ACT_I8G)) {
             std::fprintf(stderr,
-                         "radiance: %s: %s='%s': expected i8t, i8g<N>, fp8t, or fp8g<N> (or off)\n",
+                         "radiance: %s: %s='%s': expected i8t, i8g<N>, fp8t, or fp8g<N> (optional :ffn, or off)\n",
                          ktq_log_tag(), pre_env_name, pre_env);
             return RAD_E_FORMAT;
         }
-        if (std::strcmp(out, "f16") == 0 && !ktq_is_head_or_score_weight(name)) {
+        if (std::strcmp(out, "f16") == 0 && !ktq_is_head_or_score_weight(name) &&
+            (!ffn_only || ktq_is_ffn_weight(name))) {
             ktq_act_str(&a_env, out);
         }
     }
@@ -948,10 +978,12 @@ struct KtqAq {
         else if (h_buf)      rad::arch::rw(b, o, { x_buf }, { aq_buf, h_buf });
         else                 rad::arch::rw(b, o, { x_buf }, { aq_buf });
         op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
-        /* Keep T <= 17 (single-stream DFlash2 16-node verify tree) in form="f16" on i8g128 so
-         * fused attention+rot kernels (muse_attn_paged_gate_tree_rot) and b=1 KLD stay intact;
-         * start 1-pass int8_verify at T >= 18 for multi-sequence concurrency. */
-        const int64_t i8_min = ktq_kernel_opts().int8_verify
+        /* Keep T <= 17 (single-stream DFlash2 16-node verify tree) in form="f16" on mad i8g128 and
+         * start 1-pass int8_verify at T >= 18; keep cub i8g128 in lossless form="f16" through T <= 128
+         * (issue #700: cub takes per-128-K scaled INT8 from ktq_i8_min_rows()). */
+        bool all_mad_cb = true;
+        for (const KtqDenseWeight* w : ws) all_mad_cb = all_mad_cb && w->codebook == KTQI_CB_MAD;
+        const int64_t i8_min = (ktq_kernel_opts().int8_verify && all_mad_cb)
                                    ? (int64_t)(KTQI_AQ_I8V_MIN_ROWS + 1)
                                    : ktq_i8_min_rows();
         min_rows = all_a8g128 ? ktq_aq_min_rows()

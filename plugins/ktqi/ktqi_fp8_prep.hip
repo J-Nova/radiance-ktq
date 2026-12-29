@@ -129,7 +129,7 @@ extern "C" int ktqi_fp8_actq(const KtqiFp8Args* a, void* stream) {
 // One wave decodes a (16-row tile rt of chunk, 128-K block kb) via plan.decode(wd):
 // 8 tiles of 16x16 FP16 values, computes exact per-row absmax across all 128 K-elements
 // (lane ^ 16 exchange), stores f32 scale ws[kb][rt*16 + row], and packs to fp8_e4m3 or signed int8 fragment plane wq.
-// Bit-exact RNE int8 pack via IEEE-754 0x4B400000 (1.5 * 2^23) bias add + v_perm_b32 (avoids rintf/v_cvt_i32_f32).
+// Bit-exact RNE int8 pack via IEEE-754 0x4B400000 (1.5 * 2^23) bias add + v_perm_b32 (fallback for tiny amax).
 static __device__ __forceinline__ unsigned i8_pack4_h(const v8h& hv, int base, float inv) {
   auto qbyte = [&](float v) -> unsigned {
     float q = v * inv;
@@ -143,6 +143,20 @@ static __device__ __forceinline__ unsigned i8_pack4_h(const v8h& hv, int base, f
   const unsigned p01 = __builtin_amdgcn_perm(q1, q0, 0x0C0C0400u);
   const unsigned p23 = __builtin_amdgcn_perm(q3, q2, 0x04000C0Cu);
   return p01 | p23;
+}
+
+// Packed FP16 RNE int8 pack: in fp16 [1024, 2047], 1 ULP == 1.0, so v_pk_fma_f16(v, inv_h, 1152.0) clamped to
+// [1025, 1279] yields exact RNE integers 1152 + q (bit-exact with host f32 rintf(v * inv_h) since 11+11=22<=24 bits).
+static __device__ __forceinline__ unsigned i8_pack4_f16(const v8h& hv, int base, _Float16 inv_h) {
+  const v2h p0 = {hv[base + 0], hv[base + 1]};
+  const v2h p1 = {hv[base + 2], hv[base + 3]};
+  const v2h iv = {inv_h, inv_h};
+  const v2h c1152 = {(_Float16)1152.0f, (_Float16)1152.0f};
+  const v2h c1025 = {(_Float16)1025.0f, (_Float16)1025.0f};
+  const v2h c1279 = {(_Float16)1279.0f, (_Float16)1279.0f};
+  const v2h q0 = __builtin_elementwise_minnum(__builtin_elementwise_maxnum(__builtin_elementwise_fma(p0, iv, c1152), c1025), c1279);
+  const v2h q1 = __builtin_elementwise_minnum(__builtin_elementwise_maxnum(__builtin_elementwise_fma(p1, iv, c1152), c1025), c1279);
+  return ktqi_pack8(__builtin_bit_cast(unsigned, q0), __builtin_bit_cast(unsigned, q1));
 }
 
 static __device__ __forceinline__ float amax8_h(const v8h& hv) {
@@ -187,12 +201,27 @@ static __device__ __forceinline__ void wdec_fp8_block(const KtqiFp8Args& a, cons
           wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
         }
     }
-    wf[t] = plan.decode(wd);
+    wf[t] = plan.template decode<I8>(wd);
     amax = fmaxf(amax, amax8_h(wf[t]));
   }
   amax = fmaxf(amax, x16_f(amax));
-  const float inv = I8 ? ktqi_a8_inv(amax) : ktqi_fp8_inv(amax);
-  const float sc  = I8 ? ktqi_a8_scale(amax) : ktqi_fp8_scale(amax);
+  float inv = 0.0f, sc = 0.0f;
+  _Float16 inv_h = (_Float16)0.0f;
+  bool use_f16_pack = false;
+  if constexpr (I8) {
+    const float step = ktqi_dq_step<R::CBV>();
+    inv = ktqi_a8_inv(amax);
+    use_f16_pack = (inv <= KTQI_I8W_FP16_MAX_INV);
+    if (use_f16_pack) {
+      inv_h = (_Float16)inv;
+      sc = inv_h > (_Float16)0.0f ? (1.0f / (float)inv_h) * step : 0.0f;
+    } else {
+      sc = ktqi_a8_scale(amax) * step;
+    }
+  } else {
+    inv = ktqi_fp8_inv(amax);
+    sc  = ktqi_fp8_scale(amax);
+  }
   if (lane < 16) a.ws[(size_t)kb * a.nc + (size_t)rt * 16 + lane] = sc;
 #pragma unroll
   for (int su = 0; su < 2; su++) {
@@ -202,8 +231,13 @@ static __device__ __forceinline__ void wdec_fp8_block(const KtqiFp8Args& a, cons
       const v8h hv = wf[su * 4 + t];
       unsigned d0, d1;
       if constexpr (I8) {
-        d0 = i8_pack4_h(hv, 0, inv);
-        d1 = i8_pack4_h(hv, 4, inv);
+        if (use_f16_pack) {
+          d0 = i8_pack4_f16(hv, 0, inv_h);
+          d1 = i8_pack4_f16(hv, 4, inv_h);
+        } else {
+          d0 = i8_pack4_h(hv, 0, inv);
+          d1 = i8_pack4_h(hv, 4, inv);
+        }
       } else {
         int pk0 = 0, pk1 = 0;
         pk0 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf((float)hv[0] * inv, -448.0f), 448.0f),
@@ -344,7 +378,7 @@ static __device__ __forceinline__ void ktqi_fp8_gemmd_body(ktqi_fp8_tile::Tile p
 
 template <class R, bool I8 = false>
 __global__ __launch_bounds__(ktqi_fp8_tile::kPWaves * ktqi_fp8_tile::kWave)
-__attribute__((amdgpu_waves_per_eu(R::NW == 3 ? 5 : 6, R::NW == 3 ? 5 : 6)))
+__attribute__((amdgpu_waves_per_eu(6, 6)))
 void ktqi_fp8_gemmd_kernel(ktqi_fp8_tile::Tile p, KtqiFp8Args a, unsigned* ctl) {
   ktqi_fp8_gemmd_body<R, 2, I8>(p, a, ctl);
 }
@@ -443,6 +477,7 @@ extern "C" int ktqi_fp8_gemmd(const KtqiFp8Args* a, void* stream) {
   if (ktqi_pins[KTQI_PIN_A8_FUSE_OFF] || !a || (a->cb != KTQI_DEV_CB_MAD && a->cb != KTQI_DEV_CB_CUB))
     return RAD_E_UNSUPPORTED;
   if (!ktqi_cb_rate_ok(a->cb == KTQI_DEV_CB_CUB ? KTQI_CB_CUB : KTQI_CB_MAD, a->m)) return RAD_E_DTYPE;
+  if (a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M) return RAD_E_UNSUPPORTED;
   if (a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N ||
       (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2)
     return RAD_E_SHAPE;
@@ -450,9 +485,9 @@ extern "C" int ktqi_fp8_gemmd(const KtqiFp8Args* a, void* stream) {
   if (a->nc / 128 > 4096) return RAD_E_UNSUPPORTED;
   if (a->M <= 128) return RAD_E_UNSUPPORTED;
   if (a->K > 8192 && a->M <= 4 * (int)ktqi_fp8_tile::kPBM) return RAD_E_UNSUPPORTED;
-  /* At large M, split wdec + waves_per_eu(6,6) gemm avoids gemmd's NW=3 (5,5) occupancy drop
-   * (-33.3% WGs/WGP) and cooperative strip spin-wait while restoring full group_m L2 reuse. */
-  if (a->M >= 4096 || (a->m >= 86 && a->M >= 2048)) return RAD_E_UNSUPPORTED;
+  /* For FP8 E4M3 keep unfused split at very large M; for scaled INT8 (I8=true, waves_per_eu(6,6)
+   * with packed FP16 weight quant), fused gemmd runs through M=4096 to avoid HBM plane round-trips. */
+  if (!a->i8 && (a->M >= 4096 || (a->m >= 86 && a->M >= 2048))) return RAD_E_UNSUPPORTED;
   unsigned* const ctl = ktqi_fp8d_ctl_for(stream, a->y);
   if (!ctl) return RAD_E_UNSUPPORTED;
   if (a->cb == KTQI_DEV_CB_CUB) return fp8_gemmd_cb<KTQI_DEV_CB_CUB>(a, ctl, stream);

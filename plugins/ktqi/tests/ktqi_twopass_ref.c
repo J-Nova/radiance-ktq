@@ -343,32 +343,41 @@ void ktqi_ref_fp8_gemm(const uint8_t* aq, const float* sa, const uint8_t* wq, co
 }
 
 int ktqi_ref_i8g_wdec(const KtqiView* v, int64_t c0, int64_t nc, int8_t* wq, float* ws) {
-    uint16_t val[256];
+    uint16_t val[256], st[256];
     int tr[256], tc[256], p;
     int64_t tn, tk, kb, row;
     float* tmp;
+    const float step = (v && v->cb == KTQI_CB_CUB) ? ktq_half_to_float(KTQI_CUB_S) : ktq_half_to_float(0x26EEu);
     if (!chunk_ok(v, c0, nc) || v->cols % 128 != 0 || !wq || !ws) return -1;
     tmp = (float*)malloc((size_t)(nc * v->cols) * sizeof(float));
     if (!tmp) return -1;
     for (p = 0; p < 256; ++p) ktq_pos_to_tile(p, &tr[p], &tc[p]);
     for (tn = c0 / 16; tn < (c0 + nc) / 16; ++tn)
         for (tk = 0; tk < v->cols / 16; ++tk) {
-            tile_values(v, tn, tk, val);
+            const int64_t rw = v->cols / 16 * (v->m / 2);
+            ktqi_decode_tile(v->record + tn * rw + tk * (v->m / 2), v->m, v->cb, val, st);
             for (p = 0; p < 256; ++p) {
                 const int64_t n = 16 * tn + tc[p] - c0, k = 16 * tk + tr[p];
-                tmp[n * v->cols + k] = ktq_half_to_float(val[p]);
+                tmp[n * v->cols + k] = v->cb == KTQI_CB_CUB ? ktq_half_to_float(ktqi_cub_w(st[p]))
+                                                            : (float)ktqi_codebook_q(st[p], KTQI_CB_MAD);
             }
         }
     for (row = 0; row < nc; ++row)
         for (kb = 0; kb < v->cols / 128; ++kb) {
-            float amax = 0.0f, inv, sc;
+            float amax = 0.0f, inv, qinv, sc;
             int64_t k;
             for (k = kb * 128; k < (kb + 1) * 128; ++k) amax = fmaxf(amax, fabsf(tmp[row * v->cols + k]));
             inv = ktqi_a8_inv(amax);
-            sc = ktqi_a8_scale(amax);
+            if (inv <= KTQI_I8W_FP16_MAX_INV) {
+                qinv = ktq_half_to_float(ktq_half_from_double((double)inv));
+                sc = qinv > 0.0f ? (1.0f / qinv) * step : 0.0f;
+            } else {
+                qinv = inv;
+                sc = ktqi_a8_scale(amax) * step;
+            }
             ws[ktqi_fp8_ws_off(row, kb, nc)] = sc;
             for (k = kb * 128; k < (kb + 1) * 128; ++k)
-                wq[ktqi_fp8plane_off(row, k, v->cols)] = (int8_t)ktqi_a8_q(tmp[row * v->cols + k], inv);
+                wq[ktqi_fp8plane_off(row, k, v->cols)] = (int8_t)ktqi_a8_q(tmp[row * v->cols + k], qinv);
         }
     free(tmp);
     return 0;
