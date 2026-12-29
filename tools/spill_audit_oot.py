@@ -5,7 +5,7 @@
 
 Scans embedded EM_AMDGPU (e_machine == 224) ELF code objects inside built .so or .hip.o
 files using llvm-readobj --notes, checks for VGPR/SGPR spills, private scratch memory,
-optional VGPR ceiling (--max-vgpr), and optionally checks disassembly for v_cmpx_eq_u64
+optional ceiling on the VGPRs a kernel uses and reserves (--max-vgpr), and optionally checks disassembly for v_cmpx_eq_u64
 waterfall loops (--check-waterfall) and gfx12 ttmp7 instructions (--check-ttmp7).
 """
 
@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -122,9 +123,44 @@ def has_scratch(meta: dict[str, int]) -> bool:
     return meta.get(".private_segment_fixed_size", 0) > 0
 
 
+def reserved_vgprs(co: bytes) -> dict[str, int]:
+    """Return the VGPRs each kernel of a wave32 gfx12 code object reserves, by kernel name.
+
+    The count is the kernel descriptor's (COMPUTE_PGM_RSRC1 bits 5:0, in blocks of 8), which is
+    what the card allocates and what a context save writes. The metadata's .vgpr_count is what the
+    code uses, and can be much lower: LLVM pads the reserved count up to the maximum given in
+    amdgpu_waves_per_eu (with (6, 6) to more than 216, so that no seventh wave fits).
+    """
+    shoff = struct.unpack_from("<Q", co, 40)[0]
+    shnum = struct.unpack_from("<H", co, 60)[0]
+    sections = [struct.unpack_from("<IIQQQQIIQQ", co, shoff + 64 * i) for i in range(shnum)]
+    out: dict[str, int] = {}
+    for sec in sections:
+        if sec[1] not in (2, 11):  # SHT_SYMTAB, SHT_DYNSYM
+            continue
+        strings = sections[sec[6]][4]
+        for off in range(sec[4], sec[4] + sec[5], 24):
+            name_off, _, _, shndx, value, _ = struct.unpack_from("<IBBHQQ", co, off)
+            if not 0 < shndx < shnum:
+                continue
+            start = strings + name_off
+            name = co[start : co.index(b"\0", start)].decode("utf-8", "replace")
+            if not name.endswith(".kd"):
+                continue
+            section = sections[shndx]
+            rsrc1 = struct.unpack_from("<I", co, section[4] + value - section[3] + 48)[0]
+            out[name[: -len(".kd")]] = ((rsrc1 & 0x3F) + 1) * 8
+    return out
+
+
+def vgpr_need(meta: dict[str, int]) -> int:
+    """Return the larger of the VGPRs a kernel uses and the VGPRs it reserves."""
+    return max(meta.get(".vgpr_count", 0), meta.get("reserved_vgpr", 0))
+
+
 def exceeds_vgpr_cap(meta: dict[str, int], max_vgpr: int) -> bool:
-    """Return True when max_vgpr > 0 and a kernel allocates more than max_vgpr VGPRs."""
-    return max_vgpr > 0 and meta.get(".vgpr_count", 0) > max_vgpr
+    """Return True when max_vgpr > 0 and a kernel uses or reserves more than max_vgpr VGPRs."""
+    return max_vgpr > 0 and vgpr_need(meta) > max_vgpr
 
 
 def extract_amdgpu_elfs(raw: bytes) -> list[bytes]:
@@ -190,7 +226,14 @@ def audit_binary(
                     text=True,
                     stderr=subprocess.DEVNULL,
                 )
-                kernels.update(parse_amdhsa_notes(notes))
+                found = parse_amdhsa_notes(notes)
+                reserved = reserved_vgprs(co)
+                for name, meta in found.items():
+                    if name in reserved:
+                        meta["reserved_vgpr"] = reserved[name]
+                    # One name per target in the file: keep the one that needs more registers.
+                    if name not in kernels or vgpr_need(meta) >= vgpr_need(kernels[name]):
+                        kernels[name] = meta
                 if need_disasm and objdump:
                     dis = subprocess.check_output(
                         [objdump, "-d", co_path],
@@ -208,11 +251,13 @@ def audit_binary(
     scratch = {k: v for k, v in kernels.items() if has_scratch(v)}
     over_vgpr = {k: v for k, v in kernels.items() if exceeds_vgpr_cap(v, max_vgpr)}
     peak_vgpr = max((v.get(".vgpr_count", 0) for v in kernels.values()), default=0)
+    peak_reserved = max((v.get("reserved_vgpr", 0) for v in kernels.values()), default=0)
     return {
         "binary": str(path),
         "code_objects": len(code_objects),
         "kernel_count": len(kernels),
         "max_vgpr": peak_vgpr,
+        "max_reserved_vgpr": peak_reserved,
         "spilling_count": len(spilling),
         "spilling": spilling,
         "scratch_count": len(scratch),
@@ -241,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         "--max-vgpr",
         type=int,
         default=0,
-        help="Exit 1 if any kernel allocates more than N VGPRs (e.g. 192 for gfx1201 CWSR safety)",
+        help="Exit 1 if any kernel uses or reserves more than N VGPRs (e.g. 192 for gfx1201 CWSR safety)",
     )
     ap.add_argument("--check-waterfall", action="store_true", help="Also scan disassembly for v_cmpx_eq_u64 loops")
     ap.add_argument(
@@ -318,7 +363,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
         if args.max_vgpr > 0:
             for k, meta in sorted(r.get("over_vgpr", {}).items()):
-                print(f"  OVER_VGPR: {k} vgpr={meta.get('.vgpr_count', 0)} limit={args.max_vgpr}")
+                print(
+                    f"  OVER_VGPR: {k} vgpr={meta.get('.vgpr_count', 0)} "
+                    f"limit={args.max_vgpr} reserved={meta.get('reserved_vgpr', 0)}"
+                )
         if args.check_waterfall:
             for sym, cnt in sorted(r["waterfalls"].items()):
                 print(f"  WATERFALL: {sym} loops={cnt}")

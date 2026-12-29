@@ -4,6 +4,7 @@
 """Unit tests for lint_repo.py, spill_audit_oot.py, chain_scalar_audit_oot.py, and validate_ci_configs.py."""
 
 import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -155,6 +156,30 @@ class TestLintAndAudits(unittest.TestCase):
                 fallback_errs,
             )
 
+    @staticmethod
+    def _code_object(kernel: str, rsrc1: int) -> bytes:
+        """Build a minimal EM_AMDGPU ELF with one kernel descriptor in .rodata."""
+        descriptor = bytearray(64)
+        struct.pack_into("<I", descriptor, 48, rsrc1)
+        names = b"\0" + kernel.encode() + b".kd\0"
+        symbol = struct.pack("<IBBHQQ", 1, 0x11, 0, 1, 0x1000, 64)
+        rodata, dynsym = 64, 128
+        dynstr = dynsym + len(symbol)
+        shoff = dynstr + len(names)
+        header = bytearray(64)
+        header[:8] = b"\x7fELF\x02\x01\x01\x40"
+        struct.pack_into("<HH", header, 16, 3, 224)
+        struct.pack_into("<Q", header, 40, shoff)
+        struct.pack_into("<HH", header, 58, 64, 4)
+        sections = [
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            (0, 1, 2, 0x1000, rodata, 64, 0, 0, 64, 0),
+            (0, 11, 2, 0, dynsym, len(symbol), 3, 0, 8, 24),
+            (0, 3, 2, 0, dynstr, len(names), 0, 0, 1, 0),
+        ]
+        table = b"".join(struct.pack("<IIQQQQIIQQ", *sec) for sec in sections)
+        return bytes(header) + bytes(descriptor) + symbol + names + table
+
     def test_spill_audit_note_parser_and_waterfall(self) -> None:
         sample_notes = """
 amdhsa.kernels:
@@ -244,6 +269,13 @@ amdhsa.kernels:
 
         self.assertFalse(sao.exceeds_vgpr_cap(parsed["clean_kernel"], 192))
         self.assertTrue(sao.exceeds_vgpr_cap(parsed["spilling_kernel"], 192))
+
+        # Reserved VGPRs come from the kernel descriptor: 27 -> (27 + 1) * 8 = 224.
+        co = self._code_object("padded_kernel", rsrc1=0x60AF0000 | 27)
+        self.assertEqual(sao.reserved_vgprs(co), {"padded_kernel": 224})
+        self.assertEqual(sao.extract_amdgpu_elfs(b"host" + co), [co])
+        self.assertTrue(sao.exceeds_vgpr_cap({".vgpr_count": 140, "reserved_vgpr": 224}, 192))
+        self.assertFalse(sao.exceeds_vgpr_cap({".vgpr_count": 140, "reserved_vgpr": 192}, 192))
         ttmp_dis = """
 0000000000000000 <grid2d_kern>:
     s_lshr_b32 s2, ttmp7, 16
