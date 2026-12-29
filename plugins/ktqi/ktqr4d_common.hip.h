@@ -733,12 +733,14 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
         } else {
           had_tiles(xs, t, lane, r);
         }
+        v8h sv_h;
         if constexpr (PRE) {
-#pragma unroll
-          for (int e = 0; e < 8; e++) sv[e] = (float)svp[o][0][e];
+          sv_h = svp[o][0];
         } else {
-          load_h8(w.svh + n0, sv);
+          sv_h = *(const v8h*)(w.svh + n0);
         }
+#pragma unroll
+        for (int e = 0; e < 8; e++) sv[e] = (float)sv_h[e];
         if constexpr (RELU2) {
           v8h out_hv;
           if (!live) {
@@ -811,10 +813,11 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
           st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + n0, out);
         } else {
         const int ny = yr16 ? t * (width / 8) + cb * 16 + 8 * h : n0;   // the store's column (R16: the vocabulary row)
-        if (p.y_dt == 2) {  // the dense GEMM's f16 y
+        if (p.y_dt == 2) {  // the dense GEMM's f16 y: single-rounded exact product (v_fma_mix{lo,hi}_f16)
           v8h oh_hv;
 #pragma unroll
-          for (int e = 0; e < 8; e++) oh_hv[e] = live ? (_Float16)((r[e] * RS) * sv[e]) : (_Float16)0.f;
+          for (int e = 0; e < 8; e++)
+            oh_hv[e] = live ? (_Float16)__builtin_fmaf(r[e] * RS, (float)sv_h[e], -0.0f) : (_Float16)0.f;
           *(v4u*)((_Float16*)p.y + (size_t)row * p.y_pitch + ny) = __builtin_bit_cast(v4u, oh_hv);
         } else if (p.y_dt == 1) {  // the dense GEMM's f32 y (the logits): the same values, unrounded
           v4f o0, o1;

@@ -1641,11 +1641,13 @@ ktqi_t2_gemmd_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
 #pragma unroll
     for (int j = 0; j < NPW; j++) acc[t][j] *= dq_s;
   const int nl = lane & 15;
+  v8h svp[epi_opw<NPW, 1>()][1];
+  svh_early<NPW, 1>(w, wn, lane, col0 / 128, svp);
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     const int row = m0 + 16 * (wm * MT + t) + nl;
-    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC>(p, w, acc[t], wn, 0, lane, col0 / 128, row, row < M, true,
-                                                         lds + wm * 2048, nullptr, q.r16);
+    epilogue_block<NPW, 1, true, false, KTQR4D_NT_EPIC>(p, w, acc[t], wn, 0, lane, col0 / 128, row, row < M, true,
+                                                         lds + wm * 2048, svp, q.r16);
   }
   if (!skip_dec) {
     __syncthreads();
@@ -1798,11 +1800,13 @@ ktqi_k2_gemm_kernel(KtqiGemm q, int t2_group) {
 #pragma unroll
     for (int j = 0; j < NPW; j++) acc[t][j] *= dq_s;
   const int nl = lane & 15;
+  v8h svp[epi_opw<NPW, 1>()][1];
+  svh_early<NPW, 1>(w, wn, lane, col0 / 128, svp);
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     const int row = m0 + 16 * (wm * MT + t) + nl;
-    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC>(p, w, acc[t], wn, 0, lane, col0 / 128, row, row < M, true,
-                                                         lds + wm * 2048, nullptr, q.r16);
+    epilogue_block<NPW, 1, true, false, KTQR4D_NT_EPIC>(p, w, acc[t], wn, 0, lane, col0 / 128, row, row < M, true,
+                                                         lds + wm * 2048, svp, q.r16);
   }
 }
 

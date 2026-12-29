@@ -610,8 +610,11 @@ static void test_t2_planes() {
                     const int64_t xr_bytes = ((int64_t)M * 2 * K * 2 + 255) / 256 * 256;
                     ok &= expect(!std::memcmp(o_k1.scratch.data() + xr_bytes, v2.data(), v2.size() * 2),
                                  tag + ": K1c raw_v2 DQ plane differs");
-                    ok &= expect(o_k1.y == o_nt.y && o_k2.y == o_nt.y && o_auto.y == o_nt.y,
-                                 tag + ": 0-ULP parity (K1c/K2/auto vs nt_pass)");
+                    const bool p_k1 = (o_k1.y == o_nt.y), p_k2 = (o_k2.y == o_nt.y), p_au = (o_auto.y == o_nt.y);
+                    char pb[160];
+                    std::snprintf(pb, sizeof pb, "%s: 0-ULP parity (k1=%d k2=%d auto=%d ydt=%u)",
+                                  tag.c_str(), (int)p_k1, (int)p_k2, (int)p_au, r.ydt);
+                    ok &= expect(p_k1 && p_k2 && p_au, pb);
                 }
                 ++n; bad += !ok;
             }
