@@ -322,14 +322,16 @@ static __device__ __forceinline__ float aq_gain_at(const void* g, size_t idx, in
 }
 
 template <bool SANDWICH>
-static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a) {
+static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a, uint32_t gx, uint32_t gy) {
   constexpr int kSwCacheMaxK = 8192;
   __shared__ float lds[8];
   __shared__ unsigned s_arrived;
   extern __shared__ unsigned short s_sw[];
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
-  const int row = (int)blockIdx.x;
+  const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+  const int row = (int)(lin % gx);
+  const uint32_t by = lin / gx;
   if (row >= a.M) return;   /* padded grid steps past the gfx1201 2048-wave cliff */
   const bool cache_sw = SANDWICH && (a.K <= kSwCacheMaxK);
   const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
@@ -423,11 +425,11 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   for (int w = 0; w < 8; ++w) tot += lds[w];
   const float sc = rsqrtf(tot / (float)a.K + a.eps);
   const int nkb = a.K / 128;
-  const bool late = rr && gridDim.y > 1;   // xo and h left to the row's last workgroup
+  const bool late = rr && gy > 1u;   // xo and h left to the row's last workgroup
   // a wave's task: block kb with every plane, or with psplit (the decode band) one (block, plane i): plane 0's writes xo / h
   const int ntask = a.psplit ? nkb * a.planes : nkb;
 #pragma unroll 1
-  for (int task = (int)blockIdx.y * 8 + wave; task < ntask; task += 8 * (int)gridDim.y) {
+  for (int task = (int)by * 8 + wave; task < ntask; task += 8 * (int)gy) {
     const int kb = task % nkb, pi = task / nkb;
     const bool w0 = pi == 0;
     const size_t c = (size_t)kb * 128 + 4 * lane;
@@ -480,7 +482,7 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   if (threadIdx.x == 0)
     s_arrived = __hip_atomic_fetch_add(&a.rctr[row], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
   __syncthreads();
-  if (s_arrived != gridDim.y - 1u) return;   // workgroup-uniform
+  if (s_arrived != gy - 1u) return;   // workgroup-uniform
   if (threadIdx.x == 0) __hip_atomic_store(&a.rctr[row], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   // Each thread its 4-element groups q = threadIdx.x + 256 j.
   unsigned short* const xo = (unsigned short*)a.xo + (size_t)row * a.xo_pitch;
@@ -599,9 +601,9 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
 }
 
 template <bool SANDWICH, class CH = R4dUnchained>
-__global__ void __launch_bounds__(256) ktqi_aq_rmsnorm_kernel(KtqiAqArgs a) {
+__global__ void __launch_bounds__(256) ktqi_aq_rmsnorm_kernel(KtqiAqArgs a, uint32_t gx, uint32_t gy) {
   if constexpr (CH::on) r4d_chain_wait();
-  ktqi_aq_rmsnorm_body<SANDWICH>(a);
+  ktqi_aq_rmsnorm_body<SANDWICH>(a, gx, gy);
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -719,6 +721,13 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
   const size_t smem = (a->pre == KTQI_AQ_PRE_RMSNORM && (a->gp || a->scl) && a->K <= 8192)
                           ? (size_t)a->K * sizeof(unsigned short)
                           : 0u;
+  if (a->pre == KTQI_AQ_PRE_RMSNORM) {
+    if ((uint64_t)grid.x * (uint64_t)grid.y > 0x7FFFFFFFULL) return RAD_E_SHAPE;
+    uint32_t gx_arg = grid.x, gy_arg = grid.y;
+    void* rms_args[] = {&q, &gx_arg, &gy_arg};
+    return hipLaunchKernel(fn, dim3(gx_arg * gy_arg), dim3(256), rms_args, smem,
+                           (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  }
   return hipLaunchKernel(fn, grid, dim3(256), args, smem, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
