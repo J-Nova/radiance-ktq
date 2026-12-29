@@ -53,10 +53,13 @@ class TestLintAndAudits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sample = root / "doc.md"
-            sample.write_text("Host vm125 and forge-pi use /mnt/archiv/x and exl3i.\n", encoding="utf-8")
+            sample.write_text(
+                "Host vm125 and forge-pi use /mnt/archiv/x and https://example.invalid/org/ktq-tooling and exl3i.\n",
+                encoding="utf-8",
+            )
             p_errs: list[str] = []
             lr.check_privacy([str(sample)], p_errs, str(root))
-            self.assertEqual(len(p_errs), 3, p_errs)
+            self.assertEqual(len(p_errs), 4, p_errs)
 
             l_errs: list[str] = []
             lr.check_legacy_names([str(sample)], l_errs, str(root))

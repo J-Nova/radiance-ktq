@@ -69,13 +69,6 @@ Release helper commands (see [`docs/AUTOMATION.md`](docs/AUTOMATION.md)):
 - `python3 tools/bump_radiance_version.py --version <X.Y.Z> --abi <N>`
 - `tools/auto_release_gate.sh` and `tools/check_release_ready.py`
 
-## Quantization Tooling and Shared Artifacts
-
-`radiance-ktq` holds C++/HIP engine plugins, recipes, and serving configs. Quantization tooling and large model artifacts live in two companion locations:
-
-- **Tooling repository ([`ktquant/ktq-tooling`](https://git.stilldeadco.de/ktquant/ktq-tooling)):** calibration corpus builders (`calibration/`), Hessian/quantizer patches (`patches/`), local ladder runner (`ktq_ladder/`), QAT tooling (`ktq_qat/`), evaluation harness (`eval/`), and hygiene checks (`tools/check_hygiene.py`).
-- **Shared artifact workspace (`ktq-shared/`):** frozen calibration tensors (`calibration/<model>/`), evaluation corpora and Radiance-native BF16 KLD references (`eval/`), and per-model basis ladders and sanitized reports (`models/<model>/`). Keep calibration datasets and evaluation benchmarks strictly separated.
-
 ## Plugin and Model Maturity Policy
 
 Model families in `README.md` use four tiers (`Tier 1`, `Tier 2`, `Tier 3`, `Tier 4`). Legacy plugins, experimental engine features, and out-of-scope workloads stay outside the tiers.

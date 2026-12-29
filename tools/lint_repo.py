@@ -63,6 +63,7 @@ PRIVACY_PATTERNS = (
     (re.compile(r"\bforge-pi\b", re.IGNORECASE), "internal host name"),
     (re.compile(r"/mnt/(?:archiv|newmodels)/"), "local mount path"),
     (re.compile(r"/var/persistent/"), "local workspace path"),
+    (re.compile(r"https?://[^\s)]*ktq-tooling\b", re.IGNORECASE), "private tooling repo URL"),
 )
 
 LEGACY_NAME_RE = re.compile(r"\b(exl3i|exl3quant|radiance-exl3-oot)\b")
