@@ -245,10 +245,38 @@ struct MuseAttnArgs {
     float*               part;
     int*                 tinfo;
     float qscale;
-    int   max_blocks, n_seq, q_len, tps, kv_heads, window, causal, n_split;
+    int   max_blocks, n_seq, q_len, tps, kv_heads, window, causal, n_split, n_tiles;
 };
 static_assert(sizeof(MuseAttnArgs) <= RAD_CHAIN_KARG_OFF,
               "MuseAttnArgs must fit before RAD_CHAIN_KARG_OFF");
+
+__device__ __forceinline__ void unpack_grid3(const MuseAttnArgs& A, int& tile, int& kh, int& z) {
+    const uint32_t lin  = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const uint32_t nt_u = (uint32_t)A.n_tiles;
+    const uint32_t kh_u = (uint32_t)A.kv_heads;
+    uint32_t bx_u = lin % nt_u;
+    const uint32_t q = lin / nt_u;
+    uint32_t by_u = q % kh_u;
+    uint32_t bz_u = q / kh_u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+s"(bx_u), "+s"(by_u), "+s"(bz_u));
+#endif
+    tile = (int)bx_u;
+    kh   = (int)by_u;
+    z    = (int)bz_u;
+}
+
+__device__ __forceinline__ void unpack_grid2(const MuseAttnArgs& A, int& tile, int& kh) {
+    const uint32_t lin  = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const uint32_t nt_u = (uint32_t)A.n_tiles;
+    uint32_t bx_u = lin % nt_u;
+    uint32_t by_u = lin / nt_u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+s"(bx_u), "+s"(by_u));
+#endif
+    tile = (int)bx_u;
+    kh   = (int)by_u;
+}
 
 template <int BQ, int NW = kWaves>
 __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* s_res,
@@ -320,7 +348,8 @@ __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
     int*   const s_tpar = s_u.init.tpar;
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int tile = (int)blockIdx.x, kh = (int)blockIdx.y, z = (int)blockIdx.z;
+    int tile = 0, kh = 0, z = 0;
+    unpack_grid3(A, tile, kh, z);
 
     int s = -1, lt = 0;
     if (A.cu) {
@@ -567,9 +596,8 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int tile = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
-    const int kh   = __builtin_amdgcn_readfirstlane((int)blockIdx.y);
-    const int z    = __builtin_amdgcn_readfirstlane((int)blockIdx.z);
+    int tile = 0, kh = 0, z = 0;
+    unpack_grid3(A, tile, kh, z);
 
     int s = -1, lt = 0;
     if (A.cu) {
@@ -1022,7 +1050,8 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
 
 template <int GQA, bool GATED, int R_TILE = kR, bool ROT = false>
 __device__ __forceinline__ void merge_body(MuseAttnArgs A) {
-    const int tile = (int)blockIdx.x, kh = (int)blockIdx.y;
+    int tile = 0, kh = 0;
+    unpack_grid2(A, tile, kh);
     const int lane = lane_id(), wave = (int)(threadIdx.x >> 5);
     const int tok0 = A.tinfo[2 * tile], npos = A.tinfo[2 * tile + 1];
     const int ns   = A.n_split;
@@ -1131,11 +1160,11 @@ __global__ __launch_bounds__(kThreads) void r4dchain_muse_attn(MuseAttnArgs A) {
 }
 
 template <int GQA, int KV8, bool TREE, bool GATED, bool ROT = false>
-__global__ __launch_bounds__(kThreads) void muse_attn_wmma_kernel(MuseAttnArgs A) {
+__global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8, 8))) void muse_attn_wmma_kernel(MuseAttnArgs A) {
     attn_wmma_body<GQA, KV8, TREE, GATED, ROT>(A);
 }
 template <int GQA, int KV8, bool TREE, bool GATED, bool ROT = false>
-__global__ __launch_bounds__(kThreads) void r4dchain_muse_attn_wmma(MuseAttnArgs A) {
+__global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8, 8))) void r4dchain_muse_attn_wmma(MuseAttnArgs A) {
     r4d_chain_wait();
     attn_wmma_body<GQA, KV8, TREE, GATED, ROT>(A);
     r4d_chain_done();
@@ -1189,11 +1218,9 @@ __device__ __forceinline__ void muse_attn_flash_prefill_body(MuseAttnArgs A) {
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int wave = tid >> 5;
-    uint32_t bx_u = blockIdx.x, by_u = blockIdx.y, bz_u = blockIdx.z;
-    asm volatile("" : "+s"(bx_u), "+s"(by_u), "+s"(bz_u));
-    const int tile = (A.n_split == 1 && A.causal != 0) ? ((int)gridDim.x - 1 - (int)bx_u) : (int)bx_u;
-    const int kh   = (int)by_u;
-    const int z    = (int)bz_u;
+    int raw_tile = 0, kh = 0, z = 0;
+    unpack_grid3(A, raw_tile, kh, z);
+    const int tile = (A.n_split == 1 && A.causal != 0) ? (A.n_tiles - 1 - raw_tile) : raw_tile;
 
     int s = -1, lt = 0;
     if (A.cu) {
@@ -1826,8 +1853,12 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     A.window     = (int)window;
     A.causal     = (int)causal;
     A.n_split    = (int)ns;
+    A.n_tiles    = (int)nt;
 
-    const dim3 grid((uint32_t)nt, (uint32_t)kvh, (uint32_t)ns);
+    const int64_t total_blocks = pairs * ns;
+    if (pairs > 0x7fffffff || total_blocks > 0x7fffffff) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)total_blocks);
+    const dim3 mgrid((uint32_t)pairs);
     if constexpr ((GQA == 16 || GQA == 8) && !TREE && !ROT) {
         if (use_flash_pf) {
             int rc = chain
@@ -1837,7 +1868,6 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
                            grid, dim3(kFlashPrefillNW * 32), 0, A);
             if (rc != RAD_OK) return rc;
             if (ns > 1) {
-                const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
                 rc = chain
                     ? R4D_EMIT(stream, (r4dchain_muse_merge<GQA, GATED, kFlashPrefillR, false>),
                                mgrid, dim3(kThreads), 0, A)
@@ -1854,7 +1884,6 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
                 : R4D_EMIT(stream, (muse_attn_wmma_kernel<GQA, KV8, TREE, GATED, ROT>),   grid, dim3(kThreads), 0, A);
             if (rc != RAD_OK) return rc;
             if (ns > 1) {
-                const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
                 rc = chain
                     ? R4D_EMIT(stream, (r4dchain_muse_merge<GQA, GATED, kWR, ROT>), mgrid, dim3(kThreads), 0, A)
                     : R4D_EMIT(stream, (muse_merge_kernel<GQA, GATED, kWR, ROT>),   mgrid, dim3(kThreads), 0, A);
@@ -1868,7 +1897,6 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
         : R4D_EMIT(stream, (muse_attn_kernel<GQA, KV8, TREE, GATED, ROT>),   grid, dim3(kThreads), 0, A);
     if (rc != RAD_OK) return rc;
     if (ns > 1) {
-        const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
         rc = chain
             ? R4D_EMIT(stream, (r4dchain_muse_merge<GQA, GATED, kR, ROT>), mgrid, dim3(kThreads), 0, A)
             : R4D_EMIT(stream, (muse_merge_kernel<GQA, GATED, kR, ROT>),   mgrid, dim3(kThreads), 0, A);
