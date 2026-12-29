@@ -14,7 +14,7 @@
 # Measured quality tradeoffs vs lossless `examples/qwen4-35b-a3b-tp2.yaml`:
 #   - `prefill-span: 2` + `embedding-placement: vram`: zero KLD cost, +3-4% prefill, -14.5% embed lookup.
 #   - `state-cache-dtype: f16`: -17.4% GDN state update and half state VRAM (lossy vs f32).
-#   - `tp-wire: wht6`: compressed 6-bit Hadamard TP2 all-reduce wire.
+#   - `tp-wire: exact`: lossless TP2 all-reduce wire (opt-in: set `tp-wire: wht6` for compressed 6-bit wire).
 #   - `RADIANCE_HC_QUANT_E4M3=1` (env): +4-10% decode for +0.00078 nats eval160_v2 (-0.12 pp Top-1).
 #
 # Docker notes:
@@ -30,7 +30,7 @@ models:
     model: /path/to/qwen4-35b-a3b-ktq-v1-m464-mtp.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact   # opt-in: set wht6 for 5-8% faster PCIe prompts at higher long-text KL
     prefill-span: 2
     max-model-len: 1048576
     max-num-batched-tokens: 4096

@@ -57,12 +57,11 @@ models:
     draft-suffix: on
     draft-suffix-max: 5
     draft-hybrid: off
-    prefill-span: 8
+    prefill-span: 2
     prefill-span-pass: step
     prefill-span-first: on
     prefill-tail-snapshot: off
     checkpoint-slots: 32
-    checkpoint-dtype: bf16
     max-model-len: 1048576
     max-num-seqs: 8
     max-num-batched-tokens: 4096
