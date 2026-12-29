@@ -938,12 +938,12 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                 RAD_ARCH_TRY(prep_qkv.declare(b, g.max_tok, g.n_embd, g.act_dtype,
                                               { &ln_q.xw, &ln_k.xw, &ln_v.xw }, w.nt_prep, x_in,
                                               aq_qkv.op ? &aq_qkv : nullptr, pre_op, g.eps, g.wadd,
-                                              0, gn, h_out, false, 0.0, shared_qkv_suh));
+                                              0, gn, h_out, /*allow_single=*/shared_qkv_suh, 0.0, shared_qkv_suh));
             else
                 RAD_ARCH_TRY(prep_qkv.declare(b, g.max_tok, g.n_embd, g.act_dtype,
                                               { &ln_q.xw, &ln_k.xw }, w.nt_prep, x_in,
                                               aq_qkv.op ? &aq_qkv : nullptr, pre_op, g.eps, g.wadd,
-                                              0, gn, h_out, false, 0.0, shared_qkv_suh));
+                                              0, gn, h_out, /*allow_single=*/shared_qkv_suh, 0.0, shared_qkv_suh));
         }
         const rad::ktq::KtqAq* site = aq_qkv.op ? &aq_qkv : nullptr;
         const rad::ktq::KtqNtPrep* psite = prep_qkv.op ? &prep_qkv : nullptr;
@@ -1943,6 +1943,7 @@ struct Gemma4Mlp {
         rad::ktq::KtqAqBuf* aq = nullptr;
         rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
         bool aq_norm_pre = false;   /* true when G4Junction is off: fold rmsnorm into aq_gu */
+        bool allow_single_prep = false; /* true when aq_norm_pre or !b_proj_on (allows shared_suh prep_gu) */
     };
 
     Wire  w{};
@@ -2044,14 +2045,15 @@ int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                                        /*reserve_xb=*/true));
         }
     }
-    if (w.nt_prep && ln_gu.ktq && (ln_gu.xw.w_suh1 != 0 || w.aq_norm_pre)) {
-        const char* pre_op = w.aq_norm_pre ? "rmsnorm" : "none";
-        const rad_buf x_in = w.aq_norm_pre ? w.x : w.h;
-        const rad_weight gn = w.aq_norm_pre ? w_norm : 0;
+    const bool single_gu_norm = w.aq_norm_pre || (ln_gu.xw.w_suh1 == 0 && w.allow_single_prep);
+    if (w.nt_prep && ln_gu.ktq && (ln_gu.xw.w_suh1 != 0 || single_gu_norm)) {
+        const char* pre_op = single_gu_norm ? "rmsnorm" : "none";
+        const rad_buf x_in = single_gu_norm ? w.x : w.h;
+        const rad_weight gn = single_gu_norm ? w_norm : 0;
         RAD_ARCH_TRY(prep_gu.declare(b, g.max_tok, g.n_embd, g.act_dtype,
                                      { &ln_gu.xw }, w.nt_prep, x_in,
                                      aq_gu.op ? &aq_gu : nullptr, pre_op, g.eps, g.wadd,
-                                     0, gn, 0, /*allow_single=*/w.aq_norm_pre));
+                                     0, gn, 0, /*allow_single=*/single_gu_norm));
     }
     RAD_ARCH_TRY(ln_gu.finalize_ktq_proj(b, g, w.h, w.gu,
                                          aq_gu.op ? &aq_gu : nullptr, 0,
@@ -2281,7 +2283,7 @@ static int64_t g4_ar_rot_max_m() {
  * lane. */
 static constexpr int64_t kOverlapRows = 512;
 
-/* Runtime trunk_overlap threshold for dense prefill: -1 = auto (4096 for F16, 1024 otherwise),
+/* Runtime trunk_overlap threshold for dense prefill: -1 = auto (8192 for F16, 1024 otherwise),
  * 0 = disabled, > 0 = explicit minimum token count (clamped to >= 2 * kOverlapRows). */
 static int64_t g4_prefill_pipe_mode() {
     const char* env = std::getenv("RADIANCE_G4_PREFILL_PIPE");
@@ -5353,7 +5355,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.moe) moew.aq_norm_pre = !has_join_a && aq_norm_pre;
     Gemma4Attn::Wire sw{}; sw.x = m.b_x; sw.h = m.b_h; sw.q = m.b_qs; sw.k = m.b_ks; sw.v = m.b_vs;        sw.attn = m.b_attns; sw.rope_cs = m.op_rope_s ? m.b_rope_s : 0; sw.aq = &m.aq; sw.nt_prep = &m.nt_prep; sw.aq_norm_pre = aq_norm_pre;
     Gemma4Attn::Wire gw{}; gw.x = m.b_x; gw.h = m.b_h; gw.q = m.b_qg; gw.k = m.b_kg; gw.v = m.b_vg;        gw.attn = m.b_atting; gw.rope_cs = m.op_rope_g ? m.b_rope_g : 0; gw.aq = &m.aq; gw.nt_prep = &m.nt_prep; gw.aq_norm_pre = aq_norm_pre;
-    Gemma4Mlp::Wire  mw{}; mw.x = m.b_x; mw.h = m.b_h; mw.gu = m.b_gu; mw.ffn = m.b_ffn; mw.aq = &m.aq; mw.nt_prep = &m.nt_prep; mw.aq_norm_pre = aq_norm_pre;
+    Gemma4Mlp::Wire  mw{}; mw.x = m.b_x; mw.h = m.b_h; mw.gu = m.b_gu; mw.ffn = m.b_ffn; mw.aq = &m.aq; mw.nt_prep = &m.nt_prep; mw.aq_norm_pre = aq_norm_pre; mw.allow_single_prep = aq_norm_pre || !m.b_proj_on;
 
     /* Tree verification for a DFlash2 drafter (RadBuildCtx::draft_tree, which the engine sets
      * from this plugin's probe; rad_drafter_tree): asked of every layer's attention here, before
@@ -6264,7 +6266,7 @@ static int64_t split_at(const Model& m, int64_t T) {
     const int64_t pipe_mode = g4_prefill_pipe_mode();
     if (pipe_mode == 0) return 0;
     const int64_t min_tok = (pipe_mode > 0) ? pipe_mode
-                          : (m.f16_prefill ? (int64_t)4096 : (2 * kOverlapRows));
+                          : (m.f16_prefill ? (int64_t)8192 : (2 * kOverlapRows));
     if (T < min_tok) return 0;
     return (T / 2) / 128 * 128;   /* slice A whole 128-row tiles; both slices >= kOverlapRows */
 }

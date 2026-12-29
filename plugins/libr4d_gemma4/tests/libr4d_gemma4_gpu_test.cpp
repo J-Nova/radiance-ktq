@@ -789,10 +789,24 @@ void test_attention(const std::map<std::string, const RadKernelInfo*>& by_name) 
     test_attn_case(by_name.at("g4_attn_qrow_h256_gqa2w_i8"),    256,  2, 2, 512, 1200, 1024, true,  true);
     test_attn_h256_gqa2_flash_vs_wmma(by_name.at("g4_attn_qrow_h256_gqa2w_bf16"), 2, 2048, 2048, 1024, false, true);
     test_attn_h256_gqa2_flash_vs_wmma(by_name.at("g4_attn_qrow_h256_gqa2w_i8"),   2, 2048, 2048, 1024, true,  true);
+    test_attn_h256_gqa2_flash_vs_wmma(by_name.at("g4_attn_paged_h256_gqa2w_bf16"), 2, 1024, 1024, 0, false, false);
+    test_attn_h256_gqa2_flash_vs_wmma(by_name.at("g4_attn_paged_h256_gqa2w_i8"),   2, 1024, 1024, 0, true,  false);
+    /* h256 v2 prefill exact FP64 checks: fresh qlen==ctx (diagonal interior divergence),
+     * SWA window=1024, unbounded window=0, paged & qrow, bf16 & i8 KV, and Split-KV (ns>1). */
+    test_attn_case(by_name.at("g4_attn_qrow_h256_gqa2w_i8"),   256,  2, 2, 136,  136, 1024, true,  true);
+    test_attn_case(by_name.at("g4_attn_qrow_h256_gqa2w_bf16"), 256,  2, 2, 136,  136, 1024, false, true);
+    test_attn_case(by_name.at("g4_attn_paged_h256_gqa2w_i8"),  256,  2, 1, 129,  544, 0,    true,  false);
+    test_attn_case(by_name.at("g4_attn_paged_h256_gqa2w_bf16"),256,  2, 1, 129,  544, 0,    false, false);
     test_attn_case(by_name.at("g4_attn_paged_h256_gqa4w_bf16"), 256,  4, 1, 160, 800, 512, false, false);
     test_attn_case(by_name.at("g4_attn_paged_h256_gqa4w_i8"),   256,  4, 1, 160, 800, 512, true,  false);
+    test_attn_case(by_name.at("g4_attn_qrow_h256_gqa4w_i8"),    256,  4, 1, 136, 1200, 1024, true, true);
+    test_attn_case(by_name.at("g4_attn_qrow_h256_gqa4w_bf16"),  256,  4, 1, 129, 129, 0,    false, true);
+    test_attn_case(by_name.at("g4_attn_qrow_h256_gqa4w_i8"),    256,  4, 1, 129, 129, 0,    true,  true);
     test_attn_case(by_name.at("g4_attn_paged_h256_gqa8w_bf16"), 256,  8, 1, 96,  704, 512, false, false);
     test_attn_case(by_name.at("g4_attn_paged_h256_gqa8w_i8"),   256,  8, 1, 96,  704, 512, true,  false);
+    test_attn_case(by_name.at("g4_attn_paged_h256_gqa8w_bf16"), 256,  8, 1, 96, 1120, 1024, false, false);
+    test_attn_case(by_name.at("g4_attn_qrow_h256_gqa8w_i8"),    256,  8, 1, 129, 129, 0,    true,  true);
+    test_attn_case(by_name.at("g4_attn_qrow_h256_gqa8w_bf16"),  256,  8, 1, 129, 129, 0,    false, true);
     /* Tree verify (attn_paged_qrow_tree, multi-tile q_len > BQ + window >= 1 and h512). */
     test_attn_case(by_name.at("g4_attn_qrow_tree_h256_gqa2w_bf16"), 256,  2, 2, 24, 1200, 1024, false, true, true);
     test_attn_case(by_name.at("g4_attn_qrow_tree_h256_gqa2w_i8"),   256,  2, 2, 24, 1200, 1024, true,  true, true);
@@ -997,7 +1011,7 @@ void test_attention(const std::map<std::string, const RadKernelInfo*>& by_name) 
             assert(max_err <= 2.5e-2f);
         }
     }
-    std::printf("  [PASS] g4_attn (h256 & h512 WMMA decode + 16-wave NS=2 DQ=256 R=128 h512 v2 prefill i8/bf16 unsplit+split, chain=0==chain=1)\n");
+    std::printf("  [PASS] g4_attn (h256 & h512 WMMA decode + v2 prefill i8/bf16 SWA/unbounded unsplit+split, chain=0==chain=1)\n");
 }
 
 /* ================================================================== 5a. g4_rope_table + g4_qkv_norm_rope_kv + stock */
