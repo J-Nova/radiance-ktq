@@ -40,8 +40,8 @@ static inline int64_t ktqi_rerank_cone_bytes(int64_t M, int64_t R, int64_t N) {
     if (M <= 0 || R <= 0 || N <= 0 || (N / 128) > KTQI_RR_MAX_CONES) return 0;
     if (M > KTQI_RR_MAX_ITEMS / R) return 0;
     const int64_t mr = M * R;
-    /* 32-B header + mr * (4B item_cone + 4B item_ord + 4B item_s + 72B KtqiConeTask) = 32 + 84 * mr */
-    return ((32 + 84 * mr) + 255) / 256 * 256;
+    /* 32-B header + mr * (4B item_cone + 4B item_ord + 4B item_s + 72B KtqiConeTask + 128B sp_part) = 32 + 212 * mr */
+    return ((32 + 212 * mr) + 255) / 256 * 256;
 }
 
 /* Launches optional pre-rotation, scoring (cone-grouped or 1-WG-per-pair fallback), and per-row sort. Returns RAD_OK or a negative RAD_E_*. */

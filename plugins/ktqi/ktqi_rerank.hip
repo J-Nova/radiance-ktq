@@ -36,6 +36,10 @@ namespace {
 constexpr float  kRS               = 0.08838834764831845f;   // 1 / sqrt(128)
 constexpr size_t kWaveTileLdsBytes = 8u * 2u * 2u * 64u * sizeof(unsigned);   // 8192 B
 constexpr size_t kPartLdsBytes     = 136u * sizeof(float);                    //  544 B (128 partials + 4 wave sums, padded)
+constexpr int    kConeSubWords     = 80;                                      // 64 words + 16 pad (80 % 32 == 16 banks: 0 sub=0/1 conflicts)
+constexpr int    kConeStageWords   = 2 * kConeSubWords;                       // 160 words per double-buffer stage
+constexpr int    kConeWaveWords    = 2 * kConeStageWords;                     // 320 words per wave (2560 B per 2-wave strip-pair WG)
+constexpr unsigned kSp4MaxWgs      = 512u;                                    // 512 x 2-wave WGs = 1024 waves (full 64-CU RDNA 4 residency)
 
 struct KtqiConeTask {
   uint32_t cone_b;
@@ -59,6 +63,7 @@ struct KtqiConePtrs {
   uint32_t*     item_ord;
   uint32_t*     item_s;
   KtqiConeTask* tasks;
+  float*        sp_part;
 };
 
 __host__ __device__ __forceinline__ KtqiConePtrs cone_ptrs(void* base, int64_t mr) {
@@ -73,6 +78,8 @@ __host__ __device__ __forceinline__ KtqiConePtrs cone_ptrs(void* base, int64_t m
   o.item_s    = (uint32_t*)p;
   p += (size_t)mr * sizeof(uint32_t);
   o.tasks     = (KtqiConeTask*)p;
+  p += (size_t)mr * sizeof(KtqiConeTask);
+  o.sp_part   = (float*)p;
   return o;
 }
 
@@ -340,36 +347,37 @@ __device__ __forceinline__ void rr_cone_rt_step(
   if constexpr (NQ >= 8) acc[7] = fmaf(wv, rr_x_at<7, RT>(my_x), acc[7]);
 }
 
-template <int NQ, int CB, bool SUB1>
+template <int NQ, int NW, int CB, bool SUB1>
 __device__ __forceinline__ void rr_cone_kloop(
     __amdgpu_buffer_rsrc_t trs, const unsigned (&voff)[4], unsigned* my_w,
     const uint16_t* my_xr_row, const unsigned (&plan_w)[16], const unsigned (&plan_s)[8],
     size_t strip_pair_base, int64_t nt, int W, int nsteps, int hf, int ct, int elem4,
     float (&acc)[8]) {
+  static_assert(NW >= 2 && NW <= 4, "tile dword loads per lane must be 2, 3, or 4");
   auto tile_soff = [&](int step) -> unsigned {
     const int tk = ((step >> 2) << 3) + (hf << 2) + (step & 3);
     return __builtin_amdgcn_readfirstlane(
         (unsigned)(((size_t)tk * (size_t)nt + strip_pair_base) * (size_t)W * 4u));
   };
 
-  // 2-stage register VMEM prefetch: step 0 into LDS, step 1 into ld_p0, step+2 issued into ld_p1 each iter.
+  // 2-stage register VMEM prefetch: step 0 into bank-padded LDS, step 1 into ld_p0, step+2 issued into ld_p1 each iter.
   {
     const unsigned soff0 = tile_soff(0);
-    unsigned ld0[4];
+    unsigned ld0[NW];
 #pragma unroll
-    for (int q = 0; q < 4; ++q)
+    for (int q = 0; q < NW; ++q)
       ld0[q] = __builtin_amdgcn_raw_buffer_load_b32(trs, voff[q], soff0, 0);
 #pragma unroll
-    for (int q = 0; q < 4; ++q) my_w[ct + 16 * q] = ld0[q];
+    for (int q = 0; q < NW; ++q) my_w[ct + 16 * q] = ld0[q];
     wave_lds_fence();
   }
 
-  unsigned ld_p0[4];
+  unsigned ld_p0[NW];
   {
     const int s1 = (1 < nsteps) ? 1 : 0;
     const unsigned soff1 = tile_soff(s1);
 #pragma unroll
-    for (int q = 0; q < 4; ++q)
+    for (int q = 0; q < NW; ++q)
       ld_p0[q] = __builtin_amdgcn_raw_buffer_load_b32(trs, voff[q], soff1, 0);
   }
   uint2 my_x_cur = *(const uint2*)(my_xr_row + 16 * (hf << 2) + elem4);
@@ -377,16 +385,16 @@ __device__ __forceinline__ void rr_cone_kloop(
   for (int step = 0; step < nsteps; ++step) {
     const int s2 = (step + 2 < nsteps) ? (step + 2) : (nsteps - 1);
     const unsigned soff2 = tile_soff(s2);
-    unsigned ld_p1[4];
+    unsigned ld_p1[NW];
 #pragma unroll
-    for (int q = 0; q < 4; ++q)
+    for (int q = 0; q < NW; ++q)
       ld_p1[q] = __builtin_amdgcn_raw_buffer_load_b32(trs, voff[q], soff2, 0);
 
     const int nxt = (step + 1 < nsteps) ? (step + 1) : step;
     const int tk_nxt = ((nxt >> 2) << 3) + (hf << 2) + (nxt & 3);
     const uint2 my_x_nxt = *(const uint2*)(my_xr_row + 16 * tk_nxt + elem4);
 
-    const unsigned* const tw = my_w + (step & 1) * 128;
+    const unsigned* const tw = my_w + (step & 1) * kConeStageWords;
     const unsigned s_unused = 0u;
     rr_cone_rt_step<NQ, 0,  CB, SUB1>(tw, plan_w[0],  SUB1 ? plan_s[0] : s_unused, my_x_cur, acc);
     rr_cone_rt_step<NQ, 1,  CB, SUB1>(tw, plan_w[1],  SUB1 ? plan_s[0] : s_unused, my_x_cur, acc);
@@ -405,9 +413,9 @@ __device__ __forceinline__ void rr_cone_kloop(
     rr_cone_rt_step<NQ, 14, CB, SUB1>(tw, plan_w[14], SUB1 ? plan_s[7] : s_unused, my_x_cur, acc);
     rr_cone_rt_step<NQ, 15, CB, SUB1>(tw, plan_w[15], SUB1 ? plan_s[7] : s_unused, my_x_cur, acc);
 
-    unsigned* const dst_w = my_w + ((step + 1) & 1) * 128;
+    unsigned* const dst_w = my_w + ((step + 1) & 1) * kConeStageWords;
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
+    for (int q = 0; q < NW; ++q) {
       dst_w[ct + 16 * q] = ld_p0[q];
       ld_p0[q] = ld_p1[q];
     }
@@ -416,41 +424,40 @@ __device__ __forceinline__ void rr_cone_kloop(
   }
 }
 
-template <int CB>
-__device__ __forceinline__ void rr_fold_one_query(
-    const KtqiRerankCall& c, float acc_q, uint16_t mi_q, uint16_t r_q, uint32_t s_q,
-    float* part, int t, int lane, int wave, int i, int hf) {
-  const int j = (int)(s_q & 127u);
-  if (hf) part[i] = acc_q;
-  lds_barrier();
-  if (!hf) {
-    float z = __fmul_rn(__fadd_rn(acc_q, part[i]), h2f(CB == KTQI_CB_CUB ? KTQI_CUB_S : 0x26EE));
-#pragma unroll
-    for (int h = 1; h <= 16; h <<= 1) {
-      const float peer = __shfl_down(z, h, 32);
-      z = (j & h) ? __fsub_rn(z, peer) : __fadd_rn(z, peer);
-    }
-    if (lane == 0) part[128 + wave] = z;
-  }
-  lds_barrier();
-  if (t == 0) {
-    const float u0 = (j & 32) ? __fsub_rn(part[128], part[129]) : __fadd_rn(part[128], part[129]);
-    const float u1 = (j & 32) ? __fsub_rn(part[130], part[131]) : __fadd_rn(part[130], part[131]);
-    const float u  = (j & 64) ? __fsub_rn(u0, u1)               : __fadd_rn(u0, u1);
-    c.val[(int64_t)mi_q * c.val_pitch + (int64_t)r_q] = __fmul_rn(__fmul_rn(u, kRS), h2f(c.svh[s_q]));
+template <int NW, int CB, bool SUB1>
+__device__ __forceinline__ void rr_cone_dispatch_nq(
+    uint32_t nq, __amdgpu_buffer_rsrc_t trs, const unsigned (&voff)[4], unsigned* my_w,
+    const uint16_t* my_xr_row, const unsigned (&plan_w)[16], const unsigned (&plan_s)[8],
+    size_t strip_pair_base, int64_t nt, int W, int nsteps, int hf, int ct, int elem4,
+    float (&acc)[8]) {
+  if (nq <= 1u) {
+    rr_cone_kloop<1, NW, CB, SUB1>(trs, voff, my_w, my_xr_row, plan_w, plan_s,
+                                   strip_pair_base, nt, W, nsteps, hf, ct, elem4, acc);
+  } else if (nq <= 2u) {
+    rr_cone_kloop<2, NW, CB, SUB1>(trs, voff, my_w, my_xr_row, plan_w, plan_s,
+                                   strip_pair_base, nt, W, nsteps, hf, ct, elem4, acc);
+  } else if (nq <= 4u) {
+    rr_cone_kloop<4, NW, CB, SUB1>(trs, voff, my_w, my_xr_row, plan_w, plan_s,
+                                   strip_pair_base, nt, W, nsteps, hf, ct, elem4, acc);
+  } else {
+    rr_cone_kloop<8, NW, CB, SUB1>(trs, voff, my_w, my_xr_row, plan_w, plan_s,
+                                   strip_pair_base, nt, W, nsteps, hf, ct, elem4, acc);
   }
 }
 
-template <int CB, bool SUB1>
-__device__ __forceinline__ void rr_score_cone_body(const KtqiRerankCall& c, uint32_t bx) {
-  __shared__ unsigned     w_lds[8 * 2 * 2 * 64];   // 8192 B wave-private double-buffered tiles
-  __shared__ float        part[136];               //  544 B Hadamard reduction (disjoint wave sums at [128..131])
+// 64-thread (2-wave) persistent strip-pair cone scorer: each work unit scores one (task, sp) pair (sp in 0..3 = 32 rows
+// across hf=0 and hf=1), eliminating sub=0/1 LDS bank conflicts (kConeSubWords=80) and balancing all 64 CUs even at small M.
+template <int NW, int CB, bool SUB1>
+__device__ __forceinline__ void rr_score_cone_sp4_body(const KtqiRerankCall& c) {
+  __shared__ unsigned     w_lds[2 * kConeWaveWords];   // 2560 B bank-padded wave-private double-buffered tiles
+  __shared__ float        part[8][32];                 // 1024 B intra-strip-pair hf=1 -> hf=0 reduction for up to 8 queries
   __shared__ KtqiConeTask s_task;
   __shared__ uint32_t     s_ntasks;
+  __shared__ uint32_t     s_widx;
 
   const int t = (int)threadIdx.x, lane = t & 31;
-  const int wave = __builtin_amdgcn_readfirstlane(t >> 5);
-  const int i = t & 127, hf = wave >> 2, sub = (lane >> 4) & 1, ct = lane & 15;
+  const int hf = __builtin_amdgcn_readfirstlane(t >> 5);
+  const int sub = (lane >> 4) & 1, ct = lane & 15;
   const int q_lane = lane >> 2, elem4 = (lane & 3) << 2;
 
   const int W = c.m >> 1;
@@ -458,14 +465,11 @@ __device__ __forceinline__ void rr_score_cone_body(const KtqiRerankCall& c, uint
   const int ka = c.m >> 4, nb = c.m & 15, RB = 16 * c.m;
   KtqiConePtrs cp = cone_ptrs(c.cone_work, mr);
 
-  if (t == 0) {
-    const uint32_t nt0 = cp.hdr->n_tasks;
-    s_ntasks = nt0;
-    if (bx < nt0) s_task = cp.tasks[bx];
-  }
+  if (t == 0) s_ntasks = cp.hdr->n_tasks;
   lds_barrier();
   const uint32_t n_tasks = __builtin_amdgcn_readfirstlane(s_ntasks);
-  if (bx >= n_tasks) return;
+  if (n_tasks == 0u) return;
+  const uint32_t total_units = n_tasks << 2;
 
   unsigned plan_w[16];
   unsigned plan_s[8];
@@ -498,44 +502,89 @@ __device__ __forceinline__ void rr_score_cone_body(const KtqiRerankCall& c, uint
     const int idx_q = (ct + 16 * q < W) ? (ct + 16 * q) : 0;
     voff[q] = (unsigned)(sub * W + idx_q) * 4u;
   }
-  unsigned* const my_w = w_lds + wave * 256 + sub * 64;
+  unsigned* const my_w = w_lds + hf * kConeWaveWords + sub * kConeSubWords;
   const int nsteps = (int)(K >> 7) * 4;
+  const float step_scale = h2f(CB == KTQI_CB_CUB ? KTQI_CUB_S : 0x26EE);
 
-  const uint32_t nq = __builtin_amdgcn_readfirstlane(s_task.nq);
-  const size_t strip_pair_base = (size_t)((size_t)s_task.cone_b * 8u + 2u * (unsigned)(wave & 3));
-  const uint16_t my_mi = (uint32_t)q_lane < nq ? s_task.mi[q_lane] : s_task.mi[0];
-  const uint16_t* const my_xr_row = c.xr + (int64_t)my_mi * K;
+  for (;;) {
+    if (t == 0) {
+      const uint32_t w = atomicAdd(&cp.hdr->next_task, 1u);
+      s_widx = w;
+      if (w < total_units) s_task = cp.tasks[w >> 2];
+    }
+    lds_barrier();
+    const uint32_t widx = __builtin_amdgcn_readfirstlane(s_widx);
+    if (widx >= total_units) break;
+    const uint32_t tidx = widx >> 2;
+    const int sp = (int)(widx & 3u);
 
-  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  if (nq <= 1u) {
-    rr_cone_kloop<1, CB, SUB1>(trs, voff, my_w, my_xr_row, plan_w, plan_s,
-                               strip_pair_base, nt, W, nsteps, hf, ct, elem4, acc);
-  } else if (nq <= 4u) {
-    rr_cone_kloop<4, CB, SUB1>(trs, voff, my_w, my_xr_row, plan_w, plan_s,
-                               strip_pair_base, nt, W, nsteps, hf, ct, elem4, acc);
-  } else {
-    rr_cone_kloop<8, CB, SUB1>(trs, voff, my_w, my_xr_row, plan_w, plan_s,
-                               strip_pair_base, nt, W, nsteps, hf, ct, elem4, acc);
+    const uint32_t nq = __builtin_amdgcn_readfirstlane(s_task.nq);
+    const size_t strip_pair_base = (size_t)((size_t)s_task.cone_b * 8u + 2u * (unsigned)sp);
+    const uint16_t my_mi = (uint32_t)q_lane < nq ? s_task.mi[q_lane] : s_task.mi[0];
+    const uint16_t* const my_xr_row = c.xr + (int64_t)my_mi * K;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    rr_cone_dispatch_nq<NW, CB, SUB1>(nq, trs, voff, my_w, my_xr_row, plan_w, plan_s,
+                                      strip_pair_base, nt, W, nsteps, hf, ct, elem4, acc);
+
+    if (hf) {
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        if ((uint32_t)q < nq) part[q][lane] = acc[q];
+      }
+    }
+    lds_barrier();
+    if (!hf) {
+      float* const dst_sp = cp.sp_part + (size_t)tidx * 32u + (size_t)sp;
+      for (uint32_t q = 0u; q < nq; ++q) {
+        const int j = (int)(s_task.s_row[q] & 127u);
+        float z = __fmul_rn(__fadd_rn(acc[q], part[q][lane]), step_scale);
+#pragma unroll
+        for (int h = 1; h <= 16; h <<= 1) {
+          const float peer = __shfl_down(z, h, 32);
+          z = (j & h) ? __fsub_rn(z, peer) : __fadd_rn(z, peer);
+        }
+        if (lane == 0) dst_sp[(size_t)q * 4u] = z;
+      }
+    }
+    lds_barrier();
   }
-
-  rr_fold_one_query<CB>(c, acc[0], s_task.mi[0], s_task.r_idx[0], s_task.s_row[0], part, t, lane, wave, i, hf);
-  if (nq > 1u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[1], s_task.mi[1], s_task.r_idx[1], s_task.s_row[1], part, t, lane, wave, i, hf); }
-  if (nq > 2u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[2], s_task.mi[2], s_task.r_idx[2], s_task.s_row[2], part, t, lane, wave, i, hf); }
-  if (nq > 3u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[3], s_task.mi[3], s_task.r_idx[3], s_task.s_row[3], part, t, lane, wave, i, hf); }
-  if (nq > 4u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[4], s_task.mi[4], s_task.r_idx[4], s_task.s_row[4], part, t, lane, wave, i, hf); }
-  if (nq > 5u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[5], s_task.mi[5], s_task.r_idx[5], s_task.s_row[5], part, t, lane, wave, i, hf); }
-  if (nq > 6u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[6], s_task.mi[6], s_task.r_idx[6], s_task.s_row[6], part, t, lane, wave, i, hf); }
-  if (nq > 7u) { lds_barrier(); rr_fold_one_query<CB>(c, acc[7], s_task.mi[7], s_task.r_idx[7], s_task.s_row[7], part, t, lane, wave, i, hf); }
 }
 
-template <int CB, bool SUB1, class CH = R4dUnchained>
-__global__ __launch_bounds__(256) void rr_score_cone(KtqiRerankCall c) {
+template <int NW, int CB, bool SUB1, class CH = R4dUnchained>
+__global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(8, 8))) void rr_score_cone_sp4(KtqiRerankCall c) {
+  if constexpr (CH::on) r4d_chain_wait();
+  rr_score_cone_sp4_body<NW, CB, SUB1>(c);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
+__device__ __forceinline__ void rr_fold_cones_body(const KtqiRerankCall& c, uint32_t bx) {
+  const KtqiConePtrs cp = cone_ptrs(c.cone_work, c.M * c.R);
+  const uint32_t n_tasks = cp.hdr->n_tasks;
+  const uint32_t gid = bx * 256u + (uint32_t)threadIdx.x;
+  const uint32_t tidx = gid >> 3;
+  const uint32_t q = gid & 7u;
+  if (tidx >= n_tasks) return;
+  const KtqiConeTask* __restrict__ tk = &cp.tasks[tidx];
+  if (q >= tk->nq) return;
+  const uint32_t s_q = tk->s_row[q];
+  const int j = (int)(s_q & 127u);
+  const float* const p4 = cp.sp_part + (size_t)tidx * 32u + (size_t)q * 4u;
+  const float u0 = (j & 32) ? __fsub_rn(p4[0], p4[1]) : __fadd_rn(p4[0], p4[1]);
+  const float u1 = (j & 32) ? __fsub_rn(p4[2], p4[3]) : __fadd_rn(p4[2], p4[3]);
+  const float u  = (j & 64) ? __fsub_rn(u0, u1)       : __fadd_rn(u0, u1);
+  c.val[(int64_t)tk->mi[q] * c.val_pitch + (int64_t)tk->r_idx[q]] =
+      __fmul_rn(__fmul_rn(u, kRS), h2f(c.svh[s_q]));
+}
+
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(256) void rr_fold_cones_kern(KtqiRerankCall c) {
   if constexpr (CH::on) r4d_chain_wait();
   uint32_t bx = (uint32_t)blockIdx.x;
 #ifdef __HIP_DEVICE_COMPILE__
   asm volatile("" : "+s"(bx));
 #endif
-  rr_score_cone_body<CB, SUB1>(c, bx);
+  rr_fold_cones_body(c, bx);
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -856,9 +905,17 @@ const void* rr_pick_score(bool ext_xr, bool sub1) {
 }
 
 template <int CB, class CH>
-const void* rr_pick_score_cone(bool sub1) {
-  return sub1 ? (const void*)rr_score_cone<CB, true, CH>
-              : (const void*)rr_score_cone<CB, false, CH>;
+const void* rr_pick_score_cone_sp4(int W, bool sub1) {
+  if (W <= 32) {
+    return sub1 ? (const void*)rr_score_cone_sp4<2, CB, true, CH>
+                : (const void*)rr_score_cone_sp4<2, CB, false, CH>;
+  }
+  if (W <= 48) {
+    return sub1 ? (const void*)rr_score_cone_sp4<3, CB, true, CH>
+                : (const void*)rr_score_cone_sp4<3, CB, false, CH>;
+  }
+  return sub1 ? (const void*)rr_score_cone_sp4<4, CB, true, CH>
+              : (const void*)rr_score_cone_sp4<4, CB, false, CH>;
 }
 
 }  // namespace
@@ -890,7 +947,7 @@ extern "C" int ktqi_launch_rerank(const KtqiRerankCall* c, void* stream) {
   const bool use_cones = ext_xr && c->cone_work != nullptr &&
                          n_cones <= KTQI_RR_MAX_CONES &&
                          c->M <= KTQI_RR_MAX_ITEMS / c->R &&
-                         (mr > 512 || mr > n_cones);
+                         c->M > 1 && mr >= 64;
 
   KtqiRerankCall arg;
   std::memcpy(&arg, c, sizeof arg);
@@ -911,14 +968,24 @@ extern "C" int ktqi_launch_rerank(const KtqiRerankCall* c, void* stream) {
       return RAD_E_DEVICE;
 
     const int64_t max_tasks = mr < (n_cones + mr / KTQI_RR_CONE_Q) ? mr : (n_cones + mr / KTQI_RR_CONE_Q);
-    unsigned cgx = (unsigned)(max_tasks > 0 ? max_tasks : 1);
-    cgx = rr_cliff_rows(cgx, 1u, 8u);
+    const uint64_t max_units = (uint64_t)(max_tasks > 0 ? max_tasks : 1) * 4ull;
+    unsigned sp4_gx = (unsigned)(max_units < (uint64_t)kSp4MaxWgs ? max_units : (uint64_t)kSp4MaxWgs);
+    sp4_gx = rr_cliff_rows(sp4_gx, 1u, 2u);
+    const int W = c->m >> 1;
     const void* cone_fn = (c->cb == KTQI_CB_CUB)
-        ? (use_chain ? (const void*)rr_score_cone<KTQI_CB_CUB, false, r4dchain>
-                     : (const void*)rr_score_cone<KTQI_CB_CUB, false, R4dUnchained>)
-        : (use_chain ? rr_pick_score_cone<KTQI_CB_MAD, r4dchain>(sub1)
-                     : rr_pick_score_cone<KTQI_CB_MAD, R4dUnchained>(sub1));
-    if (hipLaunchKernel(cone_fn, dim3(cgx), dim3(256), kargs, 0, st) != hipSuccess)
+        ? (use_chain ? rr_pick_score_cone_sp4<KTQI_CB_CUB, r4dchain>(W, false)
+                     : rr_pick_score_cone_sp4<KTQI_CB_CUB, R4dUnchained>(W, false))
+        : (use_chain ? rr_pick_score_cone_sp4<KTQI_CB_MAD, r4dchain>(W, sub1)
+                     : rr_pick_score_cone_sp4<KTQI_CB_MAD, R4dUnchained>(W, sub1));
+    if (hipLaunchKernel(cone_fn, dim3(sp4_gx), dim3(64), kargs, 0, st) != hipSuccess)
+      return RAD_E_DEVICE;
+
+    const uint64_t max_qslots = (uint64_t)(max_tasks > 0 ? max_tasks : 1) * (uint64_t)KTQI_RR_CONE_Q;
+    unsigned fold_gx = (unsigned)((max_qslots + 255ull) / 256ull);
+    fold_gx = rr_cliff_rows(fold_gx, 1u, 8u);
+    const void* fold_fn = use_chain ? (const void*)rr_fold_cones_kern<r4dchain>
+                                    : (const void*)rr_fold_cones_kern<R4dUnchained>;
+    if (hipLaunchKernel(fold_fn, dim3(fold_gx), dim3(256), kargs, 0, st) != hipSuccess)
       return RAD_E_DEVICE;
   } else {
     const size_t xr_lds = ext_xr ? 0u : (size_t)((c->K * 2 + 15) / 16) * 16;
