@@ -17,7 +17,7 @@ models:
     model: /path/to/nemotronh-ktq-v1.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     max-model-len: 65536
     max-num-batched-tokens: 4096
     checkpoint-policy: tip-only

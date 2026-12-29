@@ -26,7 +26,7 @@ models:
     model: /rad/nemochonk-flash-422b-a15b-preview-ktq-v1.rad
     tp: 4
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     placement: expert_tiered
     host-pool-mib: 163840
     kv-cache-dtype: fp8

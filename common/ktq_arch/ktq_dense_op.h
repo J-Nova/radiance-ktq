@@ -150,9 +150,7 @@ inline int ktq_apply_prefill_env(const char* name, char* out) {
         pre_env = std::getenv("RADIANCE_KTQ_FP8_PREFILL");
     }
     if (!pre_env || pre_env[0] == '\0') {
-        if (std::strcmp(out, "f16") == 0 && !ktq_is_head_or_score_weight(name)) {
-            std::snprintf(out, KTQ_ACT_STR, "i8g128");
-        }
+        /* Default (unset): keep container mode (f16 stays exact f16; explicit RADIANCE_KTQ_PREFILL=i8g128 opts in). */
         return RAD_OK;
     }
     if (std::strcmp(pre_env, "0") != 0 &&

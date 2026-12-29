@@ -4279,8 +4279,8 @@ int main() {
                 const std::string wn = b.weights[op.w[0] - 1].name;
                 const std::string cb = param_s(op, "codebook");
                 const std::string act = param_s(op, "act");
-                if (wn == "blk.0.attn_k.weight.record")   { assert(cb == "cub" && act == "i8g128"); saw_cub_k = true; }
-                if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "i8g128"); saw_cub_dn = true; }
+                if (wn == "blk.0.attn_k.weight.record")   { assert(cb == "cub" && act == "f16"); saw_cub_k = true; }
+                if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "f16"); saw_cub_dn = true; }
                 if (wn == "output.weight.record")         { assert(cb == "cub" && act == "f16"); saw_cub_head = true; }
                 if (wn == "blk.0.attn_q.weight.record")   { assert(cb == "mad" && act == "a8g128"); saw_mad_q = true; }
             }

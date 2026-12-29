@@ -5712,9 +5712,9 @@ TEST(qwen4exp_hybrid_cub_and_mad_a8g128) {
                 if (p.key == "codebook") cb = p.sval;
             }
             const std::string wn = b.weights[op.w[0] - 1].name;
-            if (wn == "blk.0.ssm_z.weight.record")    { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "i8g128"); saw_z = true; }
-            if (wn == "blk.3.attn_k.weight.record")   { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "i8g128"); saw_k = true; }
-            if (wn == "blk.3.ffn_down.weight.record") { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "i8g128"); saw_dn = true; }
+            if (wn == "blk.0.ssm_z.weight.record")    { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_z = true; }
+            if (wn == "blk.3.attn_k.weight.record")   { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_k = true; }
+            if (wn == "blk.3.ffn_down.weight.record") { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_dn = true; }
             if (wn == "output.weight.record")         { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_head = true; }
             if (wn == "blk.0.ssm_qkv.weight.record")  { CHECK_EQ(cb, "mad"); CHECK_EQ(act, "a8g128"); saw_qkv = true; }
         }

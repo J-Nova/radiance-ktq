@@ -435,8 +435,8 @@ void test_act_modes() {
                 if (p.key == "codebook") cb = p.sval;
             }
             const std::string wn = b.weights[op.w[0] - 1].name;
-            if (wn == "blk.0.ssm_z.weight.record")    { assert(cb == "cub" && act == "i8g128"); saw_z = true; }
-            if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "i8g128"); saw_dn = true; }
+            if (wn == "blk.0.ssm_z.weight.record")    { assert(cb == "cub" && act == "f16"); saw_z = true; }
+            if (wn == "blk.0.ffn_down.weight.record") { assert(cb == "cub" && act == "f16"); saw_dn = true; }
             if (wn == "output.weight.record")         { assert(cb == "cub" && act == "f16"); saw_head = true; }
             if (wn == "blk.0.ssm_qkv.weight.record")  { assert(cb == "mad" && act == "a8g128"); saw_qkv = true; }
         }

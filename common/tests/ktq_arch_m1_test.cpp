@@ -2001,10 +2001,10 @@ static void test_ktq_dual_read_compat() {
         KtqActScope scope(&meta, "ktq_test");
         char act[KTQ_ACT_STR] = "";
 
-        /* Default (RADIANCE_KTQ_PREFILL unset) upgrades f16 body weights to i8g128; opt-out keeps f16. */
+        /* Default (RADIANCE_KTQ_PREFILL unset) keeps f16 body weights in exact f16; explicit i8g128 opts in. */
         unsetenv("RADIANCE_KTQ_PREFILL");
         unsetenv("RADIANCE_KTQ_FP8_PREFILL");
-        assert(ktq_act_of("blk.0.absent.weight", act) == RAD_OK && std::strcmp(act, "i8g128") == 0);
+        assert(ktq_act_of("blk.0.absent.weight", act) == RAD_OK && std::strcmp(act, "f16") == 0);
         setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(ktq_act_of("blk.0.absent.weight", act) == RAD_OK && std::strcmp(act, "f16") == 0);
         assert(ktq_act_of("blk.0.attn_q.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
@@ -2074,6 +2074,8 @@ static void test_ktq_dual_read_compat() {
         KtqActScope wscope(&wmeta, "ktq_test");
         char act[KTQ_ACT_STR] = "";
         assert(ktq_act_of("blk.0.any_weight.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
+        assert(ktq_act_of("blk.0.override_f16.weight", act) == RAD_OK && std::strcmp(act, "f16") == 0);
+        setenv("RADIANCE_KTQ_PREFILL", "i8g128", 1);
         assert(ktq_act_of("blk.0.override_f16.weight", act) == RAD_OK && std::strcmp(act, "i8g128") == 0);
         setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         assert(ktq_act_of("blk.0.override_f16.weight", act) == RAD_OK && std::strcmp(act, "f16") == 0);
@@ -2721,10 +2723,10 @@ static void test_r2_audit_contracts() {
      * weights (mad & cub) to i8g128 or fp8g128 while preserving head/score weights and explicit a8* weights. */
     {
         char act[KTQ_ACT_STR] = {};
-        /* Default (unset) upgrades f16 body weights to i8g128 while keeping head/score weights f16. */
+        /* Default (unset) keeps f16 body weights in exact f16 while keeping head/score weights f16. */
         unsetenv("RADIANCE_KTQ_PREFILL");
         unsetenv("RADIANCE_KTQ_FP8_PREFILL");
-        assert(rad::ktq::ktq_act_of("blk.0.attn_q.weight", act) == RAD_OK && std::string(act) == "i8g128");
+        assert(rad::ktq::ktq_act_of("blk.0.attn_q.weight", act) == RAD_OK && std::string(act) == "f16");
         assert(rad::ktq::ktq_act_of("output.weight", act) == RAD_OK && std::string(act) == "f16");
         assert(rad::ktq::ktq_act_of("mtp.output.weight", act) == RAD_OK && std::string(act) == "f16");
         assert(rad::ktq::ktq_act_of("lm_head.weight", act) == RAD_OK && std::string(act) == "f16");

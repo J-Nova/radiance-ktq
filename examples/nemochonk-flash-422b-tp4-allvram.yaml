@@ -26,7 +26,7 @@ models:
     model: /rad/nemochonk-flash-422b-a15b-preview-ktq-v1.rad
     tp: 4
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     placement: all_vram
     host-pool-mib: 0
     kv-cache-dtype: fp8

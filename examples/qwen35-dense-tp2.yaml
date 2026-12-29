@@ -20,7 +20,7 @@ models:
     model: /path/to/qwen35-27b-ktq.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     max-model-len: 131072
     # max-model-len: 262144
     max-num-batched-tokens: 8192
