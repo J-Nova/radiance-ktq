@@ -721,8 +721,10 @@ __device__ __forceinline__ void rr_score_body(const KtqiRerankCall& c, uint32_t 
 template <int CB, bool EXT_XR, bool SUB1, class CH = R4dUnchained>
 __global__ __launch_bounds__(256) void rr_score(KtqiRerankCall c) {
   if constexpr (CH::on) r4d_chain_wait();
-  uint32_t bx = (uint32_t)blockIdx.x;
-  uint32_t by = (uint32_t)blockIdx.y;
+  const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+  const uint32_t ur = __builtin_amdgcn_readfirstlane((uint32_t)c.R);
+  uint32_t bx = (ur == 32u) ? (lin & 31u) : (lin % ur);
+  uint32_t by = (ur == 32u) ? (lin >> 5) : (lin / ur);
 #ifdef __HIP_DEVICE_COMPILE__
   asm volatile("" : "+s"(bx), "+s"(by));
 #endif
@@ -929,8 +931,8 @@ extern "C" int ktqi_launch_rerank(const KtqiRerankCall* c, void* stream) {
                      : rr_pick_score<KTQI_CB_CUB, R4dUnchained>(ext_xr, false))
         : (use_chain ? rr_pick_score<KTQI_CB_MAD, r4dchain>(ext_xr, sub1)
                      : rr_pick_score<KTQI_CB_MAD, R4dUnchained>(ext_xr, sub1));
-    const unsigned sgx = rr_cliff_rows((unsigned)c->R, (unsigned)c->M, 8u);
-    if (hipLaunchKernel(score_fn, dim3(sgx, (unsigned)c->M), dim3(256), kargs, lds, st) != hipSuccess)
+    const unsigned sgx1d = rr_cliff_rows((unsigned)(c->R * c->M), 1u, 8u);
+    if (hipLaunchKernel(score_fn, dim3(sgx1d), dim3(256), kargs, lds, st) != hipSuccess)
       return RAD_E_DEVICE;
   }
 
