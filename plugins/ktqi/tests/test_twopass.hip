@@ -592,7 +592,11 @@ static void test_t2_planes() {
                 make_x(r, K, &x);
                 test_pin(KTQI_PIN_T2_OFF, 0);
                 test_pin(KTQI_PIN_T2_MODE, 2);
+                test_pin(KTQI_PIN_T2_BM, 128);
                 Out o_k1 = launch(RF, pa, w, d, r, x, true);
+                test_pin(KTQI_PIN_T2_BM, 256);
+                Out o_k1d = launch(RF, pa, w, d, r, x, false);
+                test_pin(KTQI_PIN_T2_BM, 0);
                 test_pin(KTQI_PIN_T2_MODE, 3);
                 Out o_k2 = launch(RF, pa, w, d, r, x, false);
                 test_pin(KTQI_PIN_T2_MODE, 1);
@@ -601,7 +605,8 @@ static void test_t2_planes() {
                 test_pin(KTQI_PIN_T2_OFF, 1);
                 Out o_nt = launch(RF, pa, w, d, r, x, false);
                 test_pin(KTQI_PIN_T2_OFF, 0);
-                bool ok = expect(o_k1.rc == RAD_OK && o_k2.rc == RAD_OK && o_auto.rc == RAD_OK && o_nt.rc == RAD_OK,
+                bool ok = expect(o_k1.rc == RAD_OK && o_k1d.rc == RAD_OK && o_k2.rc == RAD_OK &&
+                                     o_auto.rc == RAD_OK && o_nt.rc == RAD_OK,
                                  tag + ": launch");
                 if (ok) {
                     std::vector<uint16_t> v2((size_t)N * K);
@@ -610,11 +615,12 @@ static void test_t2_planes() {
                     const int64_t xr_bytes = ((int64_t)M * 2 * K * 2 + 255) / 256 * 256;
                     ok &= expect(!std::memcmp(o_k1.scratch.data() + xr_bytes, v2.data(), v2.size() * 2),
                                  tag + ": K1c raw_v2 DQ plane differs");
-                    const bool p_k1 = (o_k1.y == o_nt.y), p_k2 = (o_k2.y == o_nt.y), p_au = (o_auto.y == o_nt.y);
-                    char pb[160];
-                    std::snprintf(pb, sizeof pb, "%s: 0-ULP parity (k1=%d k2=%d auto=%d ydt=%u)",
-                                  tag.c_str(), (int)p_k1, (int)p_k2, (int)p_au, r.ydt);
-                    ok &= expect(p_k1 && p_k2 && p_au, pb);
+                    const bool p_k1 = (o_k1.y == o_nt.y), p_k1d = (o_k1d.y == o_nt.y);
+                    const bool p_k2 = (o_k2.y == o_nt.y), p_au = (o_auto.y == o_nt.y);
+                    char pb[192];
+                    std::snprintf(pb, sizeof pb, "%s: 0-ULP parity (k1c=%d k1d=%d k2=%d auto=%d ydt=%u)",
+                                  tag.c_str(), (int)p_k1, (int)p_k1d, (int)p_k2, (int)p_au, r.ydt);
+                    ok &= expect(p_k1 && p_k1d && p_k2 && p_au, pb);
                 }
                 ++n; bad += !ok;
             }
@@ -638,7 +644,11 @@ static void test_t2_planes() {
             make_x(r, K, &x);
             test_pin(KTQI_PIN_T2_OFF, 0);
             test_pin(KTQI_PIN_T2_MODE, 2);
+            test_pin(KTQI_PIN_T2_BM, 128);
             Out o_k1 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_BM, 256);
+            Out o_k1d = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_BM, 0);
             test_pin(KTQI_PIN_T2_MODE, 3);
             Out o_k2 = launch(RF, pa, w, d, r, x, false);
             test_pin(KTQI_PIN_T2_MODE, 1);
@@ -647,9 +657,10 @@ static void test_t2_planes() {
             test_pin(KTQI_PIN_T2_OFF, 1);
             Out o_nt = launch(RF, pa, w, d, r, x, false);
             test_pin(KTQI_PIN_T2_OFF, 0);
-            bool ok = expect(o_k1.rc == RAD_OK && o_k2.rc == RAD_OK && o_auto.rc == RAD_OK && o_nt.rc == RAD_OK &&
-                             o_k1.y == o_nt.y && o_k2.y == o_nt.y && o_auto.y == o_nt.y,
-                             tag + ": 0-ULP parity");
+            bool ok = expect(o_k1.rc == RAD_OK && o_k1d.rc == RAD_OK && o_k2.rc == RAD_OK &&
+                                 o_auto.rc == RAD_OK && o_nt.rc == RAD_OK &&
+                                 o_k1.y == o_nt.y && o_k1d.y == o_nt.y && o_k2.y == o_nt.y && o_auto.y == o_nt.y,
+                             tag + ": 0-ULP parity (k1c/k1d/k2/auto)");
             if (ok && RP && (M == 256 || M == 513 || M == 1024)) {
                 const int np = st ? 2 : 1;
                 const int64_t ld = ktqi_prep_row_elems(K, np);
@@ -720,27 +731,32 @@ static void test_t2_planes() {
                 std::string saved_c = prev_c ? prev_c : "";
                 const bool had_c = prev_c != nullptr;
                 bool ok = expect(o_nt.rc == RAD_OK, tag + ": nt_pass");
-                for (const char* cm : { "16", "32", "48", "192", "224" }) {
-                    setenv("KTQI_T2_CHUNK_MB", cm, 1);
-                    ENV_RELOAD();
-                    Out oc = launch(RF, pa, w, d, r, x, false);
-                    ok &= expect(oc.rc == RAD_OK && oc.y == o_nt.y, tag + ": chunk " + cm + " MiB 0-ULP");
-                }
-                if (had_c) setenv("KTQI_T2_CHUNK_MB", saved_c.c_str(), 1);
-                else unsetenv("KTQI_T2_CHUNK_MB");
-                ENV_RELOAD();
                 const char* prev_g = std::getenv("KTQI_T2_GROUP");
                 std::string saved_g = prev_g ? prev_g : "";
                 const bool had_g = prev_g != nullptr;
-                for (const char* gm : { "4", "8", "16" }) {
-                    setenv("KTQI_T2_GROUP", gm, 1);
+                for (int bm : { 128, 256 }) {
+                    test_pin(KTQI_PIN_T2_BM, bm);
+                    const std::string btag = tag + " BM" + std::to_string(bm);
+                    for (const char* cm : { "16", "32", "48", "192", "224" }) {
+                        setenv("KTQI_T2_CHUNK_MB", cm, 1);
+                        ENV_RELOAD();
+                        Out oc = launch(RF, pa, w, d, r, x, false);
+                        ok &= expect(oc.rc == RAD_OK && oc.y == o_nt.y, btag + ": chunk " + cm + " MiB 0-ULP");
+                    }
+                    if (had_c) setenv("KTQI_T2_CHUNK_MB", saved_c.c_str(), 1);
+                    else unsetenv("KTQI_T2_CHUNK_MB");
                     ENV_RELOAD();
-                    Out og = launch(RF, pa, w, d, r, x, false);
-                    ok &= expect(og.rc == RAD_OK && og.y == o_nt.y, tag + ": group " + gm + " 0-ULP");
+                    for (const char* gm : { "4", "8", "16" }) {
+                        setenv("KTQI_T2_GROUP", gm, 1);
+                        ENV_RELOAD();
+                        Out og = launch(RF, pa, w, d, r, x, false);
+                        ok &= expect(og.rc == RAD_OK && og.y == o_nt.y, btag + ": group " + gm + " 0-ULP");
+                    }
+                    if (had_g) setenv("KTQI_T2_GROUP", saved_g.c_str(), 1);
+                    else unsetenv("KTQI_T2_GROUP");
+                    ENV_RELOAD();
                 }
-                if (had_g) setenv("KTQI_T2_GROUP", saved_g.c_str(), 1);
-                else unsetenv("KTQI_T2_GROUP");
-                ENV_RELOAD();
+                test_pin(KTQI_PIN_T2_BM, 0);
                 test_pin(KTQI_PIN_T2_MODE, 0);
                 ++n; bad += !ok;
             }

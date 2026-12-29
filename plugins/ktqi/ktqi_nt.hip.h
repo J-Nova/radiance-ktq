@@ -1402,13 +1402,14 @@ static __device__ __forceinline__ void ktqi_gemm_t2_body(KtqiGemm q, int t2_grou
     lds_barrier();
   }
   // Epilogue: each 128-column block of the workgroup (waves wn 0..1 and 2..3) rotated per row group (4 * 8 KiB = 32 KiB).
-  // MT passes recycle the 32 KiB dynamic LDS via epilogue_block's barrier while keeping exact per-16-row WMMA order.
+  // MT passes recycle the 32 KiB dynamic LDS via an explicit inter-pass barrier while keeping exact per-16-row WMMA order.
   const int nl = lane & 15;
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     const int row = m0 + 16 * (wm * MT + t) + nl;
-    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC>(p, w, acc[t], wn % 2, 0, lane, col0 / 128 + wn / 2, row, row < M, true,
-                                                         lds + (wm * 2 + wn / 2) * 2048, nullptr, q.r16);
+    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC, false, false>(p, w, acc[t], wn % 2, 0, lane, col0 / 128 + wn / 2, row, row < M, true,
+                                                                       lds + (wm * 2 + wn / 2) * 2048, nullptr, q.r16);
+    if (t + 1 < MT) lds_barrier();
   }
 }
 
@@ -1426,10 +1427,12 @@ ktqi_gemm_t2_bm128_kernel(KtqiGemm q, int t2_group) {
   ktqi_gemm_t2_body<4>(q, t2_group, lds);
 }
 #endif
-// ============================================================================= K1c + K2: fused F16 prefill
-// K1c (ktqi_t2_gemmd_kernel): BM=128, BN=128, KC=4, WM=2, WN=4, MT=4, NPW=2, 32 KiB dynamic LDS, 0 static shared.
+// ============================================================================= K1c + K1d + K2: fused F16 prefill
+// K1c (ktqi_t2_gemmd_kernel): BM=128, BN=128, KC=4, WM=2, WN=4, MT=4, NPW=2, 256 threads (8 waves/WG), 32 KiB dynamic LDS.
 //   Fused strip decode (DQ=true) into block-local K-contiguous p.raw_v2 ([ntc][ksteps][32] v8h) + register
-//   double-buffered weight stream. Exact 0-ULP parity with nt_pass.
+//   double-buffered weight stream via uniform SGPR buffer descriptor. Exact 0-ULP parity with nt_pass.
+// K1d (ktqi_t2_gemmd_bm256_kernel): BM=256, BN=128, KC=2, WM=4, WN=4, MT=4, NPW=2, 512 threads (16 waves/WG), 32 KiB dynamic LDS.
+//   256 FLOP/B weight reuse (2x K1c), 32 waves/CU (8 waves/SIMD) at 32 KiB LDS, exact 0-ULP parity with nt_pass.
 // K2 (ktqi_k2_gemm_kernel): BM=128, BN=128, BK=32, WM=4, WN=2, MT=2, NPW=4, KC=2, 32 KiB dynamic LDS, 0 static shared.
 //   Single-pass cooperative-LDS decode (DQ=true) with zero p.raw scratch and zero atomics. Exact 0-ULP parity.
 static __device__ __forceinline__ bool ktqi_t2_raster1d(uint32_t& mb, uint32_t& nb,
@@ -1452,6 +1455,96 @@ static __device__ __forceinline__ bool ktqi_t2_raster1d(uint32_t& mb, uint32_t& 
   mb = __builtin_amdgcn_readfirstlane(mb);
   nb = __builtin_amdgcn_readfirstlane(nb);
   return true;
+}
+
+template <class R, int STRIDE>
+static __device__ __forceinline__ void ktqi_t2d_decode_strips(
+    const KtqiGemm& q, const Planes& w, v8h* wdec, float* lds, unsigned* c,
+    uint32_t nb, int ksteps, int tid, int wave, int lane) {
+  constexpr int NW = R::NW;
+  const Ktqr4dDenseGemm& p = q.g;
+  const int n0 = p.n_expert;
+  const int ntiles = w.rows / 16;
+  const int WORDS = R::words(q.m);
+  const unsigned kbytes = (unsigned)((size_t)ntiles * (size_t)WORDS * 4u);
+  const __amdgpu_buffer_rsrc_t wrs_code =
+      __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
+  const R plan(lane, q.m);
+  [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
+  [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
+  [[maybe_unused]] const unsigned bwp = 4u * (unsigned)plan.woff[1][NW - 1];
+  auto wload_code = [&](unsigned so, unsigned (&wd)[2][NW]) {
+    if constexpr (R::K4) {
+      const unsigned m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs_code, bwm, so, 0);
+      const unsigned z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs_code, bw0, so, 0);
+      const unsigned q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs_code, bwp, so, 0);
+      wd[0][0] = m_; wd[0][1] = z_; wd[1][0] = z_; wd[1][1] = q_;
+    } else {
+#pragma unroll
+      for (int r = 0; r < 2; r++)
+#pragma unroll
+        for (int x = 0; x < NW; x++) {
+          if constexpr (R::JOIN) {
+            if (r == 0 && x == 1) { wd[0][1] = 0u; continue; }
+          }
+          if constexpr (R::JOIN3) {
+            if (r == 0 && x == 2) { wd[0][2] = 0u; continue; }
+          }
+          wd[r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs_code, 4u * (unsigned)plan.woff[r][x], so, 0);
+        }
+    }
+  };
+  // Double-buffer s_v[iter & 1] so each claim step uses 1 __syncthreads() (post-loop sync runs before lds becomes abuf).
+  volatile unsigned* const s_v = (volatile unsigned*)lds;
+  unsigned iter = 0u;
+  for (;;) {
+    if (wave == 0) {
+      unsigned v = __builtin_amdgcn_readfirstlane(
+          __hip_atomic_load(c + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+      if (v < 8u) {
+        const unsigned cl = __builtin_amdgcn_readfirstlane(
+            __hip_atomic_load(c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+        v = cl < 8u ? __builtin_amdgcn_readfirstlane(
+                          __hip_atomic_fetch_add(c, lane == 0 ? 1u : 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT))
+                    : 8u;
+      }
+      if (lane == 0) s_v[iter & 1u] = v < 8u ? v : 8u;
+    }
+    __syncthreads();
+    const unsigned st = __builtin_amdgcn_readfirstlane(s_v[iter & 1u]);
+    if (st >= 8u) break;
+    const int nt_local = (int)(nb * 8u + st);
+    const size_t tn_abs = (size_t)(n0 / 16 + nt_local);
+    v8h* const dst_strip = wdec + (size_t)nt_local * (size_t)ksteps * WAVE32;
+    if (wave < ksteps) {
+      unsigned so_cur = (unsigned)(((size_t)wave * (size_t)ntiles + tn_abs) * (size_t)WORDS * 4u);
+      const unsigned so_step = kbytes * (unsigned)STRIDE;
+      unsigned wd_cur[2][NW], wd_nxt[2][NW];
+      wload_code(so_cur, wd_cur);
+      for (int ks = wave; ks < ksteps; ks += STRIDE) {
+        const bool has_nxt_k = (ks + STRIDE < ksteps);
+        if (has_nxt_k) wload_code(so_cur + so_step, wd_nxt);
+        dst_strip[(size_t)ks * WAVE32 + lane] = plan.template decode<true>(wd_cur);
+        if (has_nxt_k) {
+          so_cur += so_step;
+#pragma unroll
+          for (int r = 0; r < 2; r++)
+#pragma unroll
+            for (int x = 0; x < NW; x++) wd_cur[r][x] = wd_nxt[r][x];
+        }
+      }
+    }
+    __threadfence();
+    __syncthreads();
+    if (wave == 0)
+      __hip_atomic_fetch_add(c + 1, lane == 0 ? 1u : 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    ++iter;
+  }
+  if (tid == 0)
+    while (__hip_atomic_load(c + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 8u)
+      __builtin_amdgcn_s_sleep(2);
+  __syncthreads();
+  __threadfence();
 }
 
 template <class R>
@@ -1477,65 +1570,7 @@ ktqi_t2_gemmd_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
   v8h* const wdec = (v8h*)p.raw;
   unsigned* const c = ctl + 3u * nb;
   const bool skip_dec = (q.raw_hit != 0 && p.n_expert == 0);
-  if (!skip_dec) {
-    constexpr int NW = R::NW;
-    const int n0 = p.n_expert;
-    const int ntiles = w.rows / 16;
-    const int WORDS = R::words(q.m);
-    const R plan(lane, q.m);
-    volatile unsigned* const s_v = (volatile unsigned*)lds;
-    for (;;) {
-      if (wave == 0) {
-        unsigned v = __builtin_amdgcn_readfirstlane(
-            __hip_atomic_load(c + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
-        if (v < 8u)
-          v = __builtin_amdgcn_readfirstlane(
-              __hip_atomic_fetch_add(c, lane == 0 ? 1u : 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
-        if (lane == 0) *s_v = v < 8u ? v : 8u;
-      }
-      __syncthreads();
-      const unsigned st = __builtin_amdgcn_readfirstlane(*s_v);
-      __syncthreads();
-      if (st >= 8u) break;
-      const int nt_local = (int)(nb * 8u + st);
-      const size_t tn_abs = (size_t)(n0 / 16 + nt_local);
-      v8h* const dst_strip = wdec + (size_t)nt_local * (size_t)ksteps * WAVE32;
-      for (int ks = wave; ks < ksteps; ks += 8) {
-        const gu8 tb = (gu8)(const unsigned char*)w.codes +
-                       ((size_t)ks * (size_t)ntiles + tn_abs) * (size_t)WORDS * 4u;
-        unsigned wd[2][NW];
-        if constexpr (R::K4) {
-          const unsigned m_ = *(gu32)(tb + 4u * (unsigned)plan.woff[0][0]);
-          const unsigned z_ = *(gu32)(tb + 4u * (unsigned)plan.woff[0][1]);
-          const unsigned q_ = *(gu32)(tb + 4u * (unsigned)plan.woff[1][NW - 1]);
-          wd[0][0] = m_; wd[0][1] = z_; wd[1][0] = z_; wd[1][1] = q_;
-        } else {
-#pragma unroll
-          for (int r = 0; r < 2; r++)
-#pragma unroll
-            for (int x = 0; x < NW; x++) {
-              if constexpr (R::JOIN) {
-                if (r == 0 && x == 1) { wd[0][1] = 0u; continue; }
-              }
-              if constexpr (R::JOIN3) {
-                if (r == 0 && x == 2) { wd[0][2] = 0u; continue; }
-              }
-              wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
-            }
-        }
-        dst_strip[(size_t)ks * WAVE32 + lane] = plan.template decode<true>(wd);
-      }
-      __threadfence();
-      __syncthreads();
-      if (wave == 0)
-        __hip_atomic_fetch_add(c + 1, lane == 0 ? 1u : 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-    }
-    if (tid == 0)
-      while (__hip_atomic_load(c + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 8u)
-        __builtin_amdgcn_s_sleep(2);
-    __syncthreads();
-    __threadfence();
-  }
+  if (!skip_dec) ktqi_t2d_decode_strips<R, 8>(q, w, wdec, lds, c, nb, ksteps, tid, wave, lane);
   const int wm = wave / WN, wn = wave % WN;
   const int m0 = (int)mb * BM;
   const int col0 = p.n_expert + (int)nb * BN;
@@ -1562,12 +1597,18 @@ ktqi_t2_gemmd_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
       *(v2u*)(t0 + (n + 16) * 8) = (v2u){sa[i][2], sa[i][3]};
     }
   };
+  const __amdgpu_buffer_rsrc_t wrs_dec =
+      __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(wdec), (short)0, 0x7fffffff, 0x31004000);
   const int nt0 = (int)nb * 8 + wn * 2;
-  const v8h* wp0 = wdec + (size_t)nt0 * (size_t)ksteps * WAVE32 + lane;
-  const v8h* wp1 = wp0 + (size_t)ksteps * WAVE32;
+  const unsigned voff = (unsigned)lane * 16u;
+  unsigned soff0 = __builtin_amdgcn_readfirstlane((unsigned)((size_t)nt0 * (size_t)ksteps * WAVE32 * 16u));
+  unsigned soff1 = __builtin_amdgcn_readfirstlane(soff0 + (unsigned)((size_t)ksteps * WAVE32 * 16u));
+  auto wload_dec = [&](unsigned so) {
+    return __builtin_bit_cast(v8h, __builtin_amdgcn_raw_buffer_load_b128(wrs_dec, voff, so, 0));
+  };
   v8h w0[2], w1[2];
-  w0[0] = wp0[0];
-  w0[1] = wp1[0];
+  w0[0] = wload_dec(soff0);
+  w0[1] = wload_dec(soff1);
   v8f acc[MT][NPW];
 #pragma unroll
   for (int t = 0; t < MT; t++)
@@ -1576,7 +1617,7 @@ ktqi_t2_gemmd_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
   const int nch = ksteps / KC;
   load(0);
   store(0);
-  load(min(1, nch - 1));
+  if (nch > 1) load(1);
   lds_barrier();
   for (int ch = 0; ch < nch; ch++) {
     const v8h* const ab = (const v8h*)(abuf + (ch & 1) * ASLAB);
@@ -1585,8 +1626,8 @@ ktqi_t2_gemmd_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
       v8h af[MT];
 #pragma unroll
       for (int t = 0; t < MT; t++) af[t] = ab[((wm * MT + t) * KC + 0) * WAVE32 + lane];
-      w1[0] = wp0[1 * WAVE32];
-      w1[1] = wp1[1 * WAVE32];
+      w1[0] = wload_dec(soff0 + 512u);
+      w1[1] = wload_dec(soff1 + 512u);
 #pragma unroll
       for (int j = 0; j < NPW; j++)
 #pragma unroll
@@ -1596,8 +1637,8 @@ ktqi_t2_gemmd_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
       v8h af[MT];
 #pragma unroll
       for (int t = 0; t < MT; t++) af[t] = ab[((wm * MT + t) * KC + 1) * WAVE32 + lane];
-      w0[0] = wp0[2 * WAVE32];
-      w0[1] = wp1[2 * WAVE32];
+      w0[0] = wload_dec(soff0 + 1024u);
+      w0[1] = wload_dec(soff1 + 1024u);
 #pragma unroll
       for (int j = 0; j < NPW; j++)
 #pragma unroll
@@ -1607,8 +1648,8 @@ ktqi_t2_gemmd_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
       v8h af[MT];
 #pragma unroll
       for (int t = 0; t < MT; t++) af[t] = ab[((wm * MT + t) * KC + 2) * WAVE32 + lane];
-      w1[0] = wp0[3 * WAVE32];
-      w1[1] = wp1[3 * WAVE32];
+      w1[0] = wload_dec(soff0 + 1536u);
+      w1[1] = wload_dec(soff1 + 1536u);
 #pragma unroll
       for (int j = 0; j < NPW; j++)
 #pragma unroll
@@ -1618,22 +1659,32 @@ ktqi_t2_gemmd_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
       v8h af[MT];
 #pragma unroll
       for (int t = 0; t < MT; t++) af[t] = ab[((wm * MT + t) * KC + 3) * WAVE32 + lane];
-      const int nxt_off = has_nxt ? (4 * WAVE32) : (3 * WAVE32);
-      w0[0] = wp0[nxt_off];
-      w0[1] = wp1[nxt_off];
+      soff0 += 2048u;
+      soff1 += 2048u;
+      if (has_nxt) {
+        w0[0] = wload_dec(soff0);
+        w0[1] = wload_dec(soff1);
+      }
 #pragma unroll
       for (int j = 0; j < NPW; j++)
 #pragma unroll
         for (int t = 0; t < MT; t++) acc[t][j] = mma(w1[j], af[t], acc[t][j]);
     }
-    wp0 += 4 * WAVE32;
-    wp1 += 4 * WAVE32;
     __builtin_amdgcn_sched_barrier(0);
     if (has_nxt) {
       store((ch + 1) & 1);
-      load(min(ch + 2, nch - 1));
+      if (ch + 2 < nch) load(ch + 2);
     }
     lds_barrier();
+  }
+  if (!skip_dec) {
+    __syncthreads();
+    if (tid == 0 &&
+        __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == (unsigned)(nmb - 1u)) {
+      __hip_atomic_store(c, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(c + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(c + 2, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
   }
   const float dq_s = ktqi_dq_step<R::CBV>();
 #pragma unroll
@@ -1646,8 +1697,120 @@ ktqi_t2_gemmd_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     const int row = m0 + 16 * (wm * MT + t) + nl;
-    epilogue_block<NPW, 1, true, false, KTQR4D_NT_EPIC>(p, w, acc[t], wn, 0, lane, col0 / 128, row, row < M, true,
-                                                         lds + wm * 2048, svp, q.r16);
+    epilogue_block<NPW, 1, true, false, KTQR4D_NT_EPIC, false, false>(p, w, acc[t], wn, 0, lane, col0 / 128, row, row < M, true,
+                                                                      lds + wm * 2048, svp, q.r16);
+    if (t + 1 < MT) lds_barrier();
+  }
+}
+
+template <class R>
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 8)))
+ktqi_t2_gemmd_bm256_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
+  extern __shared__ float lds[];
+  const Ktqr4dDenseGemm& p = q.g;
+  const Planes w = planes_of(p, 0);
+  constexpr int BM = 256, BN = 128, KC = 2, WM = 4, WN = 4, MT = 4, NPW = 2, NTH = 512;
+  constexpr int RT = BM / 16;
+  constexpr int ASLAB = RT * KC * WAVE32 * 8;
+  constexpr int NLA = BM * KC * 2 / NTH;
+  static_assert(BM * KC * 2 % NTH == 0, "K1d uniform activation staging");
+  static_assert(2 * ASLAB * (int)sizeof(_Float16) == 32768, "K1d exact 32 KiB dynamic LDS");
+  static_assert(WM * 2048 * (int)sizeof(float) == 32768, "K1d exact 32 KiB epilogue LDS");
+  const int M = p.T, NC = p.top_k, ksteps = w.cols / 16;
+  const uint32_t nmb = (uint32_t)((M + BM - 1) / BM);
+  const uint32_t nnb = (uint32_t)(NC / BN);
+  uint32_t mb = 0u, nb = 0u;
+  const uint32_t grp = (uint32_t)(t2_group > 0 ? (t2_group > 8 ? 8 : t2_group) : 1);
+  if (!ktqi_t2_raster1d(mb, nb, nmb, nnb, grp)) return;
+  const int tid = (int)threadIdx.x, lane = tid % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
+  v8h* const wdec = (v8h*)p.raw;
+  unsigned* const c = ctl + 3u * nb;
+  const bool skip_dec = (q.raw_hit != 0 && p.n_expert == 0);
+  if (!skip_dec) ktqi_t2d_decode_strips<R, 16>(q, w, wdec, lds, c, nb, ksteps, tid, wave, lane);
+  const int wm = wave / WN, wn = wave % WN;
+  const int m0 = (int)mb * BM;
+  const int col0 = p.n_expert + (int)nb * BN;
+  const int width = w.rows;
+  const int mat_a = (w.suh1 != w.suh && col0 >= width / 2) ? 1 : 0;
+  const _Float16* const xrow = (const _Float16*)p.xr + (size_t)mat_a * w.cols;
+  _Float16* const abuf = (_Float16*)lds;
+  v4u sa[NLA];
+  auto load = [&](int c_idx) {
+#pragma unroll
+    for (int i = 0; i < NLA; i++) {
+      const int idx = tid + NTH * i, r = idx / (2 * KC), qk = idx % (2 * KC);
+      const int gr = m0 + r < M ? m0 + r : M - 1;
+      sa[i] = *(const v4u*)(xrow + (size_t)gr * p.xr_pitch + c_idx * KC * 16 + qk * 8);
+    }
+  };
+  auto store = [&](int b) {
+#pragma unroll
+    for (int i = 0; i < NLA; i++) {
+      const int idx = tid + NTH * i, r = idx / (2 * KC), qk = idx % (2 * KC);
+      const int rt = r / 16, n = r % 16, u = qk / 2, qh = qk % 2;
+      _Float16* const t0 = abuf + b * ASLAB + (rt * KC + u) * WAVE32 * 8 + qh * 4;
+      *(v2u*)(t0 + n * 8) = (v2u){sa[i][0], sa[i][1]};
+      *(v2u*)(t0 + (n + 16) * 8) = (v2u){sa[i][2], sa[i][3]};
+    }
+  };
+  const __amdgpu_buffer_rsrc_t wrs_dec =
+      __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(wdec), (short)0, 0x7fffffff, 0x31004000);
+  const int nt0 = (int)nb * 8 + wn * 2;
+  const unsigned voff = (unsigned)lane * 16u;
+  unsigned soff0 = __builtin_amdgcn_readfirstlane((unsigned)((size_t)nt0 * (size_t)ksteps * WAVE32 * 16u));
+  unsigned soff1 = __builtin_amdgcn_readfirstlane(soff0 + (unsigned)((size_t)ksteps * WAVE32 * 16u));
+  auto wload_dec = [&](unsigned so) {
+    return __builtin_bit_cast(v8h, __builtin_amdgcn_raw_buffer_load_b128(wrs_dec, voff, so, 0));
+  };
+  v8h w0[2], w1[2];
+  w0[0] = wload_dec(soff0);
+  w0[1] = wload_dec(soff1);
+  v8f acc[MT][NPW];
+#pragma unroll
+  for (int t = 0; t < MT; t++)
+#pragma unroll
+    for (int j = 0; j < NPW; j++) acc[t][j] = (v8f)(0.f);
+  const int nch = ksteps / KC;
+  load(0);
+  store(0);
+  if (nch > 1) load(1);
+  lds_barrier();
+  for (int ch = 0; ch < nch; ch++) {
+    const v8h* const ab = (const v8h*)(abuf + (ch & 1) * ASLAB);
+    const bool has_nxt = (ch + 1 < nch);
+    {
+      v8h af[MT];
+#pragma unroll
+      for (int t = 0; t < MT; t++) af[t] = ab[((wm * MT + t) * KC + 0) * WAVE32 + lane];
+      w1[0] = wload_dec(soff0 + 512u);
+      w1[1] = wload_dec(soff1 + 512u);
+#pragma unroll
+      for (int j = 0; j < NPW; j++)
+#pragma unroll
+        for (int t = 0; t < MT; t++) acc[t][j] = mma(w0[j], af[t], acc[t][j]);
+    }
+    {
+      v8h af[MT];
+#pragma unroll
+      for (int t = 0; t < MT; t++) af[t] = ab[((wm * MT + t) * KC + 1) * WAVE32 + lane];
+      soff0 += 1024u;
+      soff1 += 1024u;
+      if (has_nxt) {
+        w0[0] = wload_dec(soff0);
+        w0[1] = wload_dec(soff1);
+      }
+#pragma unroll
+      for (int j = 0; j < NPW; j++)
+#pragma unroll
+        for (int t = 0; t < MT; t++) acc[t][j] = mma(w1[j], af[t], acc[t][j]);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    if (has_nxt) {
+      store((ch + 1) & 1);
+      if (ch + 2 < nch) load(ch + 2);
+    }
+    lds_barrier();
   }
   if (!skip_dec) {
     __syncthreads();
@@ -1657,6 +1820,21 @@ ktqi_t2_gemmd_kernel(KtqiGemm q, int t2_group, unsigned* ctl) {
       __hip_atomic_store(c + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       __hip_atomic_store(c + 2, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
+  }
+  const float dq_s = ktqi_dq_step<R::CBV>();
+#pragma unroll
+  for (int t = 0; t < MT; t++)
+#pragma unroll
+    for (int j = 0; j < NPW; j++) acc[t][j] *= dq_s;
+  const int nl = lane & 15;
+  v8h svp[epi_opw<NPW, 1>()][1];
+  svh_early<NPW, 1>(w, wn, lane, col0 / 128, svp);
+#pragma unroll
+  for (int t = 0; t < MT; t++) {
+    const int row = m0 + 16 * (wm * MT + t) + nl;
+    epilogue_block<NPW, 1, true, false, KTQR4D_NT_EPIC, false, false>(p, w, acc[t], wn, 0, lane, col0 / 128, row, row < M, true,
+                                                                      lds + wm * 2048, svp, q.r16);
+    if (t + 1 < MT) lds_barrier();
   }
 }
 
@@ -1805,8 +1983,9 @@ ktqi_k2_gemm_kernel(KtqiGemm q, int t2_group) {
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     const int row = m0 + 16 * (wm * MT + t) + nl;
-    epilogue_block<NPW, 1, true, false, KTQR4D_NT_EPIC>(p, w, acc[t], wn, 0, lane, col0 / 128, row, row < M, true,
-                                                         lds + wm * 2048, svp, q.r16);
+    epilogue_block<NPW, 1, true, false, KTQR4D_NT_EPIC, false, false>(p, w, acc[t], wn, 0, lane, col0 / 128, row, row < M, true,
+                                                                      lds + wm * 2048, svp, q.r16);
+    if (t + 1 < MT) lds_barrier();
   }
 }
 
@@ -1814,6 +1993,8 @@ template <class R>
 static const void* wdec_fn() { return (const void*)ktqi_wdec_kernel<R>; }
 template <class R>
 static const void* t2_gemmd_fn() { return (const void*)ktqi_t2_gemmd_kernel<R>; }
+template <class R>
+static const void* t2_gemmd_bm256_fn() { return (const void*)ktqi_t2_gemmd_bm256_kernel<R>; }
 template <class R>
 static const void* k2_gemm_fn() { return (const void*)ktqi_k2_gemm_kernel<R>; }
 #endif
@@ -2109,23 +2290,30 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
           const unsigned nb = ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u);
           if (ktqi_nt_prep_go(&p, nb, 0, stream) != RAD_OK) return RAD_E_DEVICE;
         }
-        int nc = (int)(eff_chunk / ((long long)K * 2)) / 128 * 128;
-        if (nc < 128) nc = 128;
-        if (nc > 4096 * 128) nc = 4096 * 128;
+        int nc_max_nb = (int)(eff_chunk / ((long long)K * 2)) / 128;
+        if (nc_max_nb < 1) nc_max_nb = 1;
+        if (nc_max_nb > 4096) nc_max_nb = 4096;
+        const int nnb_all = a->y_cols / 128;
+        const int n_chunks = (nnb_all + nc_max_nb - 1) / nc_max_nb;
+        int nc = ((nnb_all + n_chunks - 1) / n_chunks) * 128;
         p.raw = a->raw;
-        const unsigned nmb = (unsigned)((a->T + 127) / 128);
-        int t2_grp = ktqi_t2_group_for((int)nmb, K, 128);
+        const int k1_bm = ktqi_k1_bm_for(a->T);
+        const bool use_bm256 = (k1_bm == 256);
+        const unsigned nmb = (unsigned)((a->T + k1_bm - 1) / k1_bm);
+        int t2_grp = ktqi_t2_group_for((int)nmb, K, k1_bm);
         if (t2_grp > 8) t2_grp = 8;
-        const void* k1f = t2_gemmd_fn<R>();
+        const void* k1f = use_bm256 ? t2_gemmd_bm256_fn<R>() : t2_gemmd_fn<R>();
+        const unsigned k1_nth = use_bm256 ? 512u : 256u;
+        const unsigned k1_wv = use_bm256 ? 16u : 8u;
         for (int c0 = 0; c0 < a->y_cols; c0 += nc) {
           const int ncols = min(nc, a->y_cols - c0);
           p.n_expert = c0;
           p.top_k = ncols;
           const unsigned nnb = (unsigned)(ncols / 128);
-          const unsigned grid = ktqi_cliff_rows(nmb * nnb, 1u, 8u);
+          const unsigned grid = ktqi_cliff_rows(nmb * nnb, 1u, k1_wv);
           unsigned* ctl_ptr = ctl;
           void* k1args[] = {&q, &t2_grp, &ctl_ptr};
-          if (hipLaunchKernel(k1f, dim3(grid), dim3(256), k1args, (size_t)32768,
+          if (hipLaunchKernel(k1f, dim3(grid), dim3(k1_nth), k1args, (size_t)32768,
                               (hipStream_t)stream) != hipSuccess)
             return RAD_E_DEVICE;
         }

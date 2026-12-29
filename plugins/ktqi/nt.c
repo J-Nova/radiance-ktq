@@ -140,7 +140,7 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
  *   KTQI_T2_CHUNK_MB       (16..224, default 192): T2 decoded weight chunk bytes (lower e.g. 32 saves 160 MiB VRAM for KV)
  *   KTQI_T2_MODE           (0|1|2|3|auto|k1|k2|legacy, default auto): f16 prefill mode for M >= 129
  *   KTQI_T2_GROUP          (0..128, default 0=auto): T2 M-block swizzle group size (auto targets <= 512 rows and <= 24 MiB activations)
- *   KTQI_T2_BM             (64|128|auto, default auto): T2 M-tile height (auto selects 128 for T >= 512)
+ *   KTQI_T2_BM             (64|128|256|auto, default auto): T2 M-tile height (legacy auto: 128 for T >= 512; K1 auto: 256 for T >= 1024)
  *   KTQI_F16_BM128         (0..1, default 1): BM=128 (NPW=1, MT=8) F16 nt_pass for T = 65..128 on ksn<=1 or K<=3072
  *   KTQI_ALDS_MIN_ROWS     (2..17, default 9): min rows for coalesced ALDS staging on MT=1 PREP (17 disables MT=1 ALDS)
  * The test pin KTQI_PIN_KSPLIT takes precedence over env overrides and forces n slices (1: off). The partial sums take
@@ -199,6 +199,7 @@ static int ks_parse_t2_bm(void) {
     if (!s || !*s || strcmp(s, "auto") == 0) return 0;
     if (strcmp(s, "64") == 0) return 64;
     if (strcmp(s, "128") == 0) return 128;
+    if (strcmp(s, "256") == 0) return 256;
     return 0;
 }
 
@@ -340,6 +341,15 @@ int ktqi_t2_bm_for(int64_t T, int N, int K) {
     const int ov = __atomic_load_n(&g_t2_bm, __ATOMIC_RELAXED);
     if (ov == 64 || ov == 128) return ov;
     return T >= 512 ? 128 : 64;
+}
+
+int ktqi_k1_bm_for(int64_t T) {
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    const int64_t pin = ktqi_pins[KTQI_PIN_T2_BM];
+    if (pin == 128 || pin == 256) return (int)pin;
+    const int ov = __atomic_load_n(&g_t2_bm, __ATOMIC_RELAXED);
+    if (ov == 128 || ov == 256) return ov;
+    return T >= 1024 ? 256 : 128;
 }
 
 int ktqi_f16_bm128_on(void) {

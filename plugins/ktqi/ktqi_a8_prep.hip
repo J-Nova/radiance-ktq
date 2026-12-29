@@ -321,6 +321,59 @@ static __device__ __forceinline__ float aq_gain_at(const void* g, size_t idx, in
   return f32 ? ((const float*)g)[idx] : aq_bf2f(((const unsigned short*)g)[idx]);
 }
 
+static __device__ __forceinline__ void aq_load_gain4(const void* g, size_t base, int f32, bool vec,
+                                                     float (&out)[4]) {
+  if (f32 && vec) {
+    const float4 gv = *(const float4*)((const float*)g + base);
+    out[0] = gv.x; out[1] = gv.y; out[2] = gv.z; out[3] = gv.w;
+  } else if (!f32 && vec) {
+    const v2u gv = *(const v2u*)((const unsigned short*)g + base);
+    out[0] = aq_bf2f((unsigned short)(gv[0] & 0xFFFFu));
+    out[1] = aq_bf2f((unsigned short)(gv[0] >> 16));
+    out[2] = aq_bf2f((unsigned short)(gv[1] & 0xFFFFu));
+    out[3] = aq_bf2f((unsigned short)(gv[1] >> 16));
+  } else {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[j] = aq_gain_at(g, base + (size_t)j, f32);
+  }
+}
+
+// Coalesced v2u (64-bit) load of 4 consecutive 256-strided bf16 slices for a wave (base + k*256 + lane, k=0..3),
+// keeping exact per-lane element order for 0-ULP RMSNorm sum-of-squares parity. Caller guarantees wave-uniform
+// bounds and 8-byte alignment of p + base.
+static __device__ __forceinline__ void aq_load4_u16_vec(const unsigned short* p, size_t base,
+                                                        int lane, unsigned short (&out)[4]) {
+  const int grp = lane >> 3;
+  const int sub = lane & 7;
+  const v2u v = *(const v2u*)(p + base + (size_t)grp * 256u + (size_t)sub * 4u);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int src = (k << 3) | (lane >> 2);
+    const unsigned d0 = __shfl(v[0], src, WAVE32);
+    const unsigned d1 = __shfl(v[1], src, WAVE32);
+    const unsigned dw = (lane & 2) ? d1 : d0;
+    out[k] = (unsigned short)(dw >> (16 * (lane & 1)));
+  }
+}
+
+// Coalesced float4 load of 4 consecutive 256-strided f32 slices for a wave, preserving per-lane ownership.
+static __device__ __forceinline__ void aq_load4_f32_vec(const float* p, size_t base,
+                                                        int lane, float (&out)[4]) {
+  const int grp = lane >> 3;
+  const int sub = lane & 7;
+  const float4 v = *(const float4*)(p + base + (size_t)grp * 256u + (size_t)sub * 4u);
+  const float a[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int src = (k << 3) | (lane >> 2);
+    const float f0 = __shfl(a[0], src, WAVE32);
+    const float f1 = __shfl(a[1], src, WAVE32);
+    const float f2 = __shfl(a[2], src, WAVE32);
+    const float f3 = __shfl(a[3], src, WAVE32);
+    out[k] = (lane & 2) ? ((lane & 1) ? f3 : f2) : ((lane & 1) ? f1 : f0);
+  }
+}
+
 template <bool SANDWICH>
 static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a, uint32_t gx, uint32_t gy) {
   constexpr int kSwCacheMaxK = 8192;
@@ -334,6 +387,8 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
   const uint32_t by = lin / gx;
   if (row >= a.M) return;   /* padded grid steps past the gfx1201 2048-wave cliff */
   const bool cache_sw = SANDWICH && (a.K <= kSwCacheMaxK);
+  const bool g_vec = (((uintptr_t)a.g & (a.g_f32 ? 15u : 7u)) == 0u);
+  [[maybe_unused]] const bool gp_vec = !a.gp || (((uintptr_t)a.gp & (a.gp_f32 ? 15u : 7u)) == 0u);
   const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
   const unsigned short* const rr = a.res ? (const unsigned short*)a.res + (size_t)row * a.res_pitch : nullptr;
   float s1 = 1.0f;
@@ -342,30 +397,37 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
     if (a.scl) scl_f = a.scl_f32 ? *(const float*)a.scl : aq_bf2f(*(const unsigned short*)a.scl);
     if (a.gp) {
       float ss1 = 0.0f;
-      unsigned i = threadIdx.x;
       const unsigned n = (unsigned)a.K;
+      auto sumsq_r = [&](const unsigned short* src_r) {
+        unsigned i0 = 0u;
+        for (; i0 + 8u * 256u <= n; i0 += 8u * 256u) {
+          unsigned short h0[4], h1[4];
+          aq_load4_u16_vec(src_r, (size_t)i0 + (size_t)wave * 32u, lane, h0);
+          aq_load4_u16_vec(src_r, (size_t)i0 + 4u * 256u + (size_t)wave * 32u, lane, h1);
+#pragma unroll
+          for (int k = 0; k < 4; ++k) { const float v = aq_bf2f(h0[k]); ss1 += v * v; }
+#pragma unroll
+          for (int k = 0; k < 4; ++k) { const float v = aq_bf2f(h1[k]); ss1 += v * v; }
+        }
+        for (; i0 + 4u * 256u <= n; i0 += 4u * 256u) {
+          unsigned short h0[4];
+          aq_load4_u16_vec(src_r, (size_t)i0 + (size_t)wave * 32u, lane, h0);
+#pragma unroll
+          for (int k = 0; k < 4; ++k) { const float v = aq_bf2f(h0[k]); ss1 += v * v; }
+        }
+        for (unsigned i = i0 + (unsigned)threadIdx.x; i < n; i += 256u) {
+          const float v = aq_bf2f(src_r[i]);
+          ss1 += v * v;
+        }
+      };
       if (cache_sw) {
         const unsigned ng = n / 4u;
         for (unsigned q = threadIdx.x; q < ng; q += 256u)
           *(v2u*)(s_sw + 4u * q) = *(const v2u*)(rr + 4u * q);
         lds_barrier();
-        for (; i + 7 * 256 < n; i += 8 * 256) {
-          float v[8];
-#pragma unroll
-          for (int k = 0; k < 8; ++k) v[k] = aq_bf2f(s_sw[i + k * 256]);
-#pragma unroll
-          for (int k = 0; k < 8; ++k) ss1 += v[k] * v[k];
-        }
-        for (; i < n; i += 256) { const float v = aq_bf2f(s_sw[i]); ss1 += v * v; }
+        sumsq_r(s_sw);
       } else {
-        for (; i + 7 * 256 < n; i += 8 * 256) {
-          float v[8];
-#pragma unroll
-          for (int k = 0; k < 8; ++k) v[k] = aq_bf2f(rr[i + k * 256]);
-#pragma unroll
-          for (int k = 0; k < 8; ++k) ss1 += v[k] * v[k];
-        }
-        for (; i < n; i += 256) { const float v = aq_bf2f(rr[i]); ss1 += v * v; }
+        sumsq_r(rr);
       }
       ss1 = ktqi_wave_sum_f32(ss1);
       if (lane == 0) lds[wave] = ss1;
@@ -396,27 +458,12 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
     if constexpr (SANDWICH) {
       if (cache_sw) {
         const unsigned ng = n / 4u;
-        const bool gp_vec = !a.gp || (((uintptr_t)a.gp & (a.gp_f32 ? 15u : 7u)) == 0u);
         for (unsigned q = threadIdx.x; q < ng; q += 256u) {
           const size_t base = (size_t)q * 4u;
           const v2u xv4 = *(const v2u*)(xr + base);
           const v2u rv4 = a.gp ? *(const v2u*)(s_sw + base) : *(const v2u*)(rr + base);
           float gp4[4];
-          if (a.gp) {
-            if (a.gp_f32 && gp_vec) {
-              const float4 gv = *(const float4*)((const float*)a.gp + base);
-              gp4[0] = gv.x; gp4[1] = gv.y; gp4[2] = gv.z; gp4[3] = gv.w;
-            } else if (!a.gp_f32 && gp_vec) {
-              const v2u gv = *(const v2u*)((const unsigned short*)a.gp + base);
-              gp4[0] = aq_bf2f((unsigned short)(gv[0] & 0xFFFFu));
-              gp4[1] = aq_bf2f((unsigned short)(gv[0] >> 16));
-              gp4[2] = aq_bf2f((unsigned short)(gv[1] & 0xFFFFu));
-              gp4[3] = aq_bf2f((unsigned short)(gv[1] >> 16));
-            } else {
-#pragma unroll
-              for (int j = 0; j < 4; j++) gp4[j] = aq_gain_at(a.gp, base + j, a.gp_f32);
-            }
-          }
+          if (a.gp) aq_load_gain4(a.gp, base, a.gp_f32, gp_vec, gp4);
           unsigned short cv[4];
 #pragma unroll
           for (int j = 0; j < 4; j++) {
@@ -431,26 +478,58 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
           *(v2u*)(s_sw + base) = aq_pack4(cv);
         }
         lds_barrier();
-        for (; i + 7 * 256 < n; i += 8 * 256) {
-          float v[8];
+        unsigned i0 = 0u;
+        for (; i0 + 8u * 256u <= n; i0 += 8u * 256u) {
+          unsigned short h0[4], h1[4];
+          aq_load4_u16_vec(s_sw, (size_t)i0 + (size_t)wave * 32u, lane, h0);
+          aq_load4_u16_vec(s_sw, (size_t)i0 + 4u * 256u + (size_t)wave * 32u, lane, h1);
 #pragma unroll
-          for (int k = 0; k < 8; ++k) v[k] = aq_bf2f(s_sw[i + k * 256]);
+          for (int k = 0; k < 4; ++k) { const float v = aq_bf2f(h0[k]); ss += v * v; }
 #pragma unroll
-          for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+          for (int k = 0; k < 4; ++k) { const float v = aq_bf2f(h1[k]); ss += v * v; }
         }
-        for (; i < n; i += 256) { const float v = aq_bf2f(s_sw[i]); ss += v * v; }
-      } else {
-        for (; i + 3 * 256 < n; i += 4 * 256) {
-          float v[4];
+        for (; i0 + 4u * 256u <= n; i0 += 4u * 256u) {
+          unsigned short h0[4];
+          aq_load4_u16_vec(s_sw, (size_t)i0 + (size_t)wave * 32u, lane, h0);
 #pragma unroll
-          for (int k = 0; k < 4; ++k) {
-            const size_t idx = (size_t)(i + k * 256);
-            v[k] = aq_bf2f(sw_comb(xr[idx], rr[idx], idx));
+          for (int k = 0; k < 4; ++k) { const float v = aq_bf2f(h0[k]); ss += v * v; }
+        }
+        for (i = i0 + (unsigned)threadIdx.x; i < n; i += 256u) {
+          const float v = aq_bf2f(s_sw[i]);
+          ss += v * v;
+        }
+      } else {
+        unsigned i0 = 0u;
+        for (; i0 + 4u * 256u <= n; i0 += 4u * 256u) {
+          const size_t base = (size_t)i0 + (size_t)wave * 32u;
+          unsigned short xh[4], rh[4];
+          aq_load4_u16_vec(xr, base, lane, xh);
+          aq_load4_u16_vec(rr, base, lane, rh);
+          float gp4[4];
+          if (a.gp) {
+            if (a.gp_f32 && gp_vec) {
+              aq_load4_f32_vec((const float*)a.gp, base, lane, gp4);
+            } else if (!a.gp_f32 && gp_vec) {
+              unsigned short gph[4];
+              aq_load4_u16_vec((const unsigned short*)a.gp, base, lane, gph);
+#pragma unroll
+              for (int k = 0; k < 4; ++k) gp4[k] = aq_bf2f(gph[k]);
+            } else {
+#pragma unroll
+              for (int k = 0; k < 4; ++k) gp4[k] = aq_gain_at(a.gp, (size_t)(i0 + threadIdx.x + k * 256u), a.gp_f32);
+            }
           }
 #pragma unroll
-          for (int k = 0; k < 4; ++k) ss += v[k] * v[k];
+          for (int k = 0; k < 4; ++k) {
+            unsigned short bh = rh[k];
+            if (a.gp) bh = aq_f2bf(aq_bf2f(rh[k]) * s1 * (gp4[k] + a.wadd));
+            unsigned short cv = aq_add(xh[k], bh);
+            if (a.scl) cv = aq_f2bf(aq_bf2f(cv) * scl_f);
+            const float v = aq_bf2f(cv);
+            ss += v * v;
+          }
         }
-        for (; i < n; i += 256) {
+        for (i = i0 + (unsigned)threadIdx.x; i < n; i += 256u) {
           const float v = aq_bf2f(sw_comb(xr[i], rr[i], i));
           ss += v * v;
         }
@@ -498,12 +577,18 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
       } else {
         xv = *(const v2u*)(xr + c);
         const v2u rv = *(const v2u*)(rr + c);
+        float gp4[4];
+        if (a.gp) aq_load_gain4(a.gp, c, a.gp_f32, gp_vec, gp4);
         unsigned short sv[4];
 #pragma unroll
         for (int j = 0; j < 4; j++) {
           const unsigned short xh = (unsigned short)(xv[j >> 1] >> (16 * (j & 1)));
           const unsigned short rh = (unsigned short)(rv[j >> 1] >> (16 * (j & 1)));
-          sv[j] = sw_comb(xh, rh, c + j);
+          unsigned short bh = rh;
+          if (a.gp) bh = aq_f2bf(aq_bf2f(rh) * s1 * (gp4[j] + a.wadd));
+          unsigned short v = aq_add(xh, bh);
+          if (a.scl) v = aq_f2bf(aq_bf2f(v) * scl_f);
+          sv[j] = v;
         }
         xv = aq_pack4(sv);
       }
@@ -524,27 +609,11 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
       }
     }
     unsigned short hv[4];
-    const bool g_vec = (((uintptr_t)a.g & (a.g_f32 ? 15u : 7u)) == 0u);
-    if (a.g_f32 && g_vec) {
-      const float4 gv = *(const float4*)((const float*)a.g + c);
-      const float gf[4] = {gv.x, gv.y, gv.z, gv.w};
+    float gf[4];
+    aq_load_gain4(a.g, c, a.g_f32, g_vec, gf);
 #pragma unroll
-      for (int j = 0; j < 4; j++)
-        hv[j] = aq_f2bf(aq_bf2f((unsigned short)(xv[j >> 1] >> (16 * (j & 1)))) * sc * (gf[j] + a.wadd));
-    } else if (!a.g_f32 && g_vec) {
-      const v2u gv = *(const v2u*)((const unsigned short*)a.g + c);
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const float g = aq_bf2f((unsigned short)(gv[j >> 1] >> (16 * (j & 1))));
-        hv[j] = aq_f2bf(aq_bf2f((unsigned short)(xv[j >> 1] >> (16 * (j & 1)))) * sc * (g + a.wadd));
-      }
-    } else {
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const float g = aq_gain_at(a.g, c + j, a.g_f32);
-        hv[j] = aq_f2bf(aq_bf2f((unsigned short)(xv[j >> 1] >> (16 * (j & 1)))) * sc * (g + a.wadd));
-      }
-    }
+    for (int j = 0; j < 4; j++)
+      hv[j] = aq_f2bf(aq_bf2f((unsigned short)(xv[j >> 1] >> (16 * (j & 1)))) * sc * (gf[j] + a.wadd));
     const v2u x = aq_pack4(hv);
     if (a.h && !late && w0) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
     if (a.psplit) aq_plane(a, x, row, kb, lane, false, pi);
@@ -573,10 +642,7 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
           const int q = q0 + 256 * j;
           if (q >= ng) break;
           sv[j] = *(const v2u*)(s_sw + 4 * q);
-          if (hr)
-#pragma unroll
-            for (int e = 0; e < 4; e++)
-              gv[j][e] = aq_gain_at(a.g, (size_t)(4 * q + e), a.g_f32);
+          if (hr) aq_load_gain4(a.g, (size_t)(4 * q), a.g_f32, g_vec, gv[j]);
         }
 #pragma unroll
         for (int j = 0; j < 8; j++) {
@@ -604,14 +670,8 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
         if (q >= ng) break;
         xv[j] = *(const v2u*)(xr + 4 * q);
         rv[j] = *(const v2u*)(rr + 4 * q);
-        if (a.gp)
-#pragma unroll
-          for (int e = 0; e < 4; e++)
-            gpv[j][e] = aq_gain_at(a.gp, (size_t)(4 * q + e), a.gp_f32);
-        if (hr)
-#pragma unroll
-          for (int e = 0; e < 4; e++)
-            gv[j][e] = aq_gain_at(a.g, (size_t)(4 * q + e), a.g_f32);
+        if (a.gp) aq_load_gain4(a.gp, (size_t)(4 * q), a.gp_f32, gp_vec, gpv[j]);
+        if (hr) aq_load_gain4(a.g, (size_t)(4 * q), a.g_f32, g_vec, gv[j]);
       }
 #pragma unroll
       for (int j = 0; j < 4; j++) {
