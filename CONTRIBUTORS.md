@@ -27,6 +27,7 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 - **[@jintakhan](https://codeberg.org/jintakhan)**: Reported the 3D operand shape refusal in `libr4d_nemochonk` `nemo_verify_had_quant_i8g128` (`had_quant_act_i8g` with `bf16[64, 24, 128]` on Qwen3.8-Flash-Next, Issue #404).
 - **[@krisf](https://codeberg.org/krisf)**: Hy4-flash X-07 `i8` latent KV cache ABI 46 row-sizing report and diagnosis (Issue #4).
 - **[@phrost](https://git.stilldeadco.de/phrost)**: Reported, isolated across all 64 prompt-length residues, and provided a complete reproducer and root-cause analysis for the NemoChonk GDP prefill `prompt_tokens % 64 == 43` (`Lc == 1`) state corruption bug (Issue #637, fixed in PR #641).
+- **`xza.nomad`**: Flagged the `prefill-span: 8` vs `max-num-batched-tokens: 4096` mismatch and redundant `checkpoint-dtype: bf16` entries in the NemoChonk example configs (PR #699).
 
 ## Upstream and Ecosystem Foundations
 

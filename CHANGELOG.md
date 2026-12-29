@@ -2,6 +2,71 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.14.0-r0.7.16 (2026-12-29)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.14.0` (Plugin ABI 54):** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
+
+### Highlights
+
+- **Full model accuracy out of the box on long prompts:** Restores lossless prompt processing by default so every model matches its published quality without extra settings, and sets all multi-card example configs to exact lossless card-to-card communication. Users who want faster long prompts on dense models can opt in to a cleaner, higher-accuracy fast mode or apply it only to feed-forward layers while keeping attention exact.
+- **Faster multi-user serving and smoother response times:** Improves concurrent serving speed and reduces response jitter across Muse Glimmer, NemoChonk-Nano, Qwen 4, Gemma 4, and Bailing models, while hardening RDNA 4 GPU execution stability across all active model families.
+- **Zero GPU register spills across all 11 kernel plugins:** Eliminates the last remaining register spills on Hy4.1-Flash, making every shipped RDNA 4 kernel plugin completely spill-free and scratch-free.
+- **Cleaner NemoChonk serving presets and KTQuant model catalog:** Removes redundant checkpoint settings and aligns prompt chunk spans across NemoChonk example configs, and adds an automated KTQuant Hugging Face model catalog for upgrade tooling.
+
+### Added
+
+- **Automated KTQuant Hugging Face model catalog (PR #692):**
+  - Added `tools/generate_model_catalog.py` to generate `model-catalog.json` strictly from the `ktquant` Hugging Face organization for upgrade tooling.
+- **Selective `:ffn` prefill mode for `RADIANCE_KTQ_PREFILL` (PR #709, Closes #700):**
+  - Added the optional `:ffn` suffix to `RADIANCE_KTQ_PREFILL` (for example `i8g128:ffn` or `fp8g128:ffn`) in `common/ktq_arch/ktq_dense_op.h` so users can keep attention projections in lossless `f16` while accelerating FFN prefill across all 11 KTQ architecture plugins.
+
+### Performance
+
+- **Fused per-128-K scaled INT8 prefill for `cub` weights (PR #709, Closes #700):**
+  - Replaced the lossy fixed-grid `clip=3.50` INT8 prefill path (`a8_launch`) for `cub` weights with fused per-row per-128-K dynamically scaled INT8 (`fp8_launch` with `i8=1`) using packed-FP16 weight quantization (`i8_pack4_f16`, `KTQI_I8W_FP16_MAX_INV=32768.0f`, exact FP32 fallback), lifted the `M >= 4096` fused-kernel ban, extended `waves_per_eu(6, 6)` across `NW=2/3`, preloaded `ws` vectors before `i=0`, and hoisted `neg_bias` into an SGPR.
+  - Live TP2 `wikitext-2-raw-v1/test` KLD (`287,883` positions, Muse Glimmer 1.5 30B `m595`, `230 W`, `bf16` KV, `tp-wire: exact`): default `off` (`f16`) `0.001212` mean / `0.000375` median / `98.585%` top-1 (`181 s`); opt-in `i8g128:ffn` `0.001486` mean / `0.000471` median / `98.415%` top-1 (`149 s`, `+21.5%` wall speedup, cuts `54.4%` of old `r0.7.15` KLD overhead); opt-in `i8g128` `0.001587` mean / `0.000509` median / `98.347%` top-1 (`143 s`, `+26.6%` wall speedup) vs old `r0.7.15` `clip=3.50` `0.001813` mean / `0.000596` median / `98.226%` top-1 (`135 s`).
+- **3.41x faster `ktqi_rerank` via strip-pair cones and padded LDS (PR #701, Closes #698):**
+  - Accelerated `ktqi_rerank` with all-M cone grouping, bank-conflict-free padded `w_lds`, rate-sized VMEM loads, and strip-pair parallelism (`3.41x` faster on live Muse Glimmer rerank shapes, 0-ULP parity).
+- **Zero-spill `libr4d_hy4flash` `ar_ihc_junction` (PR #705, Closes #691):**
+  - Eliminated all 16 SGPR/scratch spills across `ar_ihc_junction` 2-rank and 4-rank kernels in `libr4d_hy4flash`, bringing all `11/11` OOT kernel binaries to `0` spills and `0` private scratch (and `libr4d_hy4flash.so` `radisa` warnings down to `0`).
+- **RDNA 4 LDS, VGPR, and 1D-grid optimizations across six kernel libraries (PRs #702, #703, #704, #706, #707, #708; Closes #688, #689, #690, #693, #696, #697):**
+  - `ktqi` (`PR #702`): Flattened 2D grids in `ktqi_rerank` `rr_score`, `ktqi_aq_rmsnorm`, and `embed_ktqi` to eliminate `gfx12` `ttmp7` overhead.
+  - `libr4d_museglimmer` (`PR #707`): Capped `muse_attn_wmma` VGPRs `<= 192` for `gfx1201` CWSR safety and flattened 2D/3D attention grids.
+  - `libr4d_nemochonk` (`PR #704`): Capped 4-wave sparse MQA and GDP anchor VGPRs `<= 192` and flattened GDP 2D/3D grids (`+3.4%` at `c=4`, `+2.7%` at `c=8` in live TP2 BetterBench).
+  - `libr4d_qwen4moe` (`PR #703`): Fitted `qsa_score_h16_wmma` into 16/32 KiB LDS cliffs, capped VGPRs `<= 192`, and flattened 2D grids.
+  - `libr4d_bailing` (`PR #706`): Fitted `router_sigmoid_group_scatter_kernel` into 16 KiB LDS and flattened the router 2D grid.
+  - `libr4d_gemma4` (`PR #708`): Flattened 2D/3D attention grids across `g4_attn_wmma`, `flash_prefill`, `h512_prefill`, and `merge`.
+
+### Fixed
+
+- **Restored lossless `f16` default for `RADIANCE_KTQ_PREFILL` and exact wire defaults (commit `fe009822`, PR #709, Closes #700):**
+  - Reverted `RADIANCE_KTQ_PREFILL` default from `i8g128` back to `off` (`f16`) in `common/ktq_arch/ktq_dense_op.h` and kept `cub` decode/verify (`M <= 128`) in exact `f16` even when `int8-verify` is active, preventing silent KLD inflation on high-bit `cub` dense models.
+- **Standardized `tp-wire: exact`, removed `checkpoint-dtype: bf16`, and aligned `prefill-span: 2` on NemoChonk examples (PR #699):**
+  - Switched all multi-card example configs (including `-fast` profiles) to `tp-wire: exact` with `wht6` documented as opt-in, dropped redundant `checkpoint-dtype: bf16` from all 7 NemoChonk examples, and aligned `prefill-span: 2` with `max-num-batched-tokens: 4096`.
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.14.0` SDK (Plugin ABI 54, `gfx1201`, `/opt/rocm-repeatable` LLVM 24 `RAD_HIP_VOPD_REPEATABLE=ON`):**
+  - `24/24` shipped OOT plugins + `59/59` (`100%`) `ctest -L host` suites + `104/104` Python tool tests pass; `tools/lint_repo.py --privacy` and `tools/validate_ci_configs.py` (`29` examples, `3` workflows, `28` recipes) clean; `rad-info --plugins` (`24/24` OOT plugins loaded, `0` errors) and `rad-schemas` (`32` shared ops vs `libr4d.so`, `0` disagree).
+  - `tools/spill_audit_oot.py --check --check-scratch`: **`6,993/6,993` kernels across all `11/11` OOT kernel binaries with `0` spills and `0` private scratch** (`3,404` `ktqi.so`, `441` `ktqi_heph.so`, `993` `libr4d_nemochonk.so`, `616` `libr4d_gemma4.so`, `543` `libr4d_hy4flash.so`, `410` `libr4d_qwen4moe.so`, `266` `libr4d_museglimmer.so`, `244` `libr4d_deepseek41.so`, `48` `libr4d_bailing.so`, `18` `libr4d_ricursive.so`, `10` `libr4d_qwen4_prefill.so`).
+  - `tools/chain_scalar_audit_oot.py --check`: `3,373` chained kernels, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire.
+  - `tools/radisa_audit_oot.py`: full 11-binary `gfx1201` suite (`7,185` kernels, `31,755,325/31,755,325` instructions decoded, `0` errors, `0` incomplete; `10/11` binaries `0` warnings, leaving only `4` pre-existing advisory LLVM 24 `[REVIEW]` notices on unmodified `libr4d_nemochonk.so`).
+- **Live RDNA 4 (`gfx1201`) GPU suites and BetterBench `26.12.2.2` verification (`stilldeadcode/radiance:2.14.0`, `R9700`, `230 W`, vendor `temp 1.0`, `tp-wire: exact`, default `f16` prefill):**
+  - `19/19` (`100%`) `ctest -L gpu` suites pass (`1,274.8s`).
+  - Muse Glimmer 1.5 30B `v2.3 m545` TP1 (`256K`, `i8` KV, `draft-verify: traversal`, `0` errors): `111.7 tok/s` combined decode (`TTFT p50 213 ms`, `update p99 46.3 ms`), `c=1/2/4/8` `103.2 / 174.8 / 225.8 / 263.3 tok/s` (`+6.4% / +9.8% / +2.9%` at `c=1..4` vs `r0.7.13`), `2K..64K` lossless `f16` prefill `2,356 / 2,488 / 2,452 / 2,345 / 2,134 tok/s`.
+  - Muse Glimmer 1.5 30B `v2.3 m545` TP2 (`1M`, `i8` KV, `tp-wire: exact`, `draft-verify: traversal`, `0` errors): `179.9 tok/s` combined decode (`TTFT p50 134 ms`, `update p99 28.9 ms`), `c=1/2/4/8` `163.0 / 273.1 / 369.5 / 393.0 tok/s`, `2K..64K` lossless `f16` prefill `3,603 / 3,967 / 4,092 / 3,999 / 3,790 tok/s`.
+  - NemoChonk-Nano-95B `m382` (HEPH) TP2 (`1M`, `fp8` KV, `mtp-kv-fp8: true`, `tp-wire: exact`, `prefill-span: 2`, `draft-verify: traversal`, `draft-depth: adaptive`, `0` faults / `0` errors): `305.7 tok/s` combined decode (`TTFT p50 38 ms`, `update p99 9.8 ms`), `c=1/2/4/8` `293.2 / 442.3 / 619.3 / 822.4 tok/s` (`+3.4%` at `c=4`, `+2.7%` at `c=8` vs `r0.7.15`), `2K..64K` prefill `11,433 / 13,417 / 13,870 / 13,879 / 13,730 tok/s`.
+  - Gemma 4 31B Wave 3 `m575` TP2 (`256K`, `i8` KV, `tp-wire: exact`, `draft-window: adaptive`, `0` errors): `148.8 tok/s` combined decode (`TTFT p50 102 ms`, `update p99 31.1 ms`), `c=1/2/4/8` `136.1 / 239.0 / 371.8 / 491.2 tok/s`, `2K..64K` lossless `f16` prefill `2,186 / 2,657 / 2,557 / 2,375 / 2,041 tok/s`.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.14.0`):**
+  - Verified on `radiance-ktq-2.14.0-r0.7.16-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- `xza.nomad`: Flagged the `prefill-span: 8` vs `max-num-batched-tokens: 4096` mismatch and redundant `checkpoint-dtype: bf16` entries in the NemoChonk example configs (PR #699).
+- [@keptn42](https://git.stilldeadco.de/keptn42): Restored lossless `f16` default prefill, replaced `cub` fixed-grid `clip=3.50` INT8 with fused per-128-K scaled INT8, and added opt-in `:ffn` prefill mode (PR #709, Closes #700); shipped eight RDNA 4 kernel optimizations across `ktqi`, `libr4d_hy4flash`, `libr4d_museglimmer`, `libr4d_nemochonk`, `libr4d_qwen4moe`, `libr4d_bailing`, and `libr4d_gemma4` eliminating all remaining spills and `ttmp7` 2D/3D grids (PRs #701-#708, Closes #688-#691, #693, #696-#698); standardized `tp-wire: exact` and NemoChonk example configs (PR #699); added the automated KTQuant Hugging Face model catalog (PR #692); verified full host/GPU CTests, ISA/spill/chain/schema audits, and four live `v2.14.0` BetterBenches; and packaged `ktq-2.14.0-r0.7.16`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.14.0-r0.7.15...ktq-2.14.0-r0.7.16
+
 ## ktq-2.14.0-r0.7.15 (2026-12-29)
 
 > **Radiance v2.14.0 (Plugin ABI 54) release:** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Upgrade your Radiance image to `stilldeadcode/radiance:2.14.0` together with this plugin tarball. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
