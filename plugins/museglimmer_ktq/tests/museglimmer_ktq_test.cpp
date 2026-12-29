@@ -2969,7 +2969,7 @@ void test_qkv_norm_rope_kv_store_fallback() {
             b.undeclared.insert("muse_qk_norm_rope_kv");
             b.undeclared.insert("muse_rope_table");
             RadBuildCtx ctx = build_ctx(0, world);
-            ctx.max_tok = 1024;
+            ctx.max_tok = 2048;
             ctx.max_spec = 15;
             ctx.kv_dtype = kv_dt;
             ctx.tp_wire_lossy = 0;
@@ -2993,13 +2993,13 @@ void test_qkv_norm_rope_kv_store_fallback() {
             }
             assert(n_rot_layers == 6 && n_nope_layers == 2);
 
-            for (int T : { 1, 16, 1024 }) {
-                if (world == 1 && T == 1024) continue;
+            for (int T : { 1, 16, 2048 }) {
+                if (world == 1 && T == 2048) continue;
                 auto pk = (T >= 1024) ? kit(b, {}, { T }) : kit(b, { T }, {});
                 auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
                 assert(passes.size() == 1 && passes[0]->step_fail.empty());
                 assert(report_lint(lint_step(b, view(passes))) == 0);
-                const int want_qkv = (world == 2 && T == 1024) ? 2 * (kLayers - 1) + 1 : kLayers;
+                const int want_qkv = (world == 2 && T == 2048) ? 2 * (kLayers - 1) + 1 : kLayers;
                 assert(count_issued(b, *passes[0], "qkv_norm_rope_kv_store") == want_qkv);
                 assert(count_issued(b, *passes[0], "muse_qk_norm_rope_kv") == 0);
                 assert(count_issued(b, *passes[0], "rope") == 0);
