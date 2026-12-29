@@ -81,26 +81,32 @@ void nemo_ple_conv_w4_bf16_kernel(
     const int32_t*  __restrict__ nacc,
     uint16_t*       __restrict__ y,
     uint32_t n, uint32_t xld, uint32_t rld, uint32_t yld, uint32_t wld,
-    long long cs_slot, long long cs_ch, long long cs_tok, long long state_len)
+    long long cs_slot, long long cs_ch, long long cs_tok, long long state_len,
+    uint32_t tb)
 {
     if constexpr (CH::on) r4d_chain_wait();
 
-    const uint32_t s = blockIdx.z;
-    const uint32_t cb = (n / 4u + kPcThr - 1u) / kPcThr;
+    const uint32_t cb   = (n / 4u + kPcThr - 1u) / kPcThr;
+    const uint32_t lin  = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t cbtb = cb * tb;
+    const uint32_t s    = lin / cbtb;
+    const uint32_t rem  = lin - s * cbtb;
+    const uint32_t by   = rem / cb;
+    const uint32_t cblk = rem - by * cb;
     const int32_t bos  = cu[s];
     const int32_t slen = cu[s + 1] - bos;
-    const int32_t t0   = (int32_t)(blockIdx.y * (uint32_t)BT);
+    const int32_t t0   = (int32_t)(by * (uint32_t)BT);
     const int32_t t1   = (t0 + BT < slen) ? (t0 + BT) : slen;
     const int32_t slot = sidx ? sidx[s] : (int32_t)s;
     const long long off = nacc ? ((long long)nacc[s] - 1LL) : 0LL;
     const bool seq_ok = !(slen <= 0 || t0 >= slen || slot < 0 ||
                           (cs && (off < 0 || off + 3LL > state_len)));
 
-    if (seq_ok) {
+    if (seq_ok && cblk < cb) {
         const bool warm = cs && (!hini || hini[s] != 0);
-        for (uint32_t cblk = blockIdx.x; cblk < cb; cblk += gridDim.x) {
+        {
             const uint32_t c4 = (cblk * kPcThr + threadIdx.x) * 4u;
-            if (c4 >= n) continue;
+            if (c4 < n) {
 
             /* 4 channels x 4 taps into registers once; unpacked below, behind the loads of the rows in front of the tile, so that all leave in one trip to memory. */
             uint2 wq[4];
@@ -214,7 +220,7 @@ void nemo_ple_conv_w4_bf16_kernel(
                 for (; t + AHEAD <= t1; t += AHEAD) rows(std::integral_constant<int, AHEAD>{});
             for (; t < t1; ++t) rows(std::integral_constant<int, 1>{});
 
-            if (dst && blockIdx.y == 0u) {
+            if (dst && by == 0u) {
                 if (nacc) {
                     uint16_t keep0[4], keep1[4];
 #pragma unroll
@@ -247,6 +253,7 @@ void nemo_ple_conv_w4_bf16_kernel(
                         dst[(size_t)k * (size_t)cs_ch + 2u * (size_t)cs_tok] = k2[k];
                     }
                 }
+            }
             }
         }
     }
@@ -337,13 +344,15 @@ extern "C" int r4d_rad_nemo_ple_conv_w4_bf16(const RadArgs* a, RadStream s) {
     const long long bt = tall ? kPcBTLong : kPcBT;
     const uint32_t cb = (uint32_t)((n / 4 + kPcThr - 1) / kPcThr);
     const uint32_t tb = (uint32_t)((T + bt - 1) / bt);
+    const long long gtot = (long long)cb * (long long)tb * N;
+    if (gtot < 1 || gtot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
     const bool has_res = resid && resid->data;
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
     const hipStream_t st = (hipStream_t)s;
 
 #define NEMO_PC_EMIT_T(R_, CH_, BT_, AH_, ON_)                                                                      \
     R4D_EMIT(st, (nemo_ple_conv_w4_bf16_kernel<R_, CH_, BT_, AH_, ON_>),                                          \
-             dim3(cb, tb, (uint32_t)N), dim3(kPcThr), 0,                                           \
+             dim3((uint32_t)gtot), dim3(kPcThr), 0,                                                \
              (const uint16_t*)x->data, (const uint16_t*)w->data,                                   \
              have_cs ? (uint16_t*)cs->data : nullptr,                                              \
              (const int32_t*)cu->data,                                                             \
@@ -353,7 +362,7 @@ extern "C" int r4d_rad_nemo_ple_conv_w4_bf16(const RadArgs* a, RadStream s) {
              (nacc && nacc->data) ? (const int32_t*)nacc->data : nullptr,                          \
              (uint16_t*)y->data,                                                                   \
              (uint32_t)n, (uint32_t)xld, (uint32_t)rld, (uint32_t)yld, (uint32_t)wld,              \
-             cs_slot, cs_ch, cs_tok, state_len)
+             cs_slot, cs_ch, cs_tok, state_len, tb)
 #define NEMO_PC_EMIT(R_, CH_) (once ? NEMO_PC_EMIT_T(R_, CH_, kPcBTLong, kPcAhead, true) : tall ? NEMO_PC_EMIT_T(R_, CH_, kPcBTLong, kPcAhead, false) : NEMO_PC_EMIT_T(R_, CH_, kPcBT, 1, false))
 
     if (has_res) return ch ? NEMO_PC_EMIT(true, r4dchain)  : NEMO_PC_EMIT(true, R4dUnchained);

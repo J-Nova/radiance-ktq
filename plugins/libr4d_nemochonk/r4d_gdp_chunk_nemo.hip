@@ -1010,7 +1010,10 @@ template <int HN>
 __global__ __launch_bounds__(256)
 void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
     __shared__ PrepSmem sm;
-    nemo_gdp_prep_body<HN>(sm, (int)blockIdx.x, (int)blockIdx.y, (int)threadIdx.x, g, sc);
+    const int lin = (int)__builtin_amdgcn_readfirstlane(blockIdx.x);
+    const int by  = lin % g.H;
+    const int bx  = lin / g.H;
+    nemo_gdp_prep_body<HN>(sm, bx, by, (int)threadIdx.x, g, sc);
 }
 
 template <int HN>
@@ -1090,16 +1093,22 @@ static_assert(sizeof(ScanSmem16<3>) <= 43520, "ScanSmem16<3> must fit three WGs 
 static_assert(sizeof(ScanSmem16<4>) <= 43520, "ScanSmem16<4> must fit three WGs per 128 KB WGP");
 
 template <int HN>
-__global__ __launch_bounds__(256) R4D_WAVES(HN >= 3 ? 6 : 4)
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_gdp_scan_v16_kernel(NemoGdpChunkArgs g, GdpScr sc) {
-    __shared__ ScanSmem16<HN> sm;
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    auto& sm = *reinterpret_cast<ScanSmem16<HN>*>(sm_raw);
     constexpr bool kFourBar = ScanSmem16<HN>::kFourBar;
     constexpr int  kPt0K    = ScanSmem16<HN>::kPt0K;
     constexpr int  kPt0P    = ScanSmem16<HN>::kPt0P;
     constexpr int  kQhRows  = ScanSmem16<HN>::kQhRows;
     constexpr int  kMaxQ    = (kGcl + HN - 1) / HN;
     const char* const sbase = (const char*)&sm;
-    const int h = (int)blockIdx.x, sl = (int)blockIdx.y, s = (int)blockIdx.z;
+    const int lin = (int)__builtin_amdgcn_readfirstlane(blockIdx.x);
+    const int nsl = g.V / kGvs16;
+    const int h   = lin % g.H;
+    const int rem = lin / g.H;
+    const int sl  = rem % nsl;
+    const int s   = rem / nsl;
     const int tid = (int)threadIdx.x, w = tid >> 5, lane = tid & 31, lo = lane & 15, hi = lane >> 4;
     const int b0 = g.cu[s], e0 = g.cu[s + 1];
     if (e0 <= b0 || g.iw < 1) return;
@@ -1468,16 +1477,22 @@ void nemo_gdp_scan_v16_kernel(NemoGdpChunkArgs g, GdpScr sc) {
  * H=5). Masks lo < 8 on state/v loads and stores, zero-initializes lo >= 8 in St, and masks hi == 0
  * on output stores (where M=8*hi+r carries the 8 active value rows of the slice). */
 template <int HN>
-__global__ __launch_bounds__(256) R4D_WAVES(6)
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_gdp_scan_v8_kernel(NemoGdpChunkArgs g, GdpScr sc) {
     static_assert(HN == 3, "nemo_gdp_scan_v8_kernel specializes HN == 3");
-    __shared__ ScanSmem16<3> sm;
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    auto& sm = *reinterpret_cast<ScanSmem16<3>*>(sm_raw);
     constexpr int kPt0K   = ScanSmem16<3>::kPt0K;
     constexpr int kPt0P   = ScanSmem16<3>::kPt0P;
     constexpr int kQhRows = ScanSmem16<3>::kQhRows;
     constexpr int kMaxQ   = (kGcl + 3 - 1) / 3;
     const char* const sbase = (const char*)&sm;
-    const int h = (int)blockIdx.x, sl = (int)blockIdx.y, s = (int)blockIdx.z;
+    const int lin = (int)__builtin_amdgcn_readfirstlane(blockIdx.x);
+    const int nsl = g.V / kGvs8;
+    const int h   = lin % g.H;
+    const int rem = lin / g.H;
+    const int sl  = rem % nsl;
+    const int s   = rem / nsl;
     const int tid = (int)threadIdx.x, w = tid >> 5, lane = tid & 31, lo = lane & 15, hi = lane >> 4;
     const int b0 = g.cu[s], e0 = g.cu[s + 1];
     if (e0 <= b0 || g.iw < 1) return;
@@ -1972,35 +1987,43 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
         const int nb = (int)((T * 3 + kGcl - 1) / kGcl), part = nb <= kGpartsShort ? kGpartShort : kGpart, parts = (nb + part / 2) / part;
         auto at = [&](int i) { return (int)((long long)nb * min(i, parts) / parts); };
         if (parts > 1) {
-            rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<3>), dim3(r4d_cliff_rows((unsigned)at(1), (unsigned)H, 8u), (unsigned)H), dim3(256), 0, g, sc);
+            const long long prep1 = (long long)r4d_cliff_rows((unsigned)at(1), (unsigned)H, 8u) * H;
+            if (prep1 < 1 || prep1 > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+            rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<3>), dim3((uint32_t)prep1), dim3(256), 0, g, sc);
             for (int i = 0; i + 1 < parts && rc == RAD_OK; ++i)
                 rc = R4D_EMIT(stream, nemo_gdp_scan3_prep_kernel, dim3(r4d_cliff_rows((unsigned)(pairs + (at(i + 2) - at(i + 1)) * (H / 2)), 1u, 16u)), dim3(512), 0, g, sc, at(i), at(i + 1), at(i + 2));
-            return rc != RAD_OK ? rc : R4D_EMIT(stream, (nemo_gdp_scan3_kernel<1, 2>), dim3((unsigned)H, (unsigned)(V / (2 * kGvs16)), 1u), dim3(512), 0, g, sc, at(parts - 1), nb);
+            return rc != RAD_OK ? rc : R4D_EMIT(stream, (nemo_gdp_scan3_kernel<1, 2>), dim3((uint32_t)pairs), dim3(512), (uint32_t)sizeof(ScanSmem3<2>), g, sc, at(parts - 1), nb);
         }
     }
+    const long long prep_tot = (long long)nblk_launch * H;
+    if (prep_tot < 1 || prep_tot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
     if (n == 3)
-        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<3>), dim3(nblk_launch, (unsigned)H), dim3(256), 0, g, sc);
+        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<3>), dim3((uint32_t)prep_tot), dim3(256), 0, g, sc);
     else if (n == 2)
-        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<2>), dim3(nblk_launch, (unsigned)H), dim3(256), 0, g, sc);
+        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<2>), dim3((uint32_t)prep_tot), dim3(256), 0, g, sc);
     else
-        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<4>), dim3(nblk_launch, (unsigned)H), dim3(256), 0, g, sc);
+        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<4>), dim3((uint32_t)prep_tot), dim3(256), 0, g, sc);
     if (rc != RAD_OK) return rc;
 
     if (use_gvs8) {
-        const dim3 grid8((unsigned)H, (unsigned)(V / kGvs8), (unsigned)N);
-        return R4D_EMIT(stream, (nemo_gdp_scan_v8_kernel<3>), grid8, dim3(256), 0, g, sc);
+        const long long g8tot = H * (V / kGvs8) * N;
+        if (g8tot < 1 || g8tot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+        return R4D_EMIT(stream, (nemo_gdp_scan_v8_kernel<3>), dim3((uint32_t)g8tot), dim3(256), (uint32_t)sizeof(ScanSmem16<3>), g, sc);
     }
 
-    const dim3 grid16((unsigned)H, (unsigned)(V / kGvs16), (unsigned)N);
+    const long long slices = H * (V / kGvs16) * N;
+    if (slices < 1 || slices > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid16((uint32_t)slices);
     if (n == 3) {
         /* More slices of 16 rows than the card has WGPs, but not two for each: some WGPs hold two, some one, and the prompt waits for the full ones. Then pairs of slices
          * as one workgroup, which loads and stages what both need once. Fewer slices have a WGP each anyway; more fill the card as they are. */
-        const long long slices = H * (V / kGvs16) * N;
-        if (slices > 32 && slices <= 64)
-            return R4D_EMIT(stream, (nemo_gdp_scan3_kernel<1, 2>), dim3((unsigned)H, (unsigned)(V / (2 * kGvs16)), (unsigned)N), dim3(512), 0, g, sc, 0, 1 << 20);
-        return R4D_EMIT(stream, (nemo_gdp_scan3_kernel<1, 1>), grid16, dim3(256), 0, g, sc, 0, 1 << 20);
+        if (slices > 32 && slices <= 64) {
+            const long long g2tot = H * (V / (2 * kGvs16)) * N;
+            return R4D_EMIT(stream, (nemo_gdp_scan3_kernel<1, 2>), dim3((uint32_t)g2tot), dim3(512), (uint32_t)sizeof(ScanSmem3<2>), g, sc, 0, 1 << 20);
+        }
+        return R4D_EMIT(stream, (nemo_gdp_scan3_kernel<1, 1>), grid16, dim3(256), (uint32_t)sizeof(ScanSmem3<1>), g, sc, 0, 1 << 20);
     }
     if (n == 2)
-        return R4D_EMIT(stream, (nemo_gdp_scan_v16_kernel<2>), grid16, dim3(256), 0, g, sc);
-    return R4D_EMIT(stream, (nemo_gdp_scan_v16_kernel<4>), grid16, dim3(256), 0, g, sc);
+        return R4D_EMIT(stream, (nemo_gdp_scan_v16_kernel<2>), grid16, dim3(256), (uint32_t)sizeof(ScanSmem16<2>), g, sc);
+    return R4D_EMIT(stream, (nemo_gdp_scan_v16_kernel<4>), grid16, dim3(256), (uint32_t)sizeof(ScanSmem16<4>), g, sc);
 }

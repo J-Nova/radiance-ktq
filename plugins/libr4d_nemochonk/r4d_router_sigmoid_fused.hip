@@ -620,7 +620,7 @@ void router_sigmoid_gemm_topk_scatter_kernel(
     extern __shared__ __align__(16) unsigned char srg_smem[];
     float* const red = (float*)srg_smem;
     const uint32_t tid = threadIdx.x, wave = tid / kWave, lane = tid % kWave;
-    const uint32_t groups = gridDim.x * gridDim.y;
+    const uint32_t groups = gridDim.x;
 #if defined(__HIP_DEVICE_COMPILE__)
     asm volatile("" : : "s"(groups));      /* no code: the grid's size lies on an argument line of its own and is asked for here, with the others, not where the last workgroup waits for it */
 #endif
@@ -635,8 +635,11 @@ void router_sigmoid_gemm_topk_scatter_kernel(
 
     const int      SK  = (int)g.sk;
     const uint32_t nti = g.tpb;
-    const uint32_t nt0 = blockIdx.x * g.tpb;
-    const int      m0  = (int)(blockIdx.y * 16u * NB);
+    const uint32_t lin = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t by  = lin / g.nrb;
+    const uint32_t bx  = lin - by * g.nrb;
+    const uint32_t nt0 = bx * g.tpb;
+    const int      m0  = (int)(by * 16u * NB);
     /* a part's sums in LDS: a line of 32 floats for every pair of rows m, m + 8 of a band, without the last band's empty ones */
     const uint32_t lines = 8u * (NB - 1) + min(8u, g.M - (uint32_t)m0 - 16u * (NB - 1));
 
@@ -1319,7 +1322,10 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     g.sk          = (uint32_t)sk;
     g.tpb         = (uint32_t)tpb;
     g.nrb         = (uint32_t)nrb;
-    const dim3 grid((unsigned)nrb, (unsigned)((nb + bands - 1) / bands));
+    const long long gy = (nb + bands - 1) / bands;
+    const long long gtot = nrb * gy;
+    if (gtot < 1 || gtot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)gtot);
 
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     int emit_rc = RAD_OK;
@@ -1428,7 +1434,7 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     }
 
     const bool ch_wmma = chain && (router_chain_unbounded() ||
-                                   ((unsigned)grid.x * (unsigned)grid.y * nwg <= 384u));
+                                   ((unsigned)grid.x * nwg <= 384u));
 #define NEMO_SRG_E(OWN, NWV, NB, WF, CH_)                                                       \
     emit_rc = R4D_EMIT(stream, (router_sigmoid_gemm_topk_scatter_kernel<OWN, NWV, NB, WF, CH_>),\
                        grid, dim3((NWV) * kWave), lds,                                          \

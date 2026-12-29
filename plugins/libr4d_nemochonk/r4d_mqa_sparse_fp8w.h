@@ -55,7 +55,7 @@ __device__ __forceinline__ void split_fp8x4(float x0, float x1, float x2, float 
  * nothing. The largest p is then 2^-kRoom and not 1, and p keeps kRoom bits fewer below it. */
 constexpr float kRoom = 1.0f;
 
-constexpr int kQReg8 = 2;      /* of a query's 16 fragments those in registers (<= 192 VGPR CWSR budget); the others lie in LDS, sq[g - kQReg8][lane] = hi, lo */
+constexpr int kQReg8 = 1;      /* of a query's 16 fragments those in registers (<= 192 VGPR CWSR budget); the others lie in LDS, sq[g - kQReg8][lane] = hi, lo */
 
 /* A head's query as 16 fragments of 16 columns, hi and lo. A lane has columns 32 p + 16 h + 0 .. 15 in fragments 2 p and 2 p + 1: the order in which it loads K, 16 bytes at a time. -> what takes the scaling out again */
 __device__ __forceinline__ float fp8_query(const uint16_t* qp, int lane, int h, fp8frag (&qh)[kQReg8], fp8frag (&ql)[kQReg8], uint32_t (*sq)[32][4]) {
@@ -122,20 +122,20 @@ __device__ __forceinline__ void mqa_step_16keys_fp8w(const MqaArgs& a, int raw, 
         sp = kv + ox + 2 * kD;
     }
     const r4d_f32x4 sc = *(__attribute__((address_space(1))) const r4d_f32x4*)(sp + so);
-    r4d_u32x4 k[8];
-#pragma unroll
-    for (int p = 0; p < 8; ++p) k[p] = *(__attribute__((address_space(1))) const r4d_u32x4*)(kp + ko + 32 * p);
-    sched_barrier();
 
-    constexpr int kV = 8;       /* loads of V in flight */
+    constexpr int kV = 2;       /* loads of V in flight (keeps VGPRs <= 192 with 0 spills) */
     v8s tr[kV];
     v8f s[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {       /* columns 0 .. 127, 128 .. 255: a K scale each */
+        r4d_u32x4 k[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) k[p] = *(__attribute__((address_space(1))) const r4d_u32x4*)(kp + ko + 32 * (4 * i + p));
+        sched_barrier();
         s[i] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
         for (int g = 8 * i; g < 8 * i + 8; ++g) {
-            const r4d_u32x4 w = k[g >> 1];
+            const r4d_u32x4 w = k[(g - 8 * i) >> 1];
             const fp8frag kf = { (int)w[(g & 1) * 2], (int)w[(g & 1) * 2 + 1] };
             fp8frag q0, q1;
             if (g < kQReg8) {
@@ -149,9 +149,11 @@ __device__ __forceinline__ void mqa_step_16keys_fp8w(const MqaArgs& a, int raw, 
         }
         s[i] = wmma_exec_guard(s[i]);
         sched_barrier();
+        if (i == 1) {
 #pragma unroll
-        for (int p = i * kV / 2; p < (i + 1) * kV / 2; ++p) tr[p] = load_tr_b128((const void*)(vp + vo_ + 32 * p));       /* into registers K has left */
-        sched_barrier();
+            for (int p = 0; p < kV; ++p) tr[p] = load_tr_b128((const void*)(vp + vo_ + 32 * p));
+            sched_barrier();
+        }
     }
 
     /* a key counts by p times its larger V scale vm: log2 vm goes into the logit, and what E4M3 has to hold is at most 1 whatever the scales are; p itself, for the sum, is that over vm */
