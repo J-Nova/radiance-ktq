@@ -601,7 +601,7 @@ int fetch(ktq::Source* s, const std::string& name, const char* dtype,
  *
  *   blk.*.ffn_down.weight    ktqi src=$LEVEL_DIR codebook=mad
  *
- * IMPORTS a trellis written by the KTQ quantizer (ktq-tooling: exllamav3's
+ * IMPORTS a trellis written by the KTQ quantizer (exllamav3's
  * layout, one level per directory, fractional K included) or by exllamav3 into the ktqi encoding
  * (include/ktqi_encoding.h). Nothing is quantised. The rate comes from the trellis' last
  * dimension, 16 K = m (even, 2..128; a stacked weight's parts must agree; rate= checks it when

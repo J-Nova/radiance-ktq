@@ -83,8 +83,6 @@ bash tools/gpu_gate_oot.sh --suite full --build-dir build-hip --home <radiance-h
   --cards 0 --tp 1 --work-dir <work-dir>
 ```
 
-For microbenchmarks, BetterBench `c1..c8` + KL runs, and A/B regression comparison (`eval/bench_oot.py` and `eval/bench_compare.py`), use [`ktquant/ktq-tooling`](https://git.stilldeadco.de/ktquant/ktq-tooling).
-
 On multi-GPU hosts, pass explicit device indices and matching `--tp` (for example `--cards 0,1 --tp 2` and optional `--cpuset-cpus 0-7`).
 On shared multi-tenant hosts, pass `--lock-cmd <script>` and `--lock-names <csv>` where `<script>` supports `status`, `OWNER=<user> <script> acquire <name> "<reason>"`, and `OWNER=<user> <script> release <name>`.
 
