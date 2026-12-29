@@ -31,7 +31,7 @@
 
 namespace {
 
-#define G4_LM_WAVES(n) __attribute__((amdgpu_waves_per_eu((n), (n))))
+#define G4_LM_MIN_WAVES(n) __attribute__((amdgpu_waves_per_eu((n))))
 
 constexpr uint32_t kLmWave    = 32u;
 constexpr uint32_t kLmWaves   = 8u;
@@ -189,8 +189,11 @@ __global__ __launch_bounds__(kLmThreads) void g4_lm_mvm_kernel(G4LogitsArgs P) {
 /* ================================================================== M >= 3 BF16 WMMA tile */
 
 constexpr uint32_t g4_lm_fkb_rule(uint32_t mt) { return mt <= 2u ? 2u : 1u; }
-constexpr uint32_t g4_lm_waves_rule(uint32_t mt, uint32_t fkb) {
-    return fkb == 2u ? 6u : mt >= 4u ? 6u : mt == 3u ? 7u : mt == 2u ? 9u : 10u;
+constexpr uint32_t g4_lm_min_waves(uint32_t mt, uint32_t fkb) {
+    return (fkb == 1u && mt == 1u) ? 10u : (fkb == 1u && mt == 2u) ? 9u : 8u;
+}
+constexpr uint32_t g4_lm_lds_bytes(uint32_t fkb, uint32_t mh) {
+    return (kLmWaves * 16u / mh) * (fkb * kLmBlock);
 }
 
 template <uint32_t MT, uint32_t FKB, uint32_t MH = 1u>
@@ -202,7 +205,8 @@ __device__ __forceinline__ void g4_lm_wmma_body(G4LogitsArgs P) {
     constexpr bool     kPre    = MT <= 3u;
     constexpr bool     kPreW   = (MT == 1u && FKB == 2u && MH == 1u);
 
-    __shared__ __align__(16) uint8_t s_w[kRows * kFK];
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    uint8_t* const s_w = sm_raw;
 
     const uint32_t tid  = (uint32_t)threadIdx.x;
     const uint32_t lane = tid & (kLmWave - 1u);
@@ -263,7 +267,8 @@ __device__ __forceinline__ void g4_lm_wmma_body(G4LogitsArgs P) {
                 st(0u, wp0); st(1u, wp1); st(2u, wp2); st(3u, wp3);
                 st(4u, wp4); st(5u, wp5); st(6u, wp6); st(7u, wp7);
             } else {
-#pragma unroll MT >= 4 ? 2 : (MT >= 3 ? 4 : 8)
+                constexpr uint32_t kUnrollW = (MT >= 4u || (MT >= 2u && FKB >= 2u)) ? 2u : 4u;
+#pragma unroll kUnrollW
                 for (uint32_t i = 0u; i < kWIters; ++i) {
                     const uint32_t u   = tid + i * kLmThreads;
                     const uint32_t r   = u / (kFK / 16u);
@@ -328,7 +333,8 @@ __device__ __forceinline__ void g4_lm_wmma_body(G4LogitsArgs P) {
                     lm_f8v part[MT];
 #pragma unroll
                     for (uint32_t t = 0u; t < MT; ++t) part[t] = (lm_f8v)(0.0f);
-#pragma unroll MT >= 4 ? 2 : 4
+                    constexpr uint32_t kUnrollKs = (MT >= 4u) ? 1u : ((MT >= 2u && FKB >= 2u) ? 2u : 4u);
+#pragma unroll kUnrollKs
                     for (uint32_t ks = 0u; ks < kLmBlock; ks += 16u) {
                         const uint32_t kf = sb * kLmBlock + ks;
                         [[maybe_unused]] lm_s8v ac[kPre ? MT : 1];
@@ -375,7 +381,7 @@ __device__ __forceinline__ void g4_lm_wmma_body(G4LogitsArgs P) {
 }
 
 template <uint32_t MT, uint32_t FKB, uint32_t MH, class CH>
-__global__ __launch_bounds__(kLmThreads) G4_LM_WAVES(g4_lm_waves_rule(MT, FKB))
+__global__ __launch_bounds__(kLmThreads) G4_LM_MIN_WAVES(g4_lm_min_waves(MT, FKB))
 void g4_lm_wmma_kernel(G4LogitsArgs P) {
     if constexpr (CH::on) r4d_chain_wait();
     g4_lm_wmma_body<MT, FKB, MH>(P);
@@ -453,16 +459,14 @@ extern "C" int r4d_rad_g4_logits_gemm_i8(const RadArgs* a, RadStream stream) {
         ka.m_real = (uint32_t)Mc;
 
         if (Mc > 64) {
-            uint32_t fkb = g4_lm_fkb_rule(4u);
-            while (fkb > 1u && (cols % (fkb * kLmBlock)) != 0u) fkb >>= 1;
+            constexpr uint32_t fkb = g4_lm_fkb_rule(4u);
+            static_assert(fkb == 1u, "MH=2 pass uses FKB=1");
             const uint32_t per    = kLmWaves * 16u / 2u;
             const uint32_t raw_b  = std::min<uint32_t>(4096u, (rows + per - 1u) / per);
             const uint32_t blocks = r4d_cliff_rows(raw_b, 1u, kLmWaves);
-            const int rc = (fkb == 2u)
-                ? R4D_EMIT(stream, (g4_lm_wmma_kernel<4u, 2u, 2u, R4dUnchained>),
-                           dim3(blocks), dim3(kLmThreads), 0, ka)
-                : R4D_EMIT(stream, (g4_lm_wmma_kernel<4u, 1u, 2u, R4dUnchained>),
-                           dim3(blocks), dim3(kLmThreads), 0, ka);
+            const uint32_t lds_b  = g4_lm_lds_bytes(1u, 2u);
+            const int rc = R4D_EMIT(stream, (g4_lm_wmma_kernel<4u, 1u, 2u, R4dUnchained>),
+                                    dim3(blocks), dim3(kLmThreads), lds_b, ka);
             if (rc != RAD_OK) return rc;
             continue;
         }
@@ -481,15 +485,15 @@ extern "C" int r4d_rad_g4_logits_gemm_i8(const RadArgs* a, RadStream stream) {
 #define G4_EMIT_LMW(MTV, FKV)                                                                 \
     rc = ch_run                                                                               \
         ? R4D_EMIT(stream, (g4_lm_wmma_kernel<MTV, FKV, 1u, r4dchain>),                       \
-                   dim3(blocks), dim3(kLmThreads), 0, ka)                                     \
+                   dim3(blocks), dim3(kLmThreads), g4_lm_lds_bytes(FKV, 1u), ka)              \
         : R4D_EMIT(stream, (g4_lm_wmma_kernel<MTV, FKV, 1u, R4dUnchained>),                   \
-                   dim3(blocks), dim3(kLmThreads), 0, ka)
+                   dim3(blocks), dim3(kLmThreads), g4_lm_lds_bytes(FKV, 1u), ka)
 #define G4_DISP_LMW(MTV) do { if (fkb == 2u) G4_EMIT_LMW(MTV, 2u); else G4_EMIT_LMW(MTV, 1u); } while (0)
         switch (mt) {
             case 1u: G4_DISP_LMW(1u); break;
             case 2u: G4_DISP_LMW(2u); break;
-            case 3u: G4_DISP_LMW(3u); break;
-            default: G4_DISP_LMW(4u); break;
+            case 3u: G4_EMIT_LMW(3u, 1u); break;
+            default: G4_EMIT_LMW(4u, 1u); break;
         }
 #undef G4_DISP_LMW
 #undef G4_EMIT_LMW
