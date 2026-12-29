@@ -58,17 +58,22 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int heads, int nb, int nseq, int pages, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+    int heads, int nb, int nseq, int pages, int q_ld, int bk_ld, int bt_ld, int out_ld,
+    uint32_t gx) {
 
     constexpr int kThreads   = KWAVES * kWave;
     constexpr int kBT        = KWAVES * kBPW;
     constexpr int N          = VPL * kWave;
-    constexpr int NPAD       = N + 8;  // +16 B skew: 1-way conflict-free ds_load_b128 for all N in {32..256}
+    constexpr bool kSwiz     = ((VPL & 1) == 0);
+    constexpr int NPAD       = kSwiz ? N : (N + 8);
     constexpr int kWmmaSteps = 2 * VPL;
-    constexpr int kChunk     = ((VPL & 1) == 0) ? 4 : 2;
+    constexpr int kChunk     = 2;
 
-    __shared__ __attribute__((aligned(16))) uint16_t sh_q[KQT * kMaxH * NPAD];
-    __shared__ int sh_seq;
+    union alignas(16) SharedQsa {
+        uint16_t q[KQT * kMaxH * NPAD];
+        int seq;
+    };
+    __shared__ SharedQsa sh;
 
     const int lane = threadIdx.x & (kWave - 1);
     const int wave = threadIdx.x >> 5;
@@ -78,23 +83,26 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
     const uintptr_t bk_addr = (uintptr_t)bk;
     const int kalign = (((bk_addr & 15u) == 0u) && ((bk_ld & 7) == 0)) ? 4
                      : (((bk_addr & 3u) == 0u)  && ((bk_ld & 1) == 0)) ? 2 : 1;
-    const int m0 = (int)blockIdx.y * KQT;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const int bx = (int)(lin % gx);
+    const int by = (int)(lin / gx);
+    const int m0 = by * KQT;
 
     if (nseq <= 0) return;
     const int cu0 = cu[0];
     for (int m = m0 < cu0 ? cu0 : m0; m < m0 + KQT; ) {
-        if (threadIdx.x == 0) sh_seq = -1;
+        if (threadIdx.x == 0) sh.seq = -1;
         lds_barrier();
         for (int i = (int)threadIdx.x; i < nseq; i += kThreads)
-            if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
+            if (m >= cu[i] && m < cu[i + 1]) sh.seq = i;
         lds_barrier();
-        const int seq = sh_seq;
+        const int seq = sh.seq;
         if (seq < 0) return;
         const int mend = cu[seq + 1] < m0 + KQT ? cu[seq + 1] : m0 + KQT;
         const int nq   = mend - m;
 
         const int nbs = nc[seq] < nb ? nc[seq] : nb;
-        const int b0  = (int)blockIdx.x * kBT;
+        const int b0  = bx * kBT;
         if (nbs <= 0 || b0 >= nbs) {
             m = mend;
             if (m < m0 + KQT) lds_barrier();
@@ -102,20 +110,21 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
         }
         const int b1 = (b0 + kBT) < nbs ? (b0 + kBT) : nbs;
 
-        /* Stage nq x 16 x N bf16 query elements in 1-way conflict-free padded LDS (zeroing h >= heads). */
+        /* Stage nq x 16 x N bf16 query elements in 1-way conflict-free LDS (XOR chunk swizzle for even VPL). */
         const int n_rows16 = nq * kMaxH;
         for (int r = wave; r < n_rows16; r += KWAVES) {
             const int mi = r >> 4;
             const int h  = r & 15;
-            uint16_t* sp = sh_q + (size_t)r * NPAD + lane * VPL;
+            const int sw = kSwiz ? ((h & 7) << 3) : 0;
+            uint16_t* row_sp = sh.q + (size_t)r * NPAD;
             if (h < heads) {
                 const uint16_t* qp = (const uint16_t*)q + (size_t)(m + mi) * q_ld
                                    + (size_t)h * N + lane * VPL;
 #pragma unroll
-                for (int j = 0; j < VPL; ++j) sp[j] = qp[j];
+                for (int j = 0; j < VPL; ++j) row_sp[(lane * VPL + j) ^ sw] = qp[j];
             } else {
 #pragma unroll
-                for (int j = 0; j < VPL; ++j) sp[j] = 0u;
+                for (int j = 0; j < VPL; ++j) row_sp[(lane * VPL + j) ^ sw] = 0u;
             }
         }
         lds_barrier();
@@ -131,7 +140,8 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
         for (int mi = 0; mi < KQT; ++mi)
             acc[mi] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-#pragma unroll
+        const int csw = kSwiz ? ((col & 7) << 3) : 0;
+#pragma unroll 1
         for (int kc = 0; kc < kWmmaSteps; kc += kChunk) {
             uint4 br[kChunk];
 #pragma unroll
@@ -149,11 +159,10 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
                 const v8bf fb = qsa_u4_to_v8bf(br[s]);
 #pragma unroll
                 for (int mi = 0; mi < KQT; ++mi) {
-                    if (mi < nq) {
-                        const uint4 qa = *(const uint4*)(sh_q + (size_t)(mi * kMaxH + col) * NPAD
-                                                       + (kc + s) * 16 + 8 * hh);
-                        acc[mi] = mma(qsa_u4_to_v8bf(qa), fb, acc[mi]);
-                    }
+                    const int mi_safe = (mi < nq) ? mi : 0;
+                    const uint4 qa = *(const uint4*)(sh.q + (size_t)(mi_safe * kMaxH + col) * NPAD
+                                                   + (((kc + s) * 16 + 8 * hh) ^ csw));
+                    acc[mi] = mma(qsa_u4_to_v8bf(qa), fb, acc[mi]);
                 }
             }
         }
@@ -186,15 +195,26 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
     }
 }
 
+constexpr int qsa_max_wpe(int vpl, int kqt) {
+    const int npad = ((vpl & 1) == 0) ? (vpl * kWave) : (vpl * kWave + 8);
+    const int lds_bytes = kqt * kMaxH * npad * 2;
+    const int wgs_per_wgp = 131072 / lds_bytes;
+    const int wpe = (wgs_per_wgp * kqt) / 4;
+    return wpe > 8 ? 8 : (wpe < 1 ? 1 : wpe);
+}
+
 template <int VPL, int KQT, int KWAVES, class CH>
-__global__ __launch_bounds__(KWAVES * kWave) void qsa_score_h16_wmma_kernel(
+__global__ __launch_bounds__(KWAVES * kWave)
+__attribute__((amdgpu_waves_per_eu(qsa_max_wpe(VPL, KQT), qsa_max_wpe(VPL, KQT))))
+void qsa_score_h16_wmma_kernel(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int heads, int nb, int nseq, int pages, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+    int heads, int nb, int nseq, int pages, int q_ld, int bk_ld, int bt_ld, int out_ld,
+    uint32_t gx) {
     if (CH::on) r4d_chain_wait();
     qsa_score_h16_wmma_body<VPL, KQT, KWAVES>(
-        q, bk, bt, cu, nc, out, heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld);
+        q, bk, bt, cu, nc, out, heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld, gx);
     if (CH::on) r4d_chain_done();
 }
 
@@ -214,13 +234,16 @@ int r4d_qsa_score_h16_bf16_emit(long q, long bk, long bt, long cu, long nc, long
     const bool small_m = (M <= 2);
 
 #define RAD_QSA_H16_E(V, KQT_, KW_, CH_)                                                           \
-    emit_rc = R4D_EMIT(stream, (qsa_score_h16_wmma_kernel<V, KQT_, KW_, CH_>),                     \
-                       dim3((unsigned)((nb + (KW_) * kBPW - 1) / ((KW_) * kBPW)),                  \
-                            (unsigned)((M + (KQT_) - 1) / (KQT_))),                                \
-                       dim3((unsigned)((KW_) * kWave)), 0,                                         \
-                       (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk, (const int32_t*)bt,    \
-                       (const int32_t*)cu, (const int32_t*)nc, (float*)out,                        \
-                       heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld)
+    do {                                                                                           \
+        const uint32_t gx_ = (uint32_t)((nb + (KW_) * kBPW - 1) / ((KW_) * kBPW));                 \
+        const uint32_t gy_ = (uint32_t)((M + (KQT_) - 1) / (KQT_));                                \
+        if ((uint64_t)gx_ * (uint64_t)gy_ > 0x7FFFFFFFULL) return R4D_NO(RAD_E_SHAPE);             \
+        emit_rc = R4D_EMIT(stream, (qsa_score_h16_wmma_kernel<V, KQT_, KW_, CH_>),                 \
+                           dim3(gx_ * gy_), dim3((unsigned)((KW_) * kWave)), 0,                    \
+                           (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk,                    \
+                           (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,             \
+                           (float*)out, heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld, gx_);  \
+    } while (0)
 #define RAD_QSA_H16_TIER(V, KQT_, KW_)                                                             \
     do { if (chain) RAD_QSA_H16_E(V, KQT_, KW_, r4dchain); else RAD_QSA_H16_E(V, KQT_, KW_, R4dUnchained); } while (0)
 #define RAD_QSA_H16(V)                                                                             \
