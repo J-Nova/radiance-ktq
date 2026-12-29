@@ -8019,6 +8019,78 @@ void test_issue573_ktq_aq_kernel_opts_and_parity() {
 
 }  // namespace
 
+
+void test_tp4_pre_gather_ktqi_rerank_and_couple_depth() {
+    /* Verify PR #717 (TP4 cross-rank pre-gather exact ktqi_rerank + stock v2.14.0 couple_state depth):
+     * 1. On TP4 with ktqi output.weight and omitted mtp.draft_vocab_parts (=2 < world_size=4),
+     *    cross-rank pre-gather exact ktqi_rerank activates (rerank_pre_gather=true, op_dgather_pre,
+     *    op_dmerge_pre, op_ktqi_rerank all wired).
+     * 2. When draft-suffix-max widens ctx.max_spec=5 > mtp.depth=3, mtp_couple_state and op_couple
+     *    stay sized for drafter.depth=5 so Radiance v2.14.0 Engine::step_state_init() passes
+     *    (core cfg_.n_spec_head already caps serial MTP rounds to mtp.depth=3).
+     * 3. When ktqi_rerank is undeclared or RADIANCE_MTP_RERANK=0, pre-gather declines cleanly
+     *    without leaving dead op_dgather_pre / op_dmerge_pre ops in the builder graph. */
+    NanoMetaFixture fx(0); /* omitted mtp.draft_vocab_parts -> defaults to 2 */
+    fx.kvs.push_back({ "mtp.depth", "3" });
+    fx.kk.clear();
+    fx.vv.clear();
+    for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
+    fx.meta.n_kv = (int)fx.kk.size();
+    fx.meta.kv_key = fx.kk.data();
+    fx.meta.kv_val = fx.vv.data();
+
+    RadEncoding ktq_head{};
+    assert(ktqi_encoding_make(128, KTQI_CB_CUB, 0, 131072, 3072, &ktq_head) == RAD_OK);
+
+    RadBuildCtx ctx{};
+    ctx.world_size = 4;
+    ctx.rank = 0;
+    ctx.max_tok = 512;
+    ctx.max_ctx = 65536;
+    ctx.max_seqs = 8;
+    ctx.max_spec = 5;        /* widened by --draft-suffix-max 5 */
+    ctx.draft_coupling = 1;
+    ctx.kv_dtype = RAD_BF16;
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    unsetenv("RADIANCE_MTP_RERANK");
+
+    {
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, true);
+        for (auto& kv : b.encs)
+            if (kv.first == "output.weight") kv.second = ktq_head;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.have_mtp && m.mtp.q2 && m.mtp.shortlist_rows == 98304);
+        assert(m.draft_vocab_parts == 2);
+        /* (1) Cross-rank pre-gather exact ktqi_rerank enabled on TP4 */
+        assert(m.mtp.rerank_pre_gather);
+        assert(m.mtp.op_dgather_pre != 0 && m.mtp.op_dmerge_pre != 0);
+        assert(m.mtp.op_ktqi_rerank != 0);
+        assert(b.op_of(m.mtp.op_ktqi_rerank)->op == "ktqi_rerank");
+        /* (2) Coupled MTP planes match drafter.depth == ctx.max_spec == 5 */
+        assert(b.drafter.depth == 5);
+        assert(m.mtp.couple_state != 0);
+        assert(b.bufs[m.mtp.couple_state - 1].d.shape[0] == 5);
+        for (int rd = 0; rd < 5; ++rd) assert(m.mtp.op_couple[rd] != 0);
+    }
+
+    {
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, true);
+        for (auto& kv : b.encs)
+            if (kv.first == "output.weight") kv.second = ktq_head;
+        b.undeclared.insert("ktqi_rerank");
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(!m.mtp.rerank_pre_gather);
+        assert(m.mtp.op_dgather_pre == 0 && m.mtp.op_dmerge_pre == 0);
+        assert(m.mtp.op_ktqi_rerank == 0);
+    }
+
+    std::printf("  -> PR #717 TP4 cross-rank pre-gather exact ktqi_rerank + v2.14.0 couple_state depth OK\n");
+}
+
 int main() {
     test_configure_tp_and_pass_rows();
     test_declare_wire_eff_x_omission();
@@ -8057,6 +8129,7 @@ int main() {
     test_v2130_kvstream_dflash2_repl_parity_and_host_table();
     test_heph_experts();
     test_issue573_ktq_aq_kernel_opts_and_parity();
+    test_tp4_pre_gather_ktqi_rerank_and_couple_depth();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

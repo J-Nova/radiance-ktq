@@ -126,6 +126,8 @@ struct Ml5Mtp {
     rad_op op_ktqi_rerank = 0;
     rad_weight ktqi_rr_w[3] = {};
     rad_op op_ids_remap = 0, op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
+    rad_op op_dgather_pre = 0, op_dmerge_pre = 0;
+    bool   rerank_pre_gather = false;
     rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
     mistrallarge5::ImageRows images{}; /* rad_block_vision.h (included first): the image rows (0: none) */
@@ -568,6 +570,9 @@ struct Ml5Mtp {
         w_draft_ids = 0;
         op_ids_remap = 0;
         op_ktqi_rerank = 0;
+        op_dgather_pre = 0;
+        op_dmerge_pre = 0;
+        rerank_pre_gather = false;
         ktqi_rr_w[0] = ktqi_rr_w[1] = ktqi_rr_w[2] = 0;
         sl_head = 0;
         sl_logits = 0;
@@ -706,11 +711,18 @@ struct Ml5Mtp {
                 }
             }
             const char* re_env = std::getenv("RADIANCE_MTP_RERANK");
+            const bool rerank_allowed = !(re_env && re_env[0] == '0' && !re_env[1]);
             const bool parts_ok = sl ? (g.world <= 1)
                                      : ((shortlist_rows == 0) ||
                                         (w.draft_vocab_parts >= g.world &&
                                          (w.draft_vocab_parts % g.world) == 0));
-            if (!sl && shortlist_rows > 0 && !parts_ok && g.rank == 0) {
+            const bool can_pre_gather_ktqi =
+                !sl && shortlist_rows > 0 && !parts_ok && head_is_ktqi && head_sharded &&
+                rerank_allowed && !rad::ktq::ktq_test_pins().rerank_off &&
+                (w.ktq_head->codebook == KTQI_CB_MAD || w.ktq_head->codebook == KTQI_CB_CUB) &&
+                rad_op_declared(b, KTQI_OP_RERANK) && rad_op_declared(b, "all_gather") &&
+                rad_op_declared(b, "row_topk_merge");
+            if (!sl && shortlist_rows > 0 && !parts_ok && !can_pre_gather_ktqi && g.rank == 0) {
                 std::fprintf(stderr,
                              "radiance: nemochonk_ktq: WARNING: mtp.draft_vocab_parts=%lld is "
                              "incompatible with world_size=%d (requires >= world_size and "
@@ -718,18 +730,47 @@ struct Ml5Mtp {
                              "rerank is disabled\n",
                              (long long)w.draft_vocab_parts, g.world);
             }
-            const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]) && parts_ok;
+            const bool want_rerank = rerank_allowed && parts_ok;
             const bool head_dt_ok = (w.head_dtype == RAD_I8 || w.head_dtype == RAD_F8E4M3 ||
                                      w.head_dtype == RAD_BF16);
-            if (want_rerank && head_is_ktqi && (head_sharded || g.world <= 1)) {
+            if ((want_rerank || can_pre_gather_ktqi) && head_is_ktqi && (head_sharded || g.world <= 1)) {
+                if (can_pre_gather_ktqi) {
+                    op_dgather_pre = rw(b, RAD_OP(b, "all_gather",
+                                                  RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                             RAD_RANGE("numel", kCoupleR * 2,
+                                                                       g.max_seqs * kCoupleR * 2),
+                                                             RAD_STR("dtype", "f32"),
+                                                             RAD_INT("row", kCoupleR * 2)),
+                                                  RAD_NOWEIGHTS),
+                                        { dpairs }, { dgath });
+                    op_dmerge_pre = rw(b, RAD_OP(b, "row_topk_merge",
+                                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                            RAD_INT("R", kCoupleR),
+                                                            RAD_INT("world_size", g.world),
+                                                            RAD_STR("dtype", "f32")),
+                                                 RAD_NOWEIGHTS),
+                                       { dgath }, { didx, dval });
+                    if (!op_dgather_pre || !op_dmerge_pre) return RAD_E_INVAL;
+                }
                 const rad_op ro = rad::ktq::decl_ktqi_rerank(b, *w.ktq_head, g, g.max_seqs,
                                                              kCoupleR, head_sharded, ktqi_rr_w);
+                if (can_pre_gather_ktqi && !ro) return RAD_E_INVAL;
                 if (ro) {
                     const rad_buf rd[2] = { hidden, didx };
                     const rad_buf wr[3] = { didx, dval, dpairs };
                     rad_op_reads(b, ro, rd, 2);
                     rad_op_writes(b, ro, wr, head_sharded ? 3 : 2);
                     op_ktqi_rerank = ro;
+                    if (can_pre_gather_ktqi) {
+                        rerank_pre_gather = true;
+                        if (g.rank == 0) {
+                            std::fprintf(stderr,
+                                         "radiance: nemochonk_ktq: mtp.draft_vocab_parts=%lld < "
+                                         "world_size=%d: enabling cross-rank pre-gather exact "
+                                         "ktqi_rerank\n",
+                                         (long long)w.draft_vocab_parts, g.world);
+                        }
+                    }
                 }
             } else if (want_rerank && w.head && head_dt_ok && (head_sharded || g.world <= 1) &&
                        rad_op_declared(b, "logit_rerank")) {
@@ -1102,6 +1143,10 @@ struct Ml5Mtp {
                 const RadOperand v_in  = head_sharded ? brows(dval, L)   : RAD_NONE;
                 const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;
                 RAD_ISSUE_N(c, op_ids_remap, L, RAD_W(w_draft_ids), brows(didx, L), v_in, p_out);
+            }
+            if (rerank_pre_gather) {
+                RAD_ISSUE_N(c, op_dgather_pre, L * kCoupleR * 2, brows(dpairs, L), brows(dgath, L));
+                RAD_ISSUE_N(c, op_dmerge_pre, L, brows(dgath, L), brows(didx, L), brows(dval, L));
             }
             if (op_ktqi_rerank) {
                 const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;
