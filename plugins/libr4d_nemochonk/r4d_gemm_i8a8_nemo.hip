@@ -1514,10 +1514,10 @@ __device__ __forceinline__ void nemo_gemm_8a8_prefill_body(
     uint32_t a_ld, uint32_t sa_ld, uint32_t c_ld)
 {
     static_assert(SB == 128u || SB == 256u, "SB must be 128 or 256");
-    static_assert(PWA == 1u || PWA == 2u, "PWA must be 1 or 2");
+    static_assert(PWA == 1u || PWA == 2u || PWA == 4u, "PWA must be 1, 2, or 4");
     constexpr uint32_t kBM    = PWA * kPfTA * 16u;
     constexpr uint32_t kWaves = kPfWW * PWA;
-    constexpr uint32_t kGrpM  = (PWA == 1u) ? (kPfGrpM * 2u) : kPfGrpM;
+    constexpr uint32_t kGrpM  = (PWA == 4u) ? kPfGrpM : (kPfGrpM * 2u);
     constexpr uint32_t kTPB   = SB / kPfK;
     constexpr uint32_t P      = kPfK + 8u;
     static_assert(kBM * 4u == kWaves * kWave, "four threads stage one activation row");
@@ -1828,12 +1828,31 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_prefill(const RadArgs* a, RadStream stream
 
     constexpr uint32_t kBM1  = 1u * kPfTA * 16u;
     constexpr uint32_t kBM2  = 2u * kPfTA * 16u;
+    constexpr uint32_t kBM4  = 4u * kPfTA * 16u;
+    const uint32_t m4_blks   = ((uint32_t)M + kBM4 - 1u) / kBM4;
     const uint32_t m2_blks   = ((uint32_t)M + kBM2 - 1u) / kBM2;
     const uint32_t n_blks    = (uint32_t)N / kPfBN;
-    const bool small_grid    = (m2_blks * n_blks < 96u);
     const hipStream_t st     = (hipStream_t)stream;
 
-    if (small_grid) {
+    if (m4_blks * n_blks >= 96u) {
+        const dim3 grid(r4d_cliff_rows(m4_blks * n_blks, 1u, kPfWW * 4u), 1u, 1u);
+        if (grp == 256) {
+            return R4D_EMIT(st, (nemo_gemm_8a8_prefill_kernel<256u, 4u>), grid,
+                            dim3(kPfWW * 4u * kWave), 0, (const uint8_t*)at->data,
+                            (const float*)as->data, (const uint8_t*)wt->data,
+                            (const uint16_t*)ws->data, (uint16_t*)yt->data,
+                            (uint32_t)M, (uint32_t)K, (uint32_t)N,
+                            (uint32_t)ap, (uint32_t)asp, (uint32_t)yp);
+        }
+        return R4D_EMIT(st, (nemo_gemm_8a8_prefill_kernel<128u, 4u>), grid,
+                        dim3(kPfWW * 4u * kWave), 0, (const uint8_t*)at->data,
+                        (const float*)as->data, (const uint8_t*)wt->data,
+                        (const uint16_t*)ws->data, (uint16_t*)yt->data,
+                        (uint32_t)M, (uint32_t)K, (uint32_t)N,
+                        (uint32_t)ap, (uint32_t)asp, (uint32_t)yp);
+    }
+
+    if (m2_blks * n_blks < 96u) {
         const uint32_t m1_blks = ((uint32_t)M + kBM1 - 1u) / kBM1;
         const dim3 grid(r4d_cliff_rows(m1_blks * n_blks, 1u, kPfWW), 1u, 1u);
         if (grp == 256) {
