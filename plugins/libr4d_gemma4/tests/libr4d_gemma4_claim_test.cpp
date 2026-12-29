@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
     const int ns = sc_count();
     const int nk = k_count();
     assert(ns == 16);
-    assert(nk == 61);  /* 56 base + 5 _host twins */
+    assert(nk == 67);  /* 62 base + 5 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
         }
     }
     assert(n_coll == 10);
-    assert(n_attn_scratch == 36);
+    assert(n_attn_scratch == 42);
     assert(p2p_ar.size() == 5 && host_ar.size() == 5);
     for (const auto& kv : p2p_ar) {
         const auto it = host_ar.find(kv.first + "_host");
@@ -371,6 +371,18 @@ int main(int argc, char** argv) {
         const RadKernelInfo* ht = by_name["g4_attn_qrow_tree_h512_gqa16_i8"];
         assert(ht->opd_shape(pa, 11, 8, &d) == RAD_OK && d.dtype == RAD_I32 && d.rank == 1 && d.shape[0] == 8);
 
+        /* Verify h256 gqa=2 windowed attention rows (paged, qrow, qrow_tree x bf16/i8). */
+        for (const char* nm : { "g4_attn_paged_h256_gqa2w_bf16", "g4_attn_paged_h256_gqa2w_i8",
+                                "g4_attn_qrow_h256_gqa2w_bf16",  "g4_attn_qrow_h256_gqa2w_i8",
+                                "g4_attn_qrow_tree_h256_gqa2w_bf16", "g4_attn_qrow_tree_h256_gqa2w_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && k->priority == R4D_PRIO_G4_ATTN_DEC);
+            const RadConstraint* cg = find_constraint(k, "gqa");
+            const RadConstraint* ch = find_constraint(k, "head_dim");
+            const RadConstraint* cw = find_constraint(k, "window");
+            assert(cg && cg->ival == 2 && ch && ch->ival == 256 && cw && cw->ival == 1);
+        }
+
         /* Verify g4_ar_sandwich_rmsnorm_rot ktqi.f16.vec suh layout hooks and shapes. */
         const RadKernelInfo* ar_rot = by_name["g4_ar_sandwich_rmsnorm_rot_2rank_bf16"];
         assert(ar_rot != nullptr && ar_rot->layout != nullptr &&
@@ -403,6 +415,6 @@ int main(int argc, char** argv) {
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_gemma4_claim_test (13 schemas, 56 chained kernels [51+5 host], 10 collectives [abi=2])\n");
+    std::printf("PASS libr4d_gemma4_claim_test (16 schemas, 67 chained kernels [62+5 host], 10 collectives [abi=2])\n");
     return 0;
 }

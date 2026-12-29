@@ -187,9 +187,10 @@ void test_container_declares_ktqi_ops() {
     assert(count_prefix(b, "gelu_mul_quant") == 0);
     assert(count_op(b, "gelu_mul") == 12);
     assert(count_op(b, "logits_gemm") == 1);   /* the head stays stock */
-    /* Multi-suh single-read f16 rotation: 12 attn_q/k[/v] + 12 stacked ffn_gate_up = 24 sites,
-     * plus 23 sandwich ops (12 gu + 11 qkv; declare_plain reuses primary op when aq_norm_pre=0) = 47. */
-    assert(count_op(b, "ktqi_nt_prep") == 47);
+    /* Multi-suh single-read f16 rotation: 12 attn_q/k[/v] + 12 stacked ffn_gate_up + 12 prep_down
+     * (gelu_mul, 1 plane, T >= 129) = 36 sites, plus 23 sandwich ops (12 gu + 11 qkv;
+     * declare_plain reuses primary op when aq_norm_pre=0) = 59. */
+    assert(count_op(b, "ktqi_nt_prep") == 59);
 
     std::set<std::string> seen;
     for (const auto& op : b.ops) {
@@ -326,7 +327,7 @@ void test_overlap_slices_write_the_bf16_row() {
     RadBuildCtx ctx = build_ctx(0, 2);
     ctx.max_tok = 4096;   /* past two slices of the overlap */
     assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
-    const int64_t T = 2048;
+    const int64_t T = 4096;
     std::vector<int32_t> pos((size_t)T);
     for (int64_t i = 0; i < T; ++i) pos[(size_t)i] = (int32_t)i;
     const int32_t out[1] = { (int32_t)(T - 1) };
@@ -3302,7 +3303,7 @@ void test_issue_199_fva3_and_int8_verify() {
         assert(gemma4_ktq::g_model[0].fv_kv_only);
         assert(gemma4_ktq::g_model[0].fv_on);
 
-        const int64_t T = world == 1 ? 64 : 2048;
+        const int64_t T = world == 1 ? 64 : 4096;
         std::vector<int32_t> pos((size_t)T);
         for (int64_t i = 0; i < T; ++i) pos[(size_t)i] = (int32_t)i;
 
@@ -3857,16 +3858,21 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
             RadBuildCtx ctx = build_ctx(0, 1);
             ctx.max_tok = 512;
             assert(gemma4_ktq::declare(&b, &fmeta, &ctx) == RAD_OK);
-            assert(count_op(b, "ktqi_nt_prep") == 47);
-            int p3 = 0, p2 = 0;
+            assert(count_op(b, "ktqi_nt_prep") == 59);
+            int p3 = 0, p2 = 0, p1 = 0;
             for (const auto& op : b.ops) {
                 if (op.op != "ktqi_nt_prep") continue;
                 if (param_i(op, "post") == 1) continue;
                 if (param_i(op, "planes") == 3) ++p3;
                 else if (param_i(op, "planes") == 2) ++p2;
+                else if (param_i(op, "planes") == 1) {
+                    assert(param_s(op, "pre") == "gelu_mul");
+                    ++p1;
+                }
             }
-            /* 10 sliding attn_q/k/v (3p) + 2 global attn_q/k (2p) + 12 stacked ffn_gate_up (2p). */
-            assert(p3 == 10 && p2 == 14);
+            /* 10 sliding attn_q/k/v (3p) + 2 global attn_q/k (2p) + 12 stacked ffn_gate_up (2p)
+             * + 12 ffn_down gelu_mul (1p, T >= 129). */
+            assert(p3 == 10 && p2 == 14 && p1 == 12);
             gemma4_ktq::fv_test_off() = true;
             for (int T : { 1, 8, 64 }) {
                 RadBatch bt = T <= 8 ? decode_batch() : prefill_batch();
@@ -3924,7 +3930,7 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
             RadBuildCtx ctx = build_ctx(0, 1);
             ctx.max_tok = 512;
             assert(gemma4_ktq::declare(&bmx, &mx, &ctx) == RAD_OK);
-            assert(count_op(bmx, "ktqi_nt_prep") == 47);
+            assert(count_op(bmx, "ktqi_nt_prep") == 59);
             for (int l = 0; l < 12; ++l) {
                 if (rad::arch::is_full_attention(l, 6)) continue;
                 const auto& lay = gemma4_ktq::g_model[0].layers[(size_t)l];
@@ -3968,15 +3974,17 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
         unsetenv("RADIANCE_G4_WHT6_OVERLAP");
         assert(gemma4_ktq::g_model[0].overlap);
 
-        /* T = 2048 runs trunk_overlap with lane-1 wht6 (exact=0, overlap=1) all_reduce. */
+        /* T = 2048 runs trunk_overlap with RADIANCE_G4_PREFILL_PIPE=1 (lane-1 wht6 all_reduce). */
         std::vector<int32_t> pos2k(2048);
         for (int i = 0; i < 2048; ++i) pos2k[(size_t)i] = i;
         const int32_t out1[1] = { 2047 };
         RadBatch ov{};
         ov.phase = RAD_PHASE_PREFILL; ov.n_tok = 2048; ov.n_seq = 1; ov.max_q_len = 2048;
         ov.max_ctx_len = 2048; ov.positions = pos2k.data(); ov.n_out = 1; ov.out_ids = out1;
+        setenv("RADIANCE_G4_PREFILL_PIPE", "1", 1);
         RadCtx cov; cov.b = &b; cov.rank = 0; cov.world = 2; cov.batch = &ov;
         gemma4_ktq::step(&cov, &ov);
+        unsetenv("RADIANCE_G4_PREFILL_PIPE");
         assert(cov.step_fail.empty() && report_lint(lint_step(b, { &cov })) == 0);
         int n_ov_ar = 0;
         for (const auto& is : cov.issues) {
@@ -4119,6 +4127,148 @@ void test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h() {
 
 } /* namespace */
 
+void test_issue_729_f16_prefill_prep_down_and_pipe() {
+    printf("[TEST] Issue #729: prep_down (gelu_mul), prep_gu shared_suh, RADIANCE_G4_PREFILL_PIPE, and large-T AR guard...\n");
+    setenv("RADIANCE_KTQ_PREFILL", "off", 1);
+    unsetenv("RADIANCE_G4_PREFILL_PIPE");
+    unsetenv("RADIANCE_G4_AR_ROT_MAX_M");
+    fill_container(0, 12, 64);
+    RadModelMeta meta = base_meta();
+
+    /* 1. TP1 31B: m.nt_prep.width >= n_ff (21504), prep_down range [129, max_tok],
+     *    T=64 uses aq_down, T=512 and T=2048 use prep_down (0 standalone gelu_mul). */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 4096;
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        const auto& gm = gemma4_ktq::g_model[0];
+        assert(gm.f16_prefill);
+        assert(gm.nt_prep.width >= kFf);
+        assert(gm.layers[0].mlp.prep_down.op != 0);
+        assert(gm.layers[0].mlp.prep_down.min_rows == 129);
+        assert(gm.layers[0].mlp.prep_down.max_rows == 4096);
+        assert(gm.layers[0].mlp.prep_down.planes == 1);
+        assert(gm.layers[0].mlp.prep_down.x_width == 2 * kFf);
+
+        gemma4_ktq::fv_test_off() = true;
+        for (int T : { 64, 512, 2048 }) {
+            std::vector<int32_t> pos((size_t)T);
+            for (int i = 0; i < T; ++i) pos[(size_t)i] = i;
+            RadBatch bt = prefill_batch();
+            bt.n_tok = T; bt.max_q_len = T; bt.max_ctx_len = T; bt.positions = pos.data();
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &bt;
+            gemma4_ktq::step(&c, &bt);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+            int n_gelu = 0, n_aq_dn = 0, n_prep_dn = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o) continue;
+                if (o->op == "gelu_mul") ++n_gelu;
+                if (o->op == KTQI_OP_ACTQ && param_s(*o, "pre") == "gelu_mul") ++n_aq_dn;
+                if (o->op == "ktqi_nt_prep" && param_s(*o, "pre") == "gelu_mul") ++n_prep_dn;
+            }
+            assert(n_gelu == 0);
+            if (T <= 128) assert(n_aq_dn == 12 && n_prep_dn == 0);
+            else          assert(n_aq_dn == 0 && n_prep_dn == 12);
+        }
+        gemma4_ktq::fv_test_off() = false;
+    }
+
+    /* 2. prep_gu allows single-plane shared_suh when aq_norm_pre is true. */
+    {
+        fill_container(0, 12, 64);
+        for (auto& w : g_v3) w.stacked = 0;
+        std::vector<const char*> ks(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vs(std::begin(k_vals), std::end(k_vals));
+        ks.push_back("ktq.shared_suh"); vs.push_back("1");
+        RadModelMeta sm = make_meta(ks, vs);
+        RadBuilder b;
+        b.undeclared.insert("rmsnorm_quant_i8");
+        b.undeclared.insert("rmsnorm_quant_i8g");
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 512;
+        assert(gemma4_ktq::declare(&b, &sm, &ctx) == RAD_OK);
+        const auto& lay = gemma4_ktq::g_model[0].layers[0];
+        assert(lay.mlp.prep_gu.op != 0 && lay.mlp.prep_gu.planes == 1);
+        assert(lay.mlp.prep_down.op != 0 && lay.mlp.prep_down.planes == 1);
+        assert(gemma4_ktq::g_model[0].nt_prep.width >= kFf);
+        fill_container(0, 12, 64);
+    }
+
+    /* 3. TP2 exact: RADIANCE_G4_PREFILL_PIPE threshold sweep + large-T non-overlapped AR guard. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.max_tok = 8192;
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        const auto& gm = gemma4_ktq::g_model[0];
+        assert(gm.f16_prefill && gm.overlap);
+
+        auto run_tp2 = [&](int T, const char* pipe_env, const char* ar_cap_env,
+                           int* out_ov_ar, int* out_ar, int* out_ar_rot, int* out_ar_sw, int* out_prep_dn) {
+            if (pipe_env) setenv("RADIANCE_G4_PREFILL_PIPE", pipe_env, 1);
+            else          unsetenv("RADIANCE_G4_PREFILL_PIPE");
+            if (ar_cap_env) setenv("RADIANCE_G4_AR_ROT_MAX_M", ar_cap_env, 1);
+            else            unsetenv("RADIANCE_G4_AR_ROT_MAX_M");
+            std::vector<int32_t> pos((size_t)T);
+            for (int i = 0; i < T; ++i) pos[(size_t)i] = i;
+            RadBatch bt = prefill_batch();
+            bt.n_tok = T; bt.max_q_len = T; bt.max_ctx_len = T; bt.positions = pos.data();
+            gemma4_ktq::fv_test_off() = true;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 2; c.batch = &bt;
+            gemma4_ktq::step(&c, &bt);
+            gemma4_ktq::fv_test_off() = false;
+            unsetenv("RADIANCE_G4_PREFILL_PIPE");
+            unsetenv("RADIANCE_G4_AR_ROT_MAX_M");
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+            *out_ov_ar = *out_ar = *out_ar_rot = *out_ar_sw = *out_prep_dn = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o) continue;
+                if (o->op == "all_reduce" && param_i(*o, "overlap") == 1) ++(*out_ov_ar);
+                else if (o->op == "all_reduce") ++(*out_ar);
+                if (o->op == "g4_ar_sandwich_rmsnorm_rot") ++(*out_ar_rot);
+                if (o->op == "ar_sandwich_rmsnorm") ++(*out_ar_sw);
+                if (o->op == "ktqi_nt_prep" && param_s(*o, "pre") == "gelu_mul") ++(*out_prep_dn);
+            }
+        };
+
+        int ov = 0, ar = 0, rot = 0, sw = 0, pd = 0;
+        /* Auto default on F16: T=2048 single-pass (0 overlap AR, 0 chunked AR-rot/sw, 1 embed + 24 layer AR). */
+        run_tp2(2048, nullptr, nullptr, &ov, &ar, &rot, &sw, &pd);
+        assert(ov == 0 && rot == 0 && sw == 0 && ar == 25 && pd == 12);
+        /* T=4096 overlaps under auto default, with prep_down running on both slices (24 launches). */
+        run_tp2(4096, nullptr, nullptr, &ov, &ar, &rot, &sw, &pd);
+        assert(ov == 48 && pd == 24);
+        /* Explicit thresholds: 0 disables, 1/2048 overlap at T=2048, 8192 disables at T=4096. */
+        run_tp2(4096, "0", nullptr, &ov, &ar, &rot, &sw, &pd);
+        assert(ov == 0 && rot == 0 && sw == 0 && ar == 25 && pd == 12);
+        run_tp2(2048, "1", nullptr, &ov, &ar, &rot, &sw, &pd);
+        assert(ov == 48 && pd == 24);
+        run_tp2(2048, "2048", nullptr, &ov, &ar, &rot, &sw, &pd);
+        assert(ov == 48 && pd == 24);
+        run_tp2(4096, "8192", nullptr, &ov, &ar, &rot, &sw, &pd);
+        assert(ov == 0 && rot == 0 && sw == 0 && ar == 25 && pd == 12);
+        /* Small T <= 256 keeps fused g4_ar_sandwich_rmsnorm_rot (23) + j_last ar_sandwich_rmsnorm (1) + embed AR (1). */
+        run_tp2(64, nullptr, nullptr, &ov, &ar, &rot, &sw, &pd);
+        assert(ov == 0 && rot == 23 && sw == 1 && ar == 1 && pd == 0);
+        /* Explicit RADIANCE_G4_AR_ROT_MAX_M=4096 opts back into g4_ar_sandwich_rmsnorm_rot at T=2048. */
+        run_tp2(2048, nullptr, "4096", &ov, &ar, &rot, &sw, &pd);
+        assert(ov == 0 && rot == 23 && sw == 1 && ar == 1 && pd == 12);
+
+        /* Declare-time RADIANCE_G4_PREFILL_PIPE=0 disables m.overlap entirely. */
+        setenv("RADIANCE_G4_PREFILL_PIPE", "0", 1);
+        RadBuilder boff;
+        assert(gemma4_ktq::declare(&boff, &meta, &ctx) == RAD_OK);
+        unsetenv("RADIANCE_G4_PREFILL_PIPE");
+        assert(!gemma4_ktq::g_model[0].overlap);
+    }
+
+    unsetenv("RADIANCE_KTQ_PREFILL");
+    printf("  -> OK\n");
+}
+
 int main() {
     test_container_declares_ktqi_ops();
     test_tp_two_and_four_declare_each_rank_s_share();
@@ -4162,6 +4312,7 @@ int main() {
     test_issue_254_moe_aq_sandwich_dng_overlap();
     test_assistant_head_r16_span_fallback();
     test_libr4d_gemma4_wiring_nt_prep_wht6_overlap_and_i8h();
+    test_issue_729_f16_prefill_prep_down_and_pipe();
     {
         printf("[TEST] Issue #326 host tables (i8 per-row block=1x* and ktq_hpack) on token_embd & ple_token_embd...\n");
         fill_container(0, 12, 40);

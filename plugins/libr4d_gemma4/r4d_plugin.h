@@ -54,6 +54,8 @@ int r4d_rad_g4_qkv_norm_rope_kv_store(const RadArgs* a, RadStream s);
 /* Chained split-KV attention entrypoints (h256 windowed WMMA + h512 decode). */
 int64_t r4d_rad_g4_attn_h256_scratch(const RadArgs* a);
 int64_t r4d_rad_g4_attn_h512_scratch(const RadArgs* a);
+int r4d_rad_g4_attn_h256_gqa2_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_h256_gqa2_i8(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_h256_gqa4_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_h256_gqa4_i8(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_h256_gqa8_bf16(const RadArgs* a, RadStream s);
@@ -66,6 +68,8 @@ int r4d_rad_g4_attn_h512_gqa8_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_h512_gqa8_i8(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_h512_gqa16_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_h512_gqa16_i8(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h256_gqa2_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_g4_attn_tree_h256_gqa2_i8(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_tree_h256_gqa4_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_tree_h256_gqa4_i8(const RadArgs* a, RadStream s);
 int r4d_rad_g4_attn_tree_h256_gqa8_bf16(const RadArgs* a, RadStream s);

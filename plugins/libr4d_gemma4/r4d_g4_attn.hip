@@ -18,6 +18,7 @@
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -1616,14 +1617,24 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
                 s_vu[(base_dim + 7) * 8 + csw1 * 4 + kp_lo] = f16x2_clamped(__uint_as_float(va[3] & 0xffff0000u), __uint_as_float(vb[3] & 0xffff0000u));
             }
         }
-        lds_barrier(); /* Barrier 1: s_k, s_v ready */
-
-        const int  n      = lane & 15;
-        const int  h      = lane >> 4;
-        const bool rval   = ((rval_mask >> lane) & 1u) != 0u;
+        /* Hoist wave-uniform visibility and KV8==2 scale load before Barrier 1 to overlap
+         * global memory latency across Barrier 1, K*Q WMMAs, and Barrier 2 (+1 VGPR). */
         const bool rg_vis = rg_ok &&
                             (!A.causal || k0 <= qbase + prg_hi) &&
                             (A.window <= 0 || (qbase + prg_lo) - (k0 + 15) < A.window);
+        unsigned sc_lane = 0u;
+        if constexpr (KV8 == 2) {
+            if (rg_vis && lane < 16) {
+                const int kks = k0 + lane;
+                sc_lane = (tok && kks >= lo && kks < hi_sp)
+                    ? *reinterpret_cast<const unsigned*>(base + lane * SLOT + 2 * HD) : 0u;
+            }
+        }
+        lds_barrier(); /* Barrier 1: s_k, s_v ready */
+
+        const int  n    = lane & 15;
+        const int  h    = lane >> 4;
+        const bool rval = ((rval_mask >> lane) & 1u) != 0u;
 
         v8f sacc;
 #pragma unroll
@@ -1650,14 +1661,6 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
         lds_barrier(); /* Barrier 2: all 4 sibling slice scores ready in s_x */
 
         if (rg_vis) {
-            unsigned sc_lane = 0u;
-            if constexpr (KV8 == 2) {
-                if (lane < 16) {
-                    const int kks = k0 + lane;
-                    sc_lane = (tok && kks >= lo && kks < hi_sp)
-                        ? *reinterpret_cast<const unsigned*>(base + lane * SLOT + 2 * HD) : 0u;
-                }
-            }
             {
                 const float4 a0 = s_x[((base_w + 0) * 2 + 0) * 32 + lane];
                 const float4 a1 = s_x[((base_w + 1) * 2 + 0) * 32 + lane];
@@ -1982,6 +1985,11 @@ int64_t scratch_need_for() {
     return part_bytes_for<HD>(cap) + (int64_t)kTinfoMax * 2 * (int64_t)sizeof(int);
 }
 
+bool g4_h256_gqa2_flash_on() {
+    const char* env = std::getenv("RADIANCE_G4_H256_GQA2_FLASH");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
 template <int HD, int GQA, int KV8, bool TREE = false>
 int launch_g4_attn(const RadArgs* a, RadStream stream) {
     if (!a || (TREE && a->n_t < 9)) return R4D_NO(RAD_E_INVAL);
@@ -2053,7 +2061,8 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     if (TREE && qmax_est > 64) return R4D_NO(RAD_E_SHAPE);
     const bool q16_ok   = r4d_aligned(q->data, 16) && ((q_rs | q_hs) & 7) == 0;
     const bool o16_ok   = r4d_aligned(o->data, 16) && ((o_rs | o_hs) & 7) == 0;
-    const bool pf_flash = !TREE && (qmax_est > 64) && (rows >= n_seq * 32) && q16_ok && o16_ok;
+    const bool pf_allow = !(HD == 256 && GQA == 2 && !g4_h256_gqa2_flash_on());
+    const bool pf_flash = !TREE && pf_allow && (qmax_est > 64) && (rows >= n_seq * 32) && q16_ok && o16_ok;
     const bool chain    = !pf_flash && (r4d_geti_or(a, "chain", 0) != 0) && (rows <= (unbounded ? 128 : 64));
 
     constexpr int R_DEC  = (HD == 256) ? kH256R      : kH512R;
@@ -2187,6 +2196,12 @@ int64_t r4d_rad_g4_attn_h512_scratch(const RadArgs*) {
     return g4_attn::scratch_need_for<512>();
 }
 
+int r4d_rad_g4_attn_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<256, 2, 0>(a, s);
+}
+int r4d_rad_g4_attn_h256_gqa2_i8(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<256, 2, 2>(a, s);
+}
 int r4d_rad_g4_attn_h256_gqa4_bf16(const RadArgs* a, RadStream s) {
     return g4_attn::launch_g4_attn<256, 4, 0>(a, s);
 }
@@ -2225,6 +2240,12 @@ int r4d_rad_g4_attn_h512_gqa16_i8(const RadArgs* a, RadStream s) {
     return g4_attn::launch_g4_attn<512, 16, 2>(a, s);
 }
 
+int r4d_rad_g4_attn_tree_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<256, 2, 0, true>(a, s);
+}
+int r4d_rad_g4_attn_tree_h256_gqa2_i8(const RadArgs* a, RadStream s) {
+    return g4_attn::launch_g4_attn<256, 2, 2, true>(a, s);
+}
 int r4d_rad_g4_attn_tree_h256_gqa4_bf16(const RadArgs* a, RadStream s) {
     return g4_attn::launch_g4_attn<256, 4, 0, true>(a, s);
 }
