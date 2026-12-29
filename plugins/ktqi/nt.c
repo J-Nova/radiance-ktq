@@ -967,14 +967,14 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     const RadTensor* aq = a->n_t > KTQI_OPD_AQ ? rad_arg_in(a, KTQI_OPD_AQ) : 0;
     const int aq_on = aq && aq->data && rad_param_geti(a->p, a->n_p, "aq_planes", 0) > 0;
     /* Pre-rotated f16 activation planes from ktqi_nt_prep (aq->dtype == RAD_F16): serves act f16 at any T >= 1
-     * (decode, slab, and T2 prefill), and A8 modes in their f16 band below a8_min_rows when not in int8_verify. */
-    const int i8v_act = (cb == KTQI_CB_MAD && act_a8g128(a)) ||
-                        ((cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) && act_i8g128(a));
+     * (decode, slab, and T2 prefill), and A8/I8 modes in their f16 band below min_rows when not in int8_verify.
+     * Restrict 1-pass fixed-grid int8_verify (nt_pass_i8) to mad; cub stays exact f16 through T <= 128 to avoid
+     * fixed-grid clip=3.50 weight truncation on cubic tails (issue #700). */
+    const int i8v_act = cb == KTQI_CB_MAD && (act_a8g128(a) || act_i8g128(a));
     /* Keep T <= 17 (single-stream DFlash2 16-node verify tree) lossless FP16 on i8g128;
-     * start 1-pass int8_verify at T >= 18 for multi-sequence concurrency.
+     * start 1-pass int8_verify at T >= 18 for multi-sequence concurrency on mad.
      * On mad a8g128, extend nt_pass_i8 up to KTQI_I8V_MAX_ROWS (224) to avoid two-pass wdec8
-     * HBM write+read at L = 129..224; on i8g128 keep KTQI_KS_MAX_ROWS (128) so M >= 129 takes
-     * 1-pass gemmd in a8_launch. */
+     * HBM write+read at L = 129..224; on i8g128 keep KTQI_KS_MAX_ROWS (128). */
     const int64_t i8v_min = act_a8g128(a) ? (int64_t)KTQI_AQ_I8V_MIN_ROWS
                                           : (int64_t)(KTQI_AQ_I8V_MIN_ROWS + 1);
     const int64_t i8v_hi = (cb == KTQI_CB_MAD && act_a8g128(a))
@@ -988,10 +988,9 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
                         (!act_is_twopass(kind) && q.g.T < a8_min_rows() && !i8v_band));
     /* version 4: a mad a8g128 launch of 1 .. KTQI_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && !aq_f16 && cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
-    /* INT8 VERIFY: from i8v_min up to i8v_hi aq is the int8 form, read by nt_pass_i8 */
-    const int aq_i8 = aq_on && !aq_f16 && !aq_xb && i8v_band &&
-                      ((cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G) ||
-                       ((cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) && kind == KTQ_ACT_I8G && q.g.T < twopass_min_rows(kind)));
+    /* INT8 VERIFY: from i8v_min up to i8v_hi aq is the int8 form, read by nt_pass_i8 (mad only) */
+    const int aq_i8 = aq_on && !aq_f16 && !aq_xb && i8v_band && cb == KTQI_CB_MAD &&
+                      (kind == KTQ_ACT_A8G || (kind == KTQ_ACT_I8G && q.g.T < twopass_min_rows(kind)));
     const int aq_twopass_i8 = aq_on && !aq_f16 && (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) &&
                               kind == KTQ_ACT_I8G && q.g.T >= twopass_min_rows(kind) && !q.r16 && !q.cnt;
     if (aq_on && !aq_f16 && !aq_xb && !aq_i8 && !aq_twopass_i8 &&
@@ -1053,9 +1052,9 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     if (kind != KTQ_ACT_F16) {
         if (act_is_twopass(kind)) {
             if (q.g.T >= twopass_min_rows(kind) && !q.r16 && !q.cnt) {
-                /* mad and cub route i8g128 directly to a8_launch (1-pass int8 decode, fused gemmd,
-                 * zero per-block weight scales in the K loop). */
-                if ((cb == KTQI_CB_MAD || cb == KTQI_CB_CUB) && act_i8g128(a)) return a8_launch(a, s);
+                /* mad sits on the exact int8 grid so i8g128 takes zero-requant a8_launch; cub spans
+                 * [-5.06, +5.06] and takes fp8_launch(i8=1) with per-(row, 128-K) dynamic scales (issue #700). */
+                if (cb == KTQI_CB_MAD && act_i8g128(a)) return a8_launch(a, s);
                 return fp8_launch(a, s);
             }
         } else {
@@ -1146,7 +1145,7 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
                 const int64_t pair_need = KTQI_WCACHE_FLOOR + ktqi_fp8_align(wc_gu + wc_dn);
                 if (pair_need <= fp8_chunk_bytes() && pair_need > total) total = pair_need;
             }
-            if ((g.cb == KTQI_CB_MAD || g.cb == KTQI_CB_CUB) && g.act.kind == KTQ_ACT_I8G && g.act.group == 128) {
+            if (g.cb == KTQI_CB_MAD && g.act.kind == KTQ_ACT_I8G && g.act.group == 128) {
                 KtqiA8Plan a8p;
                 if (ktqi_a8_plan(g.M, g.N, g.K, stacked, grp, a8_chunk_bytes(), min_r, &a8p) != 0)
                     return -1;

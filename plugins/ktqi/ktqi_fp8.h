@@ -35,6 +35,10 @@ extern "C" {
 #define KTQI_FP8_CHUNK_BYTES (208LL << 20)
 #define KTQI_FP8_MAX 448.0f
 #define KTQI_FP8_ALIGN 256
+/* Maximum inv = 127 / amax for the packed FP16 weight-quantization fast path in wdec_fp8_block<R, true>.
+ * Below 32768 (amax >= 0.003875), inv_h = fp16(127 / amax) is normal, raw * inv_h is exact in f32
+ * (11 + 11 = 22 <= 24 mantissa bits), and sc = (1 / float(inv_h)) * step is unbiased to f32 precision. */
+#define KTQI_I8W_FP16_MAX_INV 32768.0f
 
 typedef struct KtqiFp8Plan {
     int64_t M, N, K;

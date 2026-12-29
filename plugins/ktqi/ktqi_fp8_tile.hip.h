@@ -429,10 +429,20 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
         tile(kb, PrefillHalf<0u>{}, std::true_type{}, has_next_c, w0, w1);
         tile(kb, PrefillHalf<1u>{}, has_next_c, std::false_type{}, w1, w0);
         const float* const ws_kb = &s_ws[kb % 2u][ww * kPTW * 16u + (lane >> 4) * 8u];
+        f4v ws0_all[kPTW], ws1_all[kPTW];
 #pragma unroll
         for (uint32_t i = 0; i < kPTW; ++i) {
-            const f4v ws0 = *(const f4v*)(ws_kb + i * 16u);
-            const f4v ws1 = *(const f4v*)(ws_kb + i * 16u + 4u);
+            ws0_all[i] = *(const f4v*)(ws_kb + i * 16u);
+            ws1_all[i] = *(const f4v*)(ws_kb + i * 16u + 4u);
+        }
+        float neg_bias = -kI8BiasF;
+#ifdef __HIP_DEVICE_COMPILE__
+        if constexpr (I8) asm("" : "+s"(neg_bias));
+#endif
+#pragma unroll
+        for (uint32_t i = 0; i < kPTW; ++i) {
+            const f4v ws0 = ws0_all[i];
+            const f4v ws1 = ws1_all[i];
 #pragma unroll
             for (uint32_t j = 0; j < kPTA; ++j) {
                 const float as = asv[j];
@@ -441,8 +451,8 @@ __device__ __forceinline__ void ktq_fp8_body_at(const Tile& p, uint32_t bm, uint
                 if constexpr (I8) {
 #pragma unroll
                     for (uint32_t t = 0; t < 4; ++t) {
-                        const float r0 = raw[i][j][t] - kI8BiasF;
-                        const float r1 = raw[i][j][4u + t] - kI8BiasF;
+                        const float r0 = raw[i][j][t] + neg_bias;
+                        const float r1 = raw[i][j][4u + t] + neg_bias;
                         out[i][j][t] = __builtin_fmaf(r0, s0[t], out[i][j][t]);
                         out[i][j][4u + t] = __builtin_fmaf(r1, s1[t], out[i][j][4u + t]);
                     }
