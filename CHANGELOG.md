@@ -43,8 +43,13 @@ All notable changes to `radiance-ktq` are documented in this file.
   - Verified on `radiance-ktq-2.14.0-r0.7.17-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
 
 ### Contributors
-- **[@Hero422](https://codeberg.org/Hero422)**: Added `COMPUTE_PGM_RSRC1` hardware-reserved VGPR detection to `spill_audit_oot.py --max-vgpr` (PR #715) and flagged the leftover private repository link in `README.md` (PR #712).
-- **[Code000](https://github.com/Code000-211)**: Audited the shipped `r0.7.16` `libr4d_nemochonk.so` binary for remaining `> 192` VGPR and `ttmp7` kernels, kicking off the full plugin sweep (Issue #713).
+Thank you to everyone who reported faults, captured dumps, bisected flags, audited binaries, and contributed fixes for this release:
+
+- **[@Hero422](https://codeberg.org/Hero422)**: Added `COMPUTE_PGM_RSRC1` hardware-reserved VGPR detection to `spill_audit_oot.py --max-vgpr` (PR #715), reported multi-bit NemoChonk `m332` faults and wrote standalone HSA register/CWSR diagnostics (Issue #672), diagnosed LLVM static-LDS/wave-bound VGPR padding (Issue #713), and flagged the leftover private repository link in `README.md` (PR #712).
+- **[Code000](https://github.com/Code000-211)**: Audited the shipped `r0.7.16` `libr4d_nemochonk.so` binary for remaining `> 192` VGPR and `ttmp7` kernels (kicking off Issue #713), identified the static-LDS `R4D_WAVES(8)` relaxation behavior, and audited `r0.7.10`..`r0.7.16` overlap and WHT6 triggers (Issue #672).
+- **`chillMute`**: Reported and cross-machine reproduced the `r0.7.10`..`r0.7.14` NemoChonk-Nano `h382` / `m382` memory faults, captured the device-0 `RADIANCE_NEMO_PREFILL_OVERLAP=0` dump, and helped rule out `mtp-kv-fp8` and `weight-prefetch` (Issue #672).
+- **[@danielcherubini](https://git.stilldeadco.de/danielcherubini)**: Confirmed and logged the matching NemoChonk `m332` TP2 memory fault on Radiance `2.14.0` + `r0.7.16` (Issue #672).
+- **`GENKI`**: Captured and shared the `r0.7.15` NemoChonk fault isolation matrix across chaining and prefill-overlap flags (Issue #672).
 - **[@keptn42](https://git.stilldeadco.de/keptn42)**: Eliminated all `155` over-192 used/reserved VGPR kernels and all `136` `ttmp7` 2D/3D grids in `libr4d_nemochonk.so` with `0` spills and `0` private scratch (PR #716, Closes #713); added `--max-vgpr` and `--check-ttmp7` binary checks to `spill_audit_oot.py` (PR #714); removed private tooling links from `README.md` and added a privacy guard to `lint_repo.py` (PR #712); verified host/GPU parity, full 11-binary ISA/spill/chain audits, and live NemoChonk-Nano `m382` TP2 BetterBench; and packaged `ktq-2.14.0-r0.7.17`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
