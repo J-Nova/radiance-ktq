@@ -133,6 +133,15 @@ KTQI_A8_HD int64_t ktqi_f16plane_off(int64_t n, int64_t k, int64_t ntc) {
     return ((ks * ntc + nt) * 32 + lane) * 8 + e;
 }
 
+/* K1c's block-local K-contiguous f16 plane (ktqi_nt.hip.h ktqi_t2_gemmd_kernel): [ntc chunk tiles][ksteps][32 lanes] v8h.
+ * Consecutive K-steps inside a 16-column strip are contiguous 512-byte blocks. */
+KTQI_A8_HD int64_t ktqi_f16plane_v2_off(int64_t n, int64_t k, int64_t ntc, int64_t ksteps) {
+    const int64_t ks = k >> 4, nt = n >> 4;
+    const int kk = (int)(k & 15), hh = (kk >> 2) & 1, e = 4 * (kk >> 3) + (kk & 3), lane = (int)(n & 15) + 16 * hh;
+    (void)ntc;
+    return ((nt * ksteps + ks) * 32 + lane) * 8 + e;
+}
+
 /* wdec8's lane exchange: a decode lane holds k {4h .. 4h + 3} (dword d0, its bytes e 0..3) and {8 + 4h .. 8 + 4h + 3}
  * (d1); plane lane l (same n) wants k {8h .. 8h + 7} as one 8-byte fragment. Each lane sends one dword to lane ^ 16:
  * h 0 sends d1, h 1 sends d0; the fragment is (d0, recv) at h 0 and (recv, d1) at h 1. */

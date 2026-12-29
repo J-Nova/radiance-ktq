@@ -5,9 +5,11 @@
 // bench_twopass.hip -- the two-pass prefill's timing driver at Qwen3.8-27B's trunk shapes: the ktqi op
 // through its plugin ABI, f16 row against A8 row, and the A8 path's three passes alone. Usage:
 //   bench_twopass KTQI.so [--rate 4] [--codebook mad] [--reps 20] [--shapes gate_up,down,...,head]
-//                          [--m 2048[,M2...] | --sweep] [--modes f16,a8,a8x,phases,a8q] [--csv FILE]
-//                          [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]
+//                          [--m 2048[,M2...] | --sweep]
+//                          [--modes f16,f16_k1,f16_k2,f16_leg,f16_nt,f16_ext,f16_prep,a8,a8x,phases,a8q]
+//                          [--csv FILE] [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]
 //                          [--chunk-mb N] [--a8min N] [--t2-bm 64|128]
+//                          [--t2-mode auto|k1|k2|legacy] [--t2-off] [--t2-chunk-mb N] [--t2-group N] [--r16]
 //                          [--dims NAME:N:K[:s],...]   (another model's shapes instead of the trunk list; s: stacked)
 //                          [--soff B]   (the scratch B bytes into its allocation: placement sensitivity)
 // Modes (each a row of the output):
@@ -62,10 +64,12 @@ static std::vector<std::string> DIM_NAMES;
 static uint64_t RNG = 0x9E3779B97F4A7C15ull;
 static uint32_t rnd() { RNG ^= RNG << 13; RNG ^= RNG >> 7; RNG ^= RNG << 17; return (uint32_t)(RNG >> 16); }
 
-static const RadKernelInfo *RF = nullptr, *RA = nullptr, *RQ = nullptr;
+static const RadKernelInfo *RF = nullptr, *RA = nullptr, *RQ = nullptr, *RP = nullptr;
 static std::string CB = "mad";
 static const RadPluginInfo* INFO = nullptr;
 static void (*PIN)(int, int64_t) = nullptr;   // the plugin's ktqi_test_pin (ktqi_pin.h)
+static void (*ENV_RELOAD)(void) = nullptr;
+static bool R16_MODE = false;
 static void test_pin(int k, int64_t v) { PIN(k, v); }
 
 static void open_plugin(const char* path) {
@@ -81,10 +85,12 @@ static void open_plugin(const char* path) {
         if (!std::strcmp(at(i)->name, "ktqi_gemm_nt")) RF = at(i);
         if (!std::strcmp(at(i)->name, "ktqi_gemm_nt_a8")) RA = at(i);
         if (!std::strcmp(at(i)->name, "ktqi_actq")) RQ = at(i);
+        if (!std::strcmp(at(i)->name, "ktqi_nt_prep")) RP = at(i);
     }
     if (!RF || !RA) { std::fprintf(stderr, "%s: rows ktqi_gemm_nt and ktqi_gemm_nt_a8 wanted\n", path); std::exit(2); }
     PIN = (void (*)(int, int64_t))dlsym(h, "ktqi_test_pin");
     if (!PIN) { std::fprintf(stderr, "%s: no ktqi_test_pin\n", path); std::exit(2); }
+    ENV_RELOAD = (void (*)(void))dlsym(h, "ktqi_ks_env_reload_for_test");
 }
 
 static RadTensor tensor(void* d, uint32_t dt, int64_t r0, int64_t r1) {
@@ -168,10 +174,15 @@ static Stat time_it(F&& f, int reps) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass KTQI.so [--rate 4] [--codebook mad] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep] [--modes f16,a8,a8x,a8q,phases]\n"
-                                   "       [--csv FILE] [--cold] [--burst N] [--soff B] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2] [--chunk-mb N] [--a8min N] [--t2-bm 64|128] [--dims NAME:N:K[:s],...]\n"); return 2; }
-    std::string rate = "4", shapes = "", modes = "f16,a8,a8x,phases", csvp = "";
+    if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass KTQI.so [--rate 4] [--codebook mad] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep]\n"
+                                   "       [--modes f16,f16_k1,f16_k2,f16_leg,f16_nt,f16_ext,f16_prep,a8,a8x,a8q,phases]\n"
+                                   "       [--csv FILE] [--cold] [--burst N] [--soff B] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]\n"
+                                   "       [--chunk-mb N] [--a8min N] [--t2-bm 64|128] [--t2-mode auto|k1|k2|legacy] [--t2-off]\n"
+                                   "       [--t2-chunk-mb N] [--t2-group N] [--r16] [--dims NAME:N:K[:s],...]\n"); return 2; }
+    std::string rate = "4", shapes = "", modes = "f16,a8,a8x,phases", csvp = "", t2_mode_s = "";
+    bool modes_explicit = false, T2OFF = false;
     int reps = 20, KSPLIT = 0, DECPREP = 0, FUSEOFF = 0, I8V = 0, CHUNK_MB = 0, A8MIN = 0, T2BM = 0;
+    int T2_CHUNK_MB = 0, T2_GROUP = -1;
     std::vector<int> Ms = { 2048 };
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -193,7 +204,7 @@ int main(int argc, char** argv) {
                 p0 = p1 + 1;
             }
         }
-        else if (a == "--modes") modes = val();
+        else if (a == "--modes") { modes = val(); modes_explicit = true; }
         else if (a == "--csv") csvp = val();
         else if (a == "--cold") COLD = true;
         else if (a == "--burst") BURST = std::atoi(val().c_str());
@@ -205,6 +216,11 @@ int main(int argc, char** argv) {
         else if (a == "--chunk-mb") CHUNK_MB = std::atoi(val().c_str());   // the KTQI_PIN_A8_CHUNK_MB pin: MiB chunk for wdec8 scratch
         else if (a == "--a8min") A8MIN = std::atoi(val().c_str());   // the KTQI_PIN_A8_MIN_ROWS pin: minimum rows for A8 dispatch
         else if (a == "--t2-bm") T2BM = std::atoi(val().c_str());   // the KTQI_PIN_T2_BM pin: force T2 BM (64 or 128)
+        else if (a == "--t2-mode") t2_mode_s = val();
+        else if (a == "--t2-off") T2OFF = true;
+        else if (a == "--t2-chunk-mb") T2_CHUNK_MB = std::atoi(val().c_str());
+        else if (a == "--t2-group") T2_GROUP = std::atoi(val().c_str());
+        else if (a == "--r16") R16_MODE = true;
         else if (a == "--m") {   // one M or a list: 1,4,16
             const std::string v = val();
             Ms.clear();
@@ -222,6 +238,28 @@ int main(int argc, char** argv) {
     if (m < 0) { std::fprintf(stderr, "rate %s: not an ktqi rate\n", rate.c_str()); return 2; }
     auto has = [](const std::string& list, const char* x) { return list.empty() || ("," + list + ",").find(std::string(",") + x + ",") != std::string::npos; };
     open_plugin(argv[1]);
+    int64_t base_t2_pin = 0;
+    if (!t2_mode_s.empty()) {
+        if (t2_mode_s == "auto") base_t2_pin = 1;
+        else if (t2_mode_s == "k1") base_t2_pin = 2;
+        else if (t2_mode_s == "k2") base_t2_pin = 3;
+        else if (t2_mode_s == "legacy") base_t2_pin = 4;
+        else { std::fprintf(stderr, "bad --t2-mode '%s'\n", t2_mode_s.c_str()); return 2; }
+        test_pin(KTQI_PIN_T2_MODE, base_t2_pin);
+    }
+    if (T2OFF) test_pin(KTQI_PIN_T2_OFF, 1);
+    if (T2_CHUNK_MB > 0) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%d", T2_CHUNK_MB);
+        setenv("KTQI_T2_CHUNK_MB", buf, 1);
+        if (ENV_RELOAD) ENV_RELOAD();
+    }
+    if (T2_GROUP >= 0) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%d", T2_GROUP);
+        setenv("KTQI_T2_GROUP", buf, 1);
+        if (ENV_RELOAD) ENV_RELOAD();
+    }
     if (KSPLIT > 0) test_pin(KTQI_PIN_KSPLIT, KSPLIT);
     if (DECPREP > 0) test_pin(KTQI_PIN_DEC_PREP, DECPREP);
     if (FUSEOFF) test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
@@ -233,11 +271,12 @@ int main(int argc, char** argv) {
     HIPCHECK(hipGetDeviceProperties(&prop, 0));
     const int cbi = ktqi_codebook_from_name(CB.c_str());
     if (cbi < 0) { std::fprintf(stderr, "codebook %s: not an ktqi codebook\n", CB.c_str()); return 2; }
+    if (!modes_explicit && cbi == KTQI_CB_CUB) modes = "f16,f16_k1,f16_k2,f16_leg,fp8";
     std::printf("ktqi %s -- %s; device %s %s; rate K%s %s, a / y bf16, %d reps\n", INFO->version, INFO->description, prop.name,
                 prop.gcnArchName, rate.c_str(), CB.c_str(), reps);
     FILE* csv = csvp.empty() ? nullptr : std::fopen(csvp.c_str(), "w");
-    if (csv) std::fprintf(csv, "shape,N,K,M,mode,us_median,us_min,tflops,rc,y_fnv\n");
-    std::printf("%-8s %6s %6s %5s  %-7s %10s %10s %7s\n", "shape", "N", "K", "M", "mode", "us_med", "us_min", "TFLOP/s");
+    if (csv) std::fprintf(csv, "shape,N,K,M,mode,us_median,us_min,tflops,w_gbs,rc,y_fnv\n");
+    std::printf("%-8s %6s %6s %5s  %-8s %10s %10s %7s %7s\n", "shape", "N", "K", "M", "mode", "us_med", "us_min", "TFLOP/s", "wGB/s");
     const int Mmax = *std::max_element(Ms.begin(), Ms.end());
     std::map<std::string, std::map<int, std::map<std::string, double>>> T;   // shape -> M -> mode -> us
     std::vector<Shape> list;
@@ -261,17 +300,20 @@ int main(int argc, char** argv) {
         ktqi_rate_str(m, rt);
         for (int M : Ms) {
             const double flop = 2.0 * M * s.N * s.K;
+            const double wbytes = (double)(s.N / 16) * (double)ktqi_row_words(s.K, m) * 4.0;
+            const uint32_t rec_dt = R16_MODE ? (uint32_t)KTQI_DT_TILES_R16 : (uint32_t)KTQI_DT_TILES;
             auto report = [&](const char* mode, const Stat& st) {
                 const double tf = flop / (st.med * 1e-6) / 1e12;
+                const double gbs = wbytes / (st.med * 1e-6) / 1e9;
                 // y's bytes after the last launch (FNV-1a 64): the same inputs give the same digest on every build whose
                 // output bits agree (a kernel change that keeps the bits keeps it)
                 std::vector<uint8_t> yb((size_t)M * s.N * 2);
                 HIPCHECK(hipMemcpy(yb.data(), y, yb.size(), hipMemcpyDeviceToHost));
                 uint64_t fh = 0xcbf29ce484222325ull;
                 for (uint8_t c : yb) fh = (fh ^ c) * 0x100000001b3ull;
-                std::printf("%-8s %6d %6d %5d  %-7s %10.1f %10.1f %7.1f  y %016llx%s\n", s.name, s.N, s.K, M, mode, st.med, st.min, tf,
+                std::printf("%-8s %6d %6d %5d  %-8s %10.1f %10.1f %7.1f %7.1f  y %016llx%s\n", s.name, s.N, s.K, M, mode, st.med, st.min, tf, gbs,
                             (unsigned long long)fh, st.rc ? "  (launch failed)" : "");
-                if (csv) std::fprintf(csv, "%s,%d,%d,%d,%s,%.2f,%.2f,%.2f,%d,%016llx\n", s.name, s.N, s.K, M, mode, st.med, st.min, tf, st.rc,
+                if (csv) std::fprintf(csv, "%s,%d,%d,%d,%s,%.2f,%.2f,%.2f,%.2f,%d,%016llx\n", s.name, s.N, s.K, M, mode, st.med, st.min, tf, gbs, st.rc,
                                       (unsigned long long)fh);
                 T[s.name][M][mode] = st.med;
             };
@@ -279,7 +321,7 @@ int main(int argc, char** argv) {
                 Params pa(M, s.N, s.K, rt, act);
                 RadTensor t[6]{};
                 t[0] = tensor(x, RAD_BF16, M, s.K);
-                t[1] = tensor(d.rec, KTQI_DT_TILES, s.N / 16, ktqi_row_words(s.K, m));
+                t[1] = tensor(d.rec, rec_dt, s.N / 16, ktqi_row_words(s.K, m));
                 t[2] = tensor(d.suh, RAD_F16, 1, s.K);
                 t[3] = tensor(d.svh, RAD_F16, s.N, 1);
                 t[4] = tensor(d.suh1, RAD_F16, 1, s.K);
@@ -297,6 +339,77 @@ int main(int argc, char** argv) {
                 return st;
             };
             if (has(modes, "f16")) report("f16", op(RF, "f16"));
+            if (has(modes, "f16_k1")) {
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                test_pin(KTQI_PIN_T2_MODE, 2);
+                report("f16_k1", op(RF, "f16"));
+                test_pin(KTQI_PIN_T2_MODE, base_t2_pin);
+                test_pin(KTQI_PIN_T2_OFF, T2OFF ? 1 : 0);
+            }
+            if (has(modes, "f16_k2")) {
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                test_pin(KTQI_PIN_T2_MODE, 3);
+                report("f16_k2", op(RF, "f16"));
+                test_pin(KTQI_PIN_T2_MODE, base_t2_pin);
+                test_pin(KTQI_PIN_T2_OFF, T2OFF ? 1 : 0);
+            }
+            if (has(modes, "f16_leg")) {
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                test_pin(KTQI_PIN_T2_MODE, 4);
+                report("f16_leg", op(RF, "f16"));
+                test_pin(KTQI_PIN_T2_MODE, base_t2_pin);
+                test_pin(KTQI_PIN_T2_OFF, T2OFF ? 1 : 0);
+            }
+            if (has(modes, "f16_nt")) {
+                test_pin(KTQI_PIN_T2_OFF, 1);
+                report("f16_nt", op(RF, "f16"));
+                test_pin(KTQI_PIN_T2_OFF, T2OFF ? 1 : 0);
+            }
+            if ((has(modes, "f16_ext") || has(modes, "f16_prep")) && RP) {
+                const int np = s.stacked ? 2 : 1;
+                const int64_t ld = ktqi_prep_row_elems(s.K, np);
+                void* pb = nullptr;
+                HIPCHECK(hipMalloc(&pb, (size_t)M * ld * 2));
+                RadParam pp[3] = { RAD_INT("M", M), RAD_INT("K", s.K), RAD_INT("planes", np) };
+                RadTensor tp[KTQI_PREP_N_OPD]{};
+                tp[KTQI_PREP_X] = tensor(x, RAD_BF16, M, s.K);
+                tp[KTQI_PREP_S0] = tensor(d.suh, RAD_F16, 1, s.K);
+                if (s.stacked) tp[KTQI_PREP_S0 + 1] = tensor(d.suh1, RAD_F16, 1, s.K);
+                tp[KTQI_PREP_OUT] = tensor(pb, RAD_F16, M, ld);
+                RadArgs ap{};
+                ap.p = pp; ap.n_p = 3; ap.t = tp; ap.n_t = KTQI_PREP_N_OPD_MIN; ap.world_size = 1;
+                if (has(modes, "f16_prep")) {
+                    const Stat stp = time_it([&]() { return RP->launch(&ap, nullptr) != RAD_OK; }, reps);
+                    report("f16_prep", stp);
+                }
+                if (has(modes, "f16_ext")) {
+                    (void)RP->launch(&ap, nullptr);
+                    HIPCHECK(hipDeviceSynchronize());
+                    Params pa(M, s.N, s.K, rt, "f16");
+                    pa.p.push_back(RAD_INT("aq_plane", 0));
+                    pa.p.push_back(RAD_INT("aq_planes", np));
+                    RadTensor t[7]{};
+                    t[0] = tensor(x, RAD_BF16, M, s.K);
+                    t[1] = tensor(d.rec, rec_dt, s.N / 16, ktqi_row_words(s.K, m));
+                    t[2] = tensor(d.suh, RAD_F16, 1, s.K);
+                    t[3] = tensor(d.svh, RAD_F16, s.N, 1);
+                    t[4] = tensor(d.suh1, RAD_F16, 1, s.K);
+                    t[5] = tensor(y, RAD_BF16, M, s.N);
+                    t[6] = tensor(pb, RAD_F16, M, ld);
+                    RadArgs a{};
+                    a.t = t; a.n_t = 7; a.p = pa.p.data(); a.n_p = (int)pa.p.size(); a.world_size = 1;
+                    const int64_t sb = RF->scratch(&a);
+                    void* sc = nullptr;
+                    if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)(sb + SOFF)));
+                    a.scratch = sc ? (char*)sc + SOFF : nullptr; a.scratch_bytes = sb;
+                    size_t ci = 0;
+                    const Stat st = time_it([&]() { t[1].data = d.cold[ci++ % d.cold.size()]; return RF->launch(&a, nullptr) != RAD_OK; }, reps);
+                    t[1].data = d.rec;
+                    if (sc) HIPCHECK(hipFree(sc));
+                    report("f16_ext", st);
+                }
+                HIPCHECK(hipFree(pb));
+            }
             if (has(modes, "a8q") && cbi == KTQI_CB_MAD && M <= KTQI_AQ_XB_MAX_ROWS && RQ) {
                 // the producer's rows (form xb) for this weight's planes (suh, suh.1), then the dense op reading them
                 const int np = s.stacked ? 2 : 1;
@@ -395,10 +508,10 @@ int main(int argc, char** argv) {
     }
     if (!DIMS.empty()) {   // --dims: no Qwen3.8-27B layer to sum; the timed shapes' total per (M, mode)
         for (int M : Ms)
-            for (const char* mode : { "f16", "a8", "fp8", "a8q", "a8x" }) {
+            for (const char* mode : { "f16", "f16_k1", "f16_k2", "f16_leg", "f16_nt", "f16_ext", "f16_prep", "a8", "fp8", "a8q", "a8x" }) {
                 double t = 0; bool all = true;
                 for (const Shape& sh : list) { if (!T[sh.name][M].count(mode)) { all = false; break; } t += T[sh.name][M][mode]; }
-                if (all) std::printf("sum   M %5d %-4s: %8.1f us over %zu shapes\n", M, mode, t, list.size());
+                if (all) std::printf("sum   M %5d %-8s: %8.1f us over %zu shapes\n", M, mode, t, list.size());
             }
         if (csv) std::fclose(csv);
         return 0;
@@ -407,7 +520,7 @@ int main(int argc, char** argv) {
     const char* gdn[] = { "gdn_qkv", "gdn_z", "ssm_out", "gate_up", "down" };
     const char* att[] = { "attn_qg", "attn_k", "attn_v", "attn_o", "gate_up", "down" };
     for (int M : Ms)
-        for (const char* mode : { "f16", "a8", "fp8", "a8q", "a8x", "actq", "wdec8", "gemm", "fp8actq", "fp8wdec", "fp8gemm" }) {
+        for (const char* mode : { "f16", "f16_k1", "f16_k2", "f16_leg", "f16_nt", "f16_ext", "f16_prep", "a8", "fp8", "a8q", "a8x", "actq", "wdec8", "gemm", "fp8actq", "fp8wdec", "fp8gemm" }) {
             double g = 0, a = 0;
             bool all = true;
             for (const char* n : gdn) { auto it = T[n][M].find(mode); if (it == T[n][M].end()) all = false; else g += it->second; }

@@ -137,7 +137,8 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
  *   KTQI_KS_OVERRIDE       (1..32, default 0): force global K-split slices (1 disables K-split)
  *   KTQI_TP4_KS_OPT        (0..1, default 0): opt-in TP4 narrow-shape K-split opt (T<=2: s=1 for
  *                          cb>=128 such as the 50512-row LM head, min_blocks 4->2 for cb<=13)
- *   KTQI_T2_CHUNK_MB       (16..192, default 192): T2 decoded weight chunk bytes (lower e.g. 32 saves 160 MiB VRAM for KV)
+ *   KTQI_T2_CHUNK_MB       (16..224, default 192): T2 decoded weight chunk bytes (lower e.g. 32 saves 160 MiB VRAM for KV)
+ *   KTQI_T2_MODE           (0|1|2|3|auto|k1|k2|legacy, default auto): f16 prefill mode for M >= 129
  *   KTQI_T2_GROUP          (0..128, default 0=auto): T2 M-block swizzle group size (auto targets <= 512 rows and <= 24 MiB activations)
  *   KTQI_T2_BM             (64|128|auto, default auto): T2 M-tile height (auto selects 128 for T >= 512)
  *   KTQI_F16_BM128         (0..1, default 1): BM=128 (NPW=1, MT=8) F16 nt_pass for T = 65..128 on ksn<=1 or K<=3072
@@ -162,6 +163,11 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
 #define KTQI_WCACHE_T2 2
 #define KTQI_WCACHE_FP8 3
 #define KTQI_WCACHE_I8 4
+#define KTQI_WCACHE_T2_V2 5
+#define KTQI_T2_MODE_AUTO 0
+#define KTQI_T2_MODE_K1 1
+#define KTQI_T2_MODE_K2 2
+#define KTQI_T2_MODE_LEGACY 3
 
 static int g_ks_env_ready = 0;
 static int g_ks_narrow_min_blocks = KTQI_KS_NARROW_BLOCKS;
@@ -169,6 +175,8 @@ static int g_ks_dec_min_blocks = KTQI_KS_DEC_BLOCKS;
 static int g_ks_dec_min_explicit = 0;
 static int g_ks_override = 0;
 static int64_t g_t2_chunk_bytes = KTQI_T2_CHUNK_DEFAULT_MB << 20;
+static int g_t2_chunk_explicit = 0;
+static int g_t2_mode = KTQI_T2_MODE_AUTO;
 static int g_t2_group = 0;
 static int g_t2_bm = 0;
 static int g_f16_bm128 = 1;
@@ -176,6 +184,15 @@ static int g_alds_min_rows = KTQI_ALDS_DEFAULT_MIN_ROWS;
 static int g_wcache = 0;
 static int g_plain_dec = 0;
 static int g_tp4_ks_opt = 0;
+
+static int ks_parse_t2_mode(void) {
+    const char* s = getenv("KTQI_T2_MODE");
+    if (!s || !*s || strcmp(s, "auto") == 0 || strcmp(s, "0") == 0) return KTQI_T2_MODE_AUTO;
+    if (strcmp(s, "k1") == 0 || strcmp(s, "1") == 0) return KTQI_T2_MODE_K1;
+    if (strcmp(s, "k2") == 0 || strcmp(s, "2") == 0) return KTQI_T2_MODE_K2;
+    if (strcmp(s, "legacy") == 0 || strcmp(s, "3") == 0) return KTQI_T2_MODE_LEGACY;
+    return KTQI_T2_MODE_AUTO;
+}
 
 static int ks_parse_t2_bm(void) {
     const char* s = getenv("KTQI_T2_BM");
@@ -209,6 +226,15 @@ static void ks_env_load(void) {
     const int64_t t2_max_mb = KTQR4D_T2_CHUNK_BYTES / (1024LL * 1024LL);
     const int64_t t2_def_mb = KTQI_T2_CHUNK_DEFAULT_MB < t2_max_mb ? KTQI_T2_CHUNK_DEFAULT_MB : t2_max_mb;
     const int64_t t2_mb = ks_parse_env_clamped("KTQI_T2_CHUNK_MB", 16, t2_max_mb, t2_def_mb);
+    int t2_chunk_explicit = 0;
+    {
+        const char* st = getenv("KTQI_T2_CHUNK_MB");
+        if (st && *st) {
+            char* end = NULL;
+            (void)strtoll(st, &end, 10);
+            if (end != st && *end == '\0') t2_chunk_explicit = 1;
+        }
+    }
     int dec_explicit = 0;
     {
         const char* sd = getenv("KTQI_DEC_MIN_BLOCKS");
@@ -229,6 +255,8 @@ static void ks_env_load(void) {
                      ks_parse_env_int("KTQI_KS_OVERRIDE", 1, 32, 0),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_t2_chunk_bytes, t2_mb << 20, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t2_chunk_explicit, t2_chunk_explicit, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t2_mode, ks_parse_t2_mode(), __ATOMIC_RELAXED);
     __atomic_store_n(&g_t2_group,
                      (int)ks_parse_env_clamped("KTQI_T2_GROUP", 0, 128, 0),
                      __ATOMIC_RELAXED);
@@ -263,6 +291,25 @@ void ktqi_ks_env_reload_for_test(void) {
 int64_t ktqi_t2_chunk_bytes(void) {
     if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
     return __atomic_load_n(&g_t2_chunk_bytes, __ATOMIC_RELAXED);
+}
+
+int ktqi_t2_chunk_explicit(void) {
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    return __atomic_load_n(&g_t2_chunk_explicit, __ATOMIC_RELAXED);
+}
+
+int ktqi_t2_mode(void) {
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    const int64_t pin = ktqi_pins[KTQI_PIN_T2_MODE];
+    if (pin >= 1 && pin <= 4) return (int)(pin - 1);
+    return __atomic_load_n(&g_t2_mode, __ATOMIC_RELAXED);
+}
+
+int64_t ktqi_t2_eff_chunk_bytes(int K) {
+    const int64_t cap = ktqi_t2_chunk_bytes();
+    if (ktqi_t2_chunk_explicit() || ktqi_t2_mode() == KTQI_T2_MODE_LEGACY) return cap;
+    const int64_t mall = K > 8192 ? (48LL << 20) : (32LL << 20);
+    return mall < cap ? mall : cap;
 }
 
 int ktqi_t2_group_for(int nmb, int K, int bm) {
@@ -645,8 +692,12 @@ static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
     d->xr = a->scratch;
     {
         const int64_t xr_bytes = ((int64_t)x->shape[0] * 2 * g.K * 2 + 255) / 256 * 256;
-        const int64_t t2_chunk = ktqi_t2_chunk_bytes();
-        d->raw = x->shape[0] >= KTQR4D_T2_MIN && a->scratch_bytes >= xr_bytes + t2_chunk
+        const int t2_m = ktqi_t2_mode();
+        const int64_t t2_min = t2_m == KTQI_T2_MODE_K1 ? KTQR4D_K2_MIN : KTQR4D_T2_MIN;
+        const int64_t need_raw = (t2_m == KTQI_T2_MODE_AUTO || t2_m == KTQI_T2_MODE_K1)
+                                     ? ktqi_t2_eff_chunk_bytes((int)g.K)
+                                     : ktqi_t2_chunk_bytes();
+        d->raw = x->shape[0] >= t2_min && a->scratch_bytes >= xr_bytes + need_raw
                      ? (float*)((char*)a->scratch + xr_bytes) : 0;
     }
     ks_attach(q, a, x->shape[0], g.N, g.K, g.m, g.cb, region_bytes(x->shape[0], g.K));
@@ -933,15 +984,22 @@ static void nt_wcache_prepare(const RadArgs* a, KtqiGemm* q, int kind, RadStream
     const int64_t xr_used = q->xr_ext ? 0 : region_bytes(T, K);
     const int64_t ks_used = (q->ksn > 1 && q->part) ? ((int64_t)q->ksn * T * N * 4) : 0;
     const int64_t bottom_used = xr_used + ks_used;
-    const int64_t t2_chunk = ktqi_t2_chunk_bytes();
+    const int t2_m = ktqi_t2_mode();
+    const int k2_hi = K > 8192 ? 768 : 511;
+    const int is_legacy = (t2_m == KTQI_T2_MODE_LEGACY);
+    const int is_k1 = (t2_m == KTQI_T2_MODE_K1) || (t2_m == KTQI_T2_MODE_AUTO && T > k2_hi);
+    const int64_t t2_chunk = is_legacy ? ktqi_t2_chunk_bytes() : ktqi_t2_eff_chunk_bytes((int)K);
     const int64_t w_bytes = ktqi_a8_align(N * K * 2);
-    const int t2_ok = kind == KTQ_ACT_F16 && !q->cnt && q->g.raw != 0 && T >= KTQR4D_T2_MIN &&
-                      !ktqi_pins[KTQI_PIN_T2_OFF] && (N % 256 == 0) && (K % 64 == 0) &&
-                      t2_chunk >= 256LL * K * 2 && (!q->g.cls[0].suh1 || (N / 2) % 256 == 0);
+    const int64_t t2_min = (t2_m == KTQI_T2_MODE_K1) ? KTQR4D_K2_MIN : KTQR4D_T2_MIN;
+    const int wc_kind = is_legacy ? KTQI_WCACHE_T2 : KTQI_WCACHE_T2_V2;
+    const int bn = is_legacy ? 256 : 128;
+    const int t2_ok = (is_legacy || is_k1) && kind == KTQ_ACT_F16 && !q->cnt && q->g.raw != 0 && T >= t2_min &&
+                      !ktqi_pins[KTQI_PIN_T2_OFF] && (N % bn == 0) && (K % 128 == 0) &&
+                      t2_chunk >= (int64_t)bn * K * 2 && (!q->g.cls[0].suh1 || (N / 2) % bn == 0);
     if (t2_ok && w_bytes <= t2_chunk && rad_param_geti(a->p, a->n_p, "wcache", 0) != 0 && ktqi_wcache_on()) {
         int hit = 0;
         void* wc = ktqi_wcache_get(a->scratch, a->scratch_bytes, s, xr_used, q->g.cls[0].codes,
-                                   (int32_t)N, (int32_t)K, q->m, q->cb, KTQI_WCACHE_T2, w_bytes, &hit);
+                                   (int32_t)N, (int32_t)K, q->m, q->cb, wc_kind, w_bytes, &hit);
         if (wc) {
             q->g.raw = (float*)wc;
             q->raw_hit = hit;
@@ -1178,7 +1236,10 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
         }
         return ks_scratch(&g, pl.total);
     }
-    return ks_scratch(&g, region_bytes(g.M, g.K) + (g.M >= KTQR4D_T2_MIN ? ktqi_t2_chunk_bytes() : 0));
+    {
+        const int64_t t2_min = (ktqi_t2_mode() == KTQI_T2_MODE_K1) ? KTQR4D_K2_MIN : KTQR4D_T2_MIN;
+        return ks_scratch(&g, region_bytes(g.M, g.K) + (g.M >= t2_min ? ktqi_t2_chunk_bytes() : 0));
+    }
 }
 
 /* ------------------------------------------------------------------ the layout hooks */

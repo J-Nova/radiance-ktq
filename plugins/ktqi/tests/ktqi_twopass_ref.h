@@ -27,6 +27,10 @@ int ktqi_ref_i8plane(const KtqiView* v, int64_t c0, int64_t nc, int8_t* out);
 /* T2's f16 plane of rows [c0, c0 + nc): halfs [K/16][nc/16][32 lanes][8], ktqi_f16plane_off; any codebook. */
 int ktqi_ref_f16plane(const KtqiView* v, int64_t c0, int64_t nc, uint16_t* out);
 
+/* K1c's block-local K-contiguous DQ=true f16 plane of rows [c0, c0 + nc):
+ * halfs [nc/16][K/16][32 lanes][8], ktqi_f16plane_v2_off; any codebook. */
+int ktqi_ref_f16plane_v2_dq(const KtqiView* v, int64_t c0, int64_t nc, uint16_t* out);
+
 /* One 128-feature block of one row rotated as the device's rotate128_math (ktqr4d_common.hip.h) computes it, bit for
  * bit: v = f16(x x suh) (x f16 or bf16), the natural-order transform as single-rounded f32 adds in its stage order
  * (feature bits 0, 1 in a lane; 2..5 the DPP stages; 6 the lane ^ 16 stage), then f16(v x f32(1 / sqrt(128))) with

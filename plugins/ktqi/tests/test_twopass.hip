@@ -65,7 +65,7 @@ static const char* dtn(uint32_t dt) { return dt == RAD_F32 ? "f32" : dt == RAD_F
 
 // ============================================================================= the plugin
 static void* PH = nullptr;
-static const RadKernelInfo *RF = nullptr, *RA = nullptr;   // ktqi_gemm_nt, ktqi_gemm_nt_a8
+static const RadKernelInfo *RF = nullptr, *RA = nullptr, *RP = nullptr;   // ktqi_gemm_nt, ktqi_gemm_nt_a8, ktqi_nt_prep
 static const RadPluginInfo* INFO = nullptr;
 static void (*PIN)(int, int64_t) = nullptr;   // the plugin's ktqi_test_pin (ktqi_pin.h)
 static void (*FREED)(const void*, int64_t) = nullptr;   // rad_plugin_freed: recycles per-output KS/A8 counter slots
@@ -88,6 +88,7 @@ static void open_plugin(const char* path) {
     for (int i = 0; i < cnt(); ++i) {
         if (!std::strcmp(at(i)->name, "ktqi_gemm_nt")) RF = at(i);
         if (!std::strcmp(at(i)->name, "ktqi_gemm_nt_a8")) RA = at(i);
+        if (!std::strcmp(at(i)->name, "ktqi_nt_prep")) RP = at(i);
     }
     if (!RF || !RA) { std::fprintf(stderr, "%s: rows ktqi_gemm_nt and ktqi_gemm_nt_a8 wanted\n", path); std::exit(2); }
     PIN = (void (*)(int, int64_t))dlsym(PH, "ktqi_test_pin");
@@ -421,12 +422,14 @@ static void test_a8_planes() {
   }
 }
 
-// ============================================================================= B: T2's planes
+// ============================================================================= B: T2's planes, K1c & K2
 static void test_t2_planes() {
     int n = 0, bad = 0;
-    const int rates[] = { 2, 14, 32, 40, 64, 84, 112, 128 };
-    for (int cb : { (int)KTQI_CB_MAD })
+    const int rates[] = { 2, 14, 32, 40, 64, 72, 80, 84, 92, 94, 96, 110, 112, 128 };
+    // B1: legacy unfused wdec plane layout (mad + cub) under KTQI_PIN_T2_MODE=4
+    for (int cb : { (int)KTQI_CB_MAD, (int)KTQI_CB_CUB })
         for (int m : rates) {
+            if (!ktqi_cb_rate_ok(cb, m)) continue;
             const int N = cb == (int)KTQI_CB_MAD ? 512 : 256, K = 256, M = 512;   // stacked (mad): the seam on T2's 256-column block
             Weight w = make_weight(m, cb, N, K, cb == (int)KTQI_CB_MAD);
             Params pa(M, N, K, rate_s(m).c_str(), ktqi_codebook_name(cb), "f16");
@@ -436,7 +439,9 @@ static void test_t2_planes() {
             Xin x;
             make_x(r, K, &x);
             test_pin(KTQI_PIN_T2_OFF, 0);
+            test_pin(KTQI_PIN_T2_MODE, 4);
             Out o = launch(RF, pa, w, d, r, x, true);
+            test_pin(KTQI_PIN_T2_MODE, 0);
             const std::string tag = "B m " + std::to_string(m) + " cb " + std::to_string(cb);
             bool ok = expect(o.rc == RAD_OK, tag + ": launch");
             if (ok) {
@@ -454,14 +459,11 @@ static void test_t2_planes() {
                 KtqiView v = w.view();
                 ktqi_ref_f16plane(&v, 0, N, f16.data());
                 const int64_t xr_bytes = ((int64_t)M * 2 * K * 2 + 255) / 256 * 256;
-                ok &= expect(!std::memcmp(o.scratch.data() + xr_bytes, f16.data(), f16.size() * 2), tag + ": T2's f16 plane differs");
+                ok &= expect(!std::memcmp(o.scratch.data() + xr_bytes, f16.data(), f16.size() * 2), tag + ": legacy T2 f16 plane differs");
             }
             ++n; bad += !ok;
         }
-    // B2: T2 BM=64 and BM=128 (BN=256) register-streamed wfetch + MALL-aware t2_group:
-    // N=256 (TP1 attn_k/v), N=512 stacked (same/distinct suh1), N=6656 wide o_proj,
-    // exact 2048-wave cliff (M=2048, N=2048), non-128 row tails (M=513, 600, 1000),
-    // bit-exact 0.0 diff between BM=64 and BM=128, plus KTQI_T2_CHUNK_MB / KTQI_T2_GROUP / KTQI_T2_BM parity.
+    // B2: legacy T2 BM=64 and BM=128 (BN=256) parity under KTQI_PIN_T2_MODE=4
     {
         struct T2Case { const char* name; int M, N, K, m; bool stacked, same_suh; };
         const T2Case t2c[] = {
@@ -484,6 +486,7 @@ static void test_t2_planes() {
             const Run r{tc.M, RAD_BF16, RAD_BF16, 0, false};
             Xin x;
             make_x(r, tc.K, &x);
+            test_pin(KTQI_PIN_T2_MODE, 4);
             test_pin(KTQI_PIN_T2_OFF, 0);
             test_pin(KTQI_PIN_T2_BM, 0);
             Out o_t2 = launch(RF, pa, w, d, r, x, false);
@@ -495,6 +498,7 @@ static void test_t2_planes() {
             test_pin(KTQI_PIN_T2_OFF, 1);
             Out o_nt = launch(RF, pa, w, d, r, x, false);
             test_pin(KTQI_PIN_T2_OFF, 0);
+            test_pin(KTQI_PIN_T2_MODE, 0);
             bool ok = expect(o_t2.rc == RAD_OK && o_64.rc == RAD_OK && o_128.rc == RAD_OK && o_nt.rc == RAD_OK,
                              tag + ": launch");
             if (ok) {
@@ -521,6 +525,7 @@ static void test_t2_planes() {
                 const char* prev = std::getenv("KTQI_T2_CHUNK_MB");
                 std::string saved = prev ? prev : "";
                 const bool had = prev != nullptr;
+                test_pin(KTQI_PIN_T2_MODE, 4);
                 setenv("KTQI_T2_CHUNK_MB", "16", 1);
                 ENV_RELOAD();
                 Out o16 = launch(RF, pa, w, d, r, x, false);
@@ -562,13 +567,183 @@ static void test_t2_planes() {
                 if (had_b) setenv("KTQI_T2_BM", saved_b.c_str(), 1);
                 else unsetenv("KTQI_T2_BM");
                 ENV_RELOAD();
+                test_pin(KTQI_PIN_T2_MODE, 0);
                 ok &= expect(ob64.rc == RAD_OK && ob128.rc == RAD_OK && ob64.y == o_t2.y && ob128.y == o_t2.y,
                              tag + ": KTQI_T2_BM 64/128/auto byte-identical");
             }
             ++n; bad += !ok;
         }
     }
-    std::printf("B T2 planes & BM64/BM128/BN256: %d cases: %d failed\n", n, bad);
+    // B3: K1c (p.raw_v2) plane byte-exact DQ=true + K1c vs K2 vs auto vs nt_pass 0-ULP parity
+    {
+        for (int cb : { (int)KTQI_CB_MAD, (int)KTQI_CB_CUB }) {
+            const int cb_rates[] = { 2, 14, 32, 40, 64, 72, 80, 84, 86, 92, 94, 96, 110, 112, 128 };
+            for (int m : cb_rates) {
+                if (!ktqi_cb_rate_ok(cb, m)) continue;
+                const int N = 256, K = 256, M = 512;
+                const bool st = (m == 64 || m == 96);
+                Weight w = make_weight(m, cb, N, K, st);
+                Params pa(M, N, K, rate_s(m).c_str(), ktqi_codebook_name(cb), "f16");
+                Dev d;
+                const std::string tag = std::string("B3 K1c/K2 ") + ktqi_codebook_name(cb) + " m " + std::to_string(m);
+                if (!expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + ": hooks")) { ++n; ++bad; continue; }
+                const Run r{M, (m / 2) % 2 ? RAD_BF16 : RAD_F16, (m / 2) % 3 == 0 ? RAD_F32 : (m / 2) % 3 == 1 ? RAD_F16 : RAD_BF16, 0, false};
+                Xin x;
+                make_x(r, K, &x);
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                test_pin(KTQI_PIN_T2_MODE, 2);
+                Out o_k1 = launch(RF, pa, w, d, r, x, true);
+                test_pin(KTQI_PIN_T2_MODE, 3);
+                Out o_k2 = launch(RF, pa, w, d, r, x, false);
+                test_pin(KTQI_PIN_T2_MODE, 1);
+                Out o_auto = launch(RF, pa, w, d, r, x, false);
+                test_pin(KTQI_PIN_T2_MODE, 0);
+                test_pin(KTQI_PIN_T2_OFF, 1);
+                Out o_nt = launch(RF, pa, w, d, r, x, false);
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                bool ok = expect(o_k1.rc == RAD_OK && o_k2.rc == RAD_OK && o_auto.rc == RAD_OK && o_nt.rc == RAD_OK,
+                                 tag + ": launch");
+                if (ok) {
+                    std::vector<uint16_t> v2((size_t)N * K);
+                    KtqiView v = w.view();
+                    ktqi_ref_f16plane_v2_dq(&v, 0, N, v2.data());
+                    const int64_t xr_bytes = ((int64_t)M * 2 * K * 2 + 255) / 256 * 256;
+                    ok &= expect(!std::memcmp(o_k1.scratch.data() + xr_bytes, v2.data(), v2.size() * 2),
+                                 tag + ": K1c raw_v2 DQ plane differs");
+                    ok &= expect(o_k1.y == o_nt.y && o_k2.y == o_nt.y && o_auto.y == o_nt.y,
+                                 tag + ": 0-ULP parity (K1c/K2/auto vs nt_pass)");
+                }
+                ++n; bad += !ok;
+            }
+        }
+        // B3b: M sweep (129..2048, +4096 when !QUICK), stacked same/distinct suh1, xr_ext=1, chunks 16/32/48/192/224, groups 4/8/16/auto
+        const int ms[] = { 129, 256, 511, 512, 513, 1024, 2048, 4096 };
+        for (int M : ms) {
+            if (QUICK && M > 2048) continue;
+            const bool st = (M == 256 || M == 513 || M == 1024);
+            const int cb = (M == 512 || M == 2048) ? (int)KTQI_CB_CUB : (int)KTQI_CB_MAD;
+            const int m = cb == (int)KTQI_CB_CUB ? 94 : 48;
+            const int N = 256, K = 512;
+            Weight w = make_weight(m, cb, N, K, st);
+            if (st && M == 1024) w.suh1 = w.suh;
+            Params pa(M, N, K, rate_s(m).c_str(), ktqi_codebook_name(cb), "f16");
+            Dev d;
+            const std::string tag = "B3b K1c/K2 M " + std::to_string(M) + (st ? " stk" : "");
+            if (!expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + ": hooks")) { ++n; ++bad; continue; }
+            const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+            Xin x;
+            make_x(r, K, &x);
+            test_pin(KTQI_PIN_T2_OFF, 0);
+            test_pin(KTQI_PIN_T2_MODE, 2);
+            Out o_k1 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_MODE, 3);
+            Out o_k2 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_MODE, 1);
+            Out o_auto = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_MODE, 0);
+            test_pin(KTQI_PIN_T2_OFF, 1);
+            Out o_nt = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_OFF, 0);
+            bool ok = expect(o_k1.rc == RAD_OK && o_k2.rc == RAD_OK && o_auto.rc == RAD_OK && o_nt.rc == RAD_OK &&
+                             o_k1.y == o_nt.y && o_k2.y == o_nt.y && o_auto.y == o_nt.y,
+                             tag + ": 0-ULP parity");
+            if (ok && RP && (M == 256 || M == 513 || M == 1024)) {
+                const int np = st ? 2 : 1;
+                const int64_t ld = ktqi_prep_row_elems(K, np);
+                void* pb = nullptr;
+                HIPCHECK(hipMalloc(&pb, (size_t)M * ld * 2));
+                RadParam pp[3] = { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("planes", np) };
+                RadTensor tp[KTQI_PREP_N_OPD]{};
+                tp[KTQI_PREP_X] = tensor(x.dev, RAD_BF16, M, K, x.pitch);
+                tp[KTQI_PREP_S0] = tensor(d.suh, RAD_F16, 1, K);
+                if (st) tp[KTQI_PREP_S0 + 1] = tensor(d.suh1, RAD_F16, 1, K);
+                tp[KTQI_PREP_OUT] = tensor(pb, RAD_F16, M, ld);
+                RadArgs ap{};
+                ap.p = pp; ap.n_p = 3; ap.t = tp; ap.n_t = KTQI_PREP_N_OPD_MIN; ap.world_size = 1;
+                const int rc_p = RP->launch(&ap, nullptr);
+                HIPCHECK(hipDeviceSynchronize());
+                Params pe = pa;
+                pe.p.push_back(RAD_INT("aq_plane", 0));
+                pe.p.push_back(RAD_INT("aq_planes", np));
+                RadTensor t7[7]{};
+                t7[0] = tensor(x.dev, RAD_BF16, M, K, x.pitch);
+                t7[1] = tensor(d.rec, KTQI_DT_TILES, N / 16, ktqi_row_words(K, m));
+                t7[2] = tensor(d.suh, RAD_F16, 1, K);
+                t7[3] = tensor(d.svh, RAD_F16, N, 1);
+                t7[4] = tensor(st ? d.suh1 : nullptr, RAD_F16, 1, K);
+                void* dy = nullptr;
+                const size_t yb = (size_t)M * N * 2;
+                HIPCHECK(hipMalloc(&dy, yb));
+                t7[5] = tensor(dy, RAD_BF16, M, N);
+                t7[6] = tensor(pb, RAD_F16, M, ld);
+                RadArgs ag{};
+                ag.t = t7; ag.n_t = 7; ag.p = pe.p.data(); ag.n_p = (int)pe.p.size(); ag.world_size = 1;
+                for (int mode : { 2, 3 }) {
+                    test_pin(KTQI_PIN_T2_MODE, mode);
+                    const int64_t sb = RF->scratch(&ag);
+                    void* sc = nullptr;
+                    HIPCHECK(hipMalloc(&sc, (size_t)sb));
+                    ag.scratch = sc; ag.scratch_bytes = sb;
+                    const int rc_e = RF->launch(&ag, nullptr);
+                    HIPCHECK(hipDeviceSynchronize());
+                    std::vector<char> ye(yb);
+                    HIPCHECK(hipMemcpy(ye.data(), dy, yb, hipMemcpyDeviceToHost));
+                    ok &= expect(rc_p == RAD_OK && rc_e == RAD_OK && ye == o_nt.y,
+                                 tag + ": xr_ext=1 mode " + std::to_string(mode) + " 0-ULP");
+                    dfree(sc);
+                }
+                test_pin(KTQI_PIN_T2_MODE, 0);
+                if (FREED) FREED(dy, (int64_t)yb);
+                dfree(dy); dfree(pb);
+            }
+            ++n; bad += !ok;
+        }
+        // B3c: multi-chunk K1c (KTQI_T2_CHUNK_MB=16/32/48/192/224) and KTQI_T2_GROUP=4/8/16/auto on wide N=6656, K=2048
+        if (ENV_RELOAD) {
+            const int M = 1024, N = 6656, K = 2048, m = 40;
+            Weight w = make_weight(m, KTQI_CB_MAD, N, K, false);
+            Params pa(M, N, K, rate_s(m).c_str(), "mad", "f16");
+            Dev d;
+            const std::string tag = "B3c K1c chunk/group";
+            if (expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + ": hooks")) {
+                const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+                Xin x;
+                make_x(r, K, &x);
+                test_pin(KTQI_PIN_T2_OFF, 1);
+                Out o_nt = launch(RF, pa, w, d, r, x, false);
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                test_pin(KTQI_PIN_T2_MODE, 2);
+                const char* prev_c = std::getenv("KTQI_T2_CHUNK_MB");
+                std::string saved_c = prev_c ? prev_c : "";
+                const bool had_c = prev_c != nullptr;
+                bool ok = expect(o_nt.rc == RAD_OK, tag + ": nt_pass");
+                for (const char* cm : { "16", "32", "48", "192", "224" }) {
+                    setenv("KTQI_T2_CHUNK_MB", cm, 1);
+                    ENV_RELOAD();
+                    Out oc = launch(RF, pa, w, d, r, x, false);
+                    ok &= expect(oc.rc == RAD_OK && oc.y == o_nt.y, tag + ": chunk " + cm + " MiB 0-ULP");
+                }
+                if (had_c) setenv("KTQI_T2_CHUNK_MB", saved_c.c_str(), 1);
+                else unsetenv("KTQI_T2_CHUNK_MB");
+                ENV_RELOAD();
+                const char* prev_g = std::getenv("KTQI_T2_GROUP");
+                std::string saved_g = prev_g ? prev_g : "";
+                const bool had_g = prev_g != nullptr;
+                for (const char* gm : { "4", "8", "16" }) {
+                    setenv("KTQI_T2_GROUP", gm, 1);
+                    ENV_RELOAD();
+                    Out og = launch(RF, pa, w, d, r, x, false);
+                    ok &= expect(og.rc == RAD_OK && og.y == o_nt.y, tag + ": group " + gm + " 0-ULP");
+                }
+                if (had_g) setenv("KTQI_T2_GROUP", saved_g.c_str(), 1);
+                else unsetenv("KTQI_T2_GROUP");
+                ENV_RELOAD();
+                test_pin(KTQI_PIN_T2_MODE, 0);
+                ++n; bad += !ok;
+            }
+        }
+    }
+    std::printf("B T2 planes, BM64/BM128/BN256 & K1c/K2 0-ULP: %d cases: %d failed\n", n, bad);
 }
 
 // ============================================================================= C: the selftest matrix

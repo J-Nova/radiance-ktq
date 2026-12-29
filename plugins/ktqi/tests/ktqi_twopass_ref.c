@@ -68,6 +68,33 @@ int ktqi_ref_f16plane(const KtqiView* v, int64_t c0, int64_t nc, uint16_t* out) 
     return 0;
 }
 
+int ktqi_ref_f16plane_v2_dq(const KtqiView* v, int64_t c0, int64_t nc, uint16_t* out) {
+    uint16_t val[256], st[256];
+    int tr[256], tc[256], p;
+    int64_t tn, tk;
+    const int64_t ntc = nc / 16, ksteps = v->cols / 16;
+    if (!chunk_ok(v, c0, nc) || !ktqi_codebook_name(v->cb) || !out) return -1;
+    if (v->cb == KTQI_CB_CUB && !ktqi_cb_rate_ok(KTQI_CB_CUB, v->m)) return -1;
+    for (p = 0; p < 256; ++p) ktq_pos_to_tile(p, &tr[p], &tc[p]);
+    for (tn = c0 / 16; tn < (c0 + nc) / 16; ++tn)
+        for (tk = 0; tk < ksteps; ++tk) {
+            const int64_t rw = ksteps * (v->m / 2);
+            ktqi_decode_tile(v->record + tn * rw + tk * (v->m / 2), v->m, v->cb, val, st);
+            for (p = 0; p < 256; ++p) {
+                const int64_t n = 16 * tn + tc[p] - c0, k = 16 * tk + tr[p];
+                uint16_t u;
+                if (v->cb == KTQI_CB_CUB) {
+                    u = ktqi_cub_w(st[p]);
+                } else {
+                    const int q = ktqi_codebook_q(st[p], KTQI_CB_MAD);
+                    u = ktq_half_from_double((double)q);
+                }
+                out[ktqi_f16plane_v2_off(n, k, ntc, ksteps)] = u;
+            }
+        }
+    return 0;
+}
+
 static float f16r(float f) { return ktq_half_to_float(ktq_half_from_double((double)f)); }   /* one RNE to fp16 */
 static float bf16f(uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; memcpy(&f, &u, 4); return f; }
 
