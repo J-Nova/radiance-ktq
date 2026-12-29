@@ -3162,7 +3162,7 @@ void test_fleet_shared_suh_auto_collapse() {
 void test_f16_prefill_opt_728() {
     std::printf("[TEST] #728 f16 prefill: gated attn in trunk_overlap, prep_down silu_mul, pipe floor...\n");
 
-    auto count_ov_ar = [](const RadBuilder& b, const RecPass& pass) -> int {
+    auto count_ov_ar = [](const RadBuilder& b, const RadCtx& pass) -> int {
         int n = 0;
         for (const auto& is : pass.issues) {
             const RecOp* o = b.op_of(is.op);
