@@ -1,10 +1,10 @@
 # mistralai/NemoChonk-Nano-95B-A7B-Preview KTQ-v1 HEPH (m357) on 2x RDNA 4 32 GiB
-# All-VRAM TP2 Max-Speed Full 1M Context Profile (1,048,576 context, batch=4096, tp-wire=wht6, Vision in RAM).
+# All-VRAM TP2 Max-Speed Full 1M Context Profile (1,048,576 context, batch=4096, tp-wire=exact, Vision in RAM).
 #
 # Container: nemochonk-nano-95b-a7b-preview-ktq-v1-m357.rad (51.5 GB / 47.94 GiB, 21.8 GiB weights/card)
 #   - Same HEPH trellis MXFP4 experts (heph.d1/mxfp4/e2s2048), GPTQ int8 trunk, and 98K 2-bit MTP shortlist
 #     as examples/nemochonk-nano-tp2-1m.yaml.
-#   - Uses compressed all-reduce wire tp-wire: wht6 for faster prompts (5 to 8 % faster on PCIe 4.0 x16).
+#   - Defaults to tp-wire: exact for lowest KL (opt-in: set tp-wire: wht6 for 5-8% faster PCIe prompts).
 #     Quality trade-off: on long texts wht6 raised m332's KL by 26 % (0.0043 to 0.0055), about as much as
 #     stepping down to the next smaller file. Use examples/nemochonk-nano-tp2-1m.yaml (tp-wire: exact) for
 #     lowest KL.
@@ -24,7 +24,7 @@ models:
     model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-m357.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact   # opt-in: set wht6 for 5-8% faster PCIe prompts at higher long-text KL
     placement: all_vram
     host-pool-mib: 0
     kv-cache-dtype: fp8

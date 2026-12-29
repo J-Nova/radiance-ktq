@@ -20,7 +20,7 @@ models:
     model: /path/to/gemma4-31b-ktq-v1-m562.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact   # opt-in: set wht6 for 5-8% faster PCIe prompts at higher long-text KL
     tp-wire-min-kb: 640
     kv-cache-dtype: i8
     max-model-len: 262144
