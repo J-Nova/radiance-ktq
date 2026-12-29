@@ -57,7 +57,7 @@ models:
     draft-suffix: on
     draft-suffix-max: 5
     draft-hybrid: off
-    prefill-span: 8
+    prefill-span: 2
     prefill-span-pass: step
     prefill-span-first: on
     prefill-tail-snapshot: off
