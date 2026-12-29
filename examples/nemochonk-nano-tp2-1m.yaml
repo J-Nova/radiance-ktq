@@ -46,7 +46,6 @@ models:
     prefill-span-first: on
     prefill-tail-snapshot: off
     checkpoint-slots: 32
-    checkpoint-dtype: bf16
     max-model-len: 1048576
     max-num-seqs: 8
     max-num-batched-tokens: 4096
