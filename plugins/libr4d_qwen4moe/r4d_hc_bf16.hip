@@ -1547,15 +1547,16 @@ template <int RT, int NT>
 __device__ __forceinline__ void hc_up_tiled_body(const unsigned short* __restrict__ up,
                                                  const unsigned short* __restrict__ dbuf,
                                                  unsigned short* __restrict__ ubuf,
-                                                 long rows, long hn, long lr) {
+                                                 long rows, long hn, long lr, uint32_t gux) {
     __shared__ unsigned short sA[RT * kTAP];
     __shared__ unsigned short sB[NT * kTAP];
     constexpr int MT = RT / 16, NT16 = NT / 16;
     constexpr int WM = (MT < kWaves) ? MT : kWaves, WN = kWaves / WM;
     constexpr int AM = (MT + WM - 1) / WM, AN = (NT16 + WN - 1) / WN;
     const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
-    const long r0 = (long)blockIdx.y * RT;
-    const long c0 = (long)blockIdx.x * NT;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const long r0 = (long)(lin / gux) * RT;
+    const long c0 = (long)(lin % gux) * NT;
     if (r0 >= rows || c0 >= hn) return;
     v8f acc[AM][AN];
 #pragma unroll
@@ -1618,9 +1619,10 @@ template <int RT, int NT, class CH>
 __global__ __launch_bounds__(kThreads)
 void hc_up_tiled_kernel(const unsigned short* __restrict__ up,
                         const unsigned short* __restrict__ dbuf,
-                        unsigned short* __restrict__ ubuf, long rows, long hn, long lr) {
+                        unsigned short* __restrict__ ubuf, long rows, long hn, long lr,
+                        uint32_t gux) {
     if constexpr (CH::on) r4d_chain_wait_vec();
-    hc_up_tiled_body<RT, NT>(up, dbuf, ubuf, rows, hn, lr);
+    hc_up_tiled_body<RT, NT>(up, dbuf, ubuf, rows, hn, lr, gux);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -1630,7 +1632,7 @@ void hc_up_tiled_kernel(const unsigned short* __restrict__ up,
     const float* __restrict__ scalein, unsigned short* __restrict__ x,                           \
     unsigned char* __restrict__ q, float* __restrict__ qs, unsigned char* __restrict__ rq,       \
     float* __restrict__ rqs, unsigned int* __restrict__ ctr, long rows, long n, int hc, long lr, \
-    long hrow, long xrow, long qrow, long srow, long rqrow, long rsrow, float wadd
+    long hrow, long xrow, long qrow, long srow, long rqrow, long rsrow, float wadd, uint32_t gmx
 
 template <int RT, int NT, bool I8>
 __device__ __forceinline__ void hc_up_mix_tiled_body(HC_UMT_PARAMS) {
@@ -1646,8 +1648,11 @@ __device__ __forceinline__ void hc_up_mix_tiled_body(HC_UMT_PARAMS) {
 
     const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
     const int  ipb = NT / hc;
-    const long r0  = (long)blockIdx.y * RT;
-    const long i0  = (long)blockIdx.x * ipb;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const uint32_t bx  = lin % gmx;
+    const uint32_t by  = lin / gmx;
+    const long r0  = (long)by * RT;
+    const long i0  = (long)bx * ipb;
     if (r0 >= rows) return;
 
     if (tid < NT) s_j[tid] = (long)(tid % hc) * n + i0 + tid / hc;
@@ -1737,7 +1742,7 @@ __device__ __forceinline__ void hc_up_mix_tiled_body(HC_UMT_PARAMS) {
     __threadfence();
     __syncthreads();
     __shared__ unsigned int s_arrived;
-    const unsigned slot = blockIdx.y * (gridDim.x / nb) + (unsigned)(i0 / kUpTB);
+    const unsigned slot = by * (gmx / nb) + (unsigned)(i0 / kUpTB);
     if (tid == 0)
         s_arrived = __hip_atomic_fetch_add(&ctr[slot], 1u, __ATOMIC_ACQ_REL,
                                            __HIP_MEMORY_SCOPE_AGENT);
@@ -1803,7 +1808,7 @@ __global__ __launch_bounds__(kThreads)
 void hc_up_mix_tiled_kernel(HC_UMT_PARAMS) {
     if constexpr (CH::on) r4d_chain_wait_vec();
     hc_up_mix_tiled_body<RT, NT, I8>(up, dbuf, h, w, scalein, x, q, qs, rq, rqs, ctr, rows, n, hc,
-                                     lr, hrow, xrow, qrow, srow, rqrow, rsrow, wadd);
+                                     lr, hrow, xrow, qrow, srow, rqrow, rsrow, wadd, gmx);
     if constexpr (CH::on) r4d_chain_done();
 }
 #undef HC_UMT_PARAMS
@@ -1993,11 +1998,14 @@ static inline int hc_up_mix_tiled_launch(int rt, bool i8, const unsigned short* 
                                          long lr, long hrow, long xrow, long qrow, long srow,
                                          long rqrow, long rsrow, float wadd, RadStream s,
                                          bool chain, int nt) {
-    const dim3 gm((unsigned)(n / (nt / hc)), (unsigned)((rows + rt - 1) / rt));
+    const uint32_t gmx = (uint32_t)(n / (nt / hc));
+    const uint32_t gmy = (uint32_t)((rows + rt - 1) / rt);
+    if ((uint64_t)gmx * (uint64_t)gmy > 0x7FFFFFFFULL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 gm(gmx * gmy);
 #define HC_UM_K(RT_, NT_, I8_, CH_)                                                              \
     R4D_EMIT(s, (hc_up_mix_tiled_kernel<RT_, NT_, I8_, CH_>), gm, dim3(kThreads), 0,             \
              up, dbuf, h, w, scale, x, q, qs, rq, rqs, ctr, rows, n, hc, lr, hrow, xrow, qrow,   \
-             srow, rqrow, rsrow, wadd)
+             srow, rqrow, rsrow, wadd, gmx)
 #define HC_UM_C(RT_, NT_)                                                                        \
     (i8 ? (chain ? HC_UM_K(RT_, NT_, true, r4dchain)  : HC_UM_K(RT_, NT_, true, R4dUnchained))   \
         : (chain ? HC_UM_K(RT_, NT_, false, r4dchain) : HC_UM_K(RT_, NT_, false, R4dUnchained)))
@@ -2012,10 +2020,13 @@ static inline int hc_up_tiled_fallback_launch(int rt, const unsigned short* up,
                                               const unsigned short* dbuf, unsigned short* ubuf,
                                               long rows, long hn, long lr, RadStream s,
                                               bool chain) {
-    const dim3 gu((unsigned)((hn + kTNT - 1) / kTNT), (unsigned)((rows + rt - 1) / rt));
+    const uint32_t gux = (uint32_t)((hn + kTNT - 1) / kTNT);
+    const uint32_t guy = (uint32_t)((rows + rt - 1) / rt);
+    if ((uint64_t)gux * (uint64_t)guy > 0x7FFFFFFFULL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 gu(gux * guy);
 #define HC_UT_E(RT_, CH_)                                                                        \
     R4D_EMIT(s, (hc_up_tiled_kernel<RT_, kTNT, CH_>), gu, dim3(kThreads), 0,                     \
-             up, dbuf, ubuf, rows, hn, lr)
+             up, dbuf, ubuf, rows, hn, lr, gux)
     if (rt == 32) return chain ? HC_UT_E(32, r4dchain) : HC_UT_E(32, R4dUnchained);
     if (rt == 48) return chain ? HC_UT_E(48, r4dchain) : HC_UT_E(48, R4dUnchained);
     return chain ? HC_UT_E(64, r4dchain) : HC_UT_E(64, R4dUnchained);
