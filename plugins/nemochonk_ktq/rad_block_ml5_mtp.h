@@ -54,7 +54,6 @@ struct Ml5Mtp {
         bool       coupled = false;  /* --draft-coupling on: shortlist + mtp_couple_propose planes */
         bool       shortcut_moe = true; /* true: Nano shortcut MoE; false: Flash sequential MoE */
         int64_t    draft_vocab_parts = 2; /* local-rerank vocab partition count (2 = TP1/2, 8 = TP4/8) */
-        int        mtp_depth = kDepth;    /* params.json mtp.depth; caps serial neural MTP passes */
         const char* q2_opt = "on";   /* mtp-draft-head-q2 option: on | auto | off */
         rad::ktq::KtqHostTable tok_host{};
         /* External frequency shortlist (--draft-vocab): source head name and this rank's ids. */
@@ -129,7 +128,6 @@ struct Ml5Mtp {
     rad_op op_ids_remap = 0, op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
     rad_op op_dgather_pre = 0, op_dmerge_pre = 0;
     bool   rerank_pre_gather = false;
-    int    mtp_rounds = kDepth;
     rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
     mistrallarge5::ImageRows images{}; /* rad_block_vision.h (included first): the image rows (0: none) */
@@ -575,7 +573,6 @@ struct Ml5Mtp {
         op_dgather_pre = 0;
         op_dmerge_pre = 0;
         rerank_pre_gather = false;
-        mtp_rounds = (w.mtp_depth > 0 && w.mtp_depth < (int)g.max_spec) ? w.mtp_depth : (int)g.max_spec;
         ktqi_rr_w[0] = ktqi_rr_w[1] = ktqi_rr_w[2] = 0;
         sl_head = 0;
         sl_logits = 0;
@@ -719,8 +716,12 @@ struct Ml5Mtp {
                                      : ((shortlist_rows == 0) ||
                                         (w.draft_vocab_parts >= g.world &&
                                          (w.draft_vocab_parts % g.world) == 0));
-            const bool can_pre_gather_ktqi = !sl && shortlist_rows > 0 && !parts_ok &&
-                                             head_is_ktqi && head_sharded && rerank_allowed;
+            const bool can_pre_gather_ktqi =
+                !sl && shortlist_rows > 0 && !parts_ok && head_is_ktqi && head_sharded &&
+                rerank_allowed && !rad::ktq::ktq_test_pins().rerank_off &&
+                (w.ktq_head->codebook == KTQI_CB_MAD || w.ktq_head->codebook == KTQI_CB_CUB) &&
+                rad_op_declared(b, KTQI_OP_RERANK) && rad_op_declared(b, "all_gather") &&
+                rad_op_declared(b, "row_topk_merge");
             if (!sl && shortlist_rows > 0 && !parts_ok && !can_pre_gather_ktqi && g.rank == 0) {
                 std::fprintf(stderr,
                              "radiance: nemochonk_ktq: WARNING: mtp.draft_vocab_parts=%lld is "
@@ -753,6 +754,7 @@ struct Ml5Mtp {
                 }
                 const rad_op ro = rad::ktq::decl_ktqi_rerank(b, *w.ktq_head, g, g.max_seqs,
                                                              kCoupleR, head_sharded, ktqi_rr_w);
+                if (can_pre_gather_ktqi && !ro) return RAD_E_INVAL;
                 if (ro) {
                     const rad_buf rd[2] = { hidden, didx };
                     const rad_buf wr[3] = { didx, dval, dpairs };
@@ -794,10 +796,10 @@ struct Ml5Mtp {
                 if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
             }
             if (w.coupled) {
-                if (mtp_rounds < 1 || mtp_rounds > RAD_MTP_COUPLE_MAX_ROUNDS) {
+                if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
                     std::fprintf(stderr, "radiance: nemochonk_ktq: --draft-coupling on requires "
                                          "1..%d draft rounds (got %d)\n",
-                                 RAD_MTP_COUPLE_MAX_ROUNDS, mtp_rounds);
+                                 RAD_MTP_COUPLE_MAX_ROUNDS, g.max_spec);
                     return RAD_E_UNSUPPORTED;
                 }
                 if (!rad_op_declared(b, "mtp_couple_propose")) {
@@ -808,21 +810,21 @@ struct Ml5Mtp {
                 couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
                                       { g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
                 couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
-                                      { mtp_rounds, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
+                                      { g.max_spec, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
                                       RAD_BUF_PERSIST);
                 if (!couple_draws || !couple_state) return RAD_E_INVAL;
-                for (int rd = 1; rd <= mtp_rounds; ++rd) {
+                for (int rd = 1; rd <= g.max_spec; ++rd) {
                     op_couple[rd - 1] = rw(b, RAD_OP(b, "mtp_couple_propose",
                                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
                                                                 RAD_INT("n_vocab", g.n_vocab_all),
                                                                 RAD_INT("round", rd),
-                                                                RAD_INT("max_rounds", mtp_rounds)),
+                                                                RAD_INT("max_rounds", g.max_spec)),
                                                      RAD_NOWEIGHTS),
                                            { didx, dval, couple_draws }, { didx, couple_state });
                     if (!op_couple[rd - 1]) return RAD_E_INVAL;
                 }
             }
-            const rad_op last_op = w.coupled ? op_couple[mtp_rounds - 1]
+            const rad_op last_op = w.coupled ? op_couple[g.max_spec - 1]
                                  : head_sharded ? op_dmerge
                                  : op_ktqi_rerank ? op_ktqi_rerank
                                  : dhead.op_drerank ? dhead.op_drerank
@@ -887,7 +889,7 @@ struct Ml5Mtp {
             couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
                                   { g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
             couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
-                                  { mtp_rounds, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
+                                  { g.max_spec, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
                                   RAD_BUF_PERSIST);
             if (!didx || !dval || (head_sharded && (!dpairs || !dgath)) ||
                 !couple_draws || !couple_state)
@@ -927,17 +929,17 @@ struct Ml5Mtp {
                                { dgath }, { didx, dval });
                 if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
             }
-            for (int rd = 1; rd <= mtp_rounds; ++rd) {
+            for (int rd = 1; rd <= g.max_spec; ++rd) {
                 op_couple[rd - 1] = rw(b, RAD_OP(b, "mtp_couple_propose",
                                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
                                                             RAD_INT("n_vocab", g.n_vocab_all),
                                                             RAD_INT("round", rd),
-                                                            RAD_INT("max_rounds", mtp_rounds)),
+                                                            RAD_INT("max_rounds", g.max_spec)),
                                                  RAD_NOWEIGHTS),
                                        { didx, dval, couple_draws }, { didx, couple_state });
                 if (!op_couple[rd - 1]) return RAD_E_INVAL;
             }
-            if (rad_op_reads(b, op_couple[mtp_rounds - 1], &hidden, 1) < 0) return RAD_E_INVAL;
+            if (rad_op_reads(b, op_couple[g.max_spec - 1], &hidden, 1) < 0) return RAD_E_INVAL;
         }
         RadDrafterDecl dd{};
         dd.name = "mtp";
