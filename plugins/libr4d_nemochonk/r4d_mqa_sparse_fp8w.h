@@ -55,7 +55,7 @@ __device__ __forceinline__ void split_fp8x4(float x0, float x1, float x2, float 
  * nothing. The largest p is then 2^-kRoom and not 1, and p keeps kRoom bits fewer below it. */
 constexpr float kRoom = 1.0f;
 
-constexpr int kQReg8 = 8;      /* of a query's 16 fragments those in registers; the others lie in LDS, sq[g - kQReg8][lane] = hi, lo */
+constexpr int kQReg8 = 2;      /* of a query's 16 fragments those in registers (<= 192 VGPR CWSR budget); the others lie in LDS, sq[g - kQReg8][lane] = hi, lo */
 
 /* A head's query as 16 fragments of 16 columns, hi and lo. A lane has columns 32 p + 16 h + 0 .. 15 in fragments 2 p and 2 p + 1: the order in which it loads K, 16 bytes at a time. -> what takes the scaling out again */
 __device__ __forceinline__ float fp8_query(const uint16_t* qp, int lane, int h, fp8frag (&qh)[kQReg8], fp8frag (&ql)[kQReg8], uint32_t (*sq)[32][4]) {

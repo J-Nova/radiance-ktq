@@ -391,7 +391,7 @@ __device__ __forceinline__ int load_slot_clamped(
 /* ============================================================================
  * Kernel 1: BQ=2 Paired-Row Sparse MQA Prefill (heads=8, TP2)
  * ============================================================================ */
-__global__ __launch_bounds__(kWavesPerWg * 32)
+__global__ __launch_bounds__(kWavesPerWg * 32) R4D_WAVES(8)
 void nemo_mqa_sparse_bq2_h256_kernel(const MqaArgs a) {
     __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][4][32];
     const int tid  = (int)threadIdx.x;
@@ -517,7 +517,7 @@ void nemo_mqa_sparse_bq2_h256_kernel(const MqaArgs a) {
 /* ============================================================================
  * Kernel 2: BQ=4 Quad-Row Sparse MQA Prefill (heads=4, TP4)
  * ============================================================================ */
-__global__ __launch_bounds__(kWavesPerWg * 32)
+__global__ __launch_bounds__(kWavesPerWg * 32) R4D_WAVES(8)
 void nemo_mqa_sparse_bq4_h256_kernel(const MqaArgs a) {
     __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][4][32];
     const int tid  = (int)threadIdx.x;
@@ -604,7 +604,7 @@ void nemo_mqa_sparse_bq4_h256_kernel(const MqaArgs a) {
  * Kernel 3: BQ=1 Single-Row Per-Wave-LDS Sparse MQA Prefill (heads=16, TP1)
  * ============================================================================ */
 template <bool NEAR>
-__global__ __launch_bounds__(kWavesPerWg * 32)
+__global__ __launch_bounds__(kWavesPerWg * 32) R4D_WAVES(8)
 void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {
     __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][32][4];
     const int tid  = (int)threadIdx.x;
@@ -1402,7 +1402,7 @@ __device__ __forceinline__ void mqa_store_out_h32_bq1(
  * Kernel 6: H=32 BQ=1 Barrier-Free High-Occupancy Sparse MQA Prefill
  * (1 query row/WG, 2 waves/WG x 16 heads/wave, 16,384 B LDS -> 4 WGs/CU = 8 waves/CU)
  * ============================================================================ */
-__global__ __launch_bounds__(64)
+__global__ __launch_bounds__(64) R4D_WAVES(8)
 void nemo_mqa_sparse_h32_bq1_h256_kernel(const MqaArgs a) {
     __shared__ alignas(16) uint32_t s_q[2][16][4][32]; /* 16,384 B exact */
     const uint32_t r0 = blockIdx.x;
