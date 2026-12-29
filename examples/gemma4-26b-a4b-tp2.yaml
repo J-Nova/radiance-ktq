@@ -7,7 +7,7 @@
 # Notes:
 #   - Keeps BF16 vision and video towers when present in the .rad container.
 #   - For TP1 single-card serving (1x 16 GiB m325, 1x 24 GiB m425, or 1x 32 GiB m475/m500),
-#     set `tp: 1`, remove `p2p: on` and `tp-wire: wht6`, and set `vision-tower-placement: ram`.
+#     set `tp: 1`, remove `p2p: on` and `tp-wire: exact`, and set `vision-tower-placement: ram`.
 #   - Speculation (`--draft-coupling`):
 #     * DFlash1 drafters reject `draft-coupling: on` in stock v2.13.0
 #       (omit `draft-coupling` or use `draft-coupling: off`).
@@ -23,7 +23,7 @@ models:
     model: /path/to/gemma4-26b-a4b-ktq-v1-m475-dflash.rad
     tp: 2
     p2p: on
-    tp-wire: exact   # opt-in: set wht6 for 5-8% faster PCIe prompts at higher long-text KL
+    tp-wire: exact
     max-model-len: 262144
     max-num-batched-tokens: 4096
     checkpoint-policy: tip-only

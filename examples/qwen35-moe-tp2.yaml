@@ -18,7 +18,7 @@ models:
     model: /path/to/qwen35-moe-ktq-v1.rad
     tp: 2
     p2p: on
-    tp-wire: exact   # opt-in: set wht6 for 5-8% faster PCIe prompts at higher long-text KL
+    tp-wire: exact
     max-model-len: 131072
     max-num-batched-tokens: 4096
     checkpoint-policy: tip-only

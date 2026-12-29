@@ -19,7 +19,7 @@ models:
     model: /path/to/hy4-flash-ktq-v1-m410.rad
     tp: 4
     p2p: on
-    tp-wire: exact   # opt-in: set wht6 for 5-8% faster PCIe prompts at higher long-text KL
+    tp-wire: exact
     placement: all_vram
     host-pool-mib: 0
     ngram-placement: ram

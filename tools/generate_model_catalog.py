@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """Generate model-catalog.json strictly from the ktquant Hugging Face organization.
 
 Fetches exact file sizes and LFS SHA-256 digests directly from the Hugging Face
