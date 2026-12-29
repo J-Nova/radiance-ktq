@@ -5798,7 +5798,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         bool all_f16_act = !m.moe && m.n_main > 0;
         for (const Layer& lay : m.layers) {
             auto chk = [&](const G4Linear& ln) {
-                if (!ln.ktq || !ln.xw.is_ktqi) return;
+                if (!ln.ktq || !ln.xw.is_ktqi) {
+                    if (ln.quant || ln.grouped()) all_f16_act = false;
+                    return;
+                }
                 any_ktq_act = true;
                 if (std::strcmp(ln.xw.act, "f16") != 0) all_f16_act = false;
             };
