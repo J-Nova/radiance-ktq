@@ -83,9 +83,38 @@ struct G4AttnArgs {
     int                  window;
     int                  n_split;
     int                  n_blocks;
+    int                  n_tiles;
 };
 static_assert(std::is_trivially_copyable_v<G4AttnArgs>, "G4AttnArgs must be POD");
 static_assert(sizeof(G4AttnArgs) <= RAD_CHAIN_KARG_OFF, "G4AttnArgs exceeds chain kernarg budget");
+
+__device__ __forceinline__ void unpack_grid3(const G4AttnArgs& A, int& tile, int& kh, int& z) {
+    const uint32_t lin  = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const uint32_t nt_u = (uint32_t)A.n_tiles;
+    const uint32_t kh_u = (uint32_t)A.kv_heads;
+    uint32_t bx_u = lin % nt_u;
+    const uint32_t q = lin / nt_u;
+    uint32_t by_u = q % kh_u;
+    uint32_t bz_u = q / kh_u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+s"(bx_u), "+s"(by_u), "+s"(bz_u));
+#endif
+    tile = (int)bx_u;
+    kh   = (int)by_u;
+    z    = (int)bz_u;
+}
+
+__device__ __forceinline__ void unpack_grid2(const G4AttnArgs& A, int& tile, int& kh) {
+    const uint32_t lin  = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const uint32_t nt_u = (uint32_t)A.n_tiles;
+    uint32_t bx_u = lin % nt_u;
+    uint32_t by_u = lin / nt_u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+s"(bx_u), "+s"(by_u));
+#endif
+    tile = (int)bx_u;
+    kh   = (int)by_u;
+}
 
 /* ================================================================== device helpers */
 
@@ -326,11 +355,8 @@ __device__ __forceinline__ void g4_attn_wmma_body(G4AttnArgs A) {
     const int wave = tid >> 5;
     const int rg   = wave / NS;
     const int sl   = wave - rg * NS;
-    uint32_t bx_u = blockIdx.x, by_u = blockIdx.y, bz_u = blockIdx.z;
-    asm volatile("" : "+s"(bx_u), "+s"(by_u), "+s"(bz_u));
-    const int tile = (int)bx_u;
-    const int kh   = (int)by_u;
-    const int z    = (int)bz_u;
+    int tile = 0, kh = 0, z = 0;
+    unpack_grid3(A, tile, kh, z);
 
     int s = -1, lt = 0;
     if (A.cu) {
@@ -934,12 +960,10 @@ __device__ __forceinline__ void g4_attn_flash_prefill_body(G4AttnArgs A) {
     const int wave = tid >> 5;
     const int rg   = wave / NS;
     const int sl   = wave - rg * NS;
-    uint32_t bx_u = blockIdx.x, by_u = blockIdx.y, bz_u = blockIdx.z;
-    asm volatile("" : "+s"(bx_u), "+s"(by_u), "+s"(bz_u));
+    int raw_tile = 0, kh = 0, z = 0;
+    unpack_grid3(A, raw_tile, kh, z);
     /* LPT reverse causal tile scheduling when unsplit: heaviest tiles run first across all WGPs. */
-    const int tile = (A.n_split == 1 && A.causal != 0) ? ((int)gridDim.x - 1 - (int)bx_u) : (int)bx_u;
-    const int kh   = (int)by_u;
-    const int z    = (int)bz_u;
+    const int tile = (A.n_split == 1 && A.causal != 0) ? (A.n_tiles - 1 - raw_tile) : raw_tile;
 
     int s = -1, lt = 0;
     if (A.cu) {
@@ -1374,12 +1398,10 @@ __device__ __forceinline__ void g4_attn_h512_prefill_v2_body(G4AttnArgs A) {
     const int rg   = wave >> 1;
     const int sl   = wave & 1;
     const int other = rg * 2 + (1 - sl);
-    uint32_t bx_u = blockIdx.x, by_u = blockIdx.y, bz_u = blockIdx.z;
-    asm volatile("" : "+s"(bx_u), "+s"(by_u), "+s"(bz_u));
+    int raw_tile = 0, kh = 0, z = 0;
+    unpack_grid3(A, raw_tile, kh, z);
     const int tile = __builtin_amdgcn_readfirstlane(
-        (A.n_split == 1 && A.causal != 0) ? ((int)gridDim.x - 1 - (int)bx_u) : (int)bx_u);
-    const int kh   = __builtin_amdgcn_readfirstlane((int)by_u);
-    const int z    = __builtin_amdgcn_readfirstlane((int)bz_u);
+        (A.n_split == 1 && A.causal != 0) ? (A.n_tiles - 1 - raw_tile) : raw_tile);
 
     int s = -1, lt = 0;
     if (A.cu) {
@@ -1807,10 +1829,8 @@ __device__ __forceinline__ void g4_attn_merge_body(G4AttnArgs A) {
     constexpr int NC = HD / (32 * EL);  /* 2 for h256, 4 for h512 */
     static_assert(kMaxSplit <= 128, "four splits per lane");
 
-    uint32_t bx_u = blockIdx.x, by_u = blockIdx.y;
-    asm volatile("" : "+s"(bx_u), "+s"(by_u));
-    const int tile = (int)bx_u;
-    const int kh   = (int)by_u;
+    int tile = 0, kh = 0;
+    unpack_grid2(A, tile, kh);
     const int lane = lane_id();
     const int wave = (int)(threadIdx.x >> 5);
     const int tok0 = A.tinfo[2 * tile];
@@ -2125,8 +2145,12 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
     ka.window     = (int)window;
     ka.n_split    = (int)ns;
     ka.n_blocks   = (int)kv->shape[0];
+    ka.n_tiles    = (int)nt;
 
-    const dim3 grid((uint32_t)nt, (uint32_t)kvh, (uint32_t)ns);
+    const int64_t total_blocks = pairs * ns;
+    if (pairs > 0x7fffffff || total_blocks > 0x7fffffff) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)total_blocks);
+    const dim3 mgrid((uint32_t)pairs);
     if (pf_flash) {
         int rc = RAD_OK;
         if constexpr (HD == 512) {
@@ -2138,7 +2162,6 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
         }
         if (rc != RAD_OK) return rc;
         if (ns > 1) {
-            const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
             rc = R4D_EMIT(stream, (g4_attn_merge_kernel<HD, GQA, R_PF, R4dUnchained>),
                           mgrid, dim3(kThreads), 0, ka);
         }
@@ -2150,7 +2173,6 @@ int launch_g4_attn(const RadArgs* a, RadStream stream) {
                               grid, dim3(kThreads), 0, ka);
     if (rc != RAD_OK) return rc;
     if (ns > 1) {
-        const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
         rc = chain ? R4D_EMIT(stream, (g4_attn_merge_kernel<HD, GQA, R_DEC, r4dchain>),
                               mgrid, dim3(kThreads), 0, ka)
                    : R4D_EMIT(stream, (g4_attn_merge_kernel<HD, GQA, R_DEC, R4dUnchained>),
