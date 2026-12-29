@@ -206,16 +206,21 @@ amdhsa.kernels:
             orig_audit = sao.audit_binary
             try:
                 sao.find_llvm_tool = lambda name: f"/fake/{name}"
-                sao.audit_binary = lambda path, readobj, objdump=None, check_waterfall=False: {
+                sao.audit_binary = lambda path, readobj, objdump=None, check_waterfall=False, max_vgpr=0, check_ttmp7=False: {
                     "binary": str(path),
                     "code_objects": 1,
                     "kernel_count": 2,
+                    "max_vgpr": 224,
                     "spilling_count": 0,
                     "spilling": {},
                     "scratch_count": 0,
                     "scratch": {},
+                    "over_vgpr_count": 1 if (max_vgpr > 0 and 224 > max_vgpr) else 0,
+                    "over_vgpr": {"kern_a": {".vgpr_count": 224}} if (max_vgpr > 0 and 224 > max_vgpr) else {},
                     "waterfall_count": 1 if check_waterfall else 0,
                     "waterfalls": {"kern_a": 2} if check_waterfall else {},
+                    "ttmp7_count": 1 if check_ttmp7 else 0,
+                    "ttmp7": {"kern_a": 2} if check_ttmp7 else {},
                 }
                 import io
                 from contextlib import redirect_stdout
@@ -225,9 +230,28 @@ amdhsa.kernels:
                 out = buf.getvalue()
                 self.assertEqual(rc, 1, out)
                 self.assertIn("WATERFALL: kern_a loops=2", out)
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = sao.main([str(fake_so), "--max-vgpr", "192", "--check-ttmp7"])
+                out2 = buf2.getvalue()
+                self.assertEqual(rc2, 1, out2)
+                self.assertIn("OVER_VGPR: kern_a vgpr=224 limit=192", out2)
+                self.assertIn("TTMP7: kern_a ops=2", out2)
             finally:
                 sao.find_llvm_tool = orig_find
                 sao.audit_binary = orig_audit
+
+        self.assertFalse(sao.exceeds_vgpr_cap(parsed["clean_kernel"], 192))
+        self.assertTrue(sao.exceeds_vgpr_cap(parsed["spilling_kernel"], 192))
+        ttmp_dis = """
+0000000000000000 <grid2d_kern>:
+    s_lshr_b32 s2, ttmp7, 16
+    s_and_b32 s3, ttmp7, 0xffff
+0000000000000100 <grid1d_kern>:
+    s_endpgm
+"""
+        self.assertEqual(sao.count_ttmp7_ops(ttmp_dis), {"grid2d_kern": 2})
 
     def test_chain_scalar_audit_substitutes_gfx1201_offload_arch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
