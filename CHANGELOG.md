@@ -2,6 +2,57 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.14.0-r0.7.18 (2026-12-29)
+
+> **Drop-in stability and performance upgrade for `stilldeadcode/radiance:2.14.0` (Plugin ABI 54):** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
+
+### Highlights
+
+- **Hardened RDNA 4 stability for Gemma 4 and Qwen 4 models:** Brings every Gemma 4 and Qwen 4 GPU kernel within AMD RDNA 4 register-preemption limits and flattens remaining multi-dimensional Qwen 4 launch grids, matching the stability hardening already shipped for NemoChonk while keeping decode and prompt speeds intact.
+- **Improved Gemma 4 long-context prompt layout:** Reworks Gemma 4 global-attention prompt processing to keep queries in registers at higher GPU occupancy, preserving full throughput from short to long prompts.
+- **Faster 4-card NemoChonk speculative reranking:** Gathers speculative candidate tokens across all four cards before scoring so NemoChonk avoids redundant per-card work during multi-card serving.
+
+### Performance
+
+- **Cross-rank pre-gather exact `ktqi_rerank` on TP4 for `nemochonk_ktq` (PR #725, Closes #717, `@goodman-b`):**
+  - Pre-gathers candidate tokens across all ranks (`all_gather` + `row_topk_merge`) when `TP > 2` and `ktqi_rerank` is declared, eliminating redundant per-rank speculative rerank passes on 4-card setups.
+  - Preserves `couple_state` sizing at `drafter.depth` for stock Radiance `v2.14.0` `Engine::step_state_init` compatibility and gates `can_pre_gather_ktqi` on declared `ktqi_rerank`, `all_gather`, and `row_topk_merge` ops with host unit tests.
+
+### Fixed
+
+- **Capped all `libr4d_gemma4.so` kernels to `<= 192` used and reserved VGPRs for `gfx1201` CWSR safety (PR #723, Closes #719, Ref #672):**
+  - Eliminated all `60` kernels exceeding `192` used or `COMPUTE_PGM_RSRC1` reserved VGPRs (down from max used `255` / reserved `256` to max used `190` / reserved `192`) with `0` spills, `0` private scratch, and `0` `ttmp7` across all `611` kernels.
+  - Reworked `g4_attn_h512_prefill_v2_kernel` to a 32-wave `NS=4`, `DQ=128`, `R=128` exact-64 KiB LDS layout (`s_k` 16 KiB + `s_v` 16 KiB + `s_x` 32 KiB) keeping 100% of pre-converted Q in `32` VGPRs with `0` L1 reloads, `oacc[8]` in `64` VGPRs, parallel K/V staging across 1024 threads, and a deterministic 4-slice tree reduction.
+  - Capped `g4_attn_wmma_kernel`, `g4_lm_wmma_kernel`, and `g4_attn_merge_kernel` within `<= 192` used and reserved VGPRs using dynamic LDS and single-arg `amdgpu_waves_per_eu(8)`.
+- **Capped all `libr4d_qwen4moe.so` and `libr4d_qwen4_prefill.so` kernels to `<= 192` used and reserved VGPRs and `0` `ttmp7` for `gfx1201` CWSR safety (PR #722, Closes #720, Ref #672):**
+  - Eliminated all `34` over-192 reserved VGPR kernels (`max 175` used / `176` reserved) and flattened all `148` 2D/3D `ttmp7` grids to 1D across `libr4d_qwen4moe.so` (`410` kernels: `hc_*`, `qsa_score_h16_wmma`, and `router_gemm_topk_scatter_f32`).
+  - Eliminated all `8` over-192 VGPR kernels (`max 192` used / `192` reserved) and all `8` `ttmp7` grids in `libr4d_qwen4_prefill.so` (`10` kernels: `r4d_attn_qsa_{split,pair_ghq,quad_ghq}_i8`), keeping `0` spills and `0` private scratch across both libraries.
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.14.0` SDK (Plugin ABI 54, `gfx1201`, `/opt/rocm-repeatable` LLVM 24 `RAD_HIP_VOPD_REPEATABLE=ON`):**
+  - `24/24` shipped OOT plugins + `59/59` (`100%`) `ctest -L host` suites + `104/104` Python tool tests pass; `tools/lint_repo.py --privacy` and `tools/validate_ci_configs.py` (`29` examples, `3` workflows, `28` recipes) clean; `rad-info --plugins` (`24/24` OOT plugins loaded, `0` errors).
+  - `tools/spill_audit_oot.py --check --check-scratch`: **`6,982/6,982` kernels across all `11/11` OOT kernel binaries with `0` spills and `0` private scratch**.
+  - `tools/spill_audit_oot.py --check --check-scratch --max-vgpr 192 --check-ttmp7` on `libr4d_nemochonk.so`, `libr4d_gemma4.so`, `libr4d_qwen4moe.so`, and `libr4d_qwen4_prefill.so`: **`2,018/2,018` kernels with `0` spills, `0` private scratch, `0` >192 used/reserved VGPRs, and `0` `ttmp7`**.
+  - `tools/chain_scalar_audit_oot.py --check`: `0` unflushed `s[0:1]` loads and `0` post-acquire scalar loads across `libr4d_gemma4` (`296` chained), `libr4d_qwen4moe` + `libr4d_qwen4_prefill` (`210` chained), and `libr4d_nemochonk` (`495` chained).
+  - `tools/radisa_audit_oot.py`: full 11-binary `gfx1201` suite (`7,174` kernels, `31,578,072/31,578,072` instructions decoded, `0` errors, `0` incomplete; `10/11` binaries `0` warnings, leaving only the `4` pre-existing LLVM 24 `VOPD_SOURCE_HI` `[REVIEW]` notices on `libr4d_nemochonk.so`).
+- **Live RDNA 4 (`gfx1201`) GPU parity and BetterBench `26.12.2.2` verification (`stilldeadcode/radiance:2.14.0`, `2x R9700`, `230 W`, vendor `temp 1.0`, `tp-wire: exact`):**
+  - `libr4d_gemma4_gpu_test`: `ALL PASS` across all 9 kernel families (`chain=0 == chain=1`, 0-ULP).
+  - Gemma 4 31B `m575` TP2 (`i8` KV, `tp-wire: exact`, lossless `f16` prefill, `392/392` requests, `0` errors, `0` `dmesg` faults): `149.2` vs `148.8 tok/s` combined decode (`+0.3%`, `TTFT p50 102 ms`, `update p99 31.1 ms`), `c=1/2/4/8` `138.7 / 244.5 / 377.7 / 499.6` vs `136.1 / 239.0 / 371.8 / 491.2 tok/s` (`+1.6%` to `+2.3%`, `c=8` TTFT `-14%`), `2K..64K` prefill `2,210 / 2,735 / 2,595 / 2,382 / 2,030` vs `2,186 / 2,657 / 2,557 / 2,375 / 2,041 tok/s` (`-0.5%` to `+2.9%`).
+  - `libr4d_qwen4moe_gpu_test` and `libr4d_qwen4_prefill_gpu_test`: `ALL PASS` (`0` failures, `chain=0 == chain=1`).
+  - Qwen4-35B-A3B `m575` TP2 (`i8` KV, `tp-wire: exact`, `prefill-span: 4`, MTP `k=6` traversal, `392/392` requests, `0` errors, `0` `dmesg` faults): `346.2` vs `339.2 tok/s` combined decode (`+2.1%`, `TTFT p50 33 ms`, `update p99 12.1 ms`), `c=1/2/4/8` per-request median `367.9 / 277.6 / 196.1 / 141.4` vs `362.7 / 276.0 / 192.6 / 135.0 tok/s` (`+0.6%` to `+4.7%`), aggregate `324.4 / 490.8 / 651.8 / 874.4` vs `328.5 / 483.5 / 659.7 / 885.3 tok/s`, `2K..64K` prefill `11,216 / 12,025 / 12,137 / 12,096 / 12,018` vs `11,199 / 12,072 / 12,187 / 12,158 / 12,085 tok/s`.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.14.0`):**
+  - Verified on `radiance-ktq-2.14.0-r0.7.18-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
+
+### Contributors
+Thank you to everyone who contributed code, reviews, and verification for this release:
+
+- **[@goodman-b](https://git.stilldeadco.de/goodman-b)**: Contributed cross-rank pre-gather exact `ktqi_rerank` for TP4 NemoChonk speculative decoding (PR #717, PR #725).
+- **[@keptn42](https://codeberg.org/keptn42)**: Hardened `libr4d_gemma4.so` (PR #723, Closes #719) and `libr4d_qwen4moe.so` / `libr4d_qwen4_prefill.so` (PR #722, Closes #720) to `<= 192` used and reserved VGPRs and `0` `ttmp7` with zero spills or throughput regressions; guarded TP4 `ktqi_rerank` pre-gather and `couple_state` sizing in `nemochonk_ktq` (PR #725); and verified host/GPU parity, 11-binary ISA/spill/chain audits, and live Gemma 4 and Qwen 4 TP2 BetterBench runs for `ktq-2.14.0-r0.7.18`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.14.0-r0.7.17...ktq-2.14.0-r0.7.18
+
 ## ktq-2.14.0-r0.7.17 (2026-12-29)
 
 > **Drop-in bugfix upgrade for `stilldeadcode/radiance:2.14.0` (Plugin ABI 54):** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
