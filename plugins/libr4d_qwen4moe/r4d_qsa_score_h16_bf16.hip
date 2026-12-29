@@ -53,6 +53,14 @@ __device__ __forceinline__ uint4 qsa_load_bk_u128(const uint16_t* kp, int kalign
         (uint32_t)kp[6] | ((uint32_t)kp[7] << 16));
 }
 
+template <int VPL, int KQT>
+union alignas(16) SharedQsa {
+    static constexpr int N    = VPL * kWave;
+    static constexpr int NPAD = ((VPL & 1) == 0) ? N : (N + 8);
+    uint16_t q[KQT * kMaxH * NPAD];
+    int seq;
+};
+
 template <int VPL, int KQT, int KWAVES>
 __device__ __forceinline__ void qsa_score_h16_wmma_body(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
@@ -69,11 +77,8 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
     constexpr int kWmmaSteps = 2 * VPL;
     constexpr int kChunk     = 2;
 
-    union alignas(16) SharedQsa {
-        uint16_t q[KQT * kMaxH * NPAD];
-        int seq;
-    };
-    __shared__ SharedQsa sh;
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    auto& sh = *reinterpret_cast<SharedQsa<VPL, KQT>*>(sm_raw);
 
     const int lane = threadIdx.x & (kWave - 1);
     const int wave = threadIdx.x >> 5;
@@ -195,17 +200,9 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
     }
 }
 
-constexpr int qsa_max_wpe(int vpl, int kqt) {
-    const int npad = ((vpl & 1) == 0) ? (vpl * kWave) : (vpl * kWave + 8);
-    const int lds_bytes = kqt * kMaxH * npad * 2;
-    const int wgs_per_wgp = 131072 / lds_bytes;
-    const int wpe = (wgs_per_wgp * kqt) / 4;
-    return wpe > 8 ? 8 : (wpe < 1 ? 1 : wpe);
-}
-
 template <int VPL, int KQT, int KWAVES, class CH>
 __global__ __launch_bounds__(KWAVES * kWave)
-__attribute__((amdgpu_waves_per_eu(qsa_max_wpe(VPL, KQT), qsa_max_wpe(VPL, KQT))))
+__attribute__((amdgpu_waves_per_eu(8)))
 void qsa_score_h16_wmma_kernel(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
@@ -238,8 +235,9 @@ int r4d_qsa_score_h16_bf16_emit(long q, long bk, long bt, long cu, long nc, long
         const uint32_t gx_ = (uint32_t)((nb + (KW_) * kBPW - 1) / ((KW_) * kBPW));                 \
         const uint32_t gy_ = (uint32_t)((M + (KQT_) - 1) / (KQT_));                                \
         if ((uint64_t)gx_ * (uint64_t)gy_ > 0x7FFFFFFFULL) return R4D_NO(RAD_E_SHAPE);             \
+        constexpr uint32_t lds_ = (uint32_t)sizeof(SharedQsa<V, KQT_>);                            \
         emit_rc = R4D_EMIT(stream, (qsa_score_h16_wmma_kernel<V, KQT_, KW_, CH_>),                 \
-                           dim3(gx_ * gy_), dim3((unsigned)((KW_) * kWave)), 0,                    \
+                           dim3(gx_ * gy_), dim3((unsigned)((KW_) * kWave)), lds_,                 \
                            (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk,                    \
                            (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,             \
                            (float*)out, heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld, gx_);  \

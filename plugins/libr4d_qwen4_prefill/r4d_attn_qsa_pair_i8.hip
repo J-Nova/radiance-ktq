@@ -74,8 +74,27 @@ struct QsaAttnArgs {
     unsigned        g_ld;
     unsigned        q_ld;
     unsigned        s_ld;
+    uint32_t        grid_x;
     float           scale;
 };
+
+/* Per-wave dynamic LDS staging for upper PV accumulator tiles acc[8..15] (dims 128..255).
+ * Lane-major float4 layout (8 tiles x 2 float4s x 32 lanes = 8 KiB/wave) has zero LDS bank
+ * conflicts and keeps all QSA i8 kernels <= 192 VGPRs with 0 spills for gfx1201 CWSR. */
+struct alignas(16) QsaAccHiWave {
+    float4 f[8][2][32];
+};
+
+__device__ __forceinline__ v8f qsa_ld_v8f(const QsaAccHiWave& hi, int dt, int lane) {
+    const float4 a = hi.f[dt][0][lane];
+    const float4 b = hi.f[dt][1][lane];
+    return (v8f){ a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+}
+
+__device__ __forceinline__ void qsa_st_v8f(QsaAccHiWave& hi, int dt, int lane, v8f v) {
+    hi.f[dt][0][lane] = make_float4(v[0], v[1], v[2], v[3]);
+    hi.f[dt][1][lane] = make_float4(v[4], v[5], v[6], v[7]);
+}
 
 /* Unpack 8 signed int8 bytes (uint2) into 4 packed f16x2 dwords (-128..127 exact in f16). */
 __device__ __forceinline__ void i8x8_to_f16x4w_noscale(uint2 raw, uint32_t* w4) {
@@ -121,14 +140,14 @@ __device__ __forceinline__ uint16_t qsa_gq_gate(uint16_t gb, uint16_t xb) {
 }
 
 /* Load one 16-key step (4 physical pages in blk_id[0..3], per-query validity mask my_mask)
- * and accumulate QK -> online softmax -> PV into acc[16], m_ref, l_i.
- * No LDS, no barriers. */
+ * and accumulate QK -> online softmax -> PV into acc[0..7] (VGPR) + acc_hi[0..7] (per-wave LDS),
+ * m_ref, l_i. Zero barriers. */
 __device__ __forceinline__ void qsa_step_16keys(
     const uint8_t* __restrict__ kv_head, long kv_block_stride, int n_blocks,
     const int (&blk_id)[4], uint32_t my_mask, uint32_t stored_values,
     float mul, float vboost,
-    const v8hf (&qf)[16], v8f (&acc)[16], float& m_ref, float& l_i,
-    int c, int h)
+    const v8hf (&qf)[16], v8f (&acc)[8], QsaAccHiWave& acc_hi, float& m_ref, float& l_i,
+    int lane, int c, int h)
 {
     /* Guard block indices against negative sentinels or OOB block IDs: clamp invalid entries to
      * block 0 and clear their 4-key mask bits so softmax ignores them with zero divergence. */
@@ -210,9 +229,16 @@ __device__ __forceinline__ void qsa_step_16keys(
         const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
         const float alpha = ex2(m_ref - mnew);
 #pragma unroll
-        for (int dt = 0; dt < 16; ++dt)
+        for (int dt = 0; dt < 8; ++dt)
 #pragma unroll
             for (int e = 0; e < 8; ++e) acc[dt][e] *= alpha;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            v8f v = qsa_ld_v8f(acc_hi, dt, lane);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) v[e] *= alpha;
+            qsa_st_v8f(acc_hi, dt, lane, v);
+        }
         l_i *= alpha;
         m_ref = mnew;
     }
@@ -259,8 +285,18 @@ __device__ __forceinline__ void qsa_step_16keys(
         }
         v8hf vf_even, vf_odd;
         unpack_vtr_i8(tr_cur, &vf_even, &vf_odd);
-        acc[2 * p + 0] = DT16<1>::wmma(vf_even, pf, acc[2 * p + 0]);
-        acc[2 * p + 1] = DT16<1>::wmma(vf_odd,  pf, acc[2 * p + 1]);
+        if (p < 4) {
+            acc[2 * p + 0] = DT16<1>::wmma(vf_even, pf, acc[2 * p + 0]);
+            acc[2 * p + 1] = DT16<1>::wmma(vf_odd,  pf, acc[2 * p + 1]);
+        } else {
+            const int hi_i = 2 * (p - 4);
+            v8f a0 = qsa_ld_v8f(acc_hi, hi_i + 0, lane);
+            v8f a1 = qsa_ld_v8f(acc_hi, hi_i + 1, lane);
+            a0 = DT16<1>::wmma(vf_even, pf, a0);
+            a1 = DT16<1>::wmma(vf_odd,  pf, a1);
+            qsa_st_v8f(acc_hi, hi_i + 0, lane, a0);
+            qsa_st_v8f(acc_hi, hi_i + 1, lane, a1);
+        }
     }
 }
 
@@ -269,8 +305,8 @@ __device__ __forceinline__ void qsa_step_16keys(
  * Applies inv_l, sigmoid gate, writes bf16 out, runs unnormalized 128-wide FWHT in registers
  * (only 1 cross-lane swap16 stage), computes group scale, and writes int8 q8 + f32 q8_s. */
 __device__ __forceinline__ void qsa_pair_epilogue(
-    const QsaAttnArgs& a, const v8f (&acc)[16], float l_i,
-    int tok, int qhead, bool valid_row, int h)
+    const QsaAttnArgs& a, const v8f (&acc)[8], const QsaAccHiWave& acc_hi, float l_i,
+    int tok, int qhead, bool valid_row, int lane, int h)
 {
     const float l_tot = l_i + swap16(l_i);
     const float inv_l = (l_tot > 0.0f) ? (1.0f / (kVBoost * l_tot)) : 0.0f;
@@ -299,8 +335,8 @@ __device__ __forceinline__ void qsa_pair_epilogue(
             }
 
             uint16_t ow[16];
-            const v8f ae = acc[grp * 8 + 2 * pr + 0];
-            const v8f ao = acc[grp * 8 + 2 * pr + 1];
+            const v8f ae = (grp == 0) ? acc[2 * pr + 0] : qsa_ld_v8f(acc_hi, 2 * pr + 0, lane);
+            const v8f ao = (grp == 0) ? acc[2 * pr + 1] : qsa_ld_v8f(acc_hi, 2 * pr + 1, lane);
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const uint16_t be = f32_to_bf16(ae[e] * inv_l);
@@ -394,21 +430,27 @@ __device__ __forceinline__ void qsa_pair_epilogue(
 }
 
 /* ============================================================================
- * Kernel 1: Zero-LDS BQ=2 paired-row sparse QSA prefill kernel (num_seqs >= 32)
- * Grid: (ceil(num_seqs / (2 * kPairWaves)), kv_heads, 1), Block: kPairWaves * 32
+ * Kernel 1: BQ=2 paired-row sparse QSA prefill kernel (num_seqs >= 32)
+ * Grid: 1D (gx * kv_heads), Block: kPairWaves * 32, LDS: kPairWaves * 8 KiB
  * ============================================================================ */
 __device__ __forceinline__
 void r4d_attn_qsa_pair_ghq_i8_body(const QsaAttnArgs a) {
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    auto* const acc_hi_all = reinterpret_cast<QsaAccHiWave*>(sm_raw);
+
     const int tid   = threadIdx.x;
     const int lane  = tid & 31;
     const int warp  = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int c     = lane & 15;
     const int h     = lane >> 4;
-    const int kvh   = __builtin_amdgcn_readfirstlane((int)blockIdx.y);
-    const int pair  = __builtin_amdgcn_readfirstlane((int)blockIdx.x * kPairWaves + warp);
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const int bx    = (int)(lin % a.grid_x);
+    const int kvh   = (int)(lin / a.grid_x);
+    const int pair  = bx * kPairWaves + warp;
     const int r0    = 2 * pair;
     const int r1    = r0 + 1;
     if (r0 >= a.num_seqs) return;
+    QsaAccHiWave& acc_hi = acc_hi_all[warp];
 
     const bool has1 = (r1 < a.num_seqs);
     const int max_seq = a.max_blocks * kBlockSize;
@@ -436,10 +478,12 @@ void r4d_attn_qsa_pair_ghq_i8_body(const QsaAttnArgs a) {
         }
     }
 
-    v8f acc[16];
+    v8f acc[8];
 #pragma unroll
-    for (int dt = 0; dt < 16; ++dt)
+    for (int dt = 0; dt < 8; ++dt) {
         acc[dt] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        qsa_st_v8f(acc_hi, dt, lane, acc[dt]);
+    }
     float m_ref = -3.0e38f;
     float l_i   = 0.0f;
 
@@ -522,7 +566,7 @@ void r4d_attn_qsa_pair_ghq_i8_body(const QsaAttnArgs a) {
             }
             const uint32_t my_mask = (qi == 0) ? m0 : m1;
             qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask, m0 | m1,
-                            mul, vboost, qf, acc, m_ref, l_i, c, h);
+                            mul, vboost, qf, acc, acc_hi, m_ref, l_i, lane, c, h);
         }
 
         /* Optional partial tail pages (0..3 valid slots each). */
@@ -552,15 +596,16 @@ void r4d_attn_qsa_pair_ghq_i8_body(const QsaAttnArgs a) {
             }
             const uint32_t my_mask = (qi == 0) ? m0 : m1;
             qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask, m0 | m1,
-                            mul, vboost, qf, acc, m_ref, l_i, c, h);
+                            mul, vboost, qf, acc, acc_hi, m_ref, l_i, lane, c, h);
         }
     }
 
-    qsa_pair_epilogue(a, acc, l_i, tok, qhead, valid_row, h);
+    qsa_pair_epilogue(a, acc, acc_hi, l_i, tok, qhead, valid_row, lane, h);
 }
 
 template <class CH = R4dUnchained>
 __global__ __launch_bounds__(kPairWaves * 32)
+__attribute__((amdgpu_waves_per_eu(8)))
 void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
     if constexpr (CH::on) r4d_chain_wait();
     r4d_attn_qsa_pair_ghq_i8_body(a);
@@ -568,21 +613,27 @@ void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
 }
 
 /* ============================================================================
- * Kernel 1b: Zero-LDS BQ=4 quad-row sparse QSA prefill kernel (gqa=4, num_seqs >= 32)
- * Grid: (ceil(ceil(num_seqs / 4) / kPairWaves), kv_heads, 1), Block: kPairWaves * 32
+ * Kernel 1b: BQ=4 quad-row sparse QSA prefill kernel (gqa=4, num_seqs >= 32)
+ * Grid: 1D (gx * kv_heads), Block: kPairWaves * 32, LDS: kPairWaves * 8 KiB
  * ============================================================================ */
 __device__ __forceinline__
 void r4d_attn_qsa_quad_ghq_i8_body(const QsaAttnArgs a) {
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    auto* const acc_hi_all = reinterpret_cast<QsaAccHiWave*>(sm_raw);
+
     constexpr int kGqa4 = 4;
     const int tid   = threadIdx.x;
     const int lane  = tid & 31;
     const int warp  = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int c     = lane & 15;
     const int h     = lane >> 4;
-    const int kvh   = __builtin_amdgcn_readfirstlane((int)blockIdx.y);
-    const int quad  = __builtin_amdgcn_readfirstlane((int)blockIdx.x * kPairWaves + warp);
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const int bx    = (int)(lin % a.grid_x);
+    const int kvh   = (int)(lin / a.grid_x);
+    const int quad  = bx * kPairWaves + warp;
     const int r0    = 4 * quad;
     if (r0 >= a.num_seqs) return;
+    QsaAccHiWave& acc_hi = acc_hi_all[warp];
 
     const int rem_seqs = a.num_seqs - r0;
     const bool has1 = (rem_seqs > 1);
@@ -617,10 +668,12 @@ void r4d_attn_qsa_quad_ghq_i8_body(const QsaAttnArgs a) {
         }
     }
 
-    v8f acc[16];
+    v8f acc[8];
 #pragma unroll
-    for (int dt = 0; dt < 16; ++dt)
+    for (int dt = 0; dt < 8; ++dt) {
         acc[dt] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        qsa_st_v8f(acc_hi, dt, lane, acc[dt]);
+    }
     float m_ref = -3.0e38f;
     float l_i   = 0.0f;
 
@@ -753,7 +806,7 @@ void r4d_attn_qsa_quad_ghq_i8_body(const QsaAttnArgs a) {
 
             const uint32_t my_mask = (qi == 0) ? m0 : (qi == 1) ? m1 : (qi == 2) ? m2 : m3;
             qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
-                            m0 | m1 | m2 | m3, mul, vboost, qf, acc, m_ref, l_i, c, h);
+                            m0 | m1 | m2 | m3, mul, vboost, qf, acc, acc_hi, m_ref, l_i, lane, c, h);
         }
 
         /* Optional partial tail pages (0..3 valid slots each): up to 4 unique tail pages fit
@@ -791,15 +844,16 @@ void r4d_attn_qsa_quad_ghq_i8_body(const QsaAttnArgs a) {
             };
             const uint32_t my_mask = (qi == 0) ? m0 : (qi == 1) ? m1 : (qi == 2) ? m2 : m3;
             qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
-                            m0 | m1 | m2 | m3, mul, vboost, qf, acc, m_ref, l_i, c, h);
+                            m0 | m1 | m2 | m3, mul, vboost, qf, acc, acc_hi, m_ref, l_i, lane, c, h);
         }
     }
 
-    qsa_pair_epilogue(a, acc, l_i, tok, qhead, valid_row, h);
+    qsa_pair_epilogue(a, acc, acc_hi, l_i, tok, qhead, valid_row, lane, h);
 }
 
 template <class CH = R4dUnchained>
 __global__ __launch_bounds__(kPairWaves * 32)
+__attribute__((amdgpu_waves_per_eu(8)))
 void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
     if constexpr (CH::on) r4d_chain_wait();
     r4d_attn_qsa_quad_ghq_i8_body(a);
@@ -833,12 +887,19 @@ static_assert(sizeof(QsaAttnArgs) + sizeof(int) + 16 <= RAD_CHAIN_KARG_OFF,
 template <int GQA>
 __device__ __forceinline__
 void r4d_attn_qsa_split_i8_body(const QsaAttnArgs a, int splits) {
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    auto& acc_hi = *reinterpret_cast<QsaAccHiWave*>(sm_raw);
+
     const int lane = threadIdx.x & 31;
     const int c    = lane & 15;
     const int h    = lane >> 4;
-    const int sp   = blockIdx.x;
-    const int kvh  = blockIdx.y;
-    const int seq  = blockIdx.z;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const uint32_t usp = (uint32_t)splits;
+    const uint32_t ukh = (uint32_t)a.kv_heads;
+    const int sp   = (int)(lin % usp);
+    const uint32_t rem = lin / usp;
+    const int kvh  = (int)(rem % ukh);
+    const int seq  = (int)(rem / ukh);
 
     const int max_seq = a.max_blocks * kBlockSize;
     const int raw_ctx = a.seqused[seq];
@@ -877,10 +938,12 @@ void r4d_attn_qsa_split_i8_body(const QsaAttnArgs a, int splits) {
         }
     }
 
-    v8f acc[16];
+    v8f acc[8];
 #pragma unroll
-    for (int dt = 0; dt < 16; ++dt)
+    for (int dt = 0; dt < 8; ++dt) {
         acc[dt] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        qsa_st_v8f(acc_hi, dt, lane, acc[dt]);
+    }
     float m_ref = -3.0e38f;
     float l_i   = 0.0f;
 
@@ -909,7 +972,7 @@ void r4d_attn_qsa_split_i8_body(const QsaAttnArgs a, int splits) {
             }
         }
         qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, mask, mask,
-                        mul, vboost, qf, acc, m_ref, l_i, c, h);
+                        mul, vboost, qf, acc, acc_hi, m_ref, l_i, lane, c, h);
     }
 
     const float l_tot = l_i + swap16(l_i);
@@ -920,8 +983,8 @@ void r4d_attn_qsa_split_i8_body(const QsaAttnArgs a, int splits) {
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
             const int d_sub = 32 * p + 16 * h;
-            const v8f ae = acc[2 * p + 0];
-            const v8f ao = acc[2 * p + 1];
+            const v8f ae = (p < 4) ? acc[2 * p + 0] : qsa_ld_v8f(acc_hi, 2 * (p - 4) + 0, lane);
+            const v8f ao = (p < 4) ? acc[2 * p + 1] : qsa_ld_v8f(acc_hi, 2 * (p - 4) + 1, lane);
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 op[d_sub + 2 * e + 0] = ae[e] * inv_boost;
@@ -937,6 +1000,7 @@ void r4d_attn_qsa_split_i8_body(const QsaAttnArgs a, int splits) {
 
 template <int GQA, class CH = R4dUnchained>
 __global__ __launch_bounds__(32)
+__attribute__((amdgpu_waves_per_eu(8)))
 void r4d_attn_qsa_split_i8_kernel(const QsaAttnArgs a, int splits) {
     if constexpr (CH::on) r4d_chain_wait();
     r4d_attn_qsa_split_i8_body<GQA>(a, splits);
@@ -1203,31 +1267,38 @@ extern "C" int r4d_rad_attn_qsa_pair_ghq_i8(const RadArgs* a, RadStream stream) 
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
 
     if (r.num_seqs >= kPairMinSeqs) {
+        constexpr uint32_t kPairLds = (uint32_t)(kPairWaves * sizeof(QsaAccHiWave));
         if (r.gqa == 4) {
             const uint32_t quads = (uint32_t)((r.num_seqs + 3) / 4);
             const uint32_t gx0   = (quads + kPairWaves - 1) / kPairWaves;
             const uint32_t gx    = r4d_cliff_rows(gx0, (uint32_t)r.kv_heads, kPairWaves);
+            const long long tot  = (long long)gx * (long long)r.kv_heads;
+            if (tot < 1LL || tot > 0x7FFFFFFFLL) return RAD_E_SHAPE;
+            r.grid_x = gx;
             if (chain) {
                 hipLaunchKernelGGL((r4d_attn_qsa_quad_ghq_i8_kernel<r4dchain>),
-                                   dim3(gx, (unsigned)r.kv_heads, 1),
-                                   dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+                                   dim3((unsigned)tot),
+                                   dim3(kPairWaves * 32), kPairLds, (hipStream_t)stream, r);
             } else {
                 hipLaunchKernelGGL((r4d_attn_qsa_quad_ghq_i8_kernel<R4dUnchained>),
-                                   dim3(gx, (unsigned)r.kv_heads, 1),
-                                   dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+                                   dim3((unsigned)tot),
+                                   dim3(kPairWaves * 32), kPairLds, (hipStream_t)stream, r);
             }
         } else {
             const uint32_t pairs = (uint32_t)((r.num_seqs + 1) / 2);
             const uint32_t gx0   = (pairs + kPairWaves - 1) / kPairWaves;
             const uint32_t gx    = r4d_cliff_rows(gx0, (uint32_t)r.kv_heads, kPairWaves);
+            const long long tot  = (long long)gx * (long long)r.kv_heads;
+            if (tot < 1LL || tot > 0x7FFFFFFFLL) return RAD_E_SHAPE;
+            r.grid_x = gx;
             if (chain) {
                 hipLaunchKernelGGL((r4d_attn_qsa_pair_ghq_i8_kernel<r4dchain>),
-                                   dim3(gx, (unsigned)r.kv_heads, 1),
-                                   dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+                                   dim3((unsigned)tot),
+                                   dim3(kPairWaves * 32), kPairLds, (hipStream_t)stream, r);
             } else {
                 hipLaunchKernelGGL((r4d_attn_qsa_pair_ghq_i8_kernel<R4dUnchained>),
-                                   dim3(gx, (unsigned)r.kv_heads, 1),
-                                   dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+                                   dim3((unsigned)tot),
+                                   dim3(kPairWaves * 32), kPairLds, (hipStream_t)stream, r);
             }
         }
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
@@ -1237,26 +1308,29 @@ extern "C" int r4d_rad_attn_qsa_pair_ghq_i8(const RadArgs* a, RadStream stream) 
     const int sp = qsa_decode_splits(r.num_seqs, r.kv_heads, r.max_ctx);
     const int64_t need = qsa_decode_scratch_bytes(r.num_seqs, r.q_heads, sp);
     if (!r.scratch || a->scratch_bytes < need) return RAD_E_SCRATCH;
+    const long long split_tot = (long long)sp * (long long)r.kv_heads * (long long)r.num_seqs;
+    if (split_tot < 1LL || split_tot > 0x7FFFFFFFLL) return RAD_E_SHAPE;
+    constexpr uint32_t kSplitLds = (uint32_t)sizeof(QsaAccHiWave);
 
     if (r.gqa == 4) {
         if (chain) {
             hipLaunchKernelGGL((r4d_attn_qsa_split_i8_kernel<4, r4dchain>),
-                               dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
-                               dim3(32), 0, (hipStream_t)stream, r, sp);
+                               dim3((unsigned)split_tot),
+                               dim3(32), kSplitLds, (hipStream_t)stream, r, sp);
         } else {
             hipLaunchKernelGGL((r4d_attn_qsa_split_i8_kernel<4, R4dUnchained>),
-                               dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
-                               dim3(32), 0, (hipStream_t)stream, r, sp);
+                               dim3((unsigned)split_tot),
+                               dim3(32), kSplitLds, (hipStream_t)stream, r, sp);
         }
     } else {
         if (chain) {
             hipLaunchKernelGGL((r4d_attn_qsa_split_i8_kernel<8, r4dchain>),
-                               dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
-                               dim3(32), 0, (hipStream_t)stream, r, sp);
+                               dim3((unsigned)split_tot),
+                               dim3(32), kSplitLds, (hipStream_t)stream, r, sp);
         } else {
             hipLaunchKernelGGL((r4d_attn_qsa_split_i8_kernel<8, R4dUnchained>),
-                               dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
-                               dim3(32), 0, (hipStream_t)stream, r, sp);
+                               dim3((unsigned)split_tot),
+                               dim3(32), kSplitLds, (hipStream_t)stream, r, sp);
         }
     }
     if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
