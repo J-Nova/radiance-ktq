@@ -1685,9 +1685,9 @@ struct alignas(16) NemoAnchorSmem {
     static constexpr int kRows     = 64;
     static constexpr int kWaves    = THR / 32;
     static constexpr int kMaxNLoc  = (HN > 0) ? HN : kMaxN;
-    static constexpr int kChunk    = (THR == 512) ? 6 : 2;
+    static constexpr int kChunk    = (THR == 512) ? 6 : 3;
     static constexpr int kRepChunk = (THR == 512) ? 5 : 2;
-    static constexpr int kAbBatch  = (THR == 512) ? 6 : 2;
+    static constexpr int kAbBatch  = (THR == 512) ? 6 : 3;
     static constexpr int kMaxAbTok = 48;
 
     int s_flag;

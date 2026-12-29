@@ -511,16 +511,23 @@ __device__ __forceinline__ bool arn_spin_late(unsigned long long z, unsigned lon
     return (now - t0) > kArnFlagDeadline;
 }
 
-__device__ __forceinline__ void arn_seq_take(unsigned int* __restrict__ ctrs,
-                                             unsigned int nbw,
-                                             unsigned int& s_seq, unsigned int& s_slot) {
-    const unsigned int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+__device__ __forceinline__ void arn_seq_take_bn(unsigned int* __restrict__ ctrs,
+                                                unsigned int nbw,
+                                                unsigned int b, unsigned int nb,
+                                                unsigned int& s_seq, unsigned int& s_slot) {
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
     unsigned int* const par = ctrs + nbw;
     const unsigned int pt = (nt > 32u) ? 32u : 0u;
     if (tid == 0u) s_seq = atomicAdd(&ctrs[b], 1u) + 1u;
     if (tid == pt) s_slot = (atomicAdd(&par[b], 1u) + 1u) & 1u;
     for (unsigned int j = b + (tid + 1u) * nb; j < nbw; j += nt * nb) atomicAdd(&par[j], 1u);
     lds_barrier();
+}
+
+__device__ __forceinline__ void arn_seq_take(unsigned int* __restrict__ ctrs,
+                                             unsigned int nbw,
+                                             unsigned int& s_seq, unsigned int& s_slot) {
+    arn_seq_take_bn(ctrs, nbw, blockIdx.x, gridDim.x, s_seq, s_slot);
 }
 
 template <int WS>
@@ -2074,7 +2081,7 @@ void mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel(
                         hv1 = *(const uint4*)(hid + (long)row * hid_ld + c_sub1);
                 }
             }
-            arn_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+            arn_seq_take_bn(seq_ctrs, nbw, bk, nb, s_seq, s_slot);
             const unsigned int sq = s_seq;
             const size_t parity   = (size_t)s_slot;
             const size_t peer_off = (parity * (size_t)WS + (size_t)rank) * slot_stride16;

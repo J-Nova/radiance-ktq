@@ -207,7 +207,7 @@ void mtp_enorm_hnorm_had_quant_i8g_kernel(
             mtp_emit_port<SUB>(x[sub], rs, gain, q8, s8, nullptr, row, c0, sub_wave, lane,
                                col_off, grp_off, q_ld, sc_ld, 0);
         }
-        if (row + gridDim.y < M) lds_barrier();
+        if (row + ny < M) lds_barrier();
     }
 
     if constexpr (CH::on) r4d_chain_done();
