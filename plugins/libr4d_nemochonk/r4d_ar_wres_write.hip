@@ -1326,8 +1326,10 @@ void mtp_ar_enorm_hnorm_had_quant_i8g_kernel(
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss[kJuncWaves];
 
-    const uint32_t row  = blockIdx.x;
-    const uint32_t half = (fixed_half >= 0) ? (uint32_t)fixed_half : blockIdx.y;
+    const uint32_t lin  = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t row  = (fixed_half >= 0) ? lin : (lin >> 1u);
+    const uint32_t nrow = (fixed_half >= 0) ? gridDim.x : (gridDim.x >> 1u);
+    const uint32_t half = (fixed_half >= 0) ? (uint32_t)fixed_half : (lin & 1u);
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
@@ -1347,7 +1349,7 @@ void mtp_ar_enorm_hnorm_had_quant_i8g_kernel(
         uint4 hv = make_uint4(0u, 0u, 0u, 0u);
         if (half != 0u) hv = *(const uint4*)(hid + (long)row * hid_ld + 8u * tid);
         const int4 v = make_int4((int)ev.x, (int)ev.y, (int)ev.z, (int)ev.w);
-        r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+        r4d_ar_seq_take_bn(seq_ctrs, nbw, row, nrow, s_seq, s_slot);
         const unsigned int sq = s_seq;
         int4*       const ps = peer_base + (size_t)s_slot * slot_stride16;
         const int4* const ms = my_base   + (size_t)s_slot * slot_stride16;
@@ -2903,7 +2905,10 @@ extern "C" int r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g(const RadArgs* a, R
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
     const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
-    const dim3 grid((unsigned)M, (shard_rank >= 0) ? 1u : 2u);
+    const uint32_t gy = (shard_rank >= 0) ? 1u : 2u;
+    const long long gtot = (long long)M * (long long)gy;
+    if (gtot < 1 || gtot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)gtot);
 
 #define MTP_AR_EH_EMIT(SUB_, CH_) \
     R4D_EMIT(st, (mtp_ar_enorm_hnorm_had_quant_i8g_kernel<SUB_, CH_>), grid, dim3(kJuncThreads), 0, \

@@ -511,16 +511,23 @@ __device__ __forceinline__ bool arn_spin_late(unsigned long long z, unsigned lon
     return (now - t0) > kArnFlagDeadline;
 }
 
-__device__ __forceinline__ void arn_seq_take(unsigned int* __restrict__ ctrs,
-                                             unsigned int nbw,
-                                             unsigned int& s_seq, unsigned int& s_slot) {
-    const unsigned int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+__device__ __forceinline__ void arn_seq_take_bn(unsigned int* __restrict__ ctrs,
+                                                unsigned int nbw,
+                                                unsigned int b, unsigned int nb,
+                                                unsigned int& s_seq, unsigned int& s_slot) {
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
     unsigned int* const par = ctrs + nbw;
     const unsigned int pt = (nt > 32u) ? 32u : 0u;
     if (tid == 0u) s_seq = atomicAdd(&ctrs[b], 1u) + 1u;
     if (tid == pt) s_slot = (atomicAdd(&par[b], 1u) + 1u) & 1u;
     for (unsigned int j = b + (tid + 1u) * nb; j < nbw; j += nt * nb) atomicAdd(&par[j], 1u);
     lds_barrier();
+}
+
+__device__ __forceinline__ void arn_seq_take(unsigned int* __restrict__ ctrs,
+                                             unsigned int nbw,
+                                             unsigned int& s_seq, unsigned int& s_slot) {
+    arn_seq_take_bn(ctrs, nbw, blockIdx.x, gridDim.x, s_seq, s_slot);
 }
 
 template <int WS>
@@ -2027,10 +2034,11 @@ void mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel(
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss[kWaves];
 
-    const uint32_t bk      = blockIdx.x;
-    const uint32_t nb      = gridDim.x;
+    const uint32_t lin     = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t bk      = (fixed_half >= 0) ? lin : (lin >> 1u);
+    const uint32_t nb      = (fixed_half >= 0) ? gridDim.x : (gridDim.x >> 1u);
     const uint32_t half    = (fixed_half >= 0) ? (uint32_t)(fixed_half >= WS / 2 ? 1 : 0)
-                                               : blockIdx.y;
+                                               : (lin & 1u);
     const uint32_t tid     = threadIdx.x;
     const int      wave    = (int)(tid >> 5);
     const int      lane    = (int)(tid & 31u);
@@ -2073,7 +2081,7 @@ void mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel(
                         hv1 = *(const uint4*)(hid + (long)row * hid_ld + c_sub1);
                 }
             }
-            arn_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+            arn_seq_take_bn(seq_ctrs, nbw, bk, nb, s_seq, s_slot);
             const unsigned int sq = s_seq;
             const size_t parity   = (size_t)s_slot;
             const size_t peer_off = (parity * (size_t)WS + (size_t)rank) * slot_stride16;
@@ -3376,7 +3384,7 @@ extern "C" int r4d_rad_nemo_mtp_ar_nrank_enorm_hnorm_had_quant_i8g(const RadArgs
 
 #define ARN_EH_EMIT(ND_, WS_, SUB_, CH_) \
     R4D_EMIT(st, (mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel<ND_, WS_, SUB_, CH_>), \
-             dim3(nblk, gy), dim3(arn_trunk_thr(ND_)), 0, \
+             dim3(nblk * gy), dim3(arn_trunk_thr(ND_)), 0, \
              (const uint16_t*)temb->data, (const uint16_t*)thid->data, \
              (const float*)ten->data, (const float*)thn->data, \
              (int8_t*)tq->data, (float*)ts->data, (uint32_t)M, \

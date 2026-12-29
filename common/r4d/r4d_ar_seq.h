@@ -13,16 +13,23 @@ __device__ __forceinline__ void r4d_lds_barrier() {
     lds_barrier();
 }
 
-__device__ __forceinline__ void r4d_ar_seq_take(unsigned int* __restrict__ ctrs, unsigned int nbw,
-                                                unsigned int& s_seq, unsigned int& s_slot,
-                                                unsigned int steps = 1u) {
-    const unsigned int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+__device__ __forceinline__ void r4d_ar_seq_take_bn(unsigned int* __restrict__ ctrs, unsigned int nbw,
+                                                   unsigned int b, unsigned int nb,
+                                                   unsigned int& s_seq, unsigned int& s_slot,
+                                                   unsigned int steps = 1u) {
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
     unsigned int* const par = ctrs + nbw;
     const unsigned int pt = nt > 32u ? 32u : 0u;
     if (tid == 0) s_seq = atomicAdd(&ctrs[b], steps) + 1u;
     if (tid == pt) s_slot = (atomicAdd(&par[b], 1u) + 1u) & 1u;
     for (unsigned int j = b + (tid + 1u) * nb; j < nbw; j += nt * nb) atomicAdd(&par[j], 1u);
     r4d_lds_barrier();
+}
+
+__device__ __forceinline__ void r4d_ar_seq_take(unsigned int* __restrict__ ctrs, unsigned int nbw,
+                                                unsigned int& s_seq, unsigned int& s_slot,
+                                                unsigned int steps = 1u) {
+    r4d_ar_seq_take_bn(ctrs, nbw, blockIdx.x, gridDim.x, s_seq, s_slot, steps);
 }
 
 __device__ __forceinline__ bool r4d_ar_seq_behind(unsigned int flag, unsigned int want) {

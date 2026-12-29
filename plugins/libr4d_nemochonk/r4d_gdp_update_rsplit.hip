@@ -210,9 +210,12 @@ __device__ __forceinline__ float row32_sum_f(float x) {
 
 __device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
     __shared__ float kn[kMaxN + 1][kGkd];
-    const int sl   = (int)blockIdx.x;
-    const int h    = (int)blockIdx.y;
-    const int s    = (int)blockIdx.z;
+    const int n_slices = g.V / kGvs;
+    const int lin  = (int)__builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const int sl   = lin % n_slices;
+    const int rem  = lin / n_slices;
+    const int h    = rem % g.H;
+    const int s    = rem / g.H;
     const int tid  = (int)threadIdx.x;
     const int part = tid & (kRowL - 1);
     const int e    = sl * kGvs + (tid >> 4);
@@ -362,9 +365,12 @@ __device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
 
 __device__ __forceinline__ void gdp_replay_rsplit_body(NemoGdpArgs g) {
     __shared__ float kn[kMaxN][kGkd];
-    const int sl   = (int)blockIdx.x;
-    const int h    = (int)blockIdx.y;
-    const int s    = (int)blockIdx.z;
+    const int n_slices = g.V / kGvs;
+    const int lin  = (int)__builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const int sl   = lin % n_slices;
+    const int rem  = lin / n_slices;
+    const int h    = rem % g.H;
+    const int s    = rem / g.H;
     const int tid  = (int)threadIdx.x;
     const int part = tid & (kRowL - 1);
     const int e    = sl * kGvs + (tid >> 4);
@@ -457,10 +463,12 @@ void nemo_gdp_replay_rsplit_kernel(NemoGdpArgs g) {
  * 192 at TP1, hardware-occupancy gated, zero state reload). */
 __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
     __shared__ float kn[kMaxN + 1][kGkd];
-    const int sl       = (int)blockIdx.x;
-    const int n_slices = (int)gridDim.x;
-    const int h        = (int)blockIdx.y;
-    const int s        = (int)blockIdx.z;
+    const int n_slices = g.V / kGvs;
+    const int lin      = (int)__builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const int sl       = lin % n_slices;
+    const int rem      = lin / n_slices;
+    const int h        = rem % g.H;
+    const int s        = rem / g.H;
     const int tid      = (int)threadIdx.x;
     const int part     = tid & (kRowL - 1);
     const int e        = sl * kGvs + (tid >> 4);
@@ -672,7 +680,7 @@ __device__ __forceinline__ void gdp_update_flat_body(NemoGdpArgs g) {
     __shared__ float kn[2][kMaxN + 1][kGkd];
 
     const int blk   = (int)blockIdx.x;
-    const int s     = (int)blockIdx.z;
+    const int s     = 0;
     const int tid   = (int)threadIdx.x;
     const int part  = tid & (kRowL - 1);
     const int r_loc = tid >> 4;
@@ -827,7 +835,7 @@ __device__ __forceinline__ void gdp_replay_flat_body(NemoGdpArgs g) {
     __shared__ float kn[2][kMaxN][kGkd];
 
     const int blk   = (int)blockIdx.x;
-    const int s     = (int)blockIdx.z;
+    const int s     = 0;
     const int tid   = (int)threadIdx.x;
     const int part  = tid & (kRowL - 1);
     const int r_loc = tid >> 4;
@@ -917,7 +925,7 @@ __device__ __forceinline__ void gdp_anchor_fused_flat_body(NemoGdpArgs g) {
     __shared__ float kn[2][kMaxN + 1][kGkd];
 
     const int blk   = (int)blockIdx.x;
-    const int s     = (int)blockIdx.z;
+    const int s     = 0;
     const int tid   = (int)threadIdx.x;
     const int part  = tid & (kRowL - 1);
     const int r_loc = tid >> 4;
@@ -1142,7 +1150,7 @@ __device__ __forceinline__ void gdp_update_flat_r32_body(NemoGdpArgs g) {
     __shared__ float kn[2][kMaxN + 1][kGkd];
 
     const int blk   = (int)blockIdx.x;
-    const int s     = (int)blockIdx.z;
+    const int s     = 0;
     const int tid   = (int)threadIdx.x;
     const int part  = tid & 31;
     const int r_loc = tid >> 5;
@@ -1273,7 +1281,7 @@ __device__ __forceinline__ void gdp_replay_flat_r32_body(NemoGdpArgs g) {
     __shared__ float kn[2][kMaxN][kGkd];
 
     const int blk   = (int)blockIdx.x;
-    const int s     = (int)blockIdx.z;
+    const int s     = 0;
     const int tid   = (int)threadIdx.x;
     const int part  = tid & 31;
     const int r_loc = tid >> 5;
@@ -1344,7 +1352,7 @@ __device__ __forceinline__ void gdp_anchor_fused_flat_r32_body(NemoGdpArgs g) {
     __shared__ float kn[2][kMaxN + 1][kGkd];
 
     const int blk   = (int)blockIdx.x;
-    const int s     = (int)blockIdx.z;
+    const int s     = 0;
     const int tid   = (int)threadIdx.x;
     const int part  = tid & 31;
     const int r_loc = tid >> 5;
@@ -1677,9 +1685,9 @@ struct alignas(16) NemoAnchorSmem {
     static constexpr int kRows     = 64;
     static constexpr int kWaves    = THR / 32;
     static constexpr int kMaxNLoc  = (HN > 0) ? HN : kMaxN;
-    static constexpr int kChunk    = 6;
-    static constexpr int kRepChunk = 5;
-    static constexpr int kAbBatch  = 6;
+    static constexpr int kChunk    = (THR == 512) ? 6 : 3;
+    static constexpr int kRepChunk = (THR == 512) ? 5 : 2;
+    static constexpr int kAbBatch  = (THR == 512) ? 6 : 3;
     static constexpr int kMaxAbTok = 48;
 
     int s_flag;
@@ -1851,7 +1859,8 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
     constexpr int kAbBatch   = Smem::kAbBatch;
     constexpr int kMaxAbTok  = Smem::kMaxAbTok;
 
-    __shared__ Smem sm;
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    Smem& sm = *reinterpret_cast<Smem*>(sm_raw);
 
     const NemoGdpFusedKarg ki = nemo_gdp_karg();
     gdp_args_ahead(ki);
@@ -1960,7 +1969,7 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
         };
 
         const int abn = len < kAbBatch ? len : kAbBatch;
-        constexpr int kAbAhead = THR == 128 ? 4 : kAbBatch;      /* rows whose gate projections are asked for in one go */
+        constexpr int kAbAhead = (THR == 128) ? 2 : kAbBatch;      /* rows whose gate projections are asked for in one go */
         const bool ab_ahead = CHECKED || (HN == 3 && abn <= kAbAhead && gdp_ab_fits(k0));
         typedef GdpRepIn<kRepChunk, kMaxNLoc, kRows, THR> RepIn;
         RepIn repin;
@@ -2777,7 +2786,7 @@ __device__ __forceinline__ void nemo_gdp_anchor_v64_body(NemoGdpFusedArgs g_in) 
 }
 
 template <bool FUSE_CONV, bool FUSE_AB, bool FUSE_GATE, int THR, int HN, class CH, bool LEAN = false, int CT = 6, bool SERVED = false>
-__global__ __attribute__((aligned(LEAN ? 32768 : 256))) __launch_bounds__(THR) R4D_WAVES((THR == 256 && !LEAN && CT >= 6) ? 6 : 8)      /* one user's, at most 25 KB: never over a 64 KB boundary, which makes a kernel that is loaded anew each layer slower */
+__global__ __attribute__((aligned(LEAN ? 32768 : 256))) __launch_bounds__(THR) __attribute__((amdgpu_waves_per_eu(8)))      /* one user's, at most 25 KB: never over a 64 KB boundary, which makes a kernel that is loaded anew each layer slower */
 void nemo_gdp_anchor_v64_kernel(NemoGdpFusedArgs g) {
     if constexpr (CH::on) r4d_chain_wait();
     nemo_gdp_anchor_v64_body<FUSE_CONV, FUSE_AB, FUSE_GATE, THR, HN, LEAN, CT, SERVED>(g);
@@ -4661,17 +4670,13 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
             return emit_vs(std::integral_constant<int, 4>{}, std::integral_constant<int, 0>{});
         }
 
-        int thr = 128;
+        int thr = 256;
         bool use_ch = ch_req;
         if (nh_tot <= 20) {
             thr = 512;
-        } else if (nh_tot <= 47) {
-            thr = 256;
-        } else if (nh_tot <= 96) {      /* 96: three workgroups of 256 lanes a WGP, six waves of up to 256 registers a SIMD */
-            thr = (ch_req && !ch_unb) ? 128 : 256;
         } else {
-            thr = 128;
-            if (!ch_unb && nh_tot * 4 > 384) use_ch = false;
+            thr = 256;
+            if (!ch_unb && nh_tot * 8 > 384) use_ch = false;
         }
         if ((long long)H * (long long)N > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
         const dim3 fgrid((unsigned)H * (unsigned)N);
@@ -4682,11 +4687,12 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
             constexpr bool L_ = decltype(lean_c)::value;
             constexpr int C_ = decltype(ct_c)::value;
             constexpr bool S_ = decltype(served_c)::value;
+            constexpr uint32_t lds_b = (uint32_t)sizeof(NemoAnchorSmem<true, true, T_, N_>);
             return use_ch
                 ? R4D_EMIT(stream, (nemo_gdp_anchor_v64_kernel<true, true, true, T_, N_, r4dchain, L_, C_, S_>),
-                           fgrid, dim3((unsigned)T_), 0, fg)
+                           fgrid, dim3((unsigned)T_), lds_b, fg)
                 : R4D_EMIT(stream, (nemo_gdp_anchor_v64_kernel<true, true, true, T_, N_, R4dUnchained, L_, C_, S_>),
-                           fgrid, dim3((unsigned)T_), 0, fg);
+                           fgrid, dim3((unsigned)T_), lds_b, fg);
         };
         const std::integral_constant<int, 6> k6{};
         const std::false_type no{};
@@ -4695,15 +4701,12 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
                 return T == 1 ? emit_f22(std::integral_constant<int, 512>{}, std::integral_constant<int, 3>{}, std::true_type{}, std::integral_constant<int, 1>{}, no)
                               : emit_f22(std::integral_constant<int, 512>{}, std::integral_constant<int, 3>{}, std::true_type{}, k6, no);
             if (thr == 512) return emit_f22(std::integral_constant<int, 512>{}, std::integral_constant<int, 3>{}, std::false_type{}, k6, no);
-            if (thr <= 256 && gdp_step_served(fg))
-                return thr == 256 ? emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 3>{}, no, k6, std::true_type{})
-                                  : emit_f22(std::integral_constant<int, 128>{}, std::integral_constant<int, 3>{}, no, k6, std::true_type{});
-            if (thr == 256) return emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 3>{}, std::false_type{}, k6, no);
-            return emit_f22(std::integral_constant<int, 128>{}, std::integral_constant<int, 3>{}, std::false_type{}, k6, no);
+            if (gdp_step_served(fg))
+                return emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 3>{}, no, k6, std::true_type{});
+            return emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 3>{}, std::false_type{}, k6, no);
         }
         if (thr == 512) return emit_f22(std::integral_constant<int, 512>{}, std::integral_constant<int, 0>{}, std::false_type{}, k6, no);
-        if (thr == 256) return emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 0>{}, std::false_type{}, k6, no);
-        return emit_f22(std::integral_constant<int, 128>{}, std::integral_constant<int, 0>{}, std::false_type{}, k6, no);
+        return emit_f22(std::integral_constant<int, 256>{}, std::integral_constant<int, 0>{}, std::false_type{}, k6, no);
     }
 
     for (int i = 0; i < 10; ++i)
@@ -4890,8 +4893,9 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
             : R4D_EMIT(stream, (nemo_gdp_update_flat_r32_kernel<5, R4dUnchained>), fgrid, fblk, 0, g);
     }
 
-    const dim3 grid((unsigned)(V / kGvs), (unsigned)H, (unsigned)N);
     const long long total_wgs = (V / kGvs) * H * (long long)N;
+    if (total_wgs < 1 || total_wgs > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)total_wgs);
     if (g.anchor && inst && inst->ctr && (long long)N * H <= (long long)inst->cap &&
         total_wgs <= (long long)inst->safe_max_wgs && want_gdp_fuse_replay()) {
         g.sync_ctr = inst->ctr;

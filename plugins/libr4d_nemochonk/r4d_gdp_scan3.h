@@ -206,11 +206,14 @@ __device__ __forceinline__ void nemo_gdp_scan3_body(ScanSmem3<HALVES>& sm, const
         lds_barrier();
         const float el = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, sm.egl)));
 
-        /* the keys as phase 3 takes them, on their way to registers beside phase 1's own */
+        /* the keys as phase 3 takes them, on their way to registers beside phase 1's own (HALVES == 2);
+         * HALVES == 1 reloads each 16-row slice from sm.kr in phase 3 to stay <= 192 VGPRs with 0 spills. */
         const bool odd = (lo & 1) != 0;
-        uint32_t kt[4][4];
-        {
-            unsigned oKr = (unsigned)((const char*)&sm.kr[0][0] - sbase) + (unsigned)(((4 * hi + (odd ? 8 : 0)) * kGkp16 + w * 16 + (lo & ~1)) * 2);
+        const unsigned oKr_base = (unsigned)((const char*)&sm.kr[0][0] - sbase) +
+                                  (unsigned)(((4 * hi + (odd ? 8 : 0)) * kGkp16 + w * 16 + (lo & ~1)) * 2);
+        uint32_t kt[HALVES == 2 ? 4 : 1][4];
+        if constexpr (HALVES == 2) {
+            unsigned oKr = oKr_base;
             LDSOPAQUE(oKr);
 #pragma unroll
             for (int i = 0; i < 16; ++i) kt[i >> 2][i & 3] = *(const uint32_t*)(sbase + oKr + (unsigned)(((i >> 2) * 16 + (i & 3)) * kGkp16 * 2));
@@ -283,7 +286,7 @@ __device__ __forceinline__ void nemo_gdp_scan3_body(ScanSmem3<HALVES>& sm, const
         }
         lds_barrier();
 
-        fetch(ahead, d);      /* p and the others are free now */
+        if constexpr (HALVES == 2) fetch(ahead, d);      /* p and the others are free now */
 
         /* Phase 2: Tw x -> U'^T || Pt x -> o. */
         unsigned oXh = (unsigned)((const char*)&sm.xh[half][0][0] - sbase) + (unsigned)((lo * kGwtp16 + 8 * hi) * 2);
@@ -326,6 +329,7 @@ __device__ __forceinline__ void nemo_gdp_scan3_body(ScanSmem3<HALVES>& sm, const
             }
         }
         lds_barrier();
+        if constexpr (HALVES == 1) fetch(ahead, d);
         fetch_factors(ahead, d);
 
         /* Phase 3: state update. */
@@ -340,7 +344,18 @@ __device__ __forceinline__ void nemo_gdp_scan3_body(ScanSmem3<HALVES>& sm, const
 #pragma unroll
             for (int ks = 0; ks < kGcl / 16; ++ks) {
                 const unsigned ko = (unsigned)(ks * 32);
-                const v8bf a = gdp3_transpose(kt[ks], odd);
+                v8bf a;
+                if constexpr (HALVES == 2) {
+                    a = gdp3_transpose(kt[ks], odd);
+                } else {
+                    uint32_t k_cur[4];
+                    unsigned oKr = oKr_base;
+                    LDSOPAQUE(oKr);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        k_cur[r] = *(const uint32_t*)(sbase + oKr + (unsigned)((ks * 16 + r) * kGkp16 * 2));
+                    a = gdp3_transpose(k_cur, odd);
+                }
                 St = mma(a, fragO(sbase, oUh + ko), St);
                 Sl = mma(a, fragO(sbase, oUl + ko), Sl);
             }
@@ -387,10 +402,17 @@ __device__ __forceinline__ void nemo_gdp_scan3_body(ScanSmem3<HALVES>& sm, const
 }
 
 template <int DEPTH, int HALVES>
-__global__ __launch_bounds__(256 * HALVES) R4D_WAVES(HALVES == 2 ? 4 : 6)
+__global__ __launch_bounds__(256 * HALVES) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_gdp_scan3_kernel(NemoGdpChunkArgs g, GdpScr sc, int from, int to) {
-    __shared__ ScanSmem3<HALVES> sm;
-    nemo_gdp_scan3_body<DEPTH, HALVES>(sm, (int)blockIdx.x, (int)blockIdx.y, (int)blockIdx.z, g, sc, from, to);
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    auto& sm = *reinterpret_cast<ScanSmem3<HALVES>*>(sm_raw);
+    const int lin = (int)__builtin_amdgcn_readfirstlane(blockIdx.x);
+    const int nsl = g.V / (HALVES * kGvs16);
+    const int h   = lin % g.H;
+    const int rem = lin / g.H;
+    const int sl  = rem % nsl;
+    const int s   = rem / nsl;
+    nemo_gdp_scan3_body<DEPTH, HALVES>(sm, h, sl, s, g, sc, from, to);
 }
 
 /* One launch, two kinds of workgroups (one sequence, an even number of heads): the first H V / 32 scan blocks from .. to - 1; the others prepare blocks to .. next - 1, a block of two heads each, for the launch after this

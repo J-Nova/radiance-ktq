@@ -668,7 +668,7 @@ static_assert(sizeof(W6NrankKargs) < 992, "W6NrankKargs exceeds RAD_CHAIN_KARG_O
  * Uses 12 waves (384 threads, kSub=1) for N_DIM=3072 and 11 waves (352 threads, kSub=2) for
  * N_DIM=5632 so 2 blocks/WGP fill all 64 CUs. Supports ring peer order and 2/4-piece pipelining. */
 template <int N_DIM, int WS, int PORTS, int SUB, int FIXED_NS, bool READOUT, class CH>
-__global__ __launch_bounds__(w6n_trunk_thr(N_DIM))
+__global__ __launch_bounds__(w6n_trunk_thr(N_DIM)) __attribute__((amdgpu_waves_per_eu(8)))
 void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
     static_assert(N_DIM == 3072 || N_DIM == 5632, "N_DIM must be 3072 or 5632");
     constexpr int  kGrpRow  = N_DIM / kWht6Group;

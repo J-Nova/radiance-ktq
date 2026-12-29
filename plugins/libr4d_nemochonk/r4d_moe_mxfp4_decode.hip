@@ -344,6 +344,18 @@ __device__ __forceinline__ int mx_compact_experts(
 
 /* ====================================================== 1. moe_mxfp4_up_relu2_fp8 */
 
+template <int MAXM, int MAXK, bool PACKED_E4M3, bool E8M0_SC>
+struct alignas(16) MxUpSmem {
+    using MxAsType = typename std::conditional<E8M0_SC, uint8_t, float>::type;
+    alignas(16) uint32_t s_ah[MAXM][PACKED_E4M3 ? (MAXK / 4) : (MAXK / 2)];
+    float    s_blk[2][2][32];
+    uint32_t s_wcnt[4];
+    int16_t  s_exp[kMxMaxAct];
+    int16_t  s_r0[kMxMaxAct];
+    int16_t  s_r1[kMxMaxAct];
+    MxAsType s_as[MAXM][MAXK / 32];
+};
+
 template <int MAXM, int MAXK, int MIN_WGB, bool PACKED_E4M3, class CH,
           bool E8M0_SC = PACKED_E4M3>
 __global__ __launch_bounds__(128, MIN_WGB)
@@ -361,20 +373,20 @@ void moe_mxfp4_up_relu2_fp8_kernel(
 {
     if constexpr (CH::on) r4d_chain_wait();
 
-    /* Ordered descending by alignment so K=1536 M=4 unpacked FP16 + E8M0 (16,080 B) and
-     * K=1536 M=8 packed E4M3 + E8M0 (16,272 B) both stay <= 16 KiB (4 WGs/CU). */
-    __shared__ __align__(16) uint32_t s_ah[MAXM][PACKED_E4M3 ? (MAXK / 4) : (MAXK / 2)];
-    __shared__               float    s_blk[2][2][32];
-    __shared__               uint32_t s_wcnt[4];
-    __shared__               int16_t  s_exp[kMxMaxAct];
-    __shared__               int16_t  s_r0[kMxMaxAct];
-    __shared__               int16_t  s_r1[kMxMaxAct];
-    using MxAsType = typename std::conditional<E8M0_SC, uint8_t, float>::type;
-    __shared__               MxAsType s_as[MAXM][MAXK / 32];
-    constexpr size_t kLdsBytes = sizeof(s_ah) + sizeof(s_blk) + sizeof(s_wcnt) +
-                                 sizeof(s_exp) + sizeof(s_r0) + sizeof(s_r1) + sizeof(s_as);
-    static_assert(kLdsBytes <= (65536u / (size_t)MIN_WGB),
+    /* Dynamic LDS avoids LLVM padding COMPUTE_PGM_RSRC1 reserved VGPRs above 192 on >16 KiB
+     * variants while keeping the exact per-WG occupancy layout verified by static_assert. */
+    using Smem = MxUpSmem<MAXM, MAXK, PACKED_E4M3, E8M0_SC>;
+    static_assert(sizeof(Smem) <= (65536u / (size_t)MIN_WGB),
                   "moe_mxfp4_up_relu2_fp8_kernel LDS exceeds per-WG occupancy budget");
+    extern __shared__ __align__(16) unsigned char s_raw[];
+    Smem& sm = *reinterpret_cast<Smem*>(s_raw);
+    auto& s_ah   = sm.s_ah;
+    auto& s_blk  = sm.s_blk;
+    auto& s_wcnt = sm.s_wcnt;
+    auto& s_exp  = sm.s_exp;
+    auto& s_r0   = sm.s_r0;
+    auto& s_r1   = sm.s_r1;
+    auto& s_as   = sm.s_as;
 
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
@@ -732,7 +744,7 @@ static inline int64_t mx_up_l2_scratch_bytes(int64_t M, int64_t K) {
 /* ====================================================== 2. moe_mxfp4_down_decode */
 
 template <class CH>
-__global__ __launch_bounds__(128) R4D_WAVES(7)
+__global__ __launch_bounds__(128) R4D_WAVES(8)
 void moe_mxfp4_down_decode_kernel(
     const uint8_t* __restrict__ aq,
     const float*   __restrict__ as,
@@ -909,7 +921,7 @@ struct MxStreamAct<GPL, false> { uint32_t h[GPL * 16]; float s[GPL]; };
  * column buffers alternate by name: copying a buffer would wait for its load.
  * Sums run in moe_mxfp4_down_decode_kernel's order, so the output is bit-identical to it. */
 template <int GPL, bool PARTIAL, class CH>
-__global__ __launch_bounds__(128) R4D_WAVES(GPL >= 4 ? 7 : 8)
+__global__ __launch_bounds__(128) R4D_WAVES(8)
 void moe_mxfp4_down_stream_kernel(
     const uint8_t* __restrict__ aq,
     const float*   __restrict__ as,
@@ -1210,14 +1222,15 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s
 #define MX_UP_EMIT(MM_, MK_, WGB_, PK_, SC8_, MAXG_)                                               \
     do {                                                                                           \
         const int gw_ = mx_pick_wgs(M, ch, (MAXG_));                                               \
+        constexpr uint32_t lds_ = (uint32_t)sizeof(MxUpSmem<MM_, MK_, PK_, SC8_>);                 \
         if (mx_chain_ok(ch, gw_))                                                                  \
             return R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<MM_, MK_, WGB_, PK_, r4dchain, SC8_>), \
-                            dim3((unsigned)gw_), dim3(128), 0,                                     \
+                            dim3((unsigned)gw_), dim3(128), lds_,                                  \
                             (const uint16_t*)tx->data, w[0]->data, sc[0]->data,                    \
                             (const int32_t*)tsor->data, (const int32_t*)toff->data,                \
                             w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m);     \
         return R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<MM_, MK_, WGB_, PK_, R4dUnchained, SC8_>), \
-                        dim3((unsigned)gw_), dim3(128), 0,                                         \
+                        dim3((unsigned)gw_), dim3(128), lds_,                                      \
                         (const uint16_t*)tx->data, w[0]->data, sc[0]->data,                        \
                         (const int32_t*)tsor->data, (const int32_t*)toff->data,                    \
                         w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m);         \
