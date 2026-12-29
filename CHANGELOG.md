@@ -2,6 +2,54 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.14.0-r0.7.17 (2026-12-29)
+
+> **Drop-in bugfix upgrade for `stilldeadcode/radiance:2.14.0` (Plugin ABI 54):** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
+
+### Highlights
+
+- **Hardened RDNA 4 stability for NemoChonk models:** Brings every NemoChonk GPU kernel within AMD RDNA 4 register-preemption limits and flattens remaining multi-dimensional launch grids, targeting the rare multi-card memory faults seen under long-context and concurrent loads while keeping decode throughput intact.
+- **Stricter automated safety checks for plugin builds:** Adds binary-level register-limit (both used and hardware-reserved) and launch-grid checks so regressions are caught automatically before any plugin ships.
+- **Documentation privacy cleanup:** Removes a stray private repository link from the project overview and adds an automated privacy guard to the repository linter.
+
+### Fixed
+
+- **Capped all `libr4d_nemochonk.so` kernels to `<= 192` used and reserved VGPRs and `0` `ttmp7` for `gfx1201` CWSR safety (PR #716, Closes #713, Ref #672):**
+  - Eliminated all `155` kernels exceeding `192` used or `COMPUTE_PGM_RSRC1` reserved VGPRs (down from max used `239` / max reserved `248` to max used `192` / max reserved `192`) and flattened all `136` remaining 2D/3D `ttmp7` grids to 1D across `18` files (`common/r4d/r4d_ar_seq.h` and `plugins/libr4d_nemochonk/`), while keeping `0` spills and `0` private scratch across all `987` kernels.
+  - Replaced static shared memory exceeding 8-wave/SIMD occupancy thresholds with dynamic `extern __shared__` allocations and switched `R4D_WAVES(6)` / `R4D_WAVES(7)` / `amdgpu_waves_per_eu(6, 6)` to single-arg `amdgpu_waves_per_eu(8)` so LLVM 24 does not pad `COMPUTE_PGM_RSRC1` above `192` VGPRs.
+  - Trimmed live VGPR pressure without spills across `r4d_gemm_i8a8_nemo.hip` (single-buffered `bq[4]` with on-the-fly unpack, unified `n6144_g256` pass loop, `kPfTA=2` prefill), `r4d_mqa_sparse_pair_h256.hip` / `r4d_mqa_sparse_fp8w.h` (`kV=2`, `kQReg8=1`, per-wave dynamic LDS accumulator staging), `r4d_gdp_update_rsplit.hip` (`kChunk=3`, `kAbBatch=3`, `kRepChunk=2` for `THR=256`), `r4d_gdp_scan3.h`, and `r4d_dsa_score_prefill.hip`.
+  - Passed flattened block indices and grid widths (`bk`/`nb`, `row`/`nrow`) into `r4d_ar_seq_take_bn` and `arn_seq_take_bn` so 1D MTP all-reduce kernels keep exact double-buffered slot parity across ranks.
+- **Removed private repository link from `README.md` and added privacy guard (PR #712):**
+  - Removed the private tooling repository link from `README.md` and extended `tools/lint_repo.py --privacy` (with unit tests) to block private repo references in public files.
+
+### Added
+
+- **Binary `--max-vgpr` (used and `COMPUTE_PGM_RSRC1` reserved) and `--check-ttmp7` gates in `tools/spill_audit_oot.py` (PRs #714, #715):**
+  - Added `--max-vgpr N` and `--check-ttmp7` checks with unit tests to `tools/spill_audit_oot.py` (PR #714).
+  - Extended `--max-vgpr` to decode `COMPUTE_PGM_RSRC1` hardware-reserved VGPRs in addition to `.vgpr_count` so static-LDS and wave-bound padding above `192` VGPRs is caught directly on compiled `.so` binaries (PR #715, `@Hero422`).
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.14.0` SDK (Plugin ABI 54, `gfx1201`, `/opt/rocm-repeatable` LLVM 24 `RAD_HIP_VOPD_REPEATABLE=ON`):**
+  - `24/24` shipped OOT plugins + `59/59` (`100%`) `ctest -L host` suites + `104/104` Python tool tests pass; `tools/lint_repo.py --privacy` (`41` Markdown files, `567` ASCII/hygiene files) and `tools/validate_ci_configs.py` (`29` examples, `3` workflows, `28` recipes) clean; `rad-info --plugins` (`24/24` OOT plugins loaded, `0` errors).
+  - `tools/spill_audit_oot.py --check --check-scratch`: **`6,987/6,987` kernels across all `11/11` OOT kernel binaries with `0` spills and `0` private scratch**.
+  - `tools/spill_audit_oot.py --check --check-scratch --max-vgpr 192 --check-ttmp7 libr4d_nemochonk.so`: **`987/987` kernels with `0` spills, `0` private scratch, `0` >192 used/reserved VGPRs (`max used=192`, `max reserved=192`), and `0` `ttmp7`**.
+  - `tools/chain_scalar_audit_oot.py --check`: `0` unflushed `s[0:1]` loads and `0` post-acquire scalar loads across all `libr4d_nemochonk` chained kernels.
+  - `tools/radisa_audit_oot.py`: full 11-binary `gfx1201` suite (`7,179` kernels, `31,629,974/31,629,974` instructions decoded, `0` errors, `0` incomplete; `10/11` binaries `0` warnings, leaving only the `4` pre-existing LLVM 24 `VOPD_SOURCE_HI` `[REVIEW]` notices on `libr4d_nemochonk.so`).
+- **Live RDNA 4 (`gfx1201`) GPU parity and BetterBench `26.12.2.2` verification (`stilldeadcode/radiance:2.14.0`, `2x R9700`, `230 W`, vendor `temp 1.0`, `tp-wire: exact`):**
+  - `libr4d_nemochonk_gpu_test`: `ALL PASS` (`24.8s`, `0` failures).
+  - NemoChonk-Nano-95B `m382` (HEPH) TP2 (`1M`, `fp8` KV, `mtp-kv-fp8: true`, `tp-wire: exact`, `prefill-span: 2`, `draft-verify: traversal`, `draft-depth: adaptive`, `392/392` requests, `0` errors, `0` `dmesg` faults): `310.1 tok/s` combined decode (`+1.4%` vs `r0.7.16` `305.7 tok/s`; `TTFT p50 38 ms`, `update p99 9.9 ms`), `c=1/2/4/8` `293.1 / 436.7 / 605.9 / 811.8 tok/s` (`c=1` per-req median `326.2` vs `316.2 tok/s`), `2K..64K` prefill `11,218 / 13,067 / 13,491 / 13,487 / 13,361 tok/s`.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.14.0`):**
+  - Verified on `radiance-ktq-2.14.0-r0.7.17-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `24` OOT plugins active, stock retained, `0` schema disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- **[@Hero422](https://codeberg.org/Hero422)**: Added `COMPUTE_PGM_RSRC1` hardware-reserved VGPR detection to `spill_audit_oot.py --max-vgpr` (PR #715) and flagged the leftover private repository link in `README.md` (PR #712).
+- **[Code000](https://github.com/Code000-211)**: Audited the shipped `r0.7.16` `libr4d_nemochonk.so` binary for remaining `> 192` VGPR and `ttmp7` kernels, kicking off the full plugin sweep (Issue #713).
+- **[@keptn42](https://git.stilldeadco.de/keptn42)**: Eliminated all `155` over-192 used/reserved VGPR kernels and all `136` `ttmp7` 2D/3D grids in `libr4d_nemochonk.so` with `0` spills and `0` private scratch (PR #716, Closes #713); added `--max-vgpr` and `--check-ttmp7` binary checks to `spill_audit_oot.py` (PR #714); removed private tooling links from `README.md` and added a privacy guard to `lint_repo.py` (PR #712); verified host/GPU parity, full 11-binary ISA/spill/chain audits, and live NemoChonk-Nano `m382` TP2 BetterBench; and packaged `ktq-2.14.0-r0.7.17`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.14.0-r0.7.16...ktq-2.14.0-r0.7.17
+
 ## ktq-2.14.0-r0.7.16 (2026-12-29)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.14.0` (Plugin ABI 54):** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
