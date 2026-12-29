@@ -19,10 +19,12 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 ## Bug Reports and Testing
 
 - **[@aex90832](https://codeberg.org/aex90832)**: `ERNIE-5.5-Flash` (`ernie55`) `dsa_query` band collision report and cross-release reproduction matrix against `libr4d_hy4flash` (Issue #244).
-- **`chillMute`**: Reported the matching `r0.7.10`..`r0.7.13` NemoChonk-Nano `h382` device-1 `r4dchain_prefetch` memory fault and `dmesg` trace confirming the deterministic `0x24000` bit-44 signature (Issue #672, PR #676).
+- **`chillMute`**: Reported and cross-machine reproduced the `r0.7.10`..`r0.7.14` NemoChonk-Nano `h382` / `m382` memory faults, captured the device-0 `RADIANCE_NEMO_PREFILL_OVERLAP=0` dump, and helped rule out `mtp-kv-fp8` and `weight-prefetch` (Issue #672, PRs #676, #716).
 - **[@corndog2000](https://codeberg.org/corndog2000)**: Stock `stilldeadcode/radiance:2.4.1` schema-compatibility and `Dockerfile.overlay` build reports (Issues #1, #2).
+- **[@danielcherubini](https://git.stilldeadco.de/danielcherubini)**: Confirmed and logged the matching NemoChonk `m332` TP2 memory fault on Radiance `2.14.0` + `r0.7.16` (Issue #672, PR #716).
 - **[@devmilan](https://codeberg.org/devmilan)**: Analyzed the BF16 MTP SDSA KV cache capacity reduction on NemoChonk and requested the opt-in `mtp-kv-fp8` override (Issue #455 / PR #476).
 - **`gearwave00001`**: Reported the device-1 `ktqi_a8_gemmd_64_kernel` single-bit fault on Muse Glimmer `m595`/`m695` leading to the 8-wave `PWA=2` CWSR safety fix (Issue #673, PR #674).
+- **`GENKI`**: Captured and shared the `r0.7.15` NemoChonk fault isolation matrix across chaining and prefill-overlap flags (Issue #672, PR #716).
 - **[GlowsourceAI](https://huggingface.co/GlowsourceAI)**: Reported the TP2 non-P2P startup failure (`enable_peer: invalid device ordinal`) on Hugging Face, leading to the `RAD_FACT_P2P` host-mailbox `_host` AR twin fix across `libr4d_nemochonk` and `libr4d_museglimmer` (PR #389).
 - **[@jintakhan](https://codeberg.org/jintakhan)**: Reported the 3D operand shape refusal in `libr4d_nemochonk` `nemo_verify_had_quant_i8g128` (`had_quant_act_i8g` with `bf16[64, 24, 128]` on Qwen3.8-Flash-Next, Issue #404).
 - **[@krisf](https://codeberg.org/krisf)**: Hy4-flash X-07 `i8` latent KV cache ABI 46 row-sizing report and diagnosis (Issue #4).
