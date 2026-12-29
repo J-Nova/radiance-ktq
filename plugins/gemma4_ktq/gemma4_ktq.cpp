@@ -2274,6 +2274,13 @@ static int64_t g4_ar_rot_max_m() {
     return 256;
 }
 
+/* The prefill overlap's smallest slice (trunk_overlap). It is above every row band the sliced
+ * kernels have, with room to spare: the int8 GEMMs' skinny band (64) and r4d_act_threads' last
+ * width change at these widths (120 rows), which fixes the norms' and the quantisers'
+ * sum-of-squares partition. And it is large enough that a slice's reduction is worth a second
+ * lane. */
+static constexpr int64_t kOverlapRows = 512;
+
 /* Runtime trunk_overlap threshold for dense prefill: -1 = auto (4096 for F16, 1024 otherwise),
  * 0 = disabled, > 0 = explicit minimum token count (clamped to >= 2 * kOverlapRows). */
 static int64_t g4_prefill_pipe_mode() {
@@ -3684,12 +3691,6 @@ void Gemma4Head::step(RadCtx* c, const RadBatch* batch) const {
     ln_post.step(c, b_hd, b_hn, T);
 }
 
-/* The prefill overlap's smallest slice (trunk_overlap). It is above every row band the sliced
- * kernels have, with room to spare: the int8 GEMMs' skinny band (64) and r4d_act_threads' last
- * width change at these widths (120 rows), which fixes the norms' and the quantisers'
- * sum-of-squares partition. And it is large enough that a slice's reduction is worth a second
- * lane. */
-static constexpr int64_t kOverlapRows = 512;
 /* ...and above an a4 linear's decode band, so a slice always reads the int8 pair a junction's
  * slice writes (G4Linear::gemm_rows, G4Junction::step_rows). */
 static_assert(kOverlapRows > G4Linear::kA4Split, "a prefill slice inside an a4 decode band");
