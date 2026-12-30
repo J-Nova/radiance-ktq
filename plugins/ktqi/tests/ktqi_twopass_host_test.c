@@ -3377,21 +3377,79 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(1, 5120, 6144) == 8, "V: KTQI_DEC_MIN_BLOCKS=bad keeps default 6 for nkb=48");
         unsetenv("KTQI_DEC_MIN_BLOCKS");
 
-        /* KTQI_T2_CHUNK_MB clamping [16, 192] MiB (default 192 MiB) + scratch sizing. */
+        /* KTQI_T2_CHUNK_MB clamping [16, 224] MiB (default 192 MiB) + scratch sizing + KTQI_T2_MODE. */
         ktqi_ks_env_reload_for_test();
-        check(ktqi_t2_chunk_bytes() == KTQR4D_T2_CHUNK_BYTES, "V: KTQI_T2_CHUNK_MB default 192 MiB");
+        check(ktqi_t2_chunk_bytes() == (192LL << 20), "V: KTQI_T2_CHUNK_MB default 192 MiB");
+        check(ktqi_t2_chunk_explicit() == 0, "V: KTQI_T2_CHUNK_MB unset -> not explicit");
+        check(ktqi_t2_eff_chunk_bytes(5120) == (32LL << 20), "V: auto eff chunk K<=8192 -> 32 MiB");
+        check(ktqi_t2_eff_chunk_bytes(18432) == (32LL << 20), "V: auto eff chunk K>8192 -> 32 MiB");
+        ktqi_test_pin(KTQI_PIN_T2_MODE, 2);
+        check(ktqi_t2_eff_chunk_bytes(5120) == (32LL << 20), "V: K1 eff chunk K<=8192 -> 32 MiB");
+        check(ktqi_t2_eff_chunk_bytes(18432) == (32LL << 20), "V: K1 eff chunk K>8192 -> 32 MiB");
+        ktqi_test_pin(KTQI_PIN_T2_MODE, 3);
+        check(ktqi_t2_eff_chunk_bytes(5120) == (192LL << 20), "V: K2 eff chunk -> full 192 MiB");
+        ktqi_test_pin(KTQI_PIN_T2_MODE, 5);
+        check(ktqi_t2_eff_chunk_bytes(5120) == (32LL << 20), "V: T2DQ eff chunk K<=8192 -> 32 MiB");
+        check(ktqi_t2_eff_chunk_bytes(18432) == (32LL << 20), "V: T2DQ eff chunk K>8192 -> 32 MiB");
+        ktqi_test_pin(KTQI_PIN_T2_MODE, 2);
         setenv("KTQI_T2_CHUNK_MB", "48", 1);
         ktqi_ks_env_reload_for_test();
-        check(ktqi_t2_chunk_bytes() == (48LL << 20), "V: KTQI_T2_CHUNK_MB=48 sets 48 MiB");
+        check(ktqi_t2_chunk_bytes() == (48LL << 20) && ktqi_t2_chunk_explicit() == 1,
+              "V: KTQI_T2_CHUNK_MB=48 sets 48 MiB explicit");
+        check(ktqi_t2_eff_chunk_bytes(5120) == (48LL << 20), "V: explicit KTQI_T2_CHUNK_MB overrides K1 eff chunk");
+        ktqi_test_pin(KTQI_PIN_T2_MODE, 0);
+        check(ktqi_t2_eff_chunk_bytes(5120) == (48LL << 20), "V: explicit KTQI_T2_CHUNK_MB overrides auto eff chunk");
+        ktqi_test_pin(KTQI_PIN_T2_MODE, 5);
+        check(ktqi_t2_eff_chunk_bytes(5120) == (48LL << 20), "V: explicit KTQI_T2_CHUNK_MB overrides T2DQ eff chunk");
+        ktqi_test_pin(KTQI_PIN_T2_MODE, 0);
+        setenv("KTQI_T2_CHUNK_MB", "224", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == (224LL << 20), "V: KTQI_T2_CHUNK_MB=224 sets 224 MiB");
         setenv("KTQI_T2_CHUNK_MB", "4", 1);
         ktqi_ks_env_reload_for_test();
         check(ktqi_t2_chunk_bytes() == (16LL << 20), "V: KTQI_T2_CHUNK_MB=4 clamps to 16 MiB");
         setenv("KTQI_T2_CHUNK_MB", "512", 1);
         ktqi_ks_env_reload_for_test();
-        check(ktqi_t2_chunk_bytes() == KTQR4D_T2_CHUNK_BYTES, "V: KTQI_T2_CHUNK_MB=512 clamps to 192 MiB");
+        check(ktqi_t2_chunk_bytes() == KTQR4D_T2_CHUNK_BYTES, "V: KTQI_T2_CHUNK_MB=512 clamps to 224 MiB");
         setenv("KTQI_T2_CHUNK_MB", "nope", 1);
         ktqi_ks_env_reload_for_test();
-        check(ktqi_t2_chunk_bytes() == KTQR4D_T2_CHUNK_BYTES, "V: KTQI_T2_CHUNK_MB invalid falls back to 192 MiB");
+        check(ktqi_t2_chunk_bytes() == (192LL << 20), "V: KTQI_T2_CHUNK_MB invalid falls back to 192 MiB");
+        {
+            const char* p_t2m = getenv("KTQI_T2_MODE");
+            const int h_t2m = p_t2m != NULL;
+            char sv_t2m[64] = {0};
+            if (h_t2m) snprintf(sv_t2m, sizeof sv_t2m, "%s", p_t2m);
+            unsetenv("KTQI_T2_MODE");
+            ktqi_ks_env_reload_for_test();
+            check(ktqi_t2_mode() == 0, "V: KTQI_T2_MODE default auto (0)");
+            setenv("KTQI_T2_MODE", "k1", 1);
+            ktqi_ks_env_reload_for_test();
+            check(ktqi_t2_mode() == 1, "V: KTQI_T2_MODE=k1 -> 1");
+            setenv("KTQI_T2_MODE", "2", 1);
+            ktqi_ks_env_reload_for_test();
+            check(ktqi_t2_mode() == 2, "V: KTQI_T2_MODE=2 -> 2");
+            setenv("KTQI_T2_MODE", "legacy", 1);
+            ktqi_ks_env_reload_for_test();
+            check(ktqi_t2_mode() == 3 && ktqi_t2_eff_chunk_bytes(5120) == (192LL << 20),
+                  "V: KTQI_T2_MODE=legacy -> 3 and full chunk");
+            setenv("KTQI_T2_MODE", "t2dq", 1);
+            ktqi_ks_env_reload_for_test();
+            check(ktqi_t2_mode() == 4 && ktqi_t2_eff_chunk_bytes(5120) == (32LL << 20),
+                  "V: KTQI_T2_MODE=t2dq -> 4 and 32 MiB MALL cap");
+            setenv("KTQI_T2_MODE", "4", 1);
+            ktqi_ks_env_reload_for_test();
+            check(ktqi_t2_mode() == 4, "V: KTQI_T2_MODE=4 -> 4");
+            ktqi_test_pin(KTQI_PIN_T2_MODE, 3);
+            check(ktqi_t2_mode() == 2, "V: KTQI_PIN_T2_MODE=3 overrides env");
+            ktqi_test_pin(KTQI_PIN_T2_MODE, 5);
+            setenv("KTQI_T2_MODE", "k1", 1);
+            ktqi_ks_env_reload_for_test();
+            check(ktqi_t2_mode() == 4, "V: KTQI_PIN_T2_MODE=5 overrides env");
+            ktqi_test_pin(KTQI_PIN_T2_MODE, 0);
+            if (h_t2m) setenv("KTQI_T2_MODE", sv_t2m, 1);
+            else unsetenv("KTQI_T2_MODE");
+            ktqi_ks_env_reload_for_test();
+        }
         {
             const RadKernelInfo* rf_t2 = row_named("ktqi_gemm_nt");
             RadArgs a_t2;
@@ -3419,6 +3477,9 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_t2_group_for(32, 18432, 128) == 5, "V: auto T2_GROUP bm=128 nmb=32 K=18432 -> 5 (24 MiB cap)");
         check(ktqi_t2_group_for(32, 36864, 128) == 2, "V: auto T2_GROUP bm=128 nmb=32 K=36864 -> 2 (24 MiB cap)");
         check(ktqi_t2_group_for(2, 6656, 128) == 2, "V: auto T2_GROUP bm=128 nmb=2 -> 2 (clamped to nmb)");
+        check(ktqi_t2_group_for(32, 6656, 256) == 2, "V: auto T2_GROUP bm=256 nmb=32 K=6656 -> 2 (512-row group)");
+        check(ktqi_t2_group_for(32, 36864, 256) == 1, "V: auto T2_GROUP bm=256 nmb=32 K=36864 -> 1 (24 MiB cap)");
+        check(ktqi_t2_group_for(1, 6656, 256) == 1, "V: auto T2_GROUP bm=256 nmb=1 -> 1 (clamped to nmb)");
         setenv("KTQI_T2_GROUP", "16", 1);
         ktqi_ks_env_reload_for_test();
         check(ktqi_t2_group_for(32, 6656, 64) == 16, "V: KTQI_T2_GROUP=16 overrides auto bm=64");
@@ -3462,6 +3523,39 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_t2_bm_for(512, 4096, 6656) == 128, "V: KTQI_PIN_T2_BM=128 overrides env");
         ktqi_test_pin(KTQI_PIN_T2_BM, 0);
         unsetenv("KTQI_T2_BM");
+
+        /* ktqi_t2_dq_bm_for (128|256|auto) and KTQI_PIN_T2_BM override + wave-aware chunking. */
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_dq_bm_for(512, 4096, 5376) == 128, "V: auto T2_DQ_BM M=512 -> 128 (KC=4)");
+        check(ktqi_t2_dq_bm_for(2048, 4096, 5376) == 128, "V: auto T2_DQ_BM M=2048 -> 128 (KC=4)");
+        check(ktqi_t2_dq_bm_for(8192, 21504, 5376) == 128, "V: auto T2_DQ_BM M=8192 -> 128 (KC=4)");
+        check(ktqi_t2_dq_nchunks_for(1024, 6656, 9984, 192LL << 20, 0) == 2,
+              "V: T2_DQ chunks M=1024 N=6656 K=9984 avoids sub-wave 40-WG split (2 chunks <= 64 MiB)");
+        check(ktqi_t2_dq_nchunks_for(2048, 6656, 9984, 192LL << 20, 0) == 4,
+              "V: T2_DQ chunks M=2048 N=6656 K=9984 picks 4 single-wave chunks <= 36 MiB");
+        check(ktqi_t2_dq_nchunks_for(2048, 19968, 6656, 192LL << 20, 0) == 10,
+              "V: T2_DQ chunks M=2048 N=19968 K=6656 picks 10 exact-128-WG chunks");
+        check(ktqi_t2_dq_nchunks_for(4096, 21504, 5376, 192LL << 20, 0) == 7,
+              "V: T2_DQ chunks M=4096 N=21504 K=5376 keeps 7 exact-384-WG chunks");
+        check(ktqi_t2_dq_nchunks_for(4096, 21504, 5376, 192LL << 20, 1) == 2,
+              "V: T2_DQ chunks raw_hit=1 uses full raw_cap_bytes");
+        setenv("KTQI_T2_BM", "128", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_dq_bm_for(2048, 4096, 5376) == 128, "V: KTQI_T2_BM=128 forces 128 on T2_DQ");
+        setenv("KTQI_T2_BM", "256", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_dq_bm_for(512, 4096, 5376) == 256, "V: KTQI_T2_BM=256 forces 256 on T2_DQ");
+        ktqi_test_pin(KTQI_PIN_T2_BM, 128);
+        check(ktqi_t2_dq_bm_for(2048, 4096, 5376) == 128, "V: KTQI_PIN_T2_BM=128 overrides env on T2_DQ");
+        ktqi_test_pin(KTQI_PIN_T2_BM, 256);
+        setenv("KTQI_T2_BM", "128", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_dq_bm_for(512, 4096, 5376) == 256, "V: KTQI_PIN_T2_BM=256 overrides env on T2_DQ");
+        ktqi_test_pin(KTQI_PIN_T2_BM, 64);
+        unsetenv("KTQI_T2_BM");
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_dq_bm_for(2048, 4096, 5376) == 128, "V: KTQI_PIN_T2_BM=64 falls back to auto 128 on T2_DQ");
+        ktqi_test_pin(KTQI_PIN_T2_BM, 0);
 
         /* KTQI_F16_BM128 toggle (0/1, default 1). */
         unsetenv("KTQI_F16_BM128");

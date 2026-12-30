@@ -470,7 +470,7 @@ static void test_t2() {
             test_pin(KTQI_PIN_T2_OFF, 1);
             const bool b = gemm_case(m, cb, 512, 512, true, Run{600, RAD_F16, RAD_BF16, 0, false}, &yb);
             test_pin(KTQI_PIN_T2_OFF, 0);
-            // T2 decodes exact fp16 codebook values in wdec while nt_pass uses DQ (grid q scaled once after K loop).
+            // Auto mode (K1c/K2) uses DQ=true matching nt_pass bit for bit (0 ULP).
             double mx = 0, ref = 0;
             bool ok = a && b && ya.size() == yb.size() && !ya.empty();
             if (ok) {
@@ -485,12 +485,12 @@ static void test_t2() {
                 }
                 const double rel = ref > 0 ? mx / ref : 0.0;
                 worst = std::max(worst, rel);
-                ok = ok && mx <= ref / 128.0;
+                ok = ok && ya == yb && mx == 0.0;
             }
-            if (!ok) fail("D m " + std::to_string(m) + " cb " + std::to_string(cb) + ": T2 and nt_pass exceed DQ bound");
+            if (!ok) fail("D m " + std::to_string(m) + " cb " + std::to_string(cb) + ": auto T2 and nt_pass differ (expected 0 ULP)");
             bad += !ok; ++n;
         }
-    std::printf("D T2 vs nt_pass at M 600: %d pairs, %d failed (worst rel %.3g, DQ vs wdec)\n", n, bad, worst);
+    std::printf("D T2 vs nt_pass at M 600: %d pairs, %d failed (worst rel %.3g, 0-ULP DQ parity)\n", n, bad, worst);
 }
 
 // ============================================================================= G: TP slices
