@@ -14,12 +14,20 @@
  *   - TP2 (world_size=2): exact BF16 wire (WIRE=0) or rotated 6-bit WHT6 wire (WIRE=6),
  *     register-staged 128-bit single-read path for n <= 8192 with RTT x-prefetch.
  *   - TP4 (world_size=4): exact BF16 wire with ascending-rank FP32 fold -> single BF16 RNE
- *     rounding (bit-identical across all 4 ranks):
- *       * M <= 4: one-shot (1 PCIe RTT, 3x wire) with RTT x-prefetch.
- *       * M >= 5: per-row two-shot (2 PCIe RTTs, 1.5x wire, zero cross-block sync, zero LDS),
- *         halving PCIe traffic at DFlash-2 verify (M=16) and c=8 (M=128).
- *   - Persistent grid capped at kArMaxBlocks=32 (256 waves <= chain_room()) by default, or
- *     kArMaxBlocksUnbound=128 (1024 waves, 1 block/row) when RADIANCE_CHAIN_UNBOUNDED=1.
+ *     rounding (bit-identical across all 4 ranks; the fold is per-element and M-independent):
+ *       * M <= RADIANCE_MUSE_AR4_ONESHOT_MAX_M (default 16, clamped 1..64, and only when
+ *         one block/row, grid_blks == M): one-shot (1 PCIe RTT, 3x wire) with RTT x-prefetch.
+ *         At n=6656/M=9 the 3x wire is 360 KiB (< 15 us Gen4 x16), so every c=1 DFlash-2
+ *         verify step (M=9) and c=4 verify (M=36 is two-shot; M<=16 covers c=1) pays one
+ *         cross-root-complex RTT instead of two across all 104 ARs. c=4 (M=36) and
+ *         c=8 (M=72) stay two-shot, where 1.5x wire beats a second RTT.
+ *       * M > oneshot threshold: per-row two-shot (2 PCIe RTTs, 1.5x wire, zero cross-block
+ *         sync, zero LDS), halving PCIe traffic at c=8 (M=128).
+ *   - Persistent grid: RADIANCE_MUSE_AR_MAX_BLOCKS (clamped 1..128) if set, else capped at
+ *     kArMaxBlocks=32 (256 waves <= chain_room()) by default, or kArMaxBlocksUnbound=128
+ *     (1024 waves, 1 block/row) when RADIANCE_CHAIN_UNBOUNDED is on (default ON in
+ *     r4d_chain_unbounded()). One block/row keeps my_rows == 1, so the one-shot slot reuse
+ *     is race-free; a bounded grid with my_rows > 1 falls back to two-shot.
  *   - Supports both fine-grained P2P BAR VRAM (RAD_FACT_P2P=1, releasing link_gate early with
  *     RAD_LINK_ENDED) and coherent pinned host-mailbox fallback (RAD_FACT_P2P=0 _host twins).
  * Must compile with -ffp-contract=off so all ranks produce bit-identical sums.
@@ -55,7 +63,41 @@ constexpr int      kArMaxBlocks2Rank   = 48;   /* 48 * 8 = 384 waves <= v2.13.0 
 constexpr int      kArMaxBlocks4Rank   = 32;   /* 32 * 8 = 256 waves (keeps 2-GPU 4-rank loopback <= 64 WGs) */
 constexpr int      kArMaxBlocksUnbound = 128;  /* 128 * 8 = 1024 waves (= kArMaxM, 1 block/row) */
 constexpr int      kMaxArPeers     = 3;
-constexpr int      kAr4TwoShotMinM = 5;   /* TP4: one-shot M<=4, two-shot 1.5x wire M>=5 */
+/* TP4 one-shot threshold: env-configurable, default 16 (covers every c=1 DFlash-2
+ * verify step at M=9 and M<=16 generally); clamped 1..64. The one-shot path is
+ * structurally M-independent (one handshake + ascending-rank FP32 fold per row), so
+ * widening the threshold changes only wire volume (3x vs 1.5x), never rounding. */
+int muse_ar4_oneshot_max_m() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_MUSE_AR4_ONESHOT_MAX_M");
+        if (!e || !*e) return 16;
+        char* end = nullptr;
+        const long x = std::strtol(e, &end, 10);
+        if (end == e || *end != '\0') return 16;
+        if (x < 1)  return 1;
+        if (x > 64) return 64;
+        return (int)x;
+    }();
+    return v;
+}
+
+/* Grid cap for build_inst: RADIANCE_MUSE_AR_MAX_BLOCKS (clamped 1..kArMaxBlocksUnbound)
+ * takes precedence over the chain_room()/unbounded default. */
+int muse_ar_max_blocks(int world) {
+    const char* e = std::getenv("RADIANCE_MUSE_AR_MAX_BLOCKS");
+    if (e && *e) {
+        char* end = nullptr;
+        const long x = std::strtol(e, &end, 10);
+        if (end != e && *end == '\0') {
+            if (x < 1)  return 1;
+            if (x > kArMaxBlocksUnbound) return kArMaxBlocksUnbound;
+            return (int)x;
+        }
+    }
+    return r4d_chain_unbounded()
+               ? kArMaxBlocksUnbound
+               : (world == 2 ? kArMaxBlocks2Rank : kArMaxBlocks4Rank);
+}
 constexpr uint32_t kHop1PfCapBytes = 256u * 1024u; /* hop-1 warm cap (align16 down, << 64 MiB Infinity Cache) */
 /* Wave15 proposal check -- NO chunk-split of one row across blocks at M<=4:
  * grid_blks already gives one 256-thread block per row (grid_blks=min(Mx,
@@ -67,8 +109,7 @@ constexpr uint32_t kHop1PfCapBytes = 256u * 1024u; /* hop-1 warm cap (align16 do
  * 6656-elem row across 4 blocks would need a global (cross-block) partial
  * sum-of-squares reduction + barrier between the AR fold and each norm,
  * plus a second pass to apply the norm -- strictly more latency than the
- * single one-shot PCIe RTT it would save. Keep 1 block/row; kAr4TwoShotMinM
- * untouched. (The non-sandwich DFlash2 ARs are separate; repl_layers, wave15,
+ * single one-shot PCIe RTT it would save. Keep 1 block/row. (The non-sandwich DFlash2 ARs are separate; repl_layers, wave15,
  * removes them on TP>1 instead.) */
 constexpr long     kWakeBytes      = 64;
 constexpr uint32_t kArThr          = 256u;
@@ -269,9 +310,7 @@ int build_inst(MuseArInst* in, long long group, int world, int rank,
     in->max_numel  = (long)max_numel;
     in->slot_bytes = align16((long)max_numel * 2L);
     in->slot16     = in->slot_bytes / 16L;
-    in->max_blocks = r4d_chain_unbounded()
-                         ? kArMaxBlocksUnbound
-                         : (world == 2 ? kArMaxBlocks2Rank : kArMaxBlocks4Rank);
+    in->max_blocks = muse_ar_max_blocks(world);
 
     Rendezvous& rv = rv_for(RvKey{ group, world, max_numel, host });
     MuseRvGuard guard(rv, rank);
@@ -1941,7 +1980,10 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre, bool w
             peers.rank[p]    = in->peer_rank[p];
         }
         int4* const mb = reinterpret_cast<int4*>(in->my_scratch);
-        const bool two_shot = (Mx >= kAr4TwoShotMinM);
+        /* One-shot only when one block/row (grid_blks == Mx, my_rows == 1): the
+         * one-shot path reuses one slot per row and relies on lockstep handshakes. */
+        const bool two_shot = !(Mx <= (long long)muse_ar4_oneshot_max_m() &&
+                                grid_blks == (uint32_t)Mx);
         int rc = RAD_OK;
 
 #define EMIT_4R(P_, V_, TS_, R_, CH_)                                                          \
