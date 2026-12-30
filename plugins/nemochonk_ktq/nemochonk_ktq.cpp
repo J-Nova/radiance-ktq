@@ -2006,7 +2006,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(buffers(b, m));
     if (s.n_gdp) RAD_ARCH_TRY(declare_gdp_groups(b, m));
     const bool lane1_win = g.world > 1 && s.n_moe > 0 && NemoChonkMoe::want_prefill_overlap();
-    const bool tbo_want = lane1_win && want_tbo() && g.max_tok >= 4096;
+    /* No max_tok gate: sizing declares use small max_tok and must declare the same graph
+     * as the real declare; TBO itself is runtime-gated by T > 64 in step(). */
+    const bool tbo_want = lane1_win && want_tbo();
     if (tbo_want) {
         m.tbo_cu = decl_b(b, nm.f("tbo_cu"), RAD_I32, { 3 }, RAD_BUF_PERSIST);
         if (!m.tbo_cu) return RAD_E_INVAL;
