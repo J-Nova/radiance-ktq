@@ -1,0 +1,35 @@
+# Standardized BetterBench release template: Qwen4-35B-A3B m575 (TP2).
+server:
+  host: 127.0.0.1
+  port: 8098
+
+models:
+  qwen4-35b-a3b-ktq-v1-m575:
+    model: /models/qwen4-35b-a3b-ktq-v1-m575-bf16lite-mtp.rad
+    tp: 2
+    p2p: on
+    tp-wire: exact
+    max-model-len: 262144
+    max-num-batched-tokens: 8192
+    max-num-seqs: 8
+    kv-cache-dtype: i8
+    state-cache-dtype: f16
+    prefill-span: 4
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-slots: 32
+    embedding-placement: ram
+    vision-tower-placement: ram
+    ngram-placement: ram
+    num-speculative-tokens: 6
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-hybrid: on
+    draft-suffix: on
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
