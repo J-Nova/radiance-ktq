@@ -1697,6 +1697,9 @@ void test_collectives(const std::map<std::string, const RadKernelInfo*>& by_name
     test_ar_rot_collective(by_name.at("g4_ar_sandwich_rmsnorm_rot_2rank_bf16"),      2,  7, 5376, 2, false, false, 111);
     test_ar_rot_collective(by_name.at("g4_ar_sandwich_rmsnorm_rot_2rank_bf16"),      2, 17, 5376, 3, true,  false, 112);
     test_ar_rot_collective(by_name.at("g4_ar_sandwich_rmsnorm_rot_2rank_bf16_host"), 2,  7, 5376, 3, false, false, 113);
+    /* Large-M prefill (chunk_m=1024, vectorized uint4, skip dead A.x when emit_y=false). */
+    test_ar_rot_collective(by_name.at("g4_ar_sandwich_rmsnorm_rot_2rank_bf16"),      2, 1556, 5376, 3, false, false, 116);
+    test_ar_rot_collective(by_name.at("g4_ar_sandwich_rmsnorm_rot_2rank_bf16"),      2, 1556, 5376, 2, true,  false, 117);
 
     /* Real 2-GPU P2P test when >= 2 cards are visible (exercises both THR=512 M=7 and THR=256 M=40). */
     if (dev_count >= 2) {
@@ -1704,8 +1707,9 @@ void test_collectives(const std::map<std::string, const RadKernelInfo*>& by_name
         if (hipDeviceCanAccessPeer(&can, 0, 1) == hipSuccess && can) {
             test_ar_collective(by_name.at("g4_ar_sandwich_rmsnorm_2rank_bf16"), 2,  7, 5376, false, true, 104);
             test_ar_collective(by_name.at("g4_ar_sandwich_rmsnorm_2rank_bf16"), 2, 40, 5376, false, true, 105);
-            test_ar_rot_collective(by_name.at("g4_ar_sandwich_rmsnorm_rot_2rank_bf16"), 2,  7, 5376, 3, false, true, 114);
-            test_ar_rot_collective(by_name.at("g4_ar_sandwich_rmsnorm_rot_2rank_bf16"), 2, 40, 5376, 2, false, true, 115);
+            test_ar_rot_collective(by_name.at("g4_ar_sandwich_rmsnorm_rot_2rank_bf16"), 2,    7, 5376, 3, false, true, 114);
+            test_ar_rot_collective(by_name.at("g4_ar_sandwich_rmsnorm_rot_2rank_bf16"), 2,   40, 5376, 2, false, true, 115);
+            test_ar_rot_collective(by_name.at("g4_ar_sandwich_rmsnorm_rot_2rank_bf16"), 2, 1556, 5376, 3, false, true, 118);
             std::printf("  [PASS] g4_ar_sandwich_rmsnorm[_rot] 2-GPU P2P (dev 0 <-> dev 1, M=7 & M=40, 0-ULP)\n");
         }
     }
@@ -1722,6 +1726,144 @@ void test_collectives(const std::map<std::string, const RadKernelInfo*>& by_name
 }
 
 /* ================================================================== 7. Opt-in microbench */
+
+/* ================================================================== 10. g4_attn_paged_rot (0-ULP vs attn + rotate128) */
+
+void test_attn_rot_case(const RadKernelInfo* k_attn, const RadKernelInfo* k_rot,
+                        int hd, int gqa, int kvh, int qlen, int ctx, int window,
+                        bool i8_kv, bool pass_out) {
+    const int n_seq = 1;
+    const int qh    = kvh * gqa;
+    const int qd    = qh * hd;
+    const int aq_ld = qd + 256;  /* pitched aq_out matching shared nt_prep buffer */
+    const int nblk  = (ctx + 15) / 16;
+    const int esz   = i8_kv ? 1 : 2;
+    const int slote = 2 * hd + (i8_kv ? 4 : 0);
+
+    std::vector<uint16_t> hq((size_t)qlen * (size_t)qd, 0);
+    for (auto& v : hq) v = h_f2bf(rndf(0.6f));
+    std::vector<uint16_t> hsuh((size_t)qd, 0);
+    for (int i = 0; i < qd; ++i) hsuh[(size_t)i] = h_f2f16((xrnd() & 1u) ? 1.0f : -1.0f);
+
+    std::vector<uint8_t> hkv((size_t)nblk * (size_t)kvh * 16u * (size_t)slote * (size_t)esz, 0);
+    for (int t = 0; t < ctx; ++t) {
+        const int b = t / 16, o = t % 16;
+        for (int kh = 0; kh < kvh; ++kh) {
+            uint8_t* slot = &hkv[((((size_t)b * (size_t)kvh + (size_t)kh) * 16u + (size_t)o) * (size_t)slote) * (size_t)esz];
+            if (!i8_kv) {
+                uint16_t* s16 = reinterpret_cast<uint16_t*>(slot);
+                for (int d = 0; d < hd; ++d) {
+                    s16[d] = h_f2bf(rndf(0.6f));
+                    s16[hd + d] = h_f2bf(rndf(0.6f));
+                }
+            } else {
+                const uint16_t ks16 = h_f2f16(0.015f), vs16 = h_f2f16(0.015f);
+                for (int d = 0; d < hd; ++d) {
+                    slot[d] = (uint8_t)(int8_t)((int)(xrnd() % 201u) - 100);
+                    slot[hd + d] = (uint8_t)(int8_t)((int)(xrnd() % 201u) - 100);
+                }
+                std::memcpy(slot + 2 * hd, &ks16, 2);
+                std::memcpy(slot + 2 * hd + 2, &vs16, 2);
+            }
+        }
+    }
+    std::vector<int32_t> hbt((size_t)nblk);
+    for (int b = 0; b < nblk; ++b) hbt[(size_t)b] = b;
+    const int32_t hsu = ctx;
+    const double scale = 1.0 / std::sqrt((double)hd);
+
+    const int64_t sc_bytes = k_rot->scratch(nullptr);
+    DevBuf dq(hq.size() * 2), dkv(hkv.size()), dbt(hbt.size() * 4), dsu(4);
+    DevBuf dsuh(hsuh.size() * 2), dout((size_t)qlen * (size_t)qd * 2);
+    DevBuf dout2(pass_out ? (size_t)qlen * (size_t)qd * 2 : 0u);
+    DevBuf daq((size_t)qlen * (size_t)aq_ld * 2), dscr((size_t)sc_bytes);
+    dq.h2d(hq.data(), dq.n);
+    dkv.h2d(hkv.data(), dkv.n);
+    dbt.h2d(hbt.data(), dbt.n);
+    dsu.h2d(&hsu, 4);
+    dsuh.h2d(hsuh.data(), dsuh.n);
+
+    RadTensor tq = make_t2(dq.p, RAD_BF16, qlen, qd);
+    RadTensor tkv{};
+    tkv.data = dkv.p; tkv.dtype = i8_kv ? RAD_I8 : RAD_BF16; tkv.rank = 4;
+    tkv.shape[0] = nblk; tkv.shape[1] = kvh; tkv.shape[2] = 16; tkv.shape[3] = slote;
+    tkv.stride[3] = 1; tkv.stride[2] = slote; tkv.stride[1] = 16 * slote; tkv.stride[0] = kvh * 16 * slote;
+    RadTensor tbt = make_t2(dbt.p, RAD_I32, n_seq, nblk);
+    RadTensor tsu = make_t1(dsu.p, RAD_I32, n_seq);
+    RadTensor to  = make_t2(dout.p, RAD_BF16, qlen, qd);
+    RadParam ps[9] = {
+        RAD_INT("q_len", qlen), RAD_INT("head_dim", hd), RAD_INT("gqa", gqa),
+        RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", window),
+        RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", i8_kv ? "i8" : "bf16"),
+        RAD_F64("scale", scale),
+    };
+    RadTensor ins_a[8] = { tq, tkv, tbt, tsu, RadTensor{}, RadTensor{}, RadTensor{}, to };
+    RadArgs aa{}; aa.p = ps; aa.n_p = 9; aa.t = ins_a; aa.n_t = 8;
+    aa.scratch = dscr.p; aa.scratch_bytes = sc_bytes;
+    assert(k_attn->launch(&aa, nullptr) == RAD_OK);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    std::vector<uint16_t> g_bf16((size_t)qlen * (size_t)qd, 0);
+    dout.d2h(g_bf16.data(), dout.n);
+
+    RadTensor tsuh = make_t2(dsuh.p, RAD_F16, 1, qd);
+    RadTensor taq  = make_t2(daq.p, RAD_F16, qlen, qd, aq_ld);
+    RadTensor to2  = pass_out ? make_t2(dout2.p, RAD_BF16, qlen, qd) : RadTensor{};
+    RadTensor ins_r[10] = { tq, tkv, tbt, tsu, RadTensor{}, RadTensor{}, RadTensor{}, to2, tsuh, taq };
+    RadArgs ar{}; ar.p = ps; ar.n_p = 9; ar.t = ins_r; ar.n_t = 10;
+    ar.scratch = dscr.p; ar.scratch_bytes = sc_bytes;
+    HIP_CHECK(hipMemset(daq.p, 0, daq.n));
+    assert(k_rot->launch(&ar, nullptr) == RAD_OK);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    std::vector<uint16_t> g_aq((size_t)qlen * (size_t)aq_ld, 0);
+    daq.d2h(g_aq.data(), daq.n);
+    if (pass_out) {
+        std::vector<uint16_t> g_bf16_2((size_t)qlen * (size_t)qd, 0);
+        dout2.d2h(g_bf16_2.data(), dout2.n);
+        assert(g_bf16_2 == g_bf16);
+    }
+
+    /* Verify exact 0-ULP bit parity against g4_attn_paged + ref_rotate128_bf16. */
+    std::vector<uint16_t> ref_row((size_t)qd, 0);
+    for (int r = 0; r < qlen; ++r) {
+        ref_rotate128_bf16(&g_bf16[(size_t)r * (size_t)qd], hsuh.data(), ref_row.data(), qd);
+        for (int c = 0; c < qd; ++c) {
+            const uint16_t got = g_aq[(size_t)r * (size_t)aq_ld + (size_t)c];
+            const uint16_t exp = ref_row[(size_t)c];
+            if (got != exp) {
+                std::fprintf(stderr, "g4_attn_paged_rot mismatch hd=%d gqa=%d qlen=%d ctx=%d i8=%d r=%d c=%d got=0x%04x exp=0x%04x\n",
+                             hd, gqa, qlen, ctx, i8_kv ? 1 : 0, r, c, got, exp);
+                assert(false);
+            }
+        }
+    }
+}
+
+void test_attn_rot(const std::map<std::string, const RadKernelInfo*>& by_name) {
+    /* h256 windowed (unsplit): BF16 & i8 KV, odd/partial-wave q_len testing shfl_xor safety. */
+    test_attn_rot_case(by_name.at("g4_attn_paged_h256_gqa2w_bf16"),
+                       by_name.at("g4_attn_paged_rot_h256_gqa2w_bf16"), 256, 2, 2, 131, 131, 1024, false, false);
+    test_attn_rot_case(by_name.at("g4_attn_paged_h256_gqa2w_i8"),
+                       by_name.at("g4_attn_paged_rot_h256_gqa2w_i8"),   256, 2, 2, 133, 544, 1024, true,  true);
+    test_attn_rot_case(by_name.at("g4_attn_paged_h256_gqa4w_bf16"),
+                       by_name.at("g4_attn_paged_rot_h256_gqa4w_bf16"), 256, 4, 1, 137, 640,  512, false, false);
+    test_attn_rot_case(by_name.at("g4_attn_paged_h256_gqa4w_i8"),
+                       by_name.at("g4_attn_paged_rot_h256_gqa4w_i8"),   256, 4, 1, 137, 640,  512, true,  false);
+    test_attn_rot_case(by_name.at("g4_attn_paged_h256_gqa8w_i8"),
+                       by_name.at("g4_attn_paged_rot_h256_gqa8w_i8"),   256, 8, 1, 129, 704,  512, true,  false);
+    /* h512 global (both unsplit and n_split > 1 merge path!), BF16 & i8 KV, odd/partial-wave q_len. */
+    test_attn_rot_case(by_name.at("g4_attn_paged_h512_gqa8_bf16"),
+                       by_name.at("g4_attn_paged_rot_h512_gqa8_bf16"),  512,  8, 1, 133, 133,    0, false, true);
+    test_attn_rot_case(by_name.at("g4_attn_paged_h512_gqa8_i8"),
+                       by_name.at("g4_attn_paged_rot_h512_gqa8_i8"),    512,  8, 1, 133, 2048,   0, true,  false);
+    test_attn_rot_case(by_name.at("g4_attn_paged_h512_gqa4_i8"),
+                       by_name.at("g4_attn_paged_rot_h512_gqa4_i8"),    512,  4, 1, 137, 2048,   0, true,  true);
+    test_attn_rot_case(by_name.at("g4_attn_paged_h512_gqa2_bf16"),
+                       by_name.at("g4_attn_paged_rot_h512_gqa2_bf16"),  512,  2, 1, 129, 1024,   0, false, false);
+    test_attn_rot_case(by_name.at("g4_attn_paged_h512_gqa16_i8"),
+                       by_name.at("g4_attn_paged_rot_h512_gqa16_i8"),   512, 16, 1, 131, 2048,   0, true,  false);
+}
 
 void run_bench(const std::map<std::string, const RadKernelInfo*>& by_name) {
     const char* e = std::getenv("RADIANCE_G4_BENCH");
@@ -1802,11 +1944,12 @@ int main(int argc, char** argv) {
     test_q_norm_rope(by_name);
     test_qkv_norm_rope_kv(by_name);
     test_attention(by_name);
+    test_attn_rot(by_name);
     test_bf16_mvm_and_gelu(by_name);
     test_collectives(by_name);
     run_bench(by_name);
 
     dlclose(dl);
-    std::printf("PASS libr4d_gemma4_gpu_test (all 9 kernel families verified)\n");
+    std::printf("PASS libr4d_gemma4_gpu_test (all 10 kernel families verified)\n");
     return 0;
 }

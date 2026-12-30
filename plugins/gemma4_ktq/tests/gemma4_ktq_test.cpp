@@ -3321,7 +3321,7 @@ void test_issue_199_fva3_and_int8_verify() {
                 if (!o) continue;
                 n_logits += (o->op == "logits_gemm");
                 n_kv     += (o->op == "kv_store");
-                n_qrow   += (o->op == "attn_paged_qrow");
+                n_qrow   += (o->op == "attn_paged_qrow" || o->op == "g4_attn_paged_rot");
                 n_jlast  += (is.op == gemma4_ktq::g_model[0].j_last.op ||
                              is.op == gemma4_ktq::g_model[0].j_last.op_sw_bf16 ||
                              is.op == gemma4_ktq::g_model[0].j_last.op_ar ||
@@ -4259,17 +4259,17 @@ void test_issue_729_f16_prefill_prep_down_and_pipe() {
         };
 
         int ov = 0, ar = 0, rot = 0, sw = 0, pd = 0;
-        /* Auto default on F16: T=2048 and T=4096 stay single-pass (0 overlap AR, 0 chunked AR-rot/sw, 1 embed + 24 layer AR). */
+        /* Auto default on TP2 F16: T=2048 and T=4096 use chunked vectorized g4_ar_sandwich_rmsnorm_rot (23) + j_last ar_sandwich_rmsnorm (1) + embed AR (1). */
         run_tp2(2048, nullptr, nullptr, &ov, &ar, &rot, &sw, &pd);
-        assert(ov == 0 && rot == 0 && sw == 0 && ar == 25 && pd == 12);
+        assert(ov == 0 && rot == 23 && sw == 1 && ar == 1 && pd == 12);
         run_tp2(4096, nullptr, nullptr, &ov, &ar, &rot, &sw, &pd);
-        assert(ov == 0 && rot == 0 && sw == 0 && ar == 25 && pd == 12);
+        assert(ov == 0 && rot == 23 && sw == 1 && ar == 1 && pd == 12);
         /* T=8192 overlaps under auto default, with prep_down running on both slices (24 launches). */
         run_tp2(8192, nullptr, nullptr, &ov, &ar, &rot, &sw, &pd);
         assert(ov == 48 && pd == 24);
-        /* Explicit thresholds: 0 disables, 1/2048/4096 opt in, 16384 disables at T=8192. */
+        /* Explicit thresholds: 0 disables overlap (falls back to AR-rot up to 8192), 1/2048/4096 opt in, 16384 disables overlap at T=8192. */
         run_tp2(8192, "0", nullptr, &ov, &ar, &rot, &sw, &pd);
-        assert(ov == 0 && rot == 0 && sw == 0 && ar == 25 && pd == 12);
+        assert(ov == 0 && rot == 23 && sw == 1 && ar == 1 && pd == 12);
         run_tp2(2048, "1", nullptr, &ov, &ar, &rot, &sw, &pd);
         assert(ov == 48 && pd == 24);
         run_tp2(2048, "2048", nullptr, &ov, &ar, &rot, &sw, &pd);
@@ -4277,11 +4277,13 @@ void test_issue_729_f16_prefill_prep_down_and_pipe() {
         run_tp2(4096, "4096", nullptr, &ov, &ar, &rot, &sw, &pd);
         assert(ov == 48 && pd == 24);
         run_tp2(8192, "16384", nullptr, &ov, &ar, &rot, &sw, &pd);
-        assert(ov == 0 && rot == 0 && sw == 0 && ar == 25 && pd == 12);
+        assert(ov == 0 && rot == 23 && sw == 1 && ar == 1 && pd == 12);
         /* Small T <= 256 keeps fused g4_ar_sandwich_rmsnorm_rot (23) + j_last ar_sandwich_rmsnorm (1) + embed AR (1). */
         run_tp2(64, nullptr, nullptr, &ov, &ar, &rot, &sw, &pd);
         assert(ov == 0 && rot == 23 && sw == 1 && ar == 1 && pd == 0);
-        /* Explicit RADIANCE_G4_AR_ROT_MAX_M=4096 opts back into g4_ar_sandwich_rmsnorm_rot at T=2048. */
+        /* Explicit RADIANCE_G4_AR_ROT_MAX_M=256 falls back to unfused AR at T=2048; 4096 keeps AR-rot. */
+        run_tp2(2048, nullptr, "256", &ov, &ar, &rot, &sw, &pd);
+        assert(ov == 0 && rot == 0 && sw == 0 && ar == 25 && pd == 12);
         run_tp2(2048, nullptr, "4096", &ov, &ar, &rot, &sw, &pd);
         assert(ov == 0 && rot == 23 && sw == 1 && ar == 1 && pd == 12);
 

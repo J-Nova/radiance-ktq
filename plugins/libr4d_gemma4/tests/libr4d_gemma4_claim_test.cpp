@@ -105,8 +105,8 @@ int main(int argc, char** argv) {
 
     const int ns = sc_count();
     const int nk = k_count();
-    assert(ns == 16);
-    assert(nk == 67);  /* 62 base + 5 _host twins */
+    assert(ns == 17);
+    assert(nk == 81);  /* 76 base + 5 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
         const RadKernelInfo* k = k_at(i);
         assert(k != nullptr && k->name != nullptr && k->op != nullptr);
         assert(k->launch != nullptr && k->opd_shape != nullptr);
-        assert(k_chain(i) == 2);
+        assert(k_chain(i) == (std::strcmp(k->op, "g4_attn_paged_rot") == 0 ? 0 : 2));
         by_name[k->name] = k;
         if (k->scratch) {
             assert(k->scratch(nullptr) > 0);
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
         }
     }
     assert(n_coll == 10);
-    assert(n_attn_scratch == 42);
+    assert(n_attn_scratch == 56);
     assert(p2p_ar.size() == 5 && host_ar.size() == 5);
     for (const auto& kv : p2p_ar) {
         const auto it = host_ar.find(kv.first + "_host");
@@ -411,10 +411,39 @@ int main(int argc, char** argv) {
         tsuh_o.data = suh_out.data();
         assert(ar_rot->unrelayout(pr, 6, 3, &esuh, &sel0, suh_pk.data(), 512, &tsuh_o, 1) == RAD_OK);
         assert(suh_out == suh_in);
+
+        /* Verify g4_attn_paged_rot schema, operand 8 suh layout hooks, and q_len >= 129 constraint. */
+        const RadKernelInfo* arot = by_name["g4_attn_paged_rot_h512_gqa8_i8"];
+        assert(arot != nullptr && std::strcmp(arot->op, "g4_attn_paged_rot") == 0);
+        assert(arot->priority == R4D_PRIO_G4_ATTN_H512);
+        assert(arot->layout != nullptr && arot->relayout != nullptr && arot->unrelayout != nullptr);
+        const RadConstraint* cqrot = find_constraint(arot, "q_len");
+        assert(cqrot != nullptr && cqrot->op == RAD_C_GE && cqrot->ival == 129);
+        RadParam par[] = {
+            RAD_INT("q_len", 136), RAD_INT("head_dim", 512), RAD_INT("gqa", 8),
+            RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 0),
+            RAD_INT("n_head", 8), RAD_INT("max_seqs", 1), RAD_INT("max_ctx", 1024),
+            RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "i8"),
+        };
+        assert(arot->opd_shape(par, 11, 8, &d) == RAD_OK && d.dtype == RAD_F16 && d.shape[1] == 4096);
+        assert(arot->opd_shape(par, 11, 9, &d) == RAD_OK && d.dtype == RAD_F16 && d.shape[1] == 4096);
+        std::vector<uint16_t> asuh_in(4096, 0x3c00u), asuh_out(4096, 0);
+        RadTensor tasuh{};
+        tasuh.dtype = RAD_F16; tasuh.rank = 2; tasuh.shape[0] = 1; tasuh.shape[1] = 4096;
+        tasuh.data = asuh_in.data();
+        RadLayout Lasuh{};
+        assert(arot->layout(par, 11, 8, &esuh, &sel0, &tasuh, 1, &Lasuh) == RAD_OK);
+        assert(std::strcmp(Lasuh.tag, "ktqi.f16.vec") == 0 && Lasuh.align == 256 && Lasuh.bytes == 8192);
+        std::vector<uint8_t> asuh_pk(8192, 0);
+        assert(arot->relayout(par, 11, 8, &esuh, &sel0, &tasuh, 1, asuh_pk.data(), 8192) == RAD_OK);
+        RadTensor tasuh_o = tasuh;
+        tasuh_o.data = asuh_out.data();
+        assert(arot->unrelayout(par, 11, 8, &esuh, &sel0, asuh_pk.data(), 8192, &tasuh_o, 1) == RAD_OK);
+        assert(asuh_out == asuh_in);
     }
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_gemma4_claim_test (16 schemas, 67 chained kernels [62+5 host], 10 collectives [abi=2])\n");
+    std::printf("PASS libr4d_gemma4_claim_test (17 schemas, 81 kernels [76+5 host], 10 collectives [abi=2])\n");
     return 0;
 }
