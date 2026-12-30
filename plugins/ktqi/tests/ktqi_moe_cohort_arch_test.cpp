@@ -58,9 +58,10 @@ MoeQKTQ::Wire make_moe_wire(RadBuilder* b, const Geom& g, const MoeQKTQ::Config&
         w.gather_s8 = rad::arch::decl_b(b, "gs8", RAD_F32, { T, g.n_embd / 128 });
         w.gather_g8 = 128;
     }
-    w.logits = rad::arch::decl_b(b, "logits", RAD_BF16, { R, ne_all });
+    const uint32_t r_dt = cfg.sigmoid_router ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16;
+    w.logits = rad::arch::decl_b(b, "logits", r_dt, { R, ne_all });
     w.ids = rad::arch::decl_b(b, "ids", RAD_I32, { R, cfg.top_k });
-    w.ew = rad::arch::decl_b(b, "ew", RAD_BF16, { R, cfg.top_k });
+    w.ew = rad::arch::decl_b(b, "ew", r_dt, { R, cfg.top_k });
     w.sorted = rad::arch::decl_b(b, "sorted", RAD_I32, { R * cfg.top_k });
     w.eoff = rad::arch::decl_b(b, "eoff", RAD_I32, { cfg.n_expert + 1 });
     w.ecnt = rad::arch::decl_b(b, "ecnt", RAD_I32, { cfg.n_expert });
@@ -239,7 +240,8 @@ void test_multirate_refusals_and_preordered_ids() {
     const int64_t D = 512, F = 256;
 
     auto run_case = [&](const std::vector<int>& rates, const int32_t* ids, bool ep,
-                        bool sig_router) {
+                        bool sig_router, int n_group = 1, bool with_vl_bias = false,
+                        bool ext_router = false) {
         RadBuilder b{};
         add_ktq_experts(&b, F, D, rates, rates);
         Names nm;
@@ -256,9 +258,18 @@ void test_multirate_refusals_and_preordered_ids() {
         src.cfg.no_reduce = 1;
         src.cfg.expert_ids = ids;
         src.cfg.sigmoid_router = sig_router ? 1 : 0;
+        src.cfg.ext_router = ext_router ? 1 : 0;
+        src.cfg.n_group = n_group;
+        src.cfg.topk_group = n_group > 1 ? 1 : 1;
         src.norm = "blk.0.ffn_norm.weight";
         src.router = "blk.0.ffn_gate_inp.weight";
-        if (sig_router) src.router_bias = "blk.0.exp_probs_b.bias";
+        if (sig_router) {
+            src.router_bias = "blk.0.exp_probs_b.bias";
+            if (with_vl_bias) {
+                src.router_bias_vl = "blk.0.exp_probs_b_vl.bias";
+                src.cfg.router_score = "sqrtsoftplus";
+            }
+        }
         src.experts_gate_up = "blk.0.experts.gate_up_proj";
         src.experts_down = "blk.0.experts.down_proj";
         assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
@@ -277,9 +288,19 @@ void test_multirate_refusals_and_preordered_ids() {
     const int32_t bad_ids[4] = { 0, 1, 2, 3 };
     assert(run_case({ 48, 64, 48, 64 }, bad_ids, false, false) == RAD_E_UNSUPPORTED);
 
-    /* EP without expert_ids and sigmoid_router without expert_ids must be refused. */
+    /* Plain sigmoid_router with ne == n_expert_all, n_group <= 1, no VL bias succeeds. */
+    assert(run_case({ 48, 64, 48, 64 }, nullptr, false, true) == RAD_OK);
+
+    /* Unsupported multi-cohort cases must still return RAD_E_UNSUPPORTED:
+     * - EP split (ne < n_expert_all) without expert_ids (softmax or sigmoid router)
+     * - Grouped sigmoid router (n_group > 1) without expert_ids
+     * - Sigmoid router with VL correction bias without expert_ids
+     * - External router without expert_ids */
     assert(run_case({ 48, 64, 48, 64, 48, 64, 48, 64 }, nullptr, true, false) == RAD_E_UNSUPPORTED);
-    assert(run_case({ 48, 64, 48, 64 }, nullptr, false, true) == RAD_E_UNSUPPORTED);
+    assert(run_case({ 48, 64, 48, 64, 48, 64, 48, 64 }, nullptr, true, true) == RAD_E_UNSUPPORTED);
+    assert(run_case({ 48, 64, 48, 64 }, nullptr, false, true, 2, false) == RAD_E_UNSUPPORTED);
+    assert(run_case({ 48, 64, 48, 64 }, nullptr, false, true, 1, true) == RAD_E_UNSUPPORTED);
+    assert(run_case({ 48, 64, 48, 64 }, nullptr, false, false, 1, false, true) == RAD_E_UNSUPPORTED);
 
     /* Odd cohort size (3 of m=48, 1 of m=64) under 2 parity classes must fail with RAD_E_INVAL. */
     assert(run_case({ 48, 48, 48, 64 }, nullptr, false, false) == RAD_E_INVAL);
@@ -585,6 +606,245 @@ void test_cub_and_mixed_mad_cub_moe_cohorts() {
     std::printf("  -> OK\n");
 }
 
+void test_sigmoid_router_multicohort_cub_mad_and_prot() {
+    std::printf("[TEST] Sigmoid router + correction bias multi-cohort (cub + mad + prot BF16, TP1/TP4)...\n");
+    const int64_t D = 512, F_full = 1024;
+    const RadEncoding bf16 = make_plain_bf16();
+
+    auto add_mixed_experts = [&](RadBuilder* b,
+                                 const std::vector<int>& m_gu, const std::vector<int>& cb_gu,
+                                 const std::vector<int>& m_dn, const std::vector<int>& cb_dn) {
+        assert(m_gu.size() == cb_gu.size() && m_gu.size() == m_dn.size() && m_gu.size() == cb_dn.size());
+        for (size_t e = 0; e < m_gu.size(); ++e) {
+            const std::string gun = "blk.0.ffn_gate_up_exps." + std::to_string(e) + ".weight";
+            const std::string dnn = "blk.0.ffn_down_exps." + std::to_string(e) + ".weight";
+            if (m_gu[e] == 0 && m_dn[e] == 0) {
+                b->encs.push_back({ gun, bf16 });
+                b->encs.push_back({ dnn, bf16 });
+                continue;
+            }
+            RadEncoding egu{}, edn{};
+            assert(ktqi_encoding_make(m_gu[e], cb_gu[e], 1, 2 * F_full, D, &egu) == RAD_OK);
+            assert(ktqi_encoding_make(m_dn[e], cb_dn[e], 0, D, F_full, &edn) == RAD_OK);
+            b->encs.push_back({ gun, egu });
+            b->encs.push_back({ dnn, edn });
+        }
+    };
+
+    /* 1. Multi-cohort cub + mad + mixed(mad/cub) with sigmoid_router=1 + correction bias (TP1 & TP4).
+     *    8 experts interleaved across 4 cohorts:
+     *      cohort 0 (cub 72/72, h_rot=1): experts {0, 4} -> places 0..1
+     *      cohort 1 (mad 48/48, h_rot=1): experts {1, 5} -> places 2..3
+     *      cohort 2 (mad 56 / cub 84, h_rot=0): experts {2, 6} -> places 4..5
+     *      cohort 3 (cub 80/80, h_rot=1): experts {3, 7} -> places 6..7 */
+    for (int world : { 1, 4 }) {
+        RadBuilder b{};
+        add_mixed_experts(&b,
+                          { 72, 48, 56, 80, 72, 48, 56, 80 },
+                          { KTQI_CB_CUB, KTQI_CB_MAD, KTQI_CB_MAD, KTQI_CB_CUB,
+                            KTQI_CB_CUB, KTQI_CB_MAD, KTQI_CB_MAD, KTQI_CB_CUB },
+                          { 72, 48, 84, 80, 72, 48, 84, 80 },
+                          { KTQI_CB_CUB, KTQI_CB_MAD, KTQI_CB_CUB, KTQI_CB_CUB,
+                            KTQI_CB_CUB, KTQI_CB_MAD, KTQI_CB_CUB, KTQI_CB_CUB });
+        Names nm;
+        Geom g{};
+        g.n_embd = D; g.n_ff_all = F_full; g.max_tok = 32;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.w_bf16 = true;
+        g.world = world; g.rank = 0; g.eps = 1e-6;
+
+        MoeQKTQ::Src src{};
+        src.cfg.n_expert = 8;
+        src.cfg.n_expert_all = 8;
+        src.cfg.top_k = 4;
+        src.cfg.n_ff_exp = F_full / world;
+        src.cfg.rows = 16;
+        src.cfg.no_reduce = 1;
+        src.cfg.sigmoid_router = 1;
+        src.cfg.router_fuse = 1;
+        src.cfg.norm_topk = 1;
+        src.cfg.route_scale = 2.5;
+        src.cfg.n_group = 1;
+        src.cfg.topk_group = 1;
+        src.norm = "blk.0.ffn_norm.weight";
+        src.router = "blk.0.gate.weight";
+        src.router_bias = "blk.0.gate.e_score_correction_bias";
+        src.experts_gate_up = "blk.0.experts.gate_up_proj";
+        src.experts_down = "blk.0.experts.down_proj";
+
+        assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        assert(src.cfg.expert_ktqi == 1);
+
+        MoeQKTQ::Wire w = make_moe_wire(&b, g, src.cfg);
+        MoeQKTQ moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        assert(moe.cohorts.size() == 4);
+        assert(moe.ktq_bank.cohorts.size() == 4);
+        assert(moe.n_reg == 8 && moe.prot.empty());
+
+        const int want_hrot[4] = { 1, 1, 0, 1 };
+        const char* want_cb0[4] = { "cub", "mad", "mad", "cub" };
+        const char* want_cb1[4] = { "cub", "mad", "cub", "cub" };
+        for (int ci = 0; ci < 4; ++ci) {
+            assert(moe.ktq_bank.cohorts[ci].base == ci * 2);
+            assert(moe.ktq_bank.cohorts[ci].len == 2);
+            assert(moe.ktq_bank.cohorts[ci].h_rot == want_hrot[ci]);
+            assert(std::strcmp(moe.ktq_bank.cohorts[ci].cb[0], want_cb0[ci]) == 0);
+            assert(std::strcmp(moe.ktq_bank.cohorts[ci].cb[1], want_cb1[ci]) == 0);
+        }
+
+        /* Verify rad_weight_row_order on BOTH glm_router.projection (w_router) and correction bias. */
+        const int32_t want_order[8] = { 0, 4, 1, 5, 2, 6, 3, 7 };
+        assert(moe.w_router > 0 && moe.w_router == moe.glm_router.projection);
+        assert(moe.glm_router.correction > 0);
+        const RecWeight& rw_proj = b.weights[moe.w_router - 1];
+        const RecWeight& rw_corr = b.weights[moe.glm_router.correction - 1];
+        assert(rw_proj.row_order.size() == 8 && rw_corr.row_order.size() == 8);
+        for (int i = 0; i < 8; ++i) {
+            assert(rw_proj.row_order[i] == want_order[i]);
+            assert(rw_corr.row_order[i] == want_order[i]);
+        }
+
+        /* Verify xp prefetch maps permuted router + correction and all 8 regular experts. */
+        assert(moe.xp.router == moe.w_router);
+        assert(moe.xp.score_bias == moe.glm_router.correction);
+        assert(moe.xp.sigmoid == 1 && moe.xp.n_expert == 8 && moe.xp.n_parts == 4);
+        for (int s = 0; s < 8; ++s) {
+            assert(moe.xp_count_at[(size_t)s] == s);
+            for (int p = 0; p < 4; ++p) assert(moe.xp_parts[(size_t)(s * 4 + p)] > 0);
+        }
+
+        /* Single-cohort down_gather must stay disabled for multi-cohort layers. */
+        moe.declare_ktqi_down_gather(&b);
+        assert(moe.op_dn_gather == 0);
+
+        auto k = rad_fake::kit(b, { 8 }, {});
+        RadCtx ctx{};
+        ctx.b = &b; ctx.batch = &k->b; ctx.rank = 0; ctx.world = world;
+        moe.step(&ctx, &k->b);
+
+        std::vector<const RecIssue*> gu_ops, dn_ops;
+        for (const RecIssue& io : ctx.issues) {
+            const RecOp* ro = b.op_of(io.op);
+            assert(ro != nullptr);
+            if (ro->op == KTQI_OP_MOE_GU) gu_ops.push_back(&io);
+            else if (ro->op == KTQI_OP_MOE_DN) dn_ops.push_back(&io);
+        }
+        assert(gu_ops.size() == 4 && dn_ops.size() == 4);
+        const KtqiMoePos* pgu = ktqi_moe_positions(KTQI_MOE_GATE_UP);
+        const KtqiMoePos* pdn = ktqi_moe_positions(KTQI_MOE_DOWN);
+        for (int ci = 0; ci < 4; ++ci) {
+            assert(gu_ops[ci]->opd[(size_t)pgu->offset].offset == ci * 2);
+            assert(gu_ops[ci]->opd[(size_t)pgu->offset].rows == 3);
+            assert(dn_ops[ci]->opd[(size_t)pdn->offset].offset == ci * 2);
+            assert(dn_ops[ci]->opd[(size_t)pdn->offset].rows == 3);
+            for (int q = 0; q < 2; ++q) {
+                const uint32_t want_kind = want_hrot[ci] ? RAD_OPK_WTAB : RAD_OPK_NONE;
+                assert(gu_ops[ci]->opd[(size_t)pgu->plane[q][KTQI_MP_DN_SUH]].kind == want_kind);
+            }
+        }
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &ctx })) == 0);
+    }
+
+    /* 2. Multi-cohort (cub + mad) + protected BF16 experts with sigmoid_router=1 (TP1 & TP4).
+     *    10 experts:
+     *      cohort 0 (cub 72/72): experts {0, 3, 6, 8} -> places 0..3
+     *      cohort 1 (mad 48/48): experts {1, 4}       -> places 4..5
+     *      cohort 2 (cub 80/80): experts {2, 7}       -> places 6..7
+     *      protected bf16:       experts {5, 9}       -> places 8..9 */
+    for (int world : { 1, 4 }) {
+        RadBuilder b{};
+        add_mixed_experts(&b,
+                          { 72, 48, 80, 72, 48,  0, 72, 80, 72,  0 },
+                          { KTQI_CB_CUB, KTQI_CB_MAD, KTQI_CB_CUB, KTQI_CB_CUB, KTQI_CB_MAD,
+                            -1, KTQI_CB_CUB, KTQI_CB_CUB, KTQI_CB_CUB, -1 },
+                          { 72, 48, 80, 72, 48,  0, 72, 80, 72,  0 },
+                          { KTQI_CB_CUB, KTQI_CB_MAD, KTQI_CB_CUB, KTQI_CB_CUB, KTQI_CB_MAD,
+                            -1, KTQI_CB_CUB, KTQI_CB_CUB, KTQI_CB_CUB, -1 });
+        Names nm;
+        Geom g{};
+        g.n_embd = D; g.n_ff_all = F_full; g.max_tok = 32;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.w_bf16 = true;
+        g.world = world; g.rank = 0; g.eps = 1e-6;
+
+        MoeQKTQ::Src src{};
+        src.cfg.n_expert = 10;
+        src.cfg.n_expert_all = 10;
+        src.cfg.top_k = 4;
+        src.cfg.n_ff_exp = F_full / world;
+        src.cfg.rows = 16;
+        src.cfg.no_reduce = 1;
+        src.cfg.sigmoid_router = 1;
+        src.cfg.router_fuse = 1;
+        src.cfg.norm_topk = 1;
+        src.cfg.route_scale = 2.5;
+        src.cfg.n_group = 1;
+        src.cfg.topk_group = 1;
+        src.norm = "blk.0.ffn_norm.weight";
+        src.router = "blk.0.gate.weight";
+        src.router_bias = "blk.0.gate.e_score_correction_bias";
+        src.experts_gate_up = "blk.0.experts.gate_up_proj";
+        src.experts_down = "blk.0.experts.down_proj";
+
+        assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        assert(src.cfg.expert_ktqi == 1);
+
+        MoeQKTQ::Wire w = make_moe_wire(&b, g, src.cfg);
+        MoeQKTQ moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        assert(moe.cohorts.size() == 3 && moe.ktq_bank.cohorts.size() == 3);
+        assert(moe.n_reg == 8);
+        assert(moe.prot.size() == 2 && moe.prot[0] == 8 && moe.prot[1] == 9);
+        assert(moe.prot_list != nullptr && std::strcmp(moe.prot_list, "8,9") == 0);
+        assert(moe.op_pgu != 0 && moe.op_pdn != 0);
+        assert(moe.op_sigmoid_gemm_scatter == 0);
+
+        const int32_t want_order[10] = { 0, 3, 6, 8, 1, 4, 2, 7, 5, 9 };
+        const RecWeight& rw_proj = b.weights[moe.w_router - 1];
+        const RecWeight& rw_corr = b.weights[moe.glm_router.correction - 1];
+        assert(rw_proj.row_order.size() == 10 && rw_corr.row_order.size() == 10);
+        for (int i = 0; i < 10; ++i) {
+            assert(rw_proj.row_order[i] == want_order[i]);
+            assert(rw_corr.row_order[i] == want_order[i]);
+        }
+
+        /* Protected BF16 weights must point at original checkpoint experts 5 and 9. */
+        assert(moe.w_pgu.size() == 2 && moe.w_pdn.size() == 2);
+        assert(b.weights[moe.w_pgu[0] - 1].name == "blk.0.ffn_gate_up_exps.5.weight");
+        assert(b.weights[moe.w_pgu[1] - 1].name == "blk.0.ffn_gate_up_exps.9.weight");
+        assert(b.weights[moe.w_pdn[0] - 1].name == "blk.0.ffn_down_exps.5.weight");
+        assert(b.weights[moe.w_pdn[1] - 1].name == "blk.0.ffn_down_exps.9.weight");
+
+        /* xp prefetch tracks places 0..7 and excludes static protected experts 8..9. */
+        for (int s = 0; s < 8; ++s) assert(moe.xp_count_at[(size_t)s] == s);
+        assert(moe.xp_count_at[8] == -1 && moe.xp_count_at[9] == -1);
+
+        auto k = rad_fake::kit(b, { 8 }, {});
+        RadCtx ctx{};
+        ctx.b = &b; ctx.batch = &k->b; ctx.rank = 0; ctx.world = world;
+        moe.step(&ctx, &k->b);
+
+        int n_gu = 0, n_dn = 0, n_pgu = 0, n_pdn = 0;
+        for (const RecIssue& io : ctx.issues) {
+            const RecOp* ro = b.op_of(io.op);
+            assert(ro != nullptr);
+            if (ro->op == KTQI_OP_MOE_GU) ++n_gu;
+            else if (ro->op == KTQI_OP_MOE_DN) ++n_dn;
+            else if (io.op == moe.op_pgu) {
+                ++n_pgu;
+                assert(io.opd[3].kind == RAD_OPK_BUF && io.opd[3].handle == w.eoff);
+                assert(io.opd[3].offset == 8 && io.opd[3].rows == 3);
+            } else if (io.op == moe.op_pdn) {
+                ++n_pdn;
+                assert(io.opd[3].kind == RAD_OPK_BUF && io.opd[3].handle == w.eoff);
+                assert(io.opd[3].offset == 8 && io.opd[3].rows == 3);
+            }
+        }
+        assert(n_gu == 3 && n_dn == 3 && n_pgu == 1 && n_pdn == 1);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &ctx })) == 0);
+    }
+    std::printf("  -> OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -593,6 +853,7 @@ int main() {
     test_gather_q8_and_dn_gather_threshold();
     test_dflash2_on_wire_op_rr_ext_width();
     test_cub_and_mixed_mad_cub_moe_cohorts();
+    test_sigmoid_router_multicohort_cub_mad_and_prot();
     std::printf("ALL KTQI MOE COHORT & DFLASH2 ARCH TESTS PASSED\n");
     return 0;
 }
