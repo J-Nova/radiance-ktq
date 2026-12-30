@@ -41,6 +41,9 @@ All notable changes to `radiance-ktq` are documented in this file.
 
 ### Fixed
 
+- **Preserved in-place `A.x` writeback in TP2 `g4_ar_sandwich_rmsnorm_rot` when `res` is null (PR #743, Ref #729):**
+  - Gated `skip_x` in `g4_ar2_sandwich_body` (`plugins/libr4d_gemma4/r4d_g4_ar_sandwich.hip`) on `RES && ROT && (A.y == nullptr)` so `Gemma4Head::j_pre` (`RES=false, need_y=false`) writes the all-reduced residual stream back to `b_x` on TP2, restoring full Gemma 4 31B TP2 MTP decode acceptance (`107.0 -> 148.3 tok/s`).
+  - Removed aliasing `__restrict__` qualifiers on `sr4`/`yb4` when `SRC_IN_LDS` is true and added `RES=false, emit_y=false` (`M=1, 7, 40`, loopback and 2-GPU P2P) 0-ULP writeback checks to `libr4d_gemma4_gpu_test`.
 - **Hardened `nemo_aload` base addressing in `libr4d_nemochonk.so` against 64-bit VGPR carry flips (PR #739, Ref #672, `@goodman-b`):**
   - Added an opaque `+v` barrier on the 32-bit tile offset `voff` on `__GFX12__` in `r4d_gemm_i8a8_nemo.hip` so LLVM 24 `LoopStrengthReduce` keeps the wave-uniform weight pointer `abase` in immutable SGPRs (`s[base:base+1]`) across all 90 `kpar2` and `relu2_had_i8g` kernels (`0` remaining 64-bit VGPR carry-loop loads, `0` VGPR increase).
 - **Capped all `libr4d_gemma4.so` kernels to `<= 192` used and reserved VGPRs for `gfx1201` CWSR safety (PR #723, Closes #719, Ref #672):**
@@ -55,13 +58,19 @@ All notable changes to `radiance-ktq` are documented in this file.
   - `tools/spill_audit_oot.py --check --check-scratch`: `0` spills and `0` private scratch across all `11/11` OOT kernel binaries; `--max-vgpr 192 --check-ttmp7` clean across `libr4d_nemochonk.so`, `libr4d_gemma4.so`, `libr4d_qwen4moe.so`, `libr4d_qwen4_prefill.so`, `libr4d_museglimmer.so`, `libr4d_ricursive.so`, and `libr4d_deepseek41.so`.
   - `tools/chain_scalar_audit_oot.py --check` (`0` violations) and `tools/radisa_audit_oot.py` (`0` errors, `0` incomplete across all `11/11` binaries; `10/11` binaries `0` warnings).
   - GPU CTests on AMD Radeon AI PRO R9700 (`gfx1201`): `test_aq` (`493/493`), `test_r16` (`244/244`), `ktqi_gpu_test`, `test_twopass --quick` (`1,363/1,363` `0`-ULP), `libr4d_museglimmer_gpu_test` (`55/55`), `libr4d_gemma4_gpu_test` (1-card + 2-card P2P), `libr4d_qwen4moe_gpu_test`, `libr4d_qwen4_prefill_gpu_test`, `libr4d_nemochonk_gpu_test`, `libr4d_ricursive_gpu_test`, and `libr4d_deepseek41_gpu_test` all PASS.
-  - Live `stilldeadcode/radiance:2.14.0` + unpacked final tarball BetterBench `26.12.2.2` verification on `2x R9700` (`230 W`, `tp-wire: exact`, lossless `f16` prefill) across Muse Glimmer 1.5 30B `v2.3 cub m545` (TP1 + TP2), Gemma 4 31B `cub m575` (TP1 + TP2), and NemoChonk-Nano 95B `m382` (TP2), plus `tools/smoke_docker_oot.sh --tarball` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`).
+  - Live `stilldeadcode/radiance:2.14.0` + unpacked final tarball BetterBench `26.12.2.2` verification on `2x R9700` (`230 W`, `tp-wire: exact`, lossless `f16` prefill, `0` errors across all 5 presets; full reports in `benchmarks/releases/ktq-2.14.0-r0.7.18/` and `benchmarks/releases/INDEX.md`):
+    - Muse Glimmer 1.5 30B `v2.3 cub m545` TP2: `176.6 tok/s` decode, `c=8 387.0 tok/s`, `8K / 64K` prefill `2,805.4 / 2,740.4 tok/s`.
+    - Muse Glimmer 1.5 30B `v2.3 cub m545` TP1: `107.3 tok/s` decode, `c=8 240.1 tok/s`, `8K / 64K` prefill `1,727.8 / 1,662.6 tok/s`.
+    - Gemma 4 31B `cub m575` TP2: `148.3 tok/s` decode, `c=8 502.3 tok/s`, `8K / 64K` prefill `2,613.3 / 2,056.5 tok/s`.
+    - Gemma 4 31B `cub m575` TP1: `84.4 tok/s` decode, `c=8 296.9 tok/s`, `8K / 64K` prefill `1,438.7 / 1,099.0 tok/s`.
+    - NemoChonk-Nano 95B `m382` TP2: `307.1 tok/s` decode, `c=8 823.8 tok/s`, `8K / 64K` prefill `13,024.7 / 13,336.0 tok/s`.
+  - Docker packaging smoke (`tools/smoke_docker_oot.sh --tarball`): `bind-tarball` and `overlay-tarball` PASS under default uid and `--user 1000:1000` (`24/24` OOT plugins active, `445` cross-plugin ops `0` disagree).
 
 ### Contributors
 Thank you to everyone who contributed code, reviews, and verification for this release:
 
 - **[@goodman-b](https://git.stilldeadco.de/goodman-b)**: Contributed cross-rank pre-gather exact `ktqi_rerank` for TP4 NemoChonk speculative decoding (PR #717, PR #725) and hardened `nemo_aload` SGPR base addressing across all 90 `kpar2` / `relu2_had_i8g` kernels with single-variable stock-voltage confirmation (PR #739, Ref #672).
-- **[@keptn42](https://codeberg.org/keptn42)**: Overhauled pure `F16` dense prefill across `ktqi`, `museglimmer_ktq`, `libr4d_museglimmer`, `gemma4_ktq`, and `libr4d_gemma4` (PRs #730, #731, #732, #740, Closes #727, #728, #729); hardened `libr4d_gemma4.so`, `libr4d_qwen4moe.so`, `libr4d_qwen4_prefill.so`, `libr4d_ricursive.so`, and `libr4d_deepseek41.so` to `<= 192` VGPRs, `<= 16 KiB` LDS where targeted, and `0` `ttmp7` (PRs #722, #723, #737, #738, Closes #694, #695, #719, #720); restored 128-row NemoChonk `i8a8` prefill tiling (PR #733); enabled multi-cohort `ktqi` experts on plain sigmoid routers for Hy4.1-Flash (PR #711); added standardized BetterBench release templates and history tooling (PR #736, Closes #687); and verified host/GPU parity, 11-binary ISA/spill/chain audits, and live tarball BetterBench runs for `ktq-2.14.0-r0.7.18`.
+- **[@keptn42](https://codeberg.org/keptn42)**: Overhauled pure `F16` dense prefill across `ktqi`, `museglimmer_ktq`, `libr4d_museglimmer`, `gemma4_ktq`, and `libr4d_gemma4` (PRs #730, #731, #732, #740, #743, Closes #727, #728, #729); hardened `libr4d_gemma4.so`, `libr4d_qwen4moe.so`, `libr4d_qwen4_prefill.so`, `libr4d_ricursive.so`, and `libr4d_deepseek41.so` to `<= 192` VGPRs, `<= 16 KiB` LDS where targeted, and `0` `ttmp7` (PRs #722, #723, #737, #738, Closes #694, #695, #719, #720); restored 128-row NemoChonk `i8a8` prefill tiling (PR #733); enabled multi-cohort `ktqi` experts on plain sigmoid routers for Hy4.1-Flash (PR #711); added standardized BetterBench release templates and history tooling (PR #736, Closes #687); and verified host/GPU parity, 11-binary ISA/spill/chain audits, and live tarball BetterBench runs for `ktq-2.14.0-r0.7.18`.
 
 Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
 Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.14.0-r0.7.17...ktq-2.14.0-r0.7.18
