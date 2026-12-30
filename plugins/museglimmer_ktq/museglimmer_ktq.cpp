@@ -75,7 +75,7 @@ constexpr int64_t kMuseAttnGateMaxQ   = 64;
 constexpr int64_t kMuseTreeMaxQ       = 64;
 constexpr int64_t kMuseLogitsCapMaxM  = 64;
 constexpr int64_t kMusePipeMinSlice   = 256;
-constexpr int64_t kMusePipeF16AutoMin = 2048;
+constexpr int64_t kMusePipeF16AutoMin = 2 * kMusePipeMinSlice;
 
 static void muse_pipe_policy(bool exact_wire, bool f16_prefill, bool* enable_out,
                              int64_t* min_tok_out) {
@@ -389,6 +389,7 @@ struct Model {
     int       n_trim     = 0;
     bool      tree       = false;
     int64_t   tree_hi    = 0;
+    int64_t   attn_gate_hi = kMuseAttnGateMaxQ;
 
     /* Vocabulary edges */
     MuseEmbed      embed{};
@@ -862,7 +863,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool fuse_attn_gate_rot = muse_env_on("RADIANCE_MUSE_ATTN_GATE_ROT", true) &&
                                     fuse_attn_gate &&
                                     rad_op_declared(b, "muse_attn_paged_gate_rot");
-    const int64_t attn_gate_hi = g.max_tok;
+    const int64_t attn_gate_hi = std::min<int64_t>(
+        g.max_tok, muse_env_i64("RADIANCE_MUSE_ATTN_GATE_MAX_Q", kMuseAttnGateMaxQ));
+    m.attn_gate_hi = attn_gate_hi;
 
     const bool tree_want = rad_ctx_draft_head(ctx) && m.taps.n > 0 &&
                            muse_draft_is_dflash2(meta) && ctx->draft_tree != 0 &&
@@ -2130,7 +2133,7 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                       brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
                       kv_cache(kg, (int)li));
         }
-        if (l.op_attn_gate && can_fuse_gate) {
+        if (l.op_attn_gate && can_fuse_gate && batch->max_q_len <= m.attn_gate_hi) {
             RAD_ISSUE_N(c, l.op_attn_gate, batch->max_q_len,
                         brows(m.b_q, T), kv_cache(kg, (int)li),
                         praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
@@ -2178,7 +2181,7 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                         praw(slot ? slot + r0 : nullptr, RAD_I32, n),
                         kv_cache(kg, (int)li));
         }
-        if (l.op_attn_gate && !aq_o_wants_int8_or_xb(li, n)) {
+        if (l.op_attn_gate && !aq_o_wants_int8_or_xb(li, n) && n <= m.attn_gate_hi) {
             RAD_ISSUE_N(c, l.op_attn_gate, n,
                         brow_slice(m.b_q, r0, n, q_dim), kv_cache(kg, (int)li),
                         praw2(table, RAD_I32, 1, kvb ? kvb->block_table_pitch : 0),
@@ -2652,7 +2655,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         brows(m.b_gate, T), brows(m.aq.buf_f16, T), RAD_W(l.wo.w_suh));
             gate_done = true;
             gate_rot_done = true;
-        } else if (l.op_attn_gate && can_fuse_gate) {
+        } else if (l.op_attn_gate && can_fuse_gate && batch->max_q_len <= m.attn_gate_hi) {
             RAD_ISSUE_N(c, l.op_attn_gate, batch->max_q_len,
                         brows(m.b_q, T), kv_cache(kg, (int)li),
                         praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
