@@ -204,7 +204,7 @@ void test_container_declares_ktqi_ops() {
         const bool is_o  = w->name.find(".attn_o.") != std::string::npos;
         const bool is_dn = w->name.find(".ffn_down.") != std::string::npos;
         const long long aq_planes = param_i(op, "aq_planes");
-        if (is_o)       assert(aq_planes == LLONG_MIN || aq_planes == 0);
+        if (is_o)       assert(aq_planes == 1);
         else if (is_dn) assert(aq_planes == 1);
         else            assert(aq_planes == 2 || aq_planes == 3);
         long long N = 0, K = 0;
