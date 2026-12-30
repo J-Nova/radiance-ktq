@@ -6,10 +6,10 @@
 // through its plugin ABI, f16 row against A8 row, and the A8 path's three passes alone. Usage:
 //   bench_twopass KTQI.so [--rate 4] [--codebook mad] [--reps 20] [--shapes gate_up,down,...,head]
 //                          [--m 2048[,M2...] | --sweep]
-//                          [--modes f16,f16_k1,f16_k2,f16_leg,f16_nt,f16_ext,f16_prep,a8,a8x,phases,a8q]
+//                          [--modes f16,f16_t2dq,f16_k1,f16_k2,f16_leg,f16_nt,f16_ext,f16_prep,a8,a8x,phases,a8q]
 //                          [--csv FILE] [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]
 //                          [--chunk-mb N] [--a8min N] [--t2-bm 64|128|256]
-//                          [--t2-mode auto|k1|k2|legacy] [--t2-off] [--t2-chunk-mb N] [--t2-group N] [--r16]
+//                          [--t2-mode auto|k1|k2|legacy|t2dq] [--t2-off] [--t2-chunk-mb N] [--t2-group N] [--r16]
 //                          [--dims NAME:N:K[:s],...]   (another model's shapes instead of the trunk list; s: stacked)
 //                          [--soff B]   (the scratch B bytes into its allocation: placement sensitivity)
 // Modes (each a row of the output):
@@ -175,9 +175,9 @@ static Stat time_it(F&& f, int reps) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass KTQI.so [--rate 4] [--codebook mad] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep]\n"
-                                   "       [--modes f16,f16_k1,f16_k2,f16_leg,f16_nt,f16_ext,f16_prep,a8,a8x,a8q,phases]\n"
+                                   "       [--modes f16,f16_t2dq,f16_k1,f16_k2,f16_leg,f16_nt,f16_ext,f16_prep,a8,a8x,a8q,phases]\n"
                                    "       [--csv FILE] [--cold] [--burst N] [--soff B] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]\n"
-                                   "       [--chunk-mb N] [--a8min N] [--t2-bm 64|128|256] [--t2-mode auto|k1|k2|legacy] [--t2-off]\n"
+                                   "       [--chunk-mb N] [--a8min N] [--t2-bm 64|128|256] [--t2-mode auto|k1|k2|legacy|t2dq] [--t2-off]\n"
                                    "       [--t2-chunk-mb N] [--t2-group N] [--r16] [--dims NAME:N:K[:s],...]\n"); return 2; }
     std::string rate = "4", shapes = "", modes = "f16,a8,a8x,phases", csvp = "", t2_mode_s = "";
     bool modes_explicit = false, T2OFF = false;
@@ -244,6 +244,7 @@ int main(int argc, char** argv) {
         else if (t2_mode_s == "k1") base_t2_pin = 2;
         else if (t2_mode_s == "k2") base_t2_pin = 3;
         else if (t2_mode_s == "legacy") base_t2_pin = 4;
+        else if (t2_mode_s == "t2dq") base_t2_pin = 5;
         else { std::fprintf(stderr, "bad --t2-mode '%s'\n", t2_mode_s.c_str()); return 2; }
         test_pin(KTQI_PIN_T2_MODE, base_t2_pin);
     }
@@ -339,6 +340,13 @@ int main(int argc, char** argv) {
                 return st;
             };
             if (has(modes, "f16")) report("f16", op(RF, "f16"));
+            if (has(modes, "f16_t2dq")) {
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                test_pin(KTQI_PIN_T2_MODE, 5);
+                report("f16_t2dq", op(RF, "f16"));
+                test_pin(KTQI_PIN_T2_MODE, base_t2_pin);
+                test_pin(KTQI_PIN_T2_OFF, T2OFF ? 1 : 0);
+            }
             if (has(modes, "f16_k1")) {
                 test_pin(KTQI_PIN_T2_OFF, 0);
                 test_pin(KTQI_PIN_T2_MODE, 2);
@@ -508,7 +516,7 @@ int main(int argc, char** argv) {
     }
     if (!DIMS.empty()) {   // --dims: no Qwen3.8-27B layer to sum; the timed shapes' total per (M, mode)
         for (int M : Ms)
-            for (const char* mode : { "f16", "f16_k1", "f16_k2", "f16_leg", "f16_nt", "f16_ext", "f16_prep", "a8", "fp8", "a8q", "a8x" }) {
+            for (const char* mode : { "f16", "f16_t2dq", "f16_k1", "f16_k2", "f16_leg", "f16_nt", "f16_ext", "f16_prep", "a8", "fp8", "a8q", "a8x" }) {
                 double t = 0; bool all = true;
                 for (const Shape& sh : list) { if (!T[sh.name][M].count(mode)) { all = false; break; } t += T[sh.name][M][mode]; }
                 if (all) std::printf("sum   M %5d %-8s: %8.1f us over %zu shapes\n", M, mode, t, list.size());
@@ -520,7 +528,7 @@ int main(int argc, char** argv) {
     const char* gdn[] = { "gdn_qkv", "gdn_z", "ssm_out", "gate_up", "down" };
     const char* att[] = { "attn_qg", "attn_k", "attn_v", "attn_o", "gate_up", "down" };
     for (int M : Ms)
-        for (const char* mode : { "f16", "f16_k1", "f16_k2", "f16_leg", "f16_nt", "f16_ext", "f16_prep", "a8", "fp8", "a8q", "a8x", "actq", "wdec8", "gemm", "fp8actq", "fp8wdec", "fp8gemm" }) {
+        for (const char* mode : { "f16", "f16_t2dq", "f16_k1", "f16_k2", "f16_leg", "f16_nt", "f16_ext", "f16_prep", "a8", "fp8", "a8q", "a8x", "actq", "wdec8", "gemm", "fp8actq", "fp8wdec", "fp8gemm" }) {
             double g = 0, a = 0;
             bool all = true;
             for (const char* n : gdn) { auto it = T[n][M].find(mode); if (it == T[n][M].end()) all = false; else g += it->second; }

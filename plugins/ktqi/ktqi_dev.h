@@ -116,6 +116,7 @@ int ktqi_t2_chunk_explicit(void);
 int ktqi_t2_mode(void);
 int ktqi_t2_group_for(int nmb, int K, int bm);
 int ktqi_t2_bm_for(int64_t T, int N, int K);
+int ktqi_t2_dq_bm_for(int64_t T, int N, int K);
 int ktqi_k1_bm_for(int64_t T);
 int ktqi_f16_bm128_on(void);
 int ktqi_alds_min_rows(void);

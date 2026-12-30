@@ -292,7 +292,9 @@ static __device__ __forceinline__ void ktqi_aq_actq_body(const KtqiAqArgs& a) {
     x = aq_pack4(hv);
     if (a.h) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
   }
-  aq_planes(a, x, row, kb, lane, PRE == KTQI_AQ_PRE_NONE && a.x_bf16 == 0);
+  const bool f16 = (PRE == KTQI_AQ_PRE_NONE && a.x_bf16 == 0);
+  if (a.planes == 1) aq_plane(a, x, row, kb, lane, f16, 0);
+  else aq_planes(a, x, row, kb, lane, f16);
 }
 
 template <int PRE, class CH = R4dUnchained>
@@ -393,7 +395,21 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
   const unsigned short* const rr = a.res ? (const unsigned short*)a.res + (size_t)row * a.res_pitch : nullptr;
   float s1 = 1.0f;
   float scl_f = 1.0f;
+  [[maybe_unused]] const bool xr_v4 = SANDWICH && cache_sw && rr && ((a.K & 7) == 0) &&
+                                      ((((uintptr_t)xr | (uintptr_t)rr) & 15u) == 0u);
+  [[maybe_unused]] v4u rx_cache[4], rr_cache[4];
   if constexpr (SANDWICH) {
+    if (xr_v4) {
+      const unsigned n = (unsigned)a.K;
+#pragma unroll
+      for (int it = 0; it < 4; ++it) {
+        const unsigned base = (unsigned)it * 2048u + (unsigned)threadIdx.x * 8u;
+        if (base < n) {
+          rr_cache[it] = *(const v4u*)(rr + base);
+          rx_cache[it] = *(const v4u*)(xr + base);
+        }
+      }
+    }
     if (a.scl) scl_f = a.scl_f32 ? *(const float*)a.scl : aq_bf2f(*(const unsigned short*)a.scl);
     if (a.gp) {
       float ss1 = 0.0f;
@@ -421,9 +437,17 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
         }
       };
       if (cache_sw) {
-        const unsigned ng = n / 4u;
-        for (unsigned q = threadIdx.x; q < ng; q += 256u)
-          *(v2u*)(s_sw + 4u * q) = *(const v2u*)(rr + 4u * q);
+        if (xr_v4) {
+#pragma unroll
+          for (int it = 0; it < 4; ++it) {
+            const unsigned base = (unsigned)it * 2048u + (unsigned)threadIdx.x * 8u;
+            if (base < n) *(v4u*)(s_sw + base) = rr_cache[it];
+          }
+        } else {
+          const unsigned ng = n / 4u;
+          for (unsigned q = threadIdx.x; q < ng; q += 256u)
+            *(v2u*)(s_sw + 4u * q) = *(const v2u*)(rr + 4u * q);
+        }
         lds_barrier();
         sumsq_r(s_sw);
       } else {
@@ -457,25 +481,64 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a,
     const unsigned n = (unsigned)a.K;
     if constexpr (SANDWICH) {
       if (cache_sw) {
-        const unsigned ng = n / 4u;
-        for (unsigned q = threadIdx.x; q < ng; q += 256u) {
-          const size_t base = (size_t)q * 4u;
-          const v2u xv4 = *(const v2u*)(xr + base);
-          const v2u rv4 = a.gp ? *(const v2u*)(s_sw + base) : *(const v2u*)(rr + base);
-          float gp4[4];
-          if (a.gp) aq_load_gain4(a.gp, base, a.gp_f32, gp_vec, gp4);
-          unsigned short cv[4];
+        if (xr_v4) {
 #pragma unroll
-          for (int j = 0; j < 4; j++) {
-            const unsigned short xh = (unsigned short)(xv4[j >> 1] >> (16 * (j & 1)));
-            const unsigned short rh = (unsigned short)(rv4[j >> 1] >> (16 * (j & 1)));
-            unsigned short bh = rh;
-            if (a.gp) bh = aq_f2bf(aq_bf2f(rh) * s1 * (gp4[j] + a.wadd));
-            unsigned short v = aq_add(xh, bh);
-            if (a.scl) v = aq_f2bf(aq_bf2f(v) * scl_f);
-            cv[j] = v;
+          for (int it = 0; it < 4; ++it) {
+            const unsigned base = (unsigned)it * 2048u + (unsigned)threadIdx.x * 8u;
+            if (base < n) {
+              const v4u xv8 = rx_cache[it];
+              const v4u rv8 = rr_cache[it];
+              float gp0[4], gp1[4];
+              if (a.gp) {
+                aq_load_gain4(a.gp, (size_t)base, a.gp_f32, gp_vec, gp0);
+                aq_load_gain4(a.gp, (size_t)base + 4u, a.gp_f32, gp_vec, gp1);
+              }
+              unsigned short cv0[4], cv1[4];
+#pragma unroll
+              for (int j = 0; j < 4; j++) {
+                const unsigned short xh = (unsigned short)(xv8[j >> 1] >> (16 * (j & 1)));
+                const unsigned short rh = (unsigned short)(rv8[j >> 1] >> (16 * (j & 1)));
+                unsigned short bh = rh;
+                if (a.gp) bh = aq_f2bf(aq_bf2f(rh) * s1 * (gp0[j] + a.wadd));
+                unsigned short v = aq_add(xh, bh);
+                if (a.scl) v = aq_f2bf(aq_bf2f(v) * scl_f);
+                cv0[j] = v;
+              }
+#pragma unroll
+              for (int j = 0; j < 4; j++) {
+                const unsigned short xh = (unsigned short)(xv8[2 + (j >> 1)] >> (16 * (j & 1)));
+                const unsigned short rh = (unsigned short)(rv8[2 + (j >> 1)] >> (16 * (j & 1)));
+                unsigned short bh = rh;
+                if (a.gp) bh = aq_f2bf(aq_bf2f(rh) * s1 * (gp1[j] + a.wadd));
+                unsigned short v = aq_add(xh, bh);
+                if (a.scl) v = aq_f2bf(aq_bf2f(v) * scl_f);
+                cv1[j] = v;
+              }
+              const v2u p0 = aq_pack4(cv0), p1 = aq_pack4(cv1);
+              *(v4u*)(s_sw + base) = (v4u){p0[0], p0[1], p1[0], p1[1]};
+            }
           }
-          *(v2u*)(s_sw + base) = aq_pack4(cv);
+        } else {
+          const unsigned ng = n / 4u;
+          for (unsigned q = threadIdx.x; q < ng; q += 256u) {
+            const size_t base = (size_t)q * 4u;
+            const v2u xv4 = *(const v2u*)(xr + base);
+            const v2u rv4 = a.gp ? *(const v2u*)(s_sw + base) : *(const v2u*)(rr + base);
+            float gp4[4];
+            if (a.gp) aq_load_gain4(a.gp, base, a.gp_f32, gp_vec, gp4);
+            unsigned short cv[4];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+              const unsigned short xh = (unsigned short)(xv4[j >> 1] >> (16 * (j & 1)));
+              const unsigned short rh = (unsigned short)(rv4[j >> 1] >> (16 * (j & 1)));
+              unsigned short bh = rh;
+              if (a.gp) bh = aq_f2bf(aq_bf2f(rh) * s1 * (gp4[j] + a.wadd));
+              unsigned short v = aq_add(xh, bh);
+              if (a.scl) v = aq_f2bf(aq_bf2f(v) * scl_f);
+              cv[j] = v;
+            }
+            *(v2u*)(s_sw + base) = aq_pack4(cv);
+          }
         }
         lds_barrier();
         unsigned i0 = 0u;

@@ -761,8 +761,220 @@ static void test_t2_planes() {
                 ++n; bad += !ok;
             }
         }
+        // B4: T2-DQ (KTQI_PIN_T2_MODE=5, BM=128 & BM=256, BN=256) 0-ULP parity vs nt_pass across mad/cub,
+        // bf16/f16/f32, softcap, r16, stacked suh==suh1 and suh!=suh1, tail rows, and multi-chunk.
+        auto store_weight_r16 = [&](const RadKernelInfo* row, const Weight& w, const Params& pa, Dev* d) -> int {
+            RadEncoding e;
+            if (ktqi_encoding_make_r16(w.m, w.cb, w.stacked, w.N, w.K, &e) != RAD_OK) return RAD_E_INVAL;
+            struct { int opd, plane; const void* data; uint32_t dt; int64_t r, c; void** out; } ops[3] = {
+                { KTQI_OPD_RECORD, KTQI_PLANE_RECORD, w.rec.data(), RAD_U32, w.N / 16, ktqi_row_words(w.K, w.m), &d->rec },
+                { KTQI_OPD_SUH, KTQI_PLANE_SUH, w.suh.data(), RAD_F16, 1, w.K, &d->suh },
+                { KTQI_OPD_SVH, KTQI_PLANE_SVH, w.svh.data(), RAD_F16, w.N, 1, &d->svh },
+            };
+            for (int i = 0; i < 3; ++i) {
+                RadTensor pl = tensor((void*)ops[i].data, ops[i].dt, ops[i].r, ops[i].c);
+                RadLayout L;
+                int sel = ops[i].plane;
+                int rc = row->layout(pa.p.data(), (int)pa.p.size(), ops[i].opd, &e, &sel, &pl, 1, &L);
+                if (rc != RAD_OK) return rc;
+                std::vector<char> buf((size_t)L.bytes);
+                rc = row->relayout(pa.p.data(), (int)pa.p.size(), ops[i].opd, &e, &sel, &pl, 1, buf.data(), L.bytes);
+                if (rc != RAD_OK) return rc;
+                HIPCHECK(hipMalloc(ops[i].out, (size_t)L.bytes));
+                HIPCHECK(hipMemcpy(*ops[i].out, buf.data(), (size_t)L.bytes, hipMemcpyHostToDevice));
+            }
+            return RAD_OK;
+        };
+        auto launch_r16 = [&](const RadKernelInfo* row, const Params& pa, const Weight& w, const Dev& d,
+                              const Run& r, const Xin& x) -> Out {
+            Out o;
+            RadTensor t[6]{};
+            t[0] = tensor(x.dev, r.xdt, r.M, w.K, x.pitch);
+            t[1] = tensor(d.rec, KTQI_DT_TILES_R16, w.N / 16, ktqi_row_words(w.K, w.m));
+            t[2] = tensor(d.suh, RAD_F16, 1, w.K);
+            t[3] = tensor(d.svh, RAD_F16, w.N, 1);
+            const size_t yb = (size_t)r.M * w.N * rad_dtype_bytes(r.ydt, 1);
+            void* dy; HIPCHECK(hipMalloc(&dy, yb)); HIPCHECK(hipMemset(dy, 0xCD, yb));
+            t[5] = tensor(dy, r.ydt, r.M, w.N);
+            RadArgs a{};
+            a.t = t; a.n_t = 6; a.p = pa.p.data(); a.n_p = (int)pa.p.size(); a.world_size = 1;
+            const int64_t sb = row->scratch ? row->scratch(&a) : 0;
+            if (sb < 0) { o.rc = (int)sb; dfree(dy); return o; }
+            void* sc = nullptr;
+            if (sb > 0) { HIPCHECK(hipMalloc(&sc, (size_t)sb)); HIPCHECK(hipMemset(sc, 0x5A, (size_t)sb)); }
+            a.scratch = sc; a.scratch_bytes = sb;
+            o.rc = row->launch(&a, nullptr);
+            HIPCHECK(hipDeviceSynchronize());
+            o.y.resize(yb);
+            HIPCHECK(hipMemcpy(o.y.data(), dy, yb, hipMemcpyDeviceToHost));
+            if (FREED) FREED(dy, (int64_t)yb);
+            dfree(dy); dfree(sc);
+            return o;
+        };
+        for (int cb : { (int)KTQI_CB_MAD, (int)KTQI_CB_CUB }) {
+            const int cb_rates[] = { 2, 14, 32, 40, 64, 72, 80, 84, 86, 92, 94, 96, 110, 112, 128 };
+            for (int m : cb_rates) {
+                if (!ktqi_cb_rate_ok(cb, m)) continue;
+                const int N = 512, K = 256, M = 513;
+                const bool st = (m == 64 || m == 96);
+                Weight w = make_weight(m, cb, N, K, st);
+                Params pa(M, N, K, rate_s(m).c_str(), ktqi_codebook_name(cb), "f16");
+                Dev d;
+                const std::string tag = std::string("B4 T2-DQ ") + ktqi_codebook_name(cb) + " m " + std::to_string(m);
+                if (!expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + ": hooks")) { ++n; ++bad; continue; }
+                const Run r{M, (m / 2) % 2 ? RAD_BF16 : RAD_F16,
+                            (m / 2) % 3 == 0 ? RAD_F32 : (m / 2) % 3 == 1 ? RAD_F16 : RAD_BF16, 0, false};
+                Xin x;
+                make_x(r, K, &x);
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                test_pin(KTQI_PIN_T2_MODE, 5);
+                test_pin(KTQI_PIN_T2_BM, 128);
+                Out o_128 = launch(RF, pa, w, d, r, x, false);
+                test_pin(KTQI_PIN_T2_BM, 256);
+                Out o_256 = launch(RF, pa, w, d, r, x, false);
+                test_pin(KTQI_PIN_T2_BM, 0);
+                test_pin(KTQI_PIN_T2_MODE, 1);
+                Out o_auto = launch(RF, pa, w, d, r, x, false);
+                test_pin(KTQI_PIN_T2_MODE, 0);
+                test_pin(KTQI_PIN_T2_OFF, 1);
+                Out o_nt = launch(RF, pa, w, d, r, x, false);
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                bool ok = expect(o_128.rc == RAD_OK && o_256.rc == RAD_OK && o_auto.rc == RAD_OK &&
+                                     o_nt.rc == RAD_OK && o_128.y == o_nt.y && o_256.y == o_nt.y &&
+                                     o_auto.y == o_nt.y,
+                                 tag + ": 0-ULP parity (bm128/bm256/auto ydt=" + std::to_string(r.ydt) + ")");
+                ++n; bad += !ok;
+            }
+        }
+        // B4b: stacked suh == suh1 vs suh != suh1 + tail M sweep (129, 257, 512, 513, 1024)
+        for (int M : { 129, 257, 512, 513, 1024 }) {
+            const bool same_suh = (M == 257 || M == 513);
+            const int N = 512, K = 512, m = 48;
+            Weight w = make_weight(m, KTQI_CB_MAD, N, K, true);
+            if (same_suh) w.suh1 = w.suh;
+            Params pa(M, N, K, rate_s(m).c_str(), "mad", "f16");
+            Dev d;
+            const std::string tag = "B4b T2-DQ M " + std::to_string(M) + (same_suh ? " same_suh" : " diff_suh");
+            if (!expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + ": hooks")) { ++n; ++bad; continue; }
+            const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+            Xin x;
+            make_x(r, K, &x);
+            test_pin(KTQI_PIN_T2_OFF, 0);
+            test_pin(KTQI_PIN_T2_MODE, 5);
+            test_pin(KTQI_PIN_T2_BM, 128);
+            Out o_128 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_BM, 256);
+            Out o_256 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_BM, 0);
+            test_pin(KTQI_PIN_T2_MODE, 1);
+            Out o_auto = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_MODE, 0);
+            test_pin(KTQI_PIN_T2_OFF, 1);
+            Out o_nt = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_OFF, 0);
+            bool ok = expect(o_128.rc == RAD_OK && o_256.rc == RAD_OK && o_auto.rc == RAD_OK &&
+                                 o_nt.rc == RAD_OK && o_128.y == o_nt.y && o_256.y == o_nt.y &&
+                                 o_auto.y == o_nt.y,
+                             tag + ": 0-ULP parity");
+            ++n; bad += !ok;
+        }
+        // B4c: softcap (RAD_F32) and r16 (KTQI_DT_TILES_R16) across mad and cub
+        for (int cb : { (int)KTQI_CB_MAD, (int)KTQI_CB_CUB }) {
+            const int m = (cb == (int)KTQI_CB_CUB) ? 96 : 64;
+            const int N = 512, K = 256, M = 513;
+            Weight w = make_weight(m, cb, N, K, false);
+            const std::string tag = std::string("B4c T2-DQ ") + ktqi_codebook_name(cb);
+            // softcap
+            {
+                Params pa(M, N, K, rate_s(m).c_str(), ktqi_codebook_name(cb), "f16");
+                pa.p.push_back(RAD_F64("softcap", 30.0));
+                Dev d;
+                bool ok = expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + " softcap: hooks");
+                if (ok) {
+                    const Run r{M, RAD_BF16, RAD_F32, 0, false};
+                    Xin x;
+                    make_x(r, K, &x);
+                    test_pin(KTQI_PIN_T2_OFF, 0);
+                    test_pin(KTQI_PIN_T2_MODE, 5);
+                    test_pin(KTQI_PIN_T2_BM, 128);
+                    Out o_128 = launch(RF, pa, w, d, r, x, false);
+                    test_pin(KTQI_PIN_T2_BM, 256);
+                    Out o_256 = launch(RF, pa, w, d, r, x, false);
+                    test_pin(KTQI_PIN_T2_BM, 0);
+                    test_pin(KTQI_PIN_T2_MODE, 0);
+                    test_pin(KTQI_PIN_T2_OFF, 1);
+                    Out o_nt = launch(RF, pa, w, d, r, x, false);
+                    test_pin(KTQI_PIN_T2_OFF, 0);
+                    ok &= expect(o_128.rc == RAD_OK && o_256.rc == RAD_OK && o_nt.rc == RAD_OK &&
+                                     o_128.y == o_nt.y && o_256.y == o_nt.y,
+                                 tag + " softcap: 0-ULP parity (bm128/bm256)");
+                }
+                ++n; bad += !ok;
+            }
+            // r16
+            {
+                Params pa(M, N, K, rate_s(m).c_str(), ktqi_codebook_name(cb), "f16");
+                Dev d;
+                bool ok = expect(store_weight_r16(RF, w, pa, &d) == RAD_OK, tag + " r16: hooks");
+                if (ok) {
+                    const Run r{M, RAD_BF16, RAD_F16, 0, false};
+                    Xin x;
+                    make_x(r, K, &x);
+                    test_pin(KTQI_PIN_T2_OFF, 0);
+                    test_pin(KTQI_PIN_T2_MODE, 5);
+                    test_pin(KTQI_PIN_T2_BM, 128);
+                    Out o_128 = launch_r16(RF, pa, w, d, r, x);
+                    test_pin(KTQI_PIN_T2_BM, 256);
+                    Out o_256 = launch_r16(RF, pa, w, d, r, x);
+                    test_pin(KTQI_PIN_T2_BM, 0);
+                    test_pin(KTQI_PIN_T2_MODE, 0);
+                    test_pin(KTQI_PIN_T2_OFF, 1);
+                    Out o_nt = launch_r16(RF, pa, w, d, r, x);
+                    test_pin(KTQI_PIN_T2_OFF, 0);
+                    ok &= expect(o_128.rc == RAD_OK && o_256.rc == RAD_OK && o_nt.rc == RAD_OK &&
+                                     o_128.y == o_nt.y && o_256.y == o_nt.y,
+                                 tag + " r16: 0-ULP parity (bm128/bm256)");
+                }
+                ++n; bad += !ok;
+            }
+        }
+        // B4d: multi-chunk T2-DQ (KTQI_T2_CHUNK_MB=16 on wide N=6656, K=2048)
+        if (ENV_RELOAD) {
+            const int M = 1024, N = 6656, K = 2048, m = 40;
+            Weight w = make_weight(m, KTQI_CB_MAD, N, K, false);
+            Params pa(M, N, K, rate_s(m).c_str(), "mad", "f16");
+            Dev d;
+            const std::string tag = "B4d T2-DQ multi-chunk";
+            if (expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + ": hooks")) {
+                const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+                Xin x;
+                make_x(r, K, &x);
+                test_pin(KTQI_PIN_T2_OFF, 1);
+                Out o_nt = launch(RF, pa, w, d, r, x, false);
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                test_pin(KTQI_PIN_T2_MODE, 5);
+                const char* prev_c = std::getenv("KTQI_T2_CHUNK_MB");
+                std::string saved_c = prev_c ? prev_c : "";
+                const bool had_c = prev_c != nullptr;
+                setenv("KTQI_T2_CHUNK_MB", "16", 1);
+                ENV_RELOAD();
+                bool ok = expect(o_nt.rc == RAD_OK, tag + ": nt_pass");
+                for (int bm : { 128, 256, 0 }) {
+                    test_pin(KTQI_PIN_T2_BM, bm);
+                    Out oc = launch(RF, pa, w, d, r, x, false);
+                    ok &= expect(oc.rc == RAD_OK && oc.y == o_nt.y,
+                                 tag + " BM" + std::to_string(bm) + ": chunk 16 MiB 0-ULP");
+                }
+                if (had_c) setenv("KTQI_T2_CHUNK_MB", saved_c.c_str(), 1);
+                else unsetenv("KTQI_T2_CHUNK_MB");
+                ENV_RELOAD();
+                test_pin(KTQI_PIN_T2_BM, 0);
+                test_pin(KTQI_PIN_T2_MODE, 0);
+                ++n; bad += !ok;
+            }
+        }
     }
-    std::printf("B T2 planes, BM64/BM128/BN256 & K1c/K2 0-ULP: %d cases: %d failed\n", n, bad);
+    std::printf("B T2 planes, BM64/BM128/BN256, K1c/K2 & T2-DQ 0-ULP: %d cases: %d failed\n", n, bad);
 }
 
 // ============================================================================= C: the selftest matrix
