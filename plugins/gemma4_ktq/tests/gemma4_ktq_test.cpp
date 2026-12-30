@@ -325,9 +325,9 @@ void test_overlap_slices_write_the_bf16_row() {
     RadBuilder b;
     RadModelMeta meta = base_meta();
     RadBuildCtx ctx = build_ctx(0, 2);
-    ctx.max_tok = 4096;   /* past two slices of the overlap */
+    ctx.max_tok = 8192;   /* past two slices of the overlap (f16 auto floor 8192) */
     assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
-    const int64_t T = 4096;
+    const int64_t T = 8192;
     std::vector<int32_t> pos((size_t)T);
     for (int64_t i = 0; i < T; ++i) pos[(size_t)i] = (int32_t)i;
     const int32_t out[1] = { (int32_t)(T - 1) };
@@ -3298,12 +3298,12 @@ void test_issue_199_fva3_and_int8_verify() {
     for (int world : { 1, 2 }) {
         RadBuilder b;
         RadBuildCtx ctx = build_ctx(0, world);
-        ctx.max_tok = 4096;
+        ctx.max_tok = 8192;
         assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
         assert(gemma4_ktq::g_model[0].fv_kv_only);
         assert(gemma4_ktq::g_model[0].fv_on);
 
-        const int64_t T = world == 1 ? 64 : 4096;
+        const int64_t T = world == 1 ? 64 : 8192;
         std::vector<int32_t> pos((size_t)T);
         for (int64_t i = 0; i < T; ++i) pos[(size_t)i] = (int32_t)i;
 
