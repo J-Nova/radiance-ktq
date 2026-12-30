@@ -323,6 +323,19 @@ static const RadOperandSpec oAttnQrowTree[] = {
     { "spec_parent", RAD_OPD_IN,  0 },
 };
 
+static const RadOperandSpec oAttnPagedRot[] = {
+    { "q",           RAD_OPD_IN,     0 },
+    { "kv_cache",    RAD_OPD_IN,     0 },
+    { "block_table", RAD_OPD_IN,     0 },
+    { "seqused",     RAD_OPD_IN,     0 },
+    { "k_descale",   RAD_OPD_IN,     1 },
+    { "v_descale",   RAD_OPD_IN,     1 },
+    { "cu_seqlens",  RAD_OPD_IN,     1 },
+    { "out",         RAD_OPD_OUT,    1 },
+    { "suh",         RAD_OPD_WEIGHT, 0 },
+    { "aq_out",      RAD_OPD_OUT,    0 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("ar_sandwich_rmsnorm", pArSandwichRmsNorm, oArSandwichRmsNorm,
            "Exact all-reduce of x with optional post-norm, residual add, scalar multiply, "
@@ -362,6 +375,9 @@ static const RadOpSchema kSchemas[] = {
            "Paged attention with q read at its own row pitch (column slice of a wider row)."),
     SCHEMA("attn_paged_qrow_tree", pAttnPaged, oAttnQrowTree,
            "Paged attention over a speculative tree verify with q at its own row pitch."),
+    SCHEMA("g4_attn_paged_rot", pAttnPaged, oAttnPagedRot,
+           "Prefill paged attention fused with register-only suh + FWHT128 FP16 rotation "
+           "for o_proj (optional BF16 out)."),
 };
 
 /* ==================================================================================== kernels */
@@ -431,7 +447,17 @@ static const RadConstraint cG4QkvH512[] = {
     C_IN("dtype", "bf16"), C_GE("block_size", 1), C_IN("kv_dtype", "bf16,i8"),
 };
 
-/* h256 windowed WMMA split-KV decode/verify + 32-wave R=256 FlashAttention prefill (E4B gqa=4 W=512, E2B gqa=8 W=512; window=0 stays on stock). */
+/* h256 windowed WMMA split-KV decode/verify + 32-wave R=256 FlashAttention prefill (31B/12B gqa=2, E4B gqa=4, E2B gqa=8; window=0 stays on stock). */
+static const RadConstraint cAttnH256Gqa2WinBf16[] = {
+    C_GE("q_len", 1), C_EQ("head_dim", 256), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH256Gqa2WinI8[] = {
+    C_GE("q_len", 1), C_EQ("head_dim", 256), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
 static const RadConstraint cAttnH256Gqa4WinBf16[] = {
     C_GE("q_len", 1), C_EQ("head_dim", 256), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
@@ -454,6 +480,16 @@ static const RadConstraint cAttnH256Gqa8WinI8[] = {
 };
 
 /* h256 windowed WMMA split-KV tree verify (q_len 1..64, causal=1, window>=1). */
+static const RadConstraint cAttnH256Gqa2WinTreeBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 256), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnH256Gqa2WinTreeI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 256), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
 static const RadConstraint cAttnH256Gqa4WinTreeBf16[] = {
     C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 256), C_EQ("gqa", 4),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
@@ -555,6 +591,78 @@ static const RadConstraint cAttnH512Gqa2TreeBf16[] = {
 };
 static const RadConstraint cAttnH512Gqa2TreeI8[] = {
     C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 512), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+
+/* Prefill-only (q_len >= 129) paged attention fused with register-only suh + FWHT128 FP16 rotation. */
+static const RadConstraint cAttnRotH256Gqa2WinBf16[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 256), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnRotH256Gqa2WinI8[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 256), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnRotH256Gqa4WinBf16[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnRotH256Gqa4WinI8[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 256), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnRotH256Gqa8WinBf16[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 256), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnRotH256Gqa8WinI8[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 256), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnRotH512Gqa2Bf16[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 512), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnRotH512Gqa2I8[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 512), C_EQ("gqa", 2),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnRotH512Gqa4Bf16[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnRotH512Gqa4I8[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 512), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnRotH512Gqa8Bf16[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnRotH512Gqa8I8[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 512), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnRotH512Gqa16Bf16[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 512), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnRotH512Gqa16I8[] = {
+    C_GE("q_len", 129), C_EQ("head_dim", 512), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -740,7 +848,43 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_g4_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
       r4d_shape_g4_qkv_norm_rope_kv_store, nullptr, nullptr, 0 },
 
-    /* 12..19: Chained 0-spill WMMA split-KV windowed decode (h256, gqa=4/8, window>=1) */
+    /* h256 windowed WMMA split-KV + 32-wave R=256 FlashAttention prefill (gqa=2/4/8, window>=1) */
+    { "g4_attn_paged_h256_gqa2w_bf16", "attn_paged", "attn",
+      "Chained 0-spill WMMA split-KV + R=256 FlashAttention windowed causal attention (h256, gqa=2, bf16 KV)",
+      "head_dim=256, gqa=2, block_size=16, causal=1, window >= 1, q_len >= 1, bf16 KV",
+      "NS=2 DQ=128 split-KV WMMA and 32-wave R=256 FlashAttention for 31B/12B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa2WinBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa2_bf16,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_paged_h256_gqa2w_i8", "attn_paged", "attn",
+      "Chained 0-spill WMMA split-KV + R=256 FlashAttention windowed causal attention (h256, gqa=2, i8 KV)",
+      "head_dim=256, gqa=2, block_size=16, causal=1, window >= 1, q_len >= 1, i8 KV",
+      "NS=2 DQ=128 split-KV WMMA and 32-wave R=256 FlashAttention for 31B/12B SWA layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa2WinI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa2_i8,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_h256_gqa2w_bf16", "attn_paged_qrow", "attn",
+      "Chained 0-spill WMMA split-KV + R=256 FlashAttention windowed causal qrow attention (h256, gqa=2, bf16 KV)",
+      "head_dim=256, gqa=2, block_size=16, causal=1, window >= 1, q_len >= 1, bf16 KV",
+      "NS=2 DQ=128 split-KV WMMA and 32-wave R=256 FlashAttention with pitched q for 31B/12B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa2WinBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa2_bf16,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_h256_gqa2w_i8", "attn_paged_qrow", "attn",
+      "Chained 0-spill WMMA split-KV + R=256 FlashAttention windowed causal qrow attention (h256, gqa=2, i8 KV)",
+      "head_dim=256, gqa=2, block_size=16, causal=1, window >= 1, q_len >= 1, i8 KV",
+      "NS=2 DQ=128 split-KV WMMA and 32-wave R=256 FlashAttention with pitched q for 31B/12B SWA layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa2WinI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_h256_gqa2_i8,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
     { "g4_attn_paged_h256_gqa4w_bf16", "attn_paged", "attn",
       "Chained 0-spill WMMA split-KV windowed causal attention (h256, gqa=4, bf16 KV)",
       "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len 1..16, bf16 KV",
@@ -960,7 +1104,25 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged, nullptr, nullptr, 0 },
 
-    /* 36..47: Chained 0-spill WMMA split-KV speculative tree verify (h256 window>=1 + h512) */
+    /* Chained 0-spill WMMA split-KV speculative tree verify (h256 gqa=2/4/8 window>=1 + h512) */
+    { "g4_attn_qrow_tree_h256_gqa2w_bf16", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV windowed tree attention (h256, gqa=2, bf16 KV)",
+      "head_dim=256, gqa=2, block_size=16, causal=1, window >= 1, q_len 1..64, bf16 KV",
+      "NS=2 DQ=128 split-KV WMMA replacing unchained scalar attn_qrow_tree on 31B/12B SWA layers",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa2WinTreeBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h256_gqa2_bf16,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+    { "g4_attn_qrow_tree_h256_gqa2w_i8", "attn_paged_qrow_tree", "attn",
+      "Chained 0-spill WMMA split-KV windowed tree attention (h256, gqa=2, i8 KV)",
+      "head_dim=256, gqa=2, block_size=16, causal=1, window >= 1, q_len 1..64, i8 KV",
+      "NS=2 DQ=128 split-KV WMMA replacing unchained scalar attn_qrow_tree on 31B/12B SWA layers (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnH256Gqa2WinTreeI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_tree_h256_gqa2_i8,
+      r4d_rad_g4_attn_h256_scratch, nullptr, nullptr,
+      r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
     { "g4_attn_qrow_tree_h256_gqa4w_bf16", "attn_paged_qrow_tree", "attn",
       "Chained 0-spill WMMA split-KV windowed tree attention (h256, gqa=4, bf16 KV)",
       "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len 1..64, bf16 KV",
@@ -1069,6 +1231,148 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_g4_attn_tree_h512_gqa2_i8,
       r4d_rad_g4_attn_h512_scratch, nullptr, nullptr,
       r4d_shape_g4_attn_paged_tree, nullptr, nullptr, 0 },
+
+    /* Prefill-only paged attention fused with zero-LDS register-only suh + FWHT128 FP16 rotation. */
+    { "g4_attn_paged_rot_h256_gqa2w_bf16", "g4_attn_paged_rot", "attn",
+      "R=256 FlashAttention windowed prefill fused with register-only suh + FWHT128 f16 rotation (h256, gqa=2, bf16 KV)",
+      "head_dim=256, gqa=2, block_size=16, causal=1, window >= 1, q_len >= 129, bf16 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnRotH256Gqa2WinBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h256_gqa2_bf16,
+      r4d_rad_g4_attn_h256_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h256_gqa2w_i8", "g4_attn_paged_rot", "attn",
+      "R=256 FlashAttention windowed prefill fused with register-only suh + FWHT128 f16 rotation (h256, gqa=2, i8 KV)",
+      "head_dim=256, gqa=2, block_size=16, causal=1, window >= 1, q_len >= 129, i8 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnRotH256Gqa2WinI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h256_gqa2_i8,
+      r4d_rad_g4_attn_h256_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h256_gqa4w_bf16", "g4_attn_paged_rot", "attn",
+      "R=256 FlashAttention windowed prefill fused with register-only suh + FWHT128 f16 rotation (h256, gqa=4, bf16 KV)",
+      "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len >= 129, bf16 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnRotH256Gqa4WinBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h256_gqa4_bf16,
+      r4d_rad_g4_attn_h256_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h256_gqa4w_i8", "g4_attn_paged_rot", "attn",
+      "R=256 FlashAttention windowed prefill fused with register-only suh + FWHT128 f16 rotation (h256, gqa=4, i8 KV)",
+      "head_dim=256, gqa=4, block_size=16, causal=1, window >= 1, q_len >= 129, i8 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnRotH256Gqa4WinI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h256_gqa4_i8,
+      r4d_rad_g4_attn_h256_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h256_gqa8w_bf16", "g4_attn_paged_rot", "attn",
+      "R=256 FlashAttention windowed prefill fused with register-only suh + FWHT128 f16 rotation (h256, gqa=8, bf16 KV)",
+      "head_dim=256, gqa=8, block_size=16, causal=1, window >= 1, q_len >= 129, bf16 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnRotH256Gqa8WinBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h256_gqa8_bf16,
+      r4d_rad_g4_attn_h256_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h256_gqa8w_i8", "g4_attn_paged_rot", "attn",
+      "R=256 FlashAttention windowed prefill fused with register-only suh + FWHT128 f16 rotation (h256, gqa=8, i8 KV)",
+      "head_dim=256, gqa=8, block_size=16, causal=1, window >= 1, q_len >= 129, i8 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_DEC,
+      ROW(cAttnRotH256Gqa8WinI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h256_gqa8_i8,
+      r4d_rad_g4_attn_h256_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h512_gqa2_bf16", "g4_attn_paged_rot", "attn",
+      "R=128 FlashAttention prefill fused with register-only suh + FWHT128 f16 rotation (h512, gqa=2, bf16 KV)",
+      "head_dim=512, gqa=2, block_size=16, causal=1, window >= 0, q_len >= 129, bf16 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnRotH512Gqa2Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h512_gqa2_bf16,
+      r4d_rad_g4_attn_h512_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h512_gqa2_i8", "g4_attn_paged_rot", "attn",
+      "R=128 FlashAttention prefill fused with register-only suh + FWHT128 f16 rotation (h512, gqa=2, i8 KV)",
+      "head_dim=512, gqa=2, block_size=16, causal=1, window >= 0, q_len >= 129, i8 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnRotH512Gqa2I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h512_gqa2_i8,
+      r4d_rad_g4_attn_h512_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h512_gqa4_bf16", "g4_attn_paged_rot", "attn",
+      "R=128 FlashAttention prefill fused with register-only suh + FWHT128 f16 rotation (h512, gqa=4, bf16 KV)",
+      "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len >= 129, bf16 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnRotH512Gqa4Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h512_gqa4_bf16,
+      r4d_rad_g4_attn_h512_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h512_gqa4_i8", "g4_attn_paged_rot", "attn",
+      "R=128 FlashAttention prefill fused with register-only suh + FWHT128 f16 rotation (h512, gqa=4, i8 KV)",
+      "head_dim=512, gqa=4, block_size=16, causal=1, window >= 0, q_len >= 129, i8 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnRotH512Gqa4I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h512_gqa4_i8,
+      r4d_rad_g4_attn_h512_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h512_gqa8_bf16", "g4_attn_paged_rot", "attn",
+      "R=128 FlashAttention prefill fused with register-only suh + FWHT128 f16 rotation (h512, gqa=8, bf16 KV)",
+      "head_dim=512, gqa=8, block_size=16, causal=1, window >= 0, q_len >= 129, bf16 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnRotH512Gqa8Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h512_gqa8_bf16,
+      r4d_rad_g4_attn_h512_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h512_gqa8_i8", "g4_attn_paged_rot", "attn",
+      "R=128 FlashAttention prefill fused with register-only suh + FWHT128 f16 rotation (h512, gqa=8, i8 KV)",
+      "head_dim=512, gqa=8, block_size=16, causal=1, window >= 0, q_len >= 129, i8 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnRotH512Gqa8I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h512_gqa8_i8,
+      r4d_rad_g4_attn_h512_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h512_gqa16_bf16", "g4_attn_paged_rot", "attn",
+      "R=128 FlashAttention prefill fused with register-only suh + FWHT128 f16 rotation (h512, gqa=16, bf16 KV)",
+      "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len >= 129, bf16 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnRotH512Gqa16Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h512_gqa16_bf16,
+      r4d_rad_g4_attn_h512_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
+    { "g4_attn_paged_rot_h512_gqa16_i8", "g4_attn_paged_rot", "attn",
+      "R=128 FlashAttention prefill fused with register-only suh + FWHT128 f16 rotation (h512, gqa=16, i8 KV)",
+      "head_dim=512, gqa=16, block_size=16, causal=1, window >= 0, q_len >= 129, i8 KV -> f16",
+      "Eliminates standalone ktqi_nt_prep and BF16 attn round-trip before o_proj (i8 KV)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_G4_ATTN_H512,
+      ROW(cAttnRotH512Gqa16I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_g4_attn_rot_h512_gqa16_i8,
+      r4d_rad_g4_attn_h512_scratch,
+      r4d_rad_g4_layout_attn_suh, r4d_rad_g4_relayout_attn_suh,
+      r4d_shape_g4_attn_paged_rot, r4d_rad_g4_unrelayout_attn_suh, nullptr, 0 },
 };
 
 /* ==================================================================================== exports */
@@ -1221,7 +1525,10 @@ extern "C" int rad_kernel_concurrent(int i) {
 }
 
 extern "C" int rad_kernel_chain(int i) {
-    return (i >= 0 && i < rad_kernel_count()) ? 2 : 0;
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k) return 0;
+    if (std::strcmp(k->op, "g4_attn_paged_rot") == 0) return 0;
+    return 2;
 }
 
 extern "C" int rad_kernel_collective(int i) {

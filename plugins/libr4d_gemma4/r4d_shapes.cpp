@@ -370,6 +370,25 @@ extern "C" int r4d_shape_g4_attn_paged_tree(const RadParam* p, int n_p,
     return shape_g4_attn_common(p, n_p, operand, out, true);
 }
 
+extern "C" int r4d_shape_g4_attn_paged_rot(const RadParam* p, int n_p,
+                                           int operand, RadOpdDesc* out) {
+    if (!p || !out) return RAD_E_INVAL;
+    if (operand == 8 || operand == 9) {
+        const int64_t ql  = rad_param_getdim(p, n_p, "q_len", 1);
+        const int64_t hd  = rad_param_geti(p, n_p, "head_dim", 0);
+        const int64_t gqa = rad_param_geti(p, n_p, "gqa", 0);
+        const int64_t bs  = rad_param_geti(p, n_p, "block_size", 16);
+        const int64_t nh  = rad_param_geti(p, n_p, "n_head", gqa);
+        const int64_t ns  = rad_param_geti(p, n_p, "max_seqs", 1);
+        if (ql < 1 || (hd != 256 && hd != 512) || gqa < 1 || bs != 16 || nh < gqa ||
+            (nh % gqa) != 0 || ns < 1)
+            return RAD_E_SHAPE;
+        if (operand == 8) return set_2d(out, RAD_F16, 1, nh * hd);
+        return set_2d(out, RAD_F16, ns * ql, nh * hd);
+    }
+    return shape_g4_attn_common(p, n_p, operand, out, false);
+}
+
 /* ===================================================================== i8 lm_head layout hooks */
 
 extern "C" int r4d_rad_g4_layout_i8_logits(const RadParam* p, int n_p, int operand,
@@ -486,6 +505,62 @@ extern "C" int r4d_rad_g4_unrelayout_suh(const RadParam* p, int n_p, int operand
     if (operand < 3 || operand > 6) return RAD_E_UNSUPPORTED;
     int64_t bytes = 0;
     const int rc = g4_suh_check(rad_param_geti(p, n_p, "n", 0), enc, sel, planes, n_sel, &bytes);
+    if (rc != RAD_OK) return rc;
+    if (!src || !planes[0].data || src_bytes < bytes) return RAD_E_INVAL;
+    std::memcpy(planes[0].data, src, (size_t)bytes);
+    return RAD_OK;
+}
+
+namespace {
+
+int64_t g4_attn_suh_expected_k(const RadParam* p, int n_p) {
+    const int64_t hd  = rad_param_geti(p, n_p, "head_dim", 0);
+    const int64_t gqa = rad_param_geti(p, n_p, "gqa", 0);
+    const int64_t nh  = rad_param_geti(p, n_p, "n_head", gqa);
+    return (hd > 0 && nh > 0) ? (nh * hd) : 0;
+}
+
+}  /* namespace */
+
+extern "C" int r4d_rad_g4_layout_attn_suh(const RadParam* p, int n_p, int operand,
+                                          const RadEncoding* enc, const int* sel,
+                                          const RadTensor* planes, int n_sel, RadLayout* out) {
+    if (operand != 8) return RAD_E_UNSUPPORTED;
+    int64_t bytes = 0;
+    const int rc = g4_suh_check(g4_attn_suh_expected_k(p, n_p), enc, sel, planes, n_sel, &bytes);
+    if (rc != RAD_OK) return rc;
+    if (!out) return RAD_E_INVAL;
+    std::memset(out, 0, sizeof *out);
+    out->rank     = 2;
+    out->shape[0] = planes[0].shape[0];
+    out->shape[1] = planes[0].shape[1];
+    out->align    = 256;
+    out->tag      = "ktqi.f16.vec";
+    out->dtype    = RAD_F16;
+    out->bytes    = bytes;
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_g4_relayout_attn_suh(const RadParam* p, int n_p, int operand,
+                                            const RadEncoding* enc, const int* sel,
+                                            const RadTensor* planes, int n_sel,
+                                            void* dst, int64_t dst_bytes) {
+    if (operand != 8) return RAD_E_UNSUPPORTED;
+    int64_t bytes = 0;
+    const int rc = g4_suh_check(g4_attn_suh_expected_k(p, n_p), enc, sel, planes, n_sel, &bytes);
+    if (rc != RAD_OK) return rc;
+    if (!dst || !planes[0].data || dst_bytes < bytes) return RAD_E_INVAL;
+    std::memcpy(dst, planes[0].data, (size_t)bytes);
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_g4_unrelayout_attn_suh(const RadParam* p, int n_p, int operand,
+                                              const RadEncoding* enc, const int* sel,
+                                              const void* src, int64_t src_bytes,
+                                              const RadTensor* planes, int n_sel) {
+    if (operand != 8) return RAD_E_UNSUPPORTED;
+    int64_t bytes = 0;
+    const int rc = g4_suh_check(g4_attn_suh_expected_k(p, n_p), enc, sel, planes, n_sel, &bytes);
     if (rc != RAD_OK) return rc;
     if (!src || !planes[0].data || src_bytes < bytes) return RAD_E_INVAL;
     std::memcpy(planes[0].data, src, (size_t)bytes);

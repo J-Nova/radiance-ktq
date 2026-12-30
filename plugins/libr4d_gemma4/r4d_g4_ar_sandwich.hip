@@ -46,6 +46,7 @@
 namespace {
 
 constexpr int      kG4ArChunkM         = 128;
+constexpr int      kG4ArPrefillChunkM  = 1024;
 constexpr int      kG4ArMaxBlocks256   = 32;   /* 32 * 8 = 256 waves (bounded chain_room) */
 constexpr int      kG4ArMaxBlocks512   = 16;   /* 16 * 16 = 256 waves (bounded chain_room) */
 constexpr int      kG4ArMaxBlocksUnb   = 128;  /* 128 * 8 = 1024 waves (= kG4ArChunkM) */
@@ -235,7 +236,8 @@ int g4_build_inst(G4ArInst* in, long long group, int world, int rank,
     in->max_numel  = (long)max_numel;
     in->slot_bytes = g4_align16((long)max_numel * 2L);
     in->slot16     = in->slot_bytes / 16L;
-    in->max_blocks = r4d_chain_unbounded() ? kG4ArMaxBlocksUnb : kG4ArMaxBlocks256;
+    in->max_blocks = (r4d_chain_unbounded() || chunk_m > kG4ArChunkM)
+        ? kG4ArMaxBlocksUnb : kG4ArMaxBlocks256;
 
     G4Rendezvous& rv = g4_rv_for(G4RvKey{ group, world, max_numel, host });
     G4RvGuard guard(rv, rank);
@@ -252,11 +254,13 @@ int g4_build_inst(G4ArInst* in, long long group, int world, int rank,
         if (host) {
             in->my_scratch = g4_host_alloc(scratch_bytes);
             in->my_flags   = g4_host_alloc(flag_bytes);
-            if (world == 2) in->my_stage = g4_ipc_alloc(scratch_bytes, 0);
         } else {
             in->my_scratch = g4_ipc_alloc(scratch_bytes, 1);
             in->my_flags   = g4_ipc_alloc(flag_bytes, 1);
         }
+        /* Coarse-grained MALL-cached mirror for TP2 (avoids re-reading uncached fine-grained
+         * my_scratch or pinned host mailbox after the checksum pass). */
+        if (world == 2) in->my_stage = g4_ipc_alloc(scratch_bytes, 0);
         in->my_seq   = g4_ipc_alloc(g4_seq_words(in->max_blocks) * 4L, 0);
         in->gate_ctr = in->my_seq + 2L * (long)in->max_blocks * 4L;
     } catch (const std::exception& e) {
@@ -398,7 +402,7 @@ struct G4Ar2Args {
     uint32_t      sc_f32;
     uint32_t      slot_stride16;
     uint32_t      nbw;
-    uint32_t      _pad0;
+    uint32_t      host;
     float         eps;
     float         wadd;
 };
@@ -529,8 +533,9 @@ __device__ __forceinline__ void g4_rot_epilogue(
         const uint2 vx = *reinterpret_cast<const uint2*>(nr + off);
         float gg[4];
         if constexpr (WF32) {
-            const float* const gp = reinterpret_cast<const float*>(w) + off;
-            gg[0] = gp[0]; gg[1] = gp[1]; gg[2] = gp[2]; gg[3] = gp[3];
+            const float4 gp = *reinterpret_cast<const float4*>(
+                reinterpret_cast<const float*>(w) + off);
+            gg[0] = gp.x; gg[1] = gp.y; gg[2] = gp.z; gg[3] = gp.w;
         } else {
             const uint2 g2 = *reinterpret_cast<const uint2*>(
                 reinterpret_cast<const uint16_t*>(w) + off);
@@ -573,33 +578,111 @@ __device__ __forceinline__ void g4_rot_epilogue(
  * with optional w4a8 fragment-order int8 quantiser (QUANT=true) or multi-plane suh+FWHT128
  * FP16 rotation epilogue (ROT=true).
  * Uses exact kR4dSumLanes=256 sum-of-squares partition regardless of THR (256 or 512). */
-template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, bool QUANT, bool ROT = false>
+template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, bool QUANT,
+          bool ROT = false, bool SRC_IN_LDS = false>
 __device__ __forceinline__ void g4_sandwich_row_tail(
     const uint16_t* __restrict__ xr, uint16_t* __restrict__ rr, const void* __restrict__ w,
     const void* __restrict__ wp, float sv, signed char* __restrict__ qr, float* __restrict__ Sr,
     uint16_t* __restrict__ yr, uint32_t row, uint32_t n, float eps, float wadd, float s1,
     uint16_t* ybuf, float* l2, float* lm, const G4RotArgs& rot = G4RotArgs{}) {
     const uint32_t tid = threadIdx.x;
-    constexpr bool STAGE_LDS = (THR != kR4dSumLanes) || ROT;
+    constexpr bool STAGE_LDS = (THR != kR4dSumLanes) || ROT || SRC_IN_LDS;
 
     float ss2 = 0.0f;
-    for (uint32_t i = tid; i < n; i += THR) {
-        uint16_t v = xr[i];
-        if constexpr (RES) {
-            if constexpr (POST) v = f32_to_bf16(bf16_to_f32(v) * s1 * (g4_gain_at(wp, i, WF32) + wadd));
-            v = f32_to_bf16(bf16_to_f32(rr[i]) + bf16_to_f32(v));
-            if constexpr (SCL) v = f32_to_bf16(bf16_to_f32(v) * sv);
-            rr[i] = v;
-        }
-        if constexpr (STAGE_LDS) ybuf[i] = v;
-        if constexpr (THR == kR4dSumLanes) {
-            const float f = bf16_to_f32(v);
-            ss2 += f * f;
-        }
-    }
-    if constexpr (THR != kR4dSumLanes) {
-        lds_barrier();
+    if constexpr (SRC_IN_LDS && !RES) {
+        /* ybuf already holds the reduced BF16 row from the caller. */
         ss2 = g4_lanes_sumsq_bf16(ybuf, n);
+    } else if constexpr (ROT) {
+        const bool vec_ok = (((uintptr_t)xr | (uintptr_t)ybuf) & 15u) == 0u && ((n & 7u) == 0u) &&
+                            (!RES || (((uintptr_t)rr & 15u) == 0u)) &&
+                            (!POST || (((uintptr_t)wp & 15u) == 0u));
+        if (vec_ok) {
+            const uint32_t wpr = n >> 3;
+            const uint4* __restrict__ sr4 = reinterpret_cast<const uint4*>(SRC_IN_LDS ? ybuf : xr);
+            uint4*       __restrict__ rr4 = RES ? reinterpret_cast<uint4*>(rr) : nullptr;
+            uint4*       __restrict__ yb4 = reinterpret_cast<uint4*>(ybuf);
+            for (uint32_t q = tid; q < wpr; q += THR) {
+                uint4 vx = sr4[q];
+                if constexpr (RES) {
+                    const uint4 vr = rr4[q];
+                    uint32_t sw[4] = { vx.x, vx.y, vx.z, vx.w };
+                    const uint32_t rw[4] = { vr.x, vr.y, vr.z, vr.w };
+                    if constexpr (POST) {
+                        float gg[8];
+                        if constexpr (WF32) {
+                            const float4 g0 = *reinterpret_cast<const float4*>(
+                                reinterpret_cast<const float*>(wp) + (q << 3));
+                            const float4 g1 = *reinterpret_cast<const float4*>(
+                                reinterpret_cast<const float*>(wp) + (q << 3) + 4u);
+                            gg[0] = g0.x; gg[1] = g0.y; gg[2] = g0.z; gg[3] = g0.w;
+                            gg[4] = g1.x; gg[5] = g1.y; gg[6] = g1.z; gg[7] = g1.w;
+                        } else {
+                            const uint4 g4 = *reinterpret_cast<const uint4*>(
+                                reinterpret_cast<const uint16_t*>(wp) + (q << 3));
+                            gg[0] = bf16w_lo(g4.x); gg[1] = bf16w_hi(g4.x);
+                            gg[2] = bf16w_lo(g4.y); gg[3] = bf16w_hi(g4.y);
+                            gg[4] = bf16w_lo(g4.z); gg[5] = bf16w_hi(g4.z);
+                            gg[6] = bf16w_lo(g4.w); gg[7] = bf16w_hi(g4.w);
+                        }
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            sw[c] = bf16x2_rne_nan(
+                                bf16w_lo(sw[c]) * s1 * (gg[2 * c + 0] + wadd),
+                                bf16w_hi(sw[c]) * s1 * (gg[2 * c + 1] + wadd));
+                        }
+                    }
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        sw[c] = bf16x2_rne_nan(bf16w_lo(rw[c]) + bf16w_lo(sw[c]),
+                                               bf16w_hi(rw[c]) + bf16w_hi(sw[c]));
+                    }
+                    if constexpr (SCL) {
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            sw[c] = bf16x2_rne_nan(bf16w_lo(sw[c]) * sv,
+                                                   bf16w_hi(sw[c]) * sv);
+                        }
+                    }
+                    vx = make_uint4(sw[0], sw[1], sw[2], sw[3]);
+                    rr4[q] = vx;
+                }
+                if constexpr (!SRC_IN_LDS || RES) yb4[q] = vx;
+            }
+            lds_barrier();
+            ss2 = g4_lanes_sumsq_bf16(ybuf, n);
+        } else {
+            for (uint32_t i = tid; i < n; i += THR) {
+                uint16_t v = SRC_IN_LDS ? ybuf[i] : xr[i];
+                if constexpr (RES) {
+                    if constexpr (POST) v = f32_to_bf16(bf16_to_f32(v) * s1 * (g4_gain_at(wp, i, WF32) + wadd));
+                    v = f32_to_bf16(bf16_to_f32(rr[i]) + bf16_to_f32(v));
+                    if constexpr (SCL) v = f32_to_bf16(bf16_to_f32(v) * sv);
+                    rr[i] = v;
+                }
+                if constexpr (!SRC_IN_LDS || RES) ybuf[i] = v;
+            }
+            lds_barrier();
+            ss2 = g4_lanes_sumsq_bf16(ybuf, n);
+        }
+    } else {
+        for (uint32_t i = tid; i < n; i += THR) {
+            uint16_t v = xr[i];
+            if constexpr (RES) {
+                if constexpr (POST) v = f32_to_bf16(bf16_to_f32(v) * s1 * (g4_gain_at(wp, i, WF32) + wadd));
+                v = f32_to_bf16(bf16_to_f32(rr[i]) + bf16_to_f32(v));
+                if constexpr (SCL) v = f32_to_bf16(bf16_to_f32(v) * sv);
+                rr[i] = v;
+            }
+            if constexpr (STAGE_LDS) ybuf[i] = v;
+            if constexpr (THR == kR4dSumLanes) {
+                const float f = bf16_to_f32(v);
+                ss2 += f * f;
+            }
+        }
+        if constexpr (THR != kR4dSumLanes) {
+            lds_barrier();
+            ss2 = g4_lanes_sumsq_bf16(ybuf, n);
+        }
     }
     ss2 = g4_block_sum<THR / kG4Wave>(ss2, l2);
     const float s2 = rsqrtf(ss2 / (float)n + eps);
@@ -707,20 +790,34 @@ __device__ __forceinline__ void g4_ar2_sandwich_body(G4Ar2Args A) {
                     const uint32_t q = tid + it * THR;
                     if (q < wpr) {
                         const uint32_t k = wstart + q;
-                        const int4 v = r4d_archk_keep(&ms[k], md);
+                        const int4 v = ms[k];
                         v_peer[it] = *reinterpret_cast<const uint4*>(&v);
                         hh += r4d_archk_u4(v, 4u * k);
                     }
                 }
             });
     } else {
-        r4d_ar_word_handshake(
+        r4d_ar_word_handshake_prefetch(
             A.peer_flags, A.my_flags, A.nbw, slot, b, sq,
             [&](unsigned int& hh) {
                 for (uint32_t k = wstart + tid; k < wend; k += THR) {
                     const int4 v = x4[k];
                     ps[k] = v;
                     hh += r4d_archk_u4(v, 4u * k);
+                }
+            },
+            [&]() {
+                if constexpr (RES) {
+                    /* Touch one 128 B cache line per 64 bf16 elements of A.res during PCIe wait. */
+                    const uint32_t lpr = (A.n + 63u) >> 6;
+                    uint32_t pf = 0u;
+                    for (uint32_t r = r0; r < r1; ++r) {
+                        const uint16_t* const rr = A.res + (size_t)r * A.r_ld;
+                        for (uint32_t cl = tid; cl < lpr; cl += THR) {
+                            pf ^= (uint32_t)rr[cl << 6];
+                        }
+                    }
+                    asm volatile("" : : "v"(pf) : "memory");
                 }
             },
             [&](unsigned int& hh) {
@@ -731,7 +828,7 @@ __device__ __forceinline__ void g4_ar2_sandwich_body(G4Ar2Args A) {
             });
     }
 
-    if (md) {
+    if (!single_reg && md) {
         __threadfence_block();
         __syncthreads();
     }
@@ -739,6 +836,7 @@ __device__ __forceinline__ void g4_ar2_sandwich_body(G4Ar2Args A) {
     r4d_ar_link_landed(A.gate, (tid == 0u) ? s_gate_word : 0LL, A.gate_ctr, nb, tid);
 
     const float sv = SCL ? g4_scalar_of(A.sc, A.sc_f32) : 1.0f;
+    const bool skip_x = ROT && (A.y == nullptr);
 
     if (single_reg) {
         const uint32_t row = r0;
@@ -758,8 +856,8 @@ __device__ __forceinline__ void g4_ar2_sandwich_body(G4Ar2Args A) {
                                            bf16w_hi(bw[c]) + bf16w_hi(pw[c]));
                 }
                 const uint4 s4 = make_uint4(sw[0], sw[1], sw[2], sw[3]);
-                *reinterpret_cast<uint4*>(&x4[wstart + q]) = s4;
-                *reinterpret_cast<uint4*>(ybuf + q * 8u)   = s4;
+                if (!skip_x) *reinterpret_cast<uint4*>(&x4[wstart + q]) = s4;
+                *reinterpret_cast<uint4*>(ybuf + q * 8u) = s4;
             }
         }
         lds_barrier();
@@ -768,7 +866,7 @@ __device__ __forceinline__ void g4_ar2_sandwich_body(G4Ar2Args A) {
             const float ss1 = g4_lanes_sumsq_bf16(ybuf, A.n);
             s1 = rsqrtf(g4_block_sum<THR / kG4Wave>(ss1, l1) / (float)A.n + A.eps);
         }
-        g4_sandwich_row_tail<WF32, RES, POST, SCL, THR, false, ROT>(
+        g4_sandwich_row_tail<WF32, RES, POST, SCL, THR, false, ROT, true>(
             ybuf, rr, A.w, A.wp, sv, nullptr, nullptr, yr,
             row, A.n, A.eps, A.wadd, s1, ybuf, l2, nullptr, A.rot);
         (void)xr;
@@ -782,31 +880,60 @@ __device__ __forceinline__ void g4_ar2_sandwich_body(G4Ar2Args A) {
         uint16_t*       __restrict__ rr = RES ? (A.res + (size_t)row * A.r_ld) : nullptr;
         uint16_t*       __restrict__ yr = A.y ? (A.y + (size_t)row * A.y_ld) : nullptr;
 
-        float ss1 = 0.0f;
-        for (uint32_t i = tid; i < A.n; i += THR) {
-            const uint16_t a = f32_to_bf16(bf16_to_f32(xr[i]) + bf16_to_f32(pr[i]));
-            xr[i] = a;
+        if constexpr (ROT) {
+            /* 128-bit uint4 fold directly into LDS ybuf; skip dead A.x (m.b_h) writeback when A.y == nullptr. */
+            const uint4* const xr4 = reinterpret_cast<const uint4*>(xr);
+            const uint4* const pr4 = reinterpret_cast<const uint4*>(pr);
+            uint4*       const yb4 = reinterpret_cast<uint4*>(ybuf);
+            uint4*       const xw4 = reinterpret_cast<uint4*>(xr);
+            for (uint32_t q = tid; q < wpr; q += THR) {
+                const uint4 bx = xr4[q];
+                const uint4 px = pr4[q];
+                const uint4 s4 = make_uint4(
+                    bf16x2_rne_nan(bf16w_lo(bx.x) + bf16w_lo(px.x), bf16w_hi(bx.x) + bf16w_hi(px.x)),
+                    bf16x2_rne_nan(bf16w_lo(bx.y) + bf16w_lo(px.y), bf16w_hi(bx.y) + bf16w_hi(px.y)),
+                    bf16x2_rne_nan(bf16w_lo(bx.z) + bf16w_lo(px.z), bf16w_hi(bx.z) + bf16w_hi(px.z)),
+                    bf16x2_rne_nan(bf16w_lo(bx.w) + bf16w_lo(px.w), bf16w_hi(bx.w) + bf16w_hi(px.w)));
+                if (!skip_x) xw4[q] = s4;
+                yb4[q] = s4;
+            }
+            lds_barrier();
+            float s1 = 0.0f;
             if constexpr (POST) {
-                if constexpr (THR == kR4dSumLanes) {
-                    const float f = bf16_to_f32(a);
-                    ss1 += f * f;
-                } else {
-                    ybuf[i] = a;
+                const float ss1 = g4_lanes_sumsq_bf16(ybuf, A.n);
+                s1 = rsqrtf(g4_block_sum<THR / kG4Wave>(ss1, l1) / (float)A.n + A.eps);
+            }
+            g4_sandwich_row_tail<WF32, RES, POST, SCL, THR, false, true, true>(
+                ybuf, rr, A.w, A.wp, sv, nullptr, nullptr, yr,
+                row, A.n, A.eps, A.wadd, s1, ybuf, l2, nullptr, A.rot);
+            if (row + 1u < r1) lds_barrier();
+        } else {
+            float ss1 = 0.0f;
+            for (uint32_t i = tid; i < A.n; i += THR) {
+                const uint16_t a = f32_to_bf16(bf16_to_f32(xr[i]) + bf16_to_f32(pr[i]));
+                xr[i] = a;
+                if constexpr (POST) {
+                    if constexpr (THR == kR4dSumLanes) {
+                        const float f = bf16_to_f32(a);
+                        ss1 += f * f;
+                    } else {
+                        ybuf[i] = a;
+                    }
                 }
             }
-        }
-        float s1 = 0.0f;
-        if constexpr (POST) {
-            if constexpr (THR != kR4dSumLanes) {
-                lds_barrier();
-                ss1 = g4_lanes_sumsq_bf16(ybuf, A.n);
+            float s1 = 0.0f;
+            if constexpr (POST) {
+                if constexpr (THR != kR4dSumLanes) {
+                    lds_barrier();
+                    ss1 = g4_lanes_sumsq_bf16(ybuf, A.n);
+                }
+                s1 = rsqrtf(g4_block_sum<THR / kG4Wave>(ss1, l1) / (float)A.n + A.eps);
             }
-            s1 = rsqrtf(g4_block_sum<THR / kG4Wave>(ss1, l1) / (float)A.n + A.eps);
+            g4_sandwich_row_tail<WF32, RES, POST, SCL, THR, false, false, false>(
+                xr, rr, A.w, A.wp, sv, nullptr, nullptr, yr,
+                row, A.n, A.eps, A.wadd, s1, ybuf, l2, nullptr, A.rot);
+            if (row + 1u < r1) lds_barrier();
         }
-        g4_sandwich_row_tail<WF32, RES, POST, SCL, THR, false, ROT>(
-            xr, rr, A.w, A.wp, sv, nullptr, nullptr, yr,
-            row, A.n, A.eps, A.wadd, s1, ybuf, l2, nullptr, A.rot);
-        if (row + 1u < r1) lds_barrier();
     }
 }
 
@@ -820,7 +947,7 @@ __global__ __launch_bounds__(THR) void g4_ar2_sandwich_kernel(G4Ar2Args A) {
         if (__builtin_expect(r4d_z_ != 0u, 0)) return;
     }
 #endif
-    if (!A.stage && threadIdx.x == 0u)
+    if (!A.host && threadIdx.x == 0u)
         __hip_atomic_store(&A.peer_flags[3u * A.nbw], 1u, __ATOMIC_RELAXED,
                            __HIP_MEMORY_SCOPE_SYSTEM);
     if constexpr (CH::on) r4d_chain_wait();
@@ -992,7 +1119,10 @@ int init_g4_ar(const RadParam* p, int n_p, int rank, int world_size,
         max_m <= 0 || n < 16 || (n & 15) != 0 || n > 30720)
         return RAD_E_UNSUPPORTED;
 
-    const long long chunk_m   = (max_m < kG4ArChunkM) ? max_m : (long long)kG4ArChunkM;
+    const long long cap_m     = (world == 2 && !host && max_m > kG4ArChunkM)
+        ? (long long)kG4ArPrefillChunkM
+        : (long long)kG4ArChunkM;
+    const long long chunk_m   = (max_m < cap_m) ? max_m : cap_m;
     const long long max_numel = chunk_m * n;
     G4ArInst* in = nullptr;
     const int rc = g4_acquire_inst(G4CacheKey{ group, (int)world, rank, chunk_m, max_numel, host }, &in);
@@ -1148,6 +1278,7 @@ int launch_g4_ar_common(const RadArgs* a, RadStream stream, bool quant_i8, bool 
             ka.sc_f32        = scf;
             ka.slot_stride16 = (uint32_t)in->slot16;
             ka.nbw           = (uint32_t)in->max_blocks;
+            ka.host          = (uint32_t)in->host;
             ka.eps           = eps;
             ka.wadd          = wadd;
 
