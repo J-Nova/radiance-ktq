@@ -2966,7 +2966,8 @@ void test_shape_probe_preserves_live_slot() {
 void test_qkv_norm_rope_kv_store_fallback() {
     std::printf("[TEST] Stock chained qkv_norm_rope_kv_store middle fallback when muse_qk_norm_rope_kv is absent...\n");
     /* 1. muse_qk_norm_rope_kv undeclared -> declares & issues qkv_norm_rope_kv_store (bf16 & i8 KV),
-     * including TP2 prefill overlap (T=1024) and slice_attn. */
+     * including TP2 prefill overlap (T=2048 with explicit pipe=1) and slice_attn. */
+    setenv("RADIANCE_MUSE_PREFILL_PIPE", "1", 1);
     for (int kv_dt : { (int)RAD_BF16, (int)RAD_I8 }) {
         fill_ktq_trunk(48);
         MetaKV mk = muse_meta();
@@ -3013,6 +3014,7 @@ void test_qkv_norm_rope_kv_store_fallback() {
             }
         }
     }
+    unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
 
     /* 2. RADIANCE_MUSE_FUSE_QK_KV=0 disables muse_qk_norm_rope_kv and activates qkv_norm_rope_kv_store. */
     {
@@ -3104,7 +3106,7 @@ void test_tp4_sizing_declare_op_sequence() {
      * overlap=1 all_reduce ops (+ 2 kv_len_trim), so the final gather_rows /
      * rmsnorm slid into the real declare's all_reduce slot (op 2685). */
     std::printf("[TEST] TP4 sizing declare emits identical op sequence at 256/1024/4096 vs 8192...\n");
-    unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
+    setenv("RADIANCE_MUSE_PREFILL_PIPE", "1", 1);
     fill_ktq_trunk(48);
     MetaKV mk = muse_meta();
     const RadModelMeta* meta = mk.meta();
@@ -3132,6 +3134,7 @@ void test_tp4_sizing_declare_op_sequence() {
             if (op.op == "all_reduce" && param_i(op, "overlap", 0) == 1) ++pn;
         assert(pn == n_lane);
     }
+    unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
     std::printf("  -> OK\n");
 }
 
