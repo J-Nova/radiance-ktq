@@ -873,7 +873,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_mhc_pcn_tail_kernel(DS41_PCN8_D
                 out + (size_t)row * (size_t)(unsigned int)op,
                 pre + (size_t)row * (size_t)(unsigned int)pp, pst,
                 xc ? xc + (size_t)row * xc_ld : nullptr, w, y + (size_t)row * y_ld,
-                n, hc, eps, wadd, mult, smem.pcn);
+                n, hc, eps, wadd, mult, pcn_lds);
             if (row + ep < uM) __syncthreads();
         }
         __syncthreads();
