@@ -673,7 +673,7 @@ static const RadKernelInfo kKernels[] = {
     { "muse_qk_norm_rope_kv_h128", "muse_qk_norm_rope_kv", "attn",
       "Wave-packed chained weightless Q/K RMSNorm + NeoX RoPE + paged KV store (head_dim=128)",
       "head_dim=128, bf16 Q/K/V, bf16/i8/f8e4m3 KV cache, rotary_dim 0 or 128, optional cos_sin",
-      "1 WG/row (8 waves, 1 wave/head), zero LDS/barriers on cos_sin or NoPE paths",
+      "Flat 1D grid, 1 wave/head (8 waves/WG), zero LDS/barriers on all paths",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseQkNormRopeKv), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_qk_norm_rope_kv, nullptr, nullptr, nullptr,

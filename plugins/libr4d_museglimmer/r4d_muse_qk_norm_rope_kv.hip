@@ -8,12 +8,11 @@
  *   1. muse_rope_table: computes [M, 128] f32 ([cos_0..63, sin_0..63] per token row) ONCE per step
  *      (16 blocks x 2 waves at T=16 = 32 waves, eliminating 1,358,976 redundant powf/sincosf calls
  *      across 39 sliding layers).
- *   2. muse_qk_norm_rope_kv: 1 workgroup per token row (8 waves = 256 threads, 1 wave per 128-dim
- *      head). Each lane owns 4 dims: (2*l, 2*l+1, 64+2*l, 64+2*l+1), yielding coalesced 128-byte
- *      cache-line loads/stores, zero LDS and zero barriers for RMSNorm, NeoX RoPE (when cos_sin is
- *      supplied), and bf16/i8/f8e4m3 KV store.
- *      At T=16: 16 blocks / 128 waves (down from 544 blocks / 2,176 waves), keeping the launch
- *      inside R4D_CHAIN_TINY=16 (fast s_sleep(1) polling) and v2.13.0 chain_room().
+ *   2. muse_qk_norm_rope_kv: flat 1D grid, 1 wave per (row, head) (8 waves = 256 threads per WG).
+ *      Each lane owns 4 dims: (2*l, 2*l+1, 64+2*l, 64+2*l+1), yielding coalesced 128-byte
+ *      cache-line loads/stores, zero LDS and zero barriers for RMSNorm, NeoX RoPE (precomputed
+ *      cos_sin or register-computed sin/cos), and bf16/i8/f8e4m3 KV store.
+ *      Eliminates wave-tail waste when nq + nkv is not a multiple of 8 (for example TP2 16Q + 1KV).
  */
 #include <hip/hip_runtime.h>
 #include <cmath>
@@ -106,7 +105,7 @@ __global__ __launch_bounds__(kTabThr) void muse_rope_table_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* ---- muse_qk_norm_rope_kv (wave-packed, 1 WG per token row, 1 wave per head) ---------------- */
+/* ---- muse_qk_norm_rope_kv (flat 1D grid, 1 wave per (row, head)) ---------------------------- */
 
 __device__ __forceinline__ uint16_t pack_i8x2(int q0, int q1) {
     return (uint16_t)((uint8_t)(int8_t)q0) | ((uint16_t)(uint8_t)(int8_t)q1 << 8);
@@ -189,15 +188,17 @@ __device__ __forceinline__ void store_kv_wave(
 
 template <bool ROPE, bool HAS_CS, int KV>
 __device__ __forceinline__ void muse_qk_norm_rope_kv_body(MUSE_QKRK_PARAMS) {
-    __shared__ float s_cos[(ROPE && !HAS_CS) ? kHalfDim : 1u];
-    __shared__ float s_sin[(ROPE && !HAS_CS) ? kHalfDim : 1u];
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t wave  = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const uint32_t task  = __builtin_amdgcn_readfirstlane(blockIdx.x * kPackWaves + wave);
+    const uint32_t heads = nq + nkv;
+    if (task >= M * heads) return;
 
-    const uint32_t m = blockIdx.x;
-    if (m >= M) return;
-
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t wave = tid >> 5;
+    const uint32_t m   = __builtin_amdgcn_readfirstlane(task / heads);
+    const uint32_t hh  = __builtin_amdgcn_readfirstlane(task - m * heads);
+    const bool     isq = hh < nq;
+    const uint32_t h   = isq ? hh : (hh - nq);
 
     float c0 = 1.0f, c1 = 1.0f, s0 = 0.0f, s1 = 0.0f;
     bool apply_rope = false;
@@ -210,73 +211,67 @@ __device__ __forceinline__ void muse_qk_norm_rope_kv_body(MUSE_QKRK_PARAMS) {
         apply_rope = true;
     } else if constexpr (ROPE && !HAS_CS) {
         if (pos && m < n_pos) {
-            if (tid < kHalfDim) {
-                const float div = rscale != 0.0f ? rscale : 1.0f;
-                const float p0  = (float)pos[m] / div;
-                float inv = 1.0f / powf(theta, (float)(2u * tid) / (float)kHeadDim);
-                inv = yarn.frequency(inv, (int)tid);
-                float c = 1.0f, s = 0.0f;
-                sincosf(p0 * inv, &s, &c);
-                if (yarn.factor != 0.0f) {
-                    c *= yarn.magnitude;
-                    s *= yarn.magnitude;
-                }
-                s_cos[tid] = c;
-                s_sin[tid] = s;
+            const float div = rscale != 0.0f ? rscale : 1.0f;
+            const float p0  = (float)pos[m] / div;
+            const uint32_t d0 = 2u * lane;
+            const uint32_t d1 = d0 + 1u;
+            float inv0 = 1.0f / powf(theta, (float)(2u * d0) / (float)kHeadDim);
+            float inv1 = 1.0f / powf(theta, (float)(2u * d1) / (float)kHeadDim);
+            inv0 = yarn.frequency(inv0, (int)d0);
+            inv1 = yarn.frequency(inv1, (int)d1);
+            sincosf(p0 * inv0, &s0, &c0);
+            sincosf(p0 * inv1, &s1, &c1);
+            if (yarn.factor != 0.0f) {
+                c0 *= yarn.magnitude; s0 *= yarn.magnitude;
+                c1 *= yarn.magnitude; s1 *= yarn.magnitude;
             }
-            lds_barrier();
-            c0 = s_cos[2u * lane];
-            c1 = s_cos[2u * lane + 1u];
-            s0 = s_sin[2u * lane];
-            s1 = s_sin[2u * lane + 1u];
             apply_rope = true;
         }
     }
 
-    const int32_t  sl     = slot[m];
-    const bool     sl_ok  = (sl >= 0) && ((uint32_t)sl / block_size < n_blocks);
-    const uint32_t sl_blk = sl_ok ? ((uint32_t)sl / block_size) : 0u;
-    const uint32_t sl_off = sl_ok ? ((uint32_t)sl % block_size) : 0u;
-    const uint32_t heads  = nq + nkv;
+    uint32_t* const x32 = reinterpret_cast<uint32_t*>(
+        isq ? (q + (size_t)m * q_ld + (size_t)h * kHeadDim)
+            : (k + (size_t)m * k_ld + (size_t)h * kHeadDim));
 
-    for (uint32_t hh = wave; hh < heads; hh += kPackWaves) {
-        const bool     isq = hh < nq;
-        const uint32_t h   = isq ? hh : (hh - nq);
-        uint32_t* const x32 = reinterpret_cast<uint32_t*>(
-            isq ? (q + (size_t)m * q_ld + (size_t)h * kHeadDim)
-                : (k + (size_t)m * k_ld + (size_t)h * kHeadDim));
+    const uint32_t w_lo = x32[lane];
+    const uint32_t w_hi = x32[32u + lane];
+    const float f0 = bf16w_lo(w_lo), f1 = bf16w_hi(w_lo);
+    const float f2 = bf16w_lo(w_hi), f3 = bf16w_hi(w_hi);
 
-        const uint32_t w_lo = x32[lane];
-        const uint32_t w_hi = x32[32u + lane];
-        const float f0 = bf16w_lo(w_lo), f1 = bf16w_hi(w_lo);
-        const float f2 = bf16w_lo(w_hi), f3 = bf16w_hi(w_hi);
+    const float ss = r4d_wave_sum((f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3));
+    const float inv_rms = rsqrtf(ss / (float)kHeadDim + eps);
+    const float mult    = isq ? q_mult : 1.0f;
 
-        const float ss = r4d_wave_sum((f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3));
-        const float inv_rms = rsqrtf(ss / (float)kHeadDim + eps);
-        const float mult    = isq ? q_mult : 1.0f;
+    uint32_t out_lo = bf16x2_rne_nan((f0 * inv_rms) * mult, (f1 * inv_rms) * mult);
+    uint32_t out_hi = bf16x2_rne_nan((f2 * inv_rms) * mult, (f3 * inv_rms) * mult);
 
-        uint32_t out_lo = bf16x2_rne_nan((f0 * inv_rms) * mult, (f1 * inv_rms) * mult);
-        uint32_t out_hi = bf16x2_rne_nan((f2 * inv_rms) * mult, (f3 * inv_rms) * mult);
-
-        if constexpr (ROPE) {
-            if (apply_rope) {
-                const float n0 = bf16w_lo(out_lo), n1 = bf16w_hi(out_lo);
-                const float n2 = bf16w_lo(out_hi), n3 = bf16w_hi(out_hi);
-                out_lo = bf16x2_rne_nan(n0 * c0 - n2 * s0, n1 * c1 - n3 * s1);
-                out_hi = bf16x2_rne_nan(n0 * s0 + n2 * c0, n1 * s1 + n3 * c1);
-            }
+    if constexpr (ROPE) {
+        if (apply_rope) {
+            const float n0 = bf16w_lo(out_lo), n1 = bf16w_hi(out_lo);
+            const float n2 = bf16w_lo(out_hi), n3 = bf16w_hi(out_hi);
+            out_lo = bf16x2_rne_nan(n0 * c0 - n2 * s0, n1 * c1 - n3 * s1);
+            out_hi = bf16x2_rne_nan(n0 * s0 + n2 * c0, n1 * s1 + n3 * c1);
         }
+    }
 
-        x32[lane]       = out_lo;
-        x32[32u + lane] = out_hi;
+    x32[lane]       = out_lo;
+    x32[32u + lane] = out_hi;
 
-        if (!isq && sl_ok) {
-            constexpr size_t kRow = (KV == KV_I8) ? (2u * kHeadDim + 4u) : (2u * kHeadDim);
-            const size_t r0 = (((size_t)sl_blk * nkv + h) * block_size + sl_off) * kRow;
-            const uint32_t* const v32 = reinterpret_cast<const uint32_t*>(
-                v + (size_t)m * v_ld + (size_t)h * kHeadDim);
-            store_kv_wave<KV>(kvc, r0, lane, out_lo, out_hi, v32[lane], v32[32u + lane],
-                              k_inv, v_inv);
+    if (!isq) {
+        const int32_t sl = slot[m];
+        if (sl >= 0) {
+            const uint32_t sl_blk = (block_size == 16u) ? ((uint32_t)sl >> 4)
+                                                        : ((uint32_t)sl / block_size);
+            if (sl_blk < n_blocks) {
+                const uint32_t sl_off = (block_size == 16u) ? ((uint32_t)sl & 15u)
+                                                            : ((uint32_t)sl - sl_blk * block_size);
+                constexpr size_t kRow = (KV == KV_I8) ? (2u * kHeadDim + 4u) : (2u * kHeadDim);
+                const size_t r0 = (((size_t)sl_blk * nkv + h) * block_size + sl_off) * kRow;
+                const uint32_t* const v32 = reinterpret_cast<const uint32_t*>(
+                    v + (size_t)m * v_ld + (size_t)h * kHeadDim);
+                store_kv_wave<KV>(kvc, r0, lane, out_lo, out_hi, v32[lane], v32[32u + lane],
+                                  k_inv, v_inv);
+            }
         }
     }
 }
@@ -423,8 +418,11 @@ extern "C" int r4d_rad_muse_qk_norm_rope_kv(const RadArgs* a, RadStream stream) 
     const float rscale = (float)r4d_getf(a, "scale", 1.0);
     const bool  chain  = r4d_geti_or(a, "chain", 0) != 0;
 
-    const uint32_t g_rows = r4d_cliff_rows((uint32_t)Mq, 1u, kPackWaves);
-    const dim3 grid(g_rows);
+    const uint64_t total_heads = (uint64_t)nq + (uint64_t)nkv;
+    const uint64_t total_tasks = (uint64_t)Mq * total_heads;
+    if (total_tasks == 0u || total_tasks > 0x7fffffffULL) return R4D_NO(RAD_E_SHAPE);
+    const uint32_t g_blocks = (uint32_t)((total_tasks + kPackWaves - 1u) / kPackWaves);
+    const dim3 grid(g_blocks);
 
 #define EMIT_QKRK(R_, CS_, KV_, CH_)                                                           \
     R4D_EMIT(stream, (muse_qk_norm_rope_kv_kernel<R_, CS_, KV_, CH_>), grid, dim3(kPackThr), 0,\
