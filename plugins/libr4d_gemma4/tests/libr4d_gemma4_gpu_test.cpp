@@ -23,6 +23,7 @@
 #include <hip/hip_runtime.h>
 #include "rad_abi.h"
 #include "rad_plugin.h"
+#include "r4d_common.h"
 #include "r4d_lm_row.h"
 
 #include <algorithm>
@@ -1512,15 +1513,37 @@ void test_ar_collective(const RadKernelInfo* k, int world, int M, int n, bool qu
     }
 }
 
+uint16_t h_f2f16_prod(float a, float b) {
+    /* gfx1201 lowers (_Float16)(f32_a * f32_b) to v_fma_mix{lo,hi}_f16(a, b, 0), which rounds
+     * the exact 48-bit IEEE-754 product once to FP16 (no intermediate FP32 double-rounding). */
+    const _Float16 h = (_Float16)((double)a * (double)b);
+    uint16_t u = 0;
+    std::memcpy(&u, &h, 2);
+    return u;
+}
+
+__global__ void ref_gpu_rotate128_bf16_kernel(const uint16_t* x, const uint16_t* suh,
+                                              uint16_t* out, int rows, int n, int out_ld) {
+    const int task = (int)blockIdx.x;
+    const int nblk = n / 128;
+    if (task >= rows * nblk) return;
+    const int r = task / nblk, b = task % nblk;
+    const int lane = (int)(threadIdx.x & 31);
+    const int off = b * 128 + lane * 4;
+    const uint2 vx = *reinterpret_cast<const uint2*>(x + (size_t)r * (size_t)n + off);
+    const uint2 vs = *reinterpret_cast<const uint2*>(suh + off);
+    *reinterpret_cast<uint2*>(out + (size_t)r * (size_t)out_ld + off) =
+        r4d_rotate128_bf16_x4(vx, vs, lane);
+}
+
 void ref_rotate128_bf16(const uint16_t* h_row, const uint16_t* suh, uint16_t* out_f16, int n) {
-    const float inv_sqrt128 = 0.08838834764831843f;
+    const float inv_sqrt128 = 0.08838834764831845f;
     for (int blk = 0; blk < n; blk += 128) {
         float v[128];
         for (int i = 0; i < 128; ++i) {
-            const float x_f16 = h_f162f(h_f2f16(h_bf2f(h_row[blk + i])));
+            const float xv    = h_bf2f(h_row[blk + i]);
             const float s_f16 = h_f162f(suh[blk + i]);
-            const float prod  = h_f162f(h_f2f16(x_f16 * s_f16));
-            v[i] = prod;
+            v[i] = h_f162f(h_f2f16_prod(xv, s_f16));
         }
         for (int st = 1; st < 128; st <<= 1) {
             for (int base = 0; base < 128; base += (st << 1)) {
@@ -1532,7 +1555,7 @@ void ref_rotate128_bf16(const uint16_t* h_row, const uint16_t* suh, uint16_t* ou
                 }
             }
         }
-        for (int i = 0; i < 128; ++i) out_f16[blk + i] = h_f2f16(v[i] * inv_sqrt128);
+        for (int i = 0; i < 128; ++i) out_f16[blk + i] = h_f2f16_prod(v[i], inv_sqrt128);
     }
 }
 
@@ -1824,16 +1847,26 @@ void test_attn_rot_case(const RadKernelInfo* k_attn, const RadKernelInfo* k_rot,
         assert(g_bf16_2 == g_bf16);
     }
 
-    /* Verify exact 0-ULP bit parity against g4_attn_paged + ref_rotate128_bf16. */
+    /* Verify exact 0-ULP bit parity against BOTH GPU r4d_rotate128_bf16_x4 and single-rounded CPU ref. */
+    DevBuf dref_aq((size_t)qlen * (size_t)aq_ld * 2);
+    HIP_CHECK(hipMemset(dref_aq.p, 0, dref_aq.n));
+    hipLaunchKernelGGL(ref_gpu_rotate128_bf16_kernel, dim3((uint32_t)(qlen * (qd / 128))), dim3(32), 0, nullptr,
+                       static_cast<const uint16_t*>(dout.p), static_cast<const uint16_t*>(dsuh.p),
+                       static_cast<uint16_t*>(dref_aq.p), qlen, qd, aq_ld);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<uint16_t> g_ref_aq((size_t)qlen * (size_t)aq_ld, 0);
+    dref_aq.d2h(g_ref_aq.data(), dref_aq.n);
+
     std::vector<uint16_t> ref_row((size_t)qd, 0);
     for (int r = 0; r < qlen; ++r) {
         ref_rotate128_bf16(&g_bf16[(size_t)r * (size_t)qd], hsuh.data(), ref_row.data(), qd);
         for (int c = 0; c < qd; ++c) {
-            const uint16_t got = g_aq[(size_t)r * (size_t)aq_ld + (size_t)c];
-            const uint16_t exp = ref_row[(size_t)c];
-            if (got != exp) {
-                std::fprintf(stderr, "g4_attn_paged_rot mismatch hd=%d gqa=%d qlen=%d ctx=%d i8=%d r=%d c=%d got=0x%04x exp=0x%04x\n",
-                             hd, gqa, qlen, ctx, i8_kv ? 1 : 0, r, c, got, exp);
+            const uint16_t got     = g_aq[(size_t)r * (size_t)aq_ld + (size_t)c];
+            const uint16_t exp_gpu = g_ref_aq[(size_t)r * (size_t)aq_ld + (size_t)c];
+            const uint16_t exp_cpu = ref_row[(size_t)c];
+            if (got != exp_gpu || got != exp_cpu) {
+                std::fprintf(stderr, "g4_attn_paged_rot mismatch hd=%d gqa=%d qlen=%d ctx=%d i8=%d r=%d c=%d got=0x%04x exp_gpu=0x%04x exp_cpu=0x%04x\n",
+                             hd, gqa, qlen, ctx, i8_kv ? 1 : 0, r, c, got, exp_gpu, exp_cpu);
                 assert(false);
             }
         }
