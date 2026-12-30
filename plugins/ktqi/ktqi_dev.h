@@ -54,9 +54,10 @@ typedef struct KtqiGemm {
     /* a row span (ktqi_abi.h version 9): the record's 16-row tiles a k step (the whole weight's), codes and svh already at
      * the span's first row; 0: N / 16 (the launch is the whole weight) */
     int32_t     cnt;
-    int32_t     xr_ext;   /* 1: g.xr already holds pre-rotated f16 plane(s) from ktqi_nt_prep (skip internal prep/GSCR) */
-    int32_t     raw_hit;  /* 1: g.raw already holds decoded T2 f16 weight plane from scratch plane cache (skip wdec) */
-    const void* kctr_key; /* optional base output key for sequential row-sliced launches (0: use g.y) */
+    int32_t     xr_ext;    /* 1: g.xr already holds pre-rotated f16 plane(s) from ktqi_nt_prep (skip internal prep/GSCR) */
+    int32_t     raw_hit;   /* 0: uncached scratch; 1: wcache hit (skip wdec, unchunked); 2: wcache miss fill (unchunked) */
+    int64_t     raw_bytes; /* usable byte capacity at g.raw (0: default ktqi_t2_chunk_bytes()) */
+    const void* kctr_key;  /* optional base output key for sequential row-sliced launches (0: use g.y) */
 } KtqiGemm;
 
 /* Single-read multi-suh f16 input rotation (ktqi_nt_prep): reads x [M, K] (bf16/f16) once per (row, 128-K block)
@@ -117,6 +118,7 @@ int ktqi_t2_mode(void);
 int ktqi_t2_group_for(int nmb, int K, int bm);
 int ktqi_t2_bm_for(int64_t T, int N, int K);
 int ktqi_t2_dq_bm_for(int64_t T, int N, int K);
+int ktqi_t2_dq_nchunks_for(int64_t T, int N, int K, int64_t raw_cap_bytes, int raw_hit);
 int ktqi_k1_bm_for(int64_t T);
 int ktqi_f16_bm128_on(void);
 int ktqi_alds_min_rows(void);
