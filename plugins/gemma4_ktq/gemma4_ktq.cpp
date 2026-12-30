@@ -1006,7 +1006,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                 op_attn_rot       = o;
                 prep_o.op         = o;
                 prep_o.buf        = pbuf;
-                prep_o.x          = w.attn;
+                prep_o.x          = w.q;
                 prep_o.planes     = 1;
                 prep_o.n_members  = 1;
                 prep_o.members[0] = &ln_o.xw;
