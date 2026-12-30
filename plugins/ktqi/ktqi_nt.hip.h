@@ -1545,90 +1545,103 @@ static __device__ __forceinline__ void ktqi_gemm_t2_dq_body(KtqiGemm q, int t2_g
   const __amdgpu_buffer_rsrc_t wrs_dec =
       __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(wbase), (short)0, 0x7fffffff, 0x31004000);
   _Float16* const abuf = (_Float16*)lds;
-  v4u sa[NLA];
-  auto load = [&](int c_idx) {
+  const unsigned xr_p = (unsigned)p.xr_pitch;
+  auto load1 = [&](int c_idx, int half) -> v4u {
     const unsigned soff_x = (unsigned)c_idx * (unsigned)(KC * 32);
-#pragma unroll
-    for (int i = 0; i < NLA; i++) {
-      const int idx = tid + NTH * i, r = idx / (2 * KC), qk = idx % (2 * KC);
-      const int gr_rel = (m0 + r < M) ? r : (M - 1 - m0);
-      const unsigned voff_x = (unsigned)(((size_t)gr_rel * (size_t)p.xr_pitch + (size_t)qk * 8u) * 2u);
-      sa[i] = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, voff_x, soff_x, 0));
-    }
+    const int idx = (int)threadIdx.x + NTH * half;
+    const int r = idx >> 2, qk = idx & 3;
+    const unsigned gr_rel = (unsigned)((m0 + r < M) ? r : (M - 1 - m0));
+    const unsigned voff_x = (gr_rel * xr_p + (unsigned)qk * 8u) * 2u;
+    return __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, voff_x, soff_x, 0));
   };
-  auto store = [&](int b) {
-    _Float16* const ab_b = abuf + b * ASLAB;
-#pragma unroll
-    for (int i = 0; i < NLA; i++) {
-      const int idx = tid + NTH * i, r = idx / (2 * KC), qk = idx % (2 * KC);
-      const int rt = r / 16, n = r % 16, u = qk / 2, qh = qk % 2;
-      _Float16* const t0 = ab_b + (rt * KC + u) * WAVE32 * 8 + qh * 4;
-      *(v2u*)(t0 + n * 8) = (v2u){sa[i][0], sa[i][1]};
-      *(v2u*)(t0 + (n + 16) * 8) = (v2u){sa[i][2], sa[i][3]};
-    }
+  auto store1 = [&](int b, int half, v4u v) {
+    const int idx = (int)threadIdx.x + NTH * half;
+    const int r = idx >> 2, qk = idx & 3;
+    const int rt = r >> 4, n = r & 15, u_s = qk >> 1, qh = qk & 1;
+    _Float16* const t0 = abuf + b * ASLAB + (rt * KC + u_s) * WAVE32 * 8 + qh * 4;
+    *(v2u*)(t0 + n * 8) = (v2u){v[0], v[1]};
+    *(v2u*)(t0 + (n + 16) * 8) = (v2u){v[2], v[3]};
   };
   const unsigned voff = (unsigned)lane * 16u;
   const unsigned kstride = __builtin_amdgcn_readfirstlane((unsigned)ntc * 512u);
   unsigned soff = 0u;
-  auto wload4 = [&](unsigned so, v8h (&wo)[NPW]) {
-    wo[0] = __builtin_bit_cast(v8h, __builtin_amdgcn_raw_buffer_load_b128(wrs_dec, voff + 0u, so, 0));
-    wo[1] = __builtin_bit_cast(v8h, __builtin_amdgcn_raw_buffer_load_b128(wrs_dec, voff + 512u, so, 0));
-    wo[2] = __builtin_bit_cast(v8h, __builtin_amdgcn_raw_buffer_load_b128(wrs_dec, voff + 1024u, so, 0));
-    wo[3] = __builtin_bit_cast(v8h, __builtin_amdgcn_raw_buffer_load_b128(wrs_dec, voff + 1536u, so, 0));
+  auto wload1 = [&](unsigned so) {
+    return __builtin_bit_cast(v8h, __builtin_amdgcn_raw_buffer_load_b128(wrs_dec, voff, so, 0));
   };
-  v8h w0[NPW], w1[NPW];
-  wload4(0u, w0);
+  v8h wa[2], wb[2];
+  wa[0] = wload1(0u);
+  wa[1] = wload1(512u);
+  wb[0] = wload1(1024u);
+  wb[1] = wload1(1536u);
   v8f acc[MT][NPW];
 #pragma unroll
   for (int t = 0; t < MT; t++)
 #pragma unroll
     for (int j = 0; j < NPW; j++) acc[t][j] = (v8f)(0.f);
   const int nch = ksteps / KC;
-  load(0);
-  store(0);
-  if (nch > 1) load(1);
+  {
+    const v4u s0 = load1(0, 0);
+    const v4u s1 = load1(0, 1);
+    store1(0, 0, s0);
+    store1(0, 1, s1);
+  }
   lds_barrier();
   for (int ch = 0; ch < nch; ch++) {
     const v8h* const ab = (const v8h*)(abuf + (ch & 1) * ASLAB);
     const bool has_nxt = (ch + 1 < nch);
-    {
-      v8h af0 = ab[((wm * MT + 0) * KC + 0) * WAVE32 + lane];
-      v8h af1 = ab[((wm * MT + 1) * KC + 0) * WAVE32 + lane];
-      wload4(soff + kstride, w1);
 #pragma unroll
-      for (int j = 0; j < NPW; j++) acc[0][j] = mma(w0[j], af0, acc[0][j]);
-      af0 = ab[((wm * MT + 2) * KC + 0) * WAVE32 + lane];
+    for (int u = 0; u < KC; u++) {
+      v4u sa_h = (v4u){0u, 0u, 0u, 0u};
+      if (has_nxt) sa_h = load1(ch + 1, u);
+      const unsigned so_n = soff + (unsigned)(u + 1) * kstride;
+      const bool pf = (u == 0) || has_nxt;
+      const v8h* const abu = ab + (wm * MT * KC + u) * WAVE32 + lane;
+      v8h af0 = abu[0 * KC * WAVE32];
+      v8h af1 = abu[1 * KC * WAVE32];
+      __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-      for (int j = 0; j < NPW; j++) acc[1][j] = mma(w0[j], af1, acc[1][j]);
-      af1 = ab[((wm * MT + 3) * KC + 0) * WAVE32 + lane];
+      for (int j = 0; j < 2; j++) {
+        acc[0][j] = mma(wa[j], af0, acc[0][j]);
+        acc[1][j] = mma(wa[j], af1, acc[1][j]);
+      }
+      af0 = abu[2 * KC * WAVE32];
+      af1 = abu[3 * KC * WAVE32];
+      __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-      for (int j = 0; j < NPW; j++) acc[2][j] = mma(w0[j], af0, acc[2][j]);
+      for (int j = 0; j < 2; j++) {
+        acc[2][j] = mma(wa[j], af0, acc[2][j]);
+        acc[3][j] = mma(wa[j], af1, acc[3][j]);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+      if (pf) {
+        wa[0] = wload1(so_n + 0u);
+        wa[1] = wload1(so_n + 512u);
+      }
 #pragma unroll
-      for (int j = 0; j < NPW; j++) acc[3][j] = mma(w0[j], af1, acc[3][j]);
+      for (int j = 0; j < 2; j++) {
+        acc[2][2 + j] = mma(wb[j], af0, acc[2][2 + j]);
+        acc[3][2 + j] = mma(wb[j], af1, acc[3][2 + j]);
+      }
+      af0 = abu[0 * KC * WAVE32];
+      af1 = abu[1 * KC * WAVE32];
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        acc[0][2 + j] = mma(wb[j], af0, acc[0][2 + j]);
+        acc[1][2 + j] = mma(wb[j], af1, acc[1][2 + j]);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+      if (pf) {
+        wb[0] = wload1(so_n + 1024u);
+        wb[1] = wload1(so_n + 1536u);
+      }
+      if (has_nxt) store1((ch + 1) & 1, u, sa_h);
+      __builtin_amdgcn_sched_barrier(0);
     }
-    {
-      soff += kstride * 2u;
-      v8h af0 = ab[((wm * MT + 0) * KC + 1) * WAVE32 + lane];
-      v8h af1 = ab[((wm * MT + 1) * KC + 1) * WAVE32 + lane];
-      if (has_nxt) wload4(soff, w0);
-#pragma unroll
-      for (int j = 0; j < NPW; j++) acc[0][j] = mma(w1[j], af0, acc[0][j]);
-      af0 = ab[((wm * MT + 2) * KC + 1) * WAVE32 + lane];
-#pragma unroll
-      for (int j = 0; j < NPW; j++) acc[1][j] = mma(w1[j], af1, acc[1][j]);
-      af1 = ab[((wm * MT + 3) * KC + 1) * WAVE32 + lane];
-#pragma unroll
-      for (int j = 0; j < NPW; j++) acc[2][j] = mma(w1[j], af0, acc[2][j]);
-#pragma unroll
-      for (int j = 0; j < NPW; j++) acc[3][j] = mma(w1[j], af1, acc[3][j]);
-    }
-    __builtin_amdgcn_sched_barrier(0);
-    if (has_nxt) {
-      store((ch + 1) & 1);
-      if (ch + 2 < nch) load(ch + 2);
-    }
+    soff += kstride * 2u;
     lds_barrier();
   }
+  __builtin_amdgcn_sched_barrier(0);
   const float dq_s = ktqi_dq_step<CBV>();
 #pragma unroll
   for (int t = 0; t < MT; t++)
@@ -1670,7 +1683,6 @@ static __device__ __forceinline__ void ktqi_gemm_t2_dq_body(KtqiGemm q, int t2_g
         for (int o = 0; o < 4; o++) {
           const int tt = col_local * 4 + o;
           const int n0_c = cb * 128 + 16 * tt + 8 * h;
-          float r[8];
           if constexpr (KTQR4D_NT_EPIC) {
             if (o % 2 == 0) {
 #pragma unroll
@@ -1688,12 +1700,10 @@ static __device__ __forceinline__ void ktqi_gemm_t2_dq_body(KtqiGemm q, int t2_g
                 }
               }
             }
-            const bool odd_t = (o % 2 != 0);
-#pragma unroll
-            for (int e = 0; e < 8; e++) r[e] = odd_t ? epc_e[e] - epc_o[e] : epc_e[e] + epc_o[e];
           } else {
-            had_tiles(xs, tt, lane, r);
+            had_tiles(xs, tt, lane, epc_e);
           }
+          const bool odd_t = KTQR4D_NT_EPIC && (o % 2 != 0);
           const v8h sv_h = *(const v8h*)(w.svh + n0_c);
           const int ny = q.r16 ? tt * (width / 8) + cb * 16 + 8 * h : n0_c;
           if (p.y_dt == 2) {  // keep sv_f16 block-local so all 8 lower to v_fma_mix{lo,hi}_f16
@@ -1701,38 +1711,31 @@ static __device__ __forceinline__ void ktqi_gemm_t2_dq_body(KtqiGemm q, int t2_g
             asm volatile("" : "+v"(sv_f16));
             v8h oh_hv;
 #pragma unroll
-            for (int e = 0; e < 8; e++)
-              oh_hv[e] = (_Float16)((r[e] * RS) * (float)sv_f16[e]);
-            *(v4u*)((_Float16*)p.y + (size_t)row * p.y_pitch + ny) = __builtin_bit_cast(v4u, oh_hv);
-          } else {
-            float sv[8];
-#pragma unroll
-            for (int e = 0; e < 8; e++) sv[e] = (float)sv_h[e];
-            if (__builtin_expect(p.y_dt == 1, 0)) {
-              v4f o0, o1;
-#pragma unroll
-              for (int e = 0; e < 4; e++) {
-                o0[e] = (r[e] * RS) * sv[e];
-                o1[e] = (r[4 + e] * RS) * sv[4 + e];
-              }
-              if (__builtin_expect(p.softcap > 0.f, 0)) {
-#pragma nounroll
-                for (int e = 0; e < 4; e++) {
-                  o0[e] = p.softcap * tanhf(o0[e] / p.softcap);
-                  o1[e] = p.softcap * tanhf(o1[e] / p.softcap);
-                }
-              }
-              float* yf = (float*)p.y + (size_t)row * p.y_pitch + ny;
-              *(v4f*)yf = o0;
-              *(v4f*)(yf + 4) = o1;
-            } else {
-              v4u out;
-#pragma unroll
-              for (int qi = 0; qi < 4; qi++)
-                out[qi] = (unsigned)f32_to_bf16((r[2 * qi] * RS) * sv[2 * qi]) |
-                          ((unsigned)f32_to_bf16((r[2 * qi + 1] * RS) * sv[2 * qi + 1]) << 16);
-              st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + ny, out);
+            for (int e = 0; e < 8; e++) {
+              const float re = odd_t ? (epc_e[e] - epc_o[e]) : (KTQR4D_NT_EPIC ? (epc_e[e] + epc_o[e]) : epc_e[e]);
+              oh_hv[e] = (_Float16)((re * RS) * (float)sv_f16[e]);
             }
+            *(v4u*)((_Float16*)p.y + (size_t)row * p.y_pitch + ny) = __builtin_bit_cast(v4u, oh_hv);
+          } else if (__builtin_expect(p.y_dt == 1, 0)) {
+            float* const yf = (float*)p.y + (size_t)row * p.y_pitch + ny;
+#pragma nounroll
+            for (int e = 0; e < 8; e++) {
+              const float re = odd_t ? (epc_e[e] - epc_o[e]) : (KTQR4D_NT_EPIC ? (epc_e[e] + epc_o[e]) : epc_e[e]);
+              float yv = (re * RS) * (float)sv_h[e];
+              if (__builtin_expect(p.softcap > 0.f, 0)) yv = p.softcap * tanhf(yv / p.softcap);
+              yf[e] = yv;
+            }
+          } else {
+            v4u out;
+#pragma unroll
+            for (int qi = 0; qi < 4; qi++) {
+              const int e0 = 2 * qi, e1 = e0 + 1;
+              const float r0_e = odd_t ? (epc_e[e0] - epc_o[e0]) : (KTQR4D_NT_EPIC ? (epc_e[e0] + epc_o[e0]) : epc_e[e0]);
+              const float r1_e = odd_t ? (epc_e[e1] - epc_o[e1]) : (KTQR4D_NT_EPIC ? (epc_e[e1] + epc_o[e1]) : epc_e[e1]);
+              out[qi] = (unsigned)f32_to_bf16((r0_e * RS) * (float)sv_h[e0]) |
+                        ((unsigned)f32_to_bf16((r1_e * RS) * (float)sv_h[e1]) << 16);
+            }
+            st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + ny, out);
           }
         }
       }
