@@ -325,7 +325,7 @@ struct Layer {
     KtqI8In        i8_attn{}, i8_o{}, i8_ffn{}, i8_down{};
 
     rad_op op_norm = 0;
-    rad_op op_q = 0, op_gate = 0, op_k = 0, op_v = 0;
+    rad_op op_q = 0, op_gate = 0, op_q_gate = 0, op_k = 0, op_v = 0, op_k_v = 0;
     rad_op op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_kv = 0, op_qkrk = 0, op_qkv_store = 0;
     rad_op op_attn = 0, op_attn_gate = 0, op_attn_gate_rot = 0;
@@ -1032,12 +1032,62 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         lay.op_gate = decl_ktq_proj(b, g.max_tok, q_dim,  g.n_embd, g.dtype, lay.wgate, m.b_h, m.b_gate,
                                     pgate >= 0 ? aqa : nullptr, pgate >= 0 ? pgate : 0,
                                     ppgate >= 0 ? prepa : nullptr);
+        {
+            const char* qg_env = std::getenv("RADIANCE_MUSE_QG_PAIR");
+            const bool qg_on = !(qg_env && std::strcmp(qg_env, "0") == 0);
+            if (qg_on && lay.wq.is_ktqi && lay.wgate.is_ktqi &&
+                lay.wq.codebook == KTQI_CB_CUB && lay.wgate.codebook == KTQI_CB_CUB &&
+                !lay.wq.w_suh1 && !lay.wgate.w_suh1 &&
+                prepa && ppq >= 0 && ppgate >= 0) {
+                const int64_t pair_hi = std::min<int64_t>(g.max_tok, 128);
+                const rad_op opg = RAD_OP_OPT(b, "ktqi_dense_pair",
+                                              RAD_PARAMS(RAD_RANGE("M", 1, pair_hi),
+                                                         RAD_INT("N0", q_dim), RAD_INT("N1", q_dim),
+                                                         RAD_INT("K", g.n_embd),
+                                                         RAD_STR("rate0", lay.wq.rate),
+                                                         RAD_STR("rate1", lay.wgate.rate),
+                                                         RAD_STR("codebook", "cub"),
+                                                         RAD_INT("aq_planes", prepa->planes),
+                                                         RAD_INT("aq_plane0", ppq),
+                                                         RAD_INT("aq_plane1", ppgate)),
+                                              RAD_WEIGHTS(lay.wq.w_codes, lay.wq.w_suh, lay.wq.w_svh,
+                                                          lay.wgate.w_codes, lay.wgate.w_suh, lay.wgate.w_svh));
+                if (opg) {
+                    lay.op_q_gate = rw(b, opg, {prepa->x, prepa->buf}, {m.b_q, m.b_gate});
+                }
+            }
+        }
         lay.op_k    = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, lay.wk,    m.b_h, m.b_k,
                                     pk >= 0 ? aqa : nullptr,    pk >= 0 ? pk : 0,
                                     ppk >= 0 ? prepa : nullptr);
         lay.op_v    = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, lay.wv,    m.b_h, m.b_v,
                                     pv >= 0 ? aqa : nullptr,    pv >= 0 ? pv : 0,
                                     ppv >= 0 ? prepa : nullptr);
+        {
+            const char* qg_env = std::getenv("RADIANCE_MUSE_QG_PAIR");
+            const bool qg_on = !(qg_env && std::strcmp(qg_env, "0") == 0);
+            if (qg_on && lay.wk.is_ktqi && lay.wv.is_ktqi &&
+                lay.wk.codebook == KTQI_CB_CUB && lay.wv.codebook == KTQI_CB_CUB &&
+                !lay.wk.w_suh1 && !lay.wv.w_suh1 &&
+                prepa && ppk >= 0 && ppv >= 0) {
+                const int64_t pair_hi = std::min<int64_t>(g.max_tok, 128);
+                const rad_op opkv = RAD_OP_OPT(b, "ktqi_dense_pair",
+                                               RAD_PARAMS(RAD_RANGE("M", 1, pair_hi),
+                                                          RAD_INT("N0", kv_dim), RAD_INT("N1", kv_dim),
+                                                          RAD_INT("K", g.n_embd),
+                                                          RAD_STR("rate0", lay.wk.rate),
+                                                          RAD_STR("rate1", lay.wv.rate),
+                                                          RAD_STR("codebook", "cub"),
+                                                          RAD_INT("aq_planes", prepa->planes),
+                                                          RAD_INT("aq_plane0", ppk),
+                                                          RAD_INT("aq_plane1", ppv)),
+                                               RAD_WEIGHTS(lay.wk.w_codes, lay.wk.w_suh, lay.wk.w_svh,
+                                                           lay.wv.w_codes, lay.wv.w_suh, lay.wv.w_svh));
+                if (opkv) {
+                    lay.op_k_v = rw(b, opkv, {prepa->x, prepa->buf}, {m.b_k, m.b_v});
+                }
+            }
+        }
         if (!lay.op_q || !lay.op_gate || !lay.op_k || !lay.op_v) return RAD_E_INVAL;
 
         lay.op_qn = rw(b, RAD_OP(b, "rmsnorm",
@@ -2092,10 +2142,30 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
             prepa = l.prep_attn.issue_plain_rows(c, r0, n);
         }
         l.i8_attn.issue_rows(c, r0, n);
-        issue_ktq_proj_rows(c, l.op_q,    n, r0, l.wq,    m.b_h, E, m.b_q,    q_dim,  aqa, -1, prepa);
-        issue_ktq_proj_rows(c, l.op_gate, n, r0, l.wgate, m.b_h, E, m.b_gate, q_dim,  aqa, -1, prepa);
-        issue_ktq_proj_rows(c, l.op_k,    n, r0, l.wk,    m.b_h, E, m.b_k,    kv_dim, aqa, -1, prepa);
-        issue_ktq_proj_rows(c, l.op_v,    n, r0, l.wv,    m.b_h, E, m.b_v,    kv_dim, aqa, -1, prepa);
+        if (l.op_q_gate && n <= 128 && !aqa && prepa && prepa->serves(&l.wq) && prepa->serves(&l.wgate)) {
+            const int64_t pw = prepa->x_width > 0 ? prepa->x_width : E;
+            RAD_ISSUE_N(c, l.op_q_gate, n,
+                        brow_slice(prepa->x, r0, n, pw),
+                        RAD_W(l.wq.w_codes), RAD_W(l.wq.w_suh), RAD_W(l.wq.w_svh),
+                        RAD_W(l.wgate.w_codes), RAD_W(l.wgate.w_suh), RAD_W(l.wgate.w_svh),
+                        brow_slice(m.b_q, r0, n, q_dim), brow_slice(m.b_gate, r0, n, q_dim),
+                        brows(prepa->buf, n));
+        } else {
+            issue_ktq_proj_rows(c, l.op_q,    n, r0, l.wq,    m.b_h, E, m.b_q,    q_dim,  aqa, -1, prepa);
+            issue_ktq_proj_rows(c, l.op_gate, n, r0, l.wgate, m.b_h, E, m.b_gate, q_dim,  aqa, -1, prepa);
+        }
+        if (l.op_k_v && n <= 128 && !aqa && prepa && prepa->serves(&l.wk) && prepa->serves(&l.wv)) {
+            const int64_t pw = prepa->x_width > 0 ? prepa->x_width : E;
+            RAD_ISSUE_N(c, l.op_k_v, n,
+                        brow_slice(prepa->x, r0, n, pw),
+                        RAD_W(l.wk.w_codes), RAD_W(l.wk.w_suh), RAD_W(l.wk.w_svh),
+                        RAD_W(l.wv.w_codes), RAD_W(l.wv.w_suh), RAD_W(l.wv.w_svh),
+                        brow_slice(m.b_k, r0, n, kv_dim), brow_slice(m.b_v, r0, n, kv_dim),
+                        brows(prepa->buf, n));
+        } else {
+            issue_ktq_proj_rows(c, l.op_k,    n, r0, l.wk,    m.b_h, E, m.b_k,    kv_dim, aqa, -1, prepa);
+            issue_ktq_proj_rows(c, l.op_v,    n, r0, l.wv,    m.b_h, E, m.b_v,    kv_dim, aqa, -1, prepa);
+        }
     };
 
     auto aq_o_wants_int8_or_xb = [&](size_t li, int64_t n) -> bool {
@@ -2548,10 +2618,28 @@ static void step(RadCtx* c, const RadBatch* batch) {
             return;
         }
 
-        issue_ktq_proj(c, l.op_q,    T, l.wq,    m.b_h, m.b_q,    aqa, prepa);
-        issue_ktq_proj(c, l.op_gate, T, l.wgate, m.b_h, m.b_gate, aqa, prepa);
-        issue_ktq_proj(c, l.op_k,    T, l.wk,    m.b_h, m.b_k,    aqa, prepa);
-        issue_ktq_proj(c, l.op_v,    T, l.wv,    m.b_h, m.b_v,    aqa, prepa);
+        if (l.op_q_gate && T <= 128 && !aqa && prepa && prepa->serves(&l.wq) && prepa->serves(&l.wgate)) {
+            RAD_ISSUE_N(c, l.op_q_gate, T,
+                        brows(prepa->x, T),
+                        RAD_W(l.wq.w_codes), RAD_W(l.wq.w_suh), RAD_W(l.wq.w_svh),
+                        RAD_W(l.wgate.w_codes), RAD_W(l.wgate.w_suh), RAD_W(l.wgate.w_svh),
+                        brows(m.b_q, T), brows(m.b_gate, T),
+                        brows(prepa->buf, T));
+        } else {
+            issue_ktq_proj(c, l.op_q,    T, l.wq,    m.b_h, m.b_q,    aqa, prepa);
+            issue_ktq_proj(c, l.op_gate, T, l.wgate, m.b_h, m.b_gate, aqa, prepa);
+        }
+        if (l.op_k_v && T <= 128 && !aqa && prepa && prepa->serves(&l.wk) && prepa->serves(&l.wv)) {
+            RAD_ISSUE_N(c, l.op_k_v, T,
+                        brows(prepa->x, T),
+                        RAD_W(l.wk.w_codes), RAD_W(l.wk.w_suh), RAD_W(l.wk.w_svh),
+                        RAD_W(l.wv.w_codes), RAD_W(l.wv.w_suh), RAD_W(l.wv.w_svh),
+                        brows(m.b_k, T), brows(m.b_v, T),
+                        brows(prepa->buf, T));
+        } else {
+            issue_ktq_proj(c, l.op_k,    T, l.wk,    m.b_h, m.b_k,    aqa, prepa);
+            issue_ktq_proj(c, l.op_v,    T, l.wv,    m.b_h, m.b_v,    aqa, prepa);
+        }
 
         if (l.op_qkrk) {
             RAD_ISSUE_N(c, l.op_qkrk, T,

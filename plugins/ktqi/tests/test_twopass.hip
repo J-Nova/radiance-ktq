@@ -65,7 +65,7 @@ static const char* dtn(uint32_t dt) { return dt == RAD_F32 ? "f32" : dt == RAD_F
 
 // ============================================================================= the plugin
 static void* PH = nullptr;
-static const RadKernelInfo *RF = nullptr, *RA = nullptr, *RP = nullptr;   // ktqi_gemm_nt, ktqi_gemm_nt_a8, ktqi_nt_prep
+static const RadKernelInfo *RF = nullptr, *RA = nullptr, *RP = nullptr, *RPR = nullptr;   // ktqi_gemm_nt, ktqi_gemm_nt_a8, ktqi_nt_prep, ktqi_gemm_nt_pair
 static const RadPluginInfo* INFO = nullptr;
 static void (*PIN)(int, int64_t) = nullptr;   // the plugin's ktqi_test_pin (ktqi_pin.h)
 static void (*FREED)(const void*, int64_t) = nullptr;   // rad_plugin_freed: recycles per-output KS/A8 counter slots
@@ -89,8 +89,10 @@ static void open_plugin(const char* path) {
         if (!std::strcmp(at(i)->name, "ktqi_gemm_nt")) RF = at(i);
         if (!std::strcmp(at(i)->name, "ktqi_gemm_nt_a8")) RA = at(i);
         if (!std::strcmp(at(i)->name, "ktqi_nt_prep")) RP = at(i);
+        if (!std::strcmp(at(i)->name, "ktqi_gemm_nt_pair")) RPR = at(i);
     }
     if (!RF || !RA) { std::fprintf(stderr, "%s: rows ktqi_gemm_nt and ktqi_gemm_nt_a8 wanted\n", path); std::exit(2); }
+    if (!RP || !RPR) { std::fprintf(stderr, "%s: rows ktqi_nt_prep and ktqi_gemm_nt_pair wanted\n", path); std::exit(2); }
     PIN = (void (*)(int, int64_t))dlsym(PH, "ktqi_test_pin");
     if (!PIN) { std::fprintf(stderr, "%s: no ktqi_test_pin\n", path); std::exit(2); }
     FREED = (void (*)(const void*, int64_t))dlsym(PH, "rad_plugin_freed");
@@ -1544,6 +1546,123 @@ static void test_mad() {
     }
 }
 
+// ============================================================================= ktqi_dense_pair (ktqi_gemm_nt_pair): prep once, pair vs two standalone launches
+static int store_pair_leg(const Weight& w, const std::vector<RadParam>& pp, int rec_op, int suh_op, int svh_op, Dev* d) {
+    RadEncoding e;
+    if (ktqi_encoding_make(w.m, w.cb, false, w.N, w.K, &e) != RAD_OK) return RAD_E_INVAL;
+    struct { int opd, plane; const void* data; uint32_t dt; int64_t r, c; void** out; } ops[3] = {
+        { rec_op, KTQI_PLANE_RECORD, w.rec.data(), RAD_U32, w.N / 16, ktqi_row_words(w.K, w.m), &d->rec },
+        { suh_op, KTQI_PLANE_SUH, w.suh.data(), RAD_F16, 1, w.K, &d->suh },
+        { svh_op, KTQI_PLANE_SVH, w.svh.data(), RAD_F16, w.N, 1, &d->svh },
+    };
+    for (int i = 0; i < 3; ++i) {
+        RadTensor pl = tensor((void*)ops[i].data, ops[i].dt, ops[i].r, ops[i].c);
+        RadLayout L; int sel = ops[i].plane;
+        if (RPR->layout(pp.data(), (int)pp.size(), ops[i].opd, &e, &sel, &pl, 1, &L) != RAD_OK) return RAD_E_INVAL;
+        std::vector<char> buf((size_t)L.bytes);
+        if (RPR->relayout(pp.data(), (int)pp.size(), ops[i].opd, &e, &sel, &pl, 1, buf.data(), L.bytes) != RAD_OK) return RAD_E_INVAL;
+        *ops[i].out = upload(buf.data(), buf.size());
+    }
+    return RAD_OK;
+}
+
+static void test_nt_pair() {
+    const int combos[][2] = { {96, 96}, {104, 104}, {112, 104}, {96, 104} };
+    const int Ms[] = { 1, 5, 16, 33, 64, 128 };
+    const int N = 256, K = 512;
+    for (auto& c : combos) for (int M : Ms) for (int chain : {0, 1}) {
+        Weight w0 = make_weight(c[0], KTQI_CB_CUB, N, K, false);
+        Weight w1 = make_weight(c[1], KTQI_CB_CUB, N, K, false);
+        char r0b[16], r1b[16];
+        std::snprintf(r0b, sizeof r0b, "%s", rate_s(c[0]).c_str());
+        std::snprintf(r1b, sizeof r1b, "%s", rate_s(c[1]).c_str());
+        std::vector<RadParam> pp = {
+            RAD_INT("M", M), RAD_INT("N0", N), RAD_INT("N1", N), RAD_INT("K", K),
+            RAD_STR("rate0", r0b), RAD_STR("rate1", r1b),
+            RAD_STR("codebook", "cub"), RAD_INT("aq_planes", 2), RAD_INT("aq_plane0", 0),
+            RAD_INT("aq_plane1", 1), RAD_INT("chain", chain) };
+        Dev d0, d1;
+        const std::string tag = "pair m " + std::to_string(c[0]) + "/" + std::to_string(c[1]) +
+                                " M " + std::to_string(M) + " chain " + std::to_string(chain);
+        if (!expect(store_pair_leg(w0, pp, KTQI_PAIR_RECORD0, KTQI_PAIR_SUH0, KTQI_PAIR_SVH0, &d0) == RAD_OK &&
+                    store_pair_leg(w1, pp, KTQI_PAIR_RECORD1, KTQI_PAIR_SUH1, KTQI_PAIR_SVH1, &d1) == RAD_OK,
+                    tag + ": pair hooks")) continue;
+        const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+        Xin x; make_x(r, K, &x);
+        const int64_t ld = ktqi_prep_row_elems(K, 2);
+        void* pb = nullptr; HIPCHECK(hipMalloc(&pb, (size_t)M * ld * 2));
+        RadParam prep_p[4] = { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("planes", 2), RAD_INT("chain", chain) };
+        RadTensor tp[KTQI_PREP_N_OPD]{};
+        tp[KTQI_PREP_X] = tensor(x.dev, RAD_BF16, M, K, x.pitch);
+        tp[KTQI_PREP_S0] = tensor(d0.suh, RAD_F16, 1, K);
+        tp[KTQI_PREP_S0 + 1] = tensor(d1.suh, RAD_F16, 1, K);
+        tp[KTQI_PREP_OUT] = tensor(pb, RAD_F16, M, ld);
+        RadArgs ap{}; ap.p = prep_p; ap.n_p = 4; ap.t = tp; ap.n_t = KTQI_PREP_N_OPD_MIN; ap.world_size = 1;
+        const int rc_prep = RP->launch(&ap, nullptr);
+        HIPCHECK(hipDeviceSynchronize());
+        bool ok = expect(rc_prep == RAD_OK, tag + ": ktqi_nt_prep launch");
+        std::vector<char> y0, y1;
+        if (ok) {
+            const size_t yb = (size_t)M * N * 2;
+            void *dy0 = nullptr, *dy1 = nullptr;
+            HIPCHECK(hipMalloc(&dy0, yb)); HIPCHECK(hipMalloc(&dy1, yb));
+            RadTensor t[KTQI_PAIR_N_OPD]{};
+            t[KTQI_PAIR_A] = tensor(x.dev, RAD_BF16, M, K, x.pitch);
+            t[KTQI_PAIR_RECORD0] = tensor(d0.rec, KTQI_DT_TILES, N / 16, ktqi_row_words(K, c[0]));
+            t[KTQI_PAIR_SUH0] = tensor(d0.suh, RAD_F16, 1, K);
+            t[KTQI_PAIR_SVH0] = tensor(d0.svh, RAD_F16, N, 1);
+            t[KTQI_PAIR_RECORD1] = tensor(d1.rec, KTQI_DT_TILES, N / 16, ktqi_row_words(K, c[1]));
+            t[KTQI_PAIR_SUH1] = tensor(d1.suh, RAD_F16, 1, K);
+            t[KTQI_PAIR_SVH1] = tensor(d1.svh, RAD_F16, N, 1);
+            t[KTQI_PAIR_Y0] = tensor(dy0, RAD_BF16, M, N);
+            t[KTQI_PAIR_Y1] = tensor(dy1, RAD_BF16, M, N);
+            t[KTQI_PAIR_AQ] = tensor(pb, RAD_F16, M, ld);
+            RadArgs ag{}; ag.t = t; ag.n_t = KTQI_PAIR_N_OPD; ag.p = pp.data(); ag.n_p = (int)pp.size(); ag.world_size = 1;
+            const int64_t sb = RPR->scratch ? RPR->scratch(&ag) : 0;
+            void* sc = nullptr;
+            if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
+            ag.scratch = sc; ag.scratch_bytes = sb > 0 ? sb : 0;
+            const int rc_pair = RPR->launch(&ag, nullptr);
+            HIPCHECK(hipDeviceSynchronize());
+            ok &= expect(rc_pair == RAD_OK && sb >= 0, tag + ": ktqi_gemm_nt_pair launch");
+            if (ok) {
+                y0.resize(yb); y1.resize(yb);
+                HIPCHECK(hipMemcpy(y0.data(), dy0, yb, hipMemcpyDeviceToHost));
+                HIPCHECK(hipMemcpy(y1.data(), dy1, yb, hipMemcpyDeviceToHost));
+            }
+            dfree(sc); dfree(dy0); dfree(dy1);
+        }
+        for (int leg = 0; leg < 2 && ok; ++leg) {
+            const Weight& w = leg ? w1 : w0; const Dev& d = leg ? d1 : d0;
+            Params pa(M, N, K, rate_s(leg ? c[1] : c[0]).c_str(), "cub", "f16");
+            pa.p.push_back(RAD_INT("aq_plane", leg));
+            pa.p.push_back(RAD_INT("aq_planes", 2));
+            pa.p.push_back(RAD_INT("chain", chain));
+            RadTensor t7[7]{};
+            t7[0] = tensor(x.dev, RAD_BF16, M, K, x.pitch);
+            t7[1] = tensor(d.rec, KTQI_DT_TILES, N / 16, ktqi_row_words(K, w.m));
+            t7[2] = tensor(d.suh, RAD_F16, 1, K);
+            t7[3] = tensor(d.svh, RAD_F16, N, 1);
+            t7[4] = tensor(nullptr, RAD_F16, 1, K);
+            void* dy = nullptr; const size_t yb = (size_t)M * N * 2;
+            HIPCHECK(hipMalloc(&dy, yb));
+            t7[5] = tensor(dy, RAD_BF16, M, N);
+            t7[6] = tensor(pb, RAD_F16, M, ld);
+            RadArgs ag{}; ag.t = t7; ag.n_t = 7; ag.p = pa.p.data(); ag.n_p = (int)pa.p.size(); ag.world_size = 1;
+            const int64_t sb = RF->scratch ? RF->scratch(&ag) : 0;
+            void* sc = nullptr; if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
+            ag.scratch = sc; ag.scratch_bytes = sb > 0 ? sb : 0;
+            const int rc_e = RF->launch(&ag, nullptr);
+            HIPCHECK(hipDeviceSynchronize());
+            std::vector<char> ye(yb);
+            if (rc_e == RAD_OK) HIPCHECK(hipMemcpy(ye.data(), dy, yb, hipMemcpyDeviceToHost));
+            ok &= expect(rc_e == RAD_OK && ye == (leg ? y1 : y0),
+                         tag + ": leg " + std::to_string(leg) + " bit-exact vs standalone ktqi_gemm_nt");
+            dfree(sc); if (FREED) FREED(dy, (int64_t)yb); dfree(dy);
+        }
+        dfree(pb);
+    }
+}
 static double cosine_sim(const std::vector<char>& y, uint32_t dt, const std::vector<double>& ref) {
     double dot = 0.0, sy = 0.0, sr = 0.0;
     for (size_t i = 0; i < ref.size(); ++i) {
@@ -1947,6 +2066,7 @@ int main(int argc, char** argv) {
         test_fp8();
     }
     test_mad();
+    test_nt_pair();
     if (!CHECKED) { std::printf("TWOPASS GPU TEST FAIL (0 checks)\n"); return 1; }
     std::printf("TWOPASS GPU TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKED);
     if (FAILS) std::printf(", %d failed", FAILS);

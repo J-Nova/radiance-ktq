@@ -108,6 +108,20 @@ static const RadConstraint c_aq[] = {
 };
 #define N_AQ (int)(sizeof c_aq / sizeof c_aq[0])
 
+/* ktqi_dense_pair: fused 2-weight cub projection sharing ktqi_nt_prep planes */
+static const RadConstraint c_nt_pair[] = {
+    RAD_CGE("M", 1),
+    RAD_CLE("M", 128),
+    RAD_CIN("codebook", "cub"),
+    RAD_CGE("K", 128),
+    RAD_CDIV("K", 128),
+    RAD_CGE("N0", 128),
+    RAD_CDIV("N0", 128),
+    RAD_CGE("N1", 128),
+    RAD_CDIV("N1", 128),
+};
+#define N_NT_PAIR (int)(sizeof c_nt_pair / sizeof c_nt_pair[0])
+
 /* ktqi_nt_prep: K in 128s, 1 .. KTQI_PREP_MAX_PLANES planes */
 static const RadConstraint c_prep[] = {
     RAD_CGE("M", 1),
@@ -664,6 +678,17 @@ static const RadKernelInfo k_rows[] = {
         .constraints = c_moe_dn_rkg, .n_constraints = N_MOE_DN_RKG,
         .launch = ktqi_moe_ref_dnrkg, .opd_shape = ktqi_moe_dnrkg_shape,
     },
+    {
+        .name = "ktqi_gemm_nt_pair", .op = KTQI_OP_NT_PAIR, .family = "gemm",
+        .computes = "Fused 2-weight KTQ cub dense linear (Q+GATE) sharing pre-rotated f16 planes (ktqi_nt_prep), bit-exact with ktqi_dense",
+        .shape = "M 1..128; K % 128, N0 % 128, N1 % 128; codebook cub",
+        .dtypes = "ktqi (codebook=cub); a bf16/f16; aq f16; y0/y1 bf16/f16/f32",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_nt_pair, .n_constraints = N_NT_PAIR,
+        .launch = ktqi_nt_pair_launch, .scratch = ktqi_nt_pair_scratch,
+        .layout = ktqi_nt_pair_layout, .relayout = ktqi_nt_pair_relayout,
+        .opd_shape = ktqi_nt_pair_shape, .unrelayout = ktqi_nt_pair_unrelayout,
+    },
 };
 
 #ifndef KTQI_BUILD_TARGET
@@ -750,9 +775,9 @@ const RadOptionSpec* rad_plugin_option_at(int i) {
 
 int                rad_kernel_schema_count(void) {
 #ifdef KTQ_SKIP_EBLOCK_OP
-    return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 1;  /* dnrkg only; no embed_eblock */
+    return ktqi_schema_count() + 6 + ktqi_moe_schema_count() + 1;  /* +pair, dnrkg only; no embed_eblock */
 #else
-    return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 2;  /* dnrkg + embed_eblock */
+    return ktqi_schema_count() + 6 + ktqi_moe_schema_count() + 2;  /* +pair, dnrkg + embed_eblock */
 #endif
 }
 const RadOpSchema* rad_kernel_schema_at(int i) {
@@ -761,13 +786,14 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
     if (i < n) return ktqi_schema_at(i);
     if (i == n) return ktqi_rerank_schema();
     if (i == n + 1) return ktqi_prep_schema();
-    if (i == n + 2) return embed_tq_schema();
-    if (i == n + 3) return embed_ktqi_schema();
-    if (i == n + 4) return embed_packed_schema();
-    if (i < n + 5 + nm) return ktqi_moe_schema_at(i - n - 5);
-    if (i == n + 5 + nm) return ktqi_moe_dnrkg_schema();
+    if (i == n + 2) return ktqi_pair_schema();
+    if (i == n + 3) return embed_tq_schema();
+    if (i == n + 4) return embed_ktqi_schema();
+    if (i == n + 5) return embed_packed_schema();
+    if (i < n + 6 + nm) return ktqi_moe_schema_at(i - n - 6);
+    if (i == n + 6 + nm) return ktqi_moe_dnrkg_schema();
 #ifndef KTQ_SKIP_EBLOCK_OP
-    if (i == n + 6 + nm) return embed_eblock_schema();
+    if (i == n + 7 + nm) return embed_eblock_schema();
 #endif
     return 0;
 }
@@ -792,7 +818,7 @@ void rad_plugin_freed(const void* base, int64_t bytes) {
  * keep no __device__ counters across launches. Embedding gathers and host references stay non-concurrent. */
 int rad_kernel_concurrent(int i) {
     const int moe0 = KTQI_N_DENSE_ROWS + 4;   /* ktqi_moe_gate_up, _down, _up, _gate_up_mod4, _down_mod4, _up_mod4, _down_gather, _up_ragged, _down_ragged, _down_ragged_gather */
-    return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 9));
+    return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 9) || i == rad_kernel_count() - 1);
 }
 
 /* Chaining (RadKernelChainFn, rad_abi.h): every decode/verify device row (dense, actq, rerank, embed,

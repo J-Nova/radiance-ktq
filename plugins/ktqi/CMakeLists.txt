@@ -196,6 +196,9 @@ if(KTQ_OOT_HIP)
       ktqi_nt_mad_int.hip
       ktqi_nt_mad_frac.hip
       ktqi_nt_cub.hip
+      ktqi_nt_cub_pair_same.hip
+      ktqi_nt_cub_pair_mix0.hip
+      ktqi_nt_cub_pair_mix1.hip
       ktqi_moe_mad_int.hip
       ktqi_moe_mad_frac.hip
       ktqi_moe_cub.hip

@@ -110,7 +110,66 @@ static inline const RadOpSchema* ktqi_prep_schema(void) {
     return &s;
 }
 
+#define KTQI_OP_NT_PAIR "ktqi_dense_pair"
+
+enum {
+    KTQI_PAIR_A       = 0,
+    KTQI_PAIR_RECORD0 = 1,
+    KTQI_PAIR_SUH0    = 2,
+    KTQI_PAIR_SVH0    = 3,
+    KTQI_PAIR_RECORD1 = 4,
+    KTQI_PAIR_SUH1    = 5,
+    KTQI_PAIR_SVH1    = 6,
+    KTQI_PAIR_Y0      = 7,
+    KTQI_PAIR_Y1      = 8,
+    KTQI_PAIR_AQ      = 9,
+    KTQI_PAIR_N_OPD   = 10,
+};
+
+static inline const RadOpSchema* ktqi_pair_schema(void) {
+    static const RadParamSpec p_pair[] = {
+        { "M",         RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "N0",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "N1",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "K",         RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "rate0",     RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "rate1",     RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "codebook",  RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "aq_planes", RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "aq_plane0", RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "aq_plane1", RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "chain",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+    };
+    static const RadOperandSpec pair_opd[KTQI_PAIR_N_OPD] = {
+        { "a",       RAD_OPD_IN,     0 },
+        { "record0", RAD_OPD_WEIGHT, 0 },
+        { "suh0",    RAD_OPD_WEIGHT, 0 },
+        { "svh0",    RAD_OPD_WEIGHT, 0 },
+        { "record1", RAD_OPD_WEIGHT, 0 },
+        { "suh1",    RAD_OPD_WEIGHT, 0 },
+        { "svh1",    RAD_OPD_WEIGHT, 0 },
+        { "y0",      RAD_OPD_OUT,    0 },
+        { "y1",      RAD_OPD_OUT,    0 },
+        { "aq",      RAD_OPD_IN,     0 },
+    };
+    static const RadOpSchema s = {
+        KTQI_OP_NT_PAIR, p_pair, (int)(sizeof p_pair / sizeof p_pair[0]), pair_opd, KTQI_PAIR_N_OPD,
+        "Fused 2-weight KTQ dense linear (Q+GATE) sharing pre-rotated f16 planes (ktqi_nt_prep): "
+        "runs two cub dense projections in one workgroup grid with halved K-split and launch count, bit-exact with ktqi_dense."
+    };
+    return &s;
+}
+
 int     ktqi_nt_launch(const RadArgs* a, RadStream s);
+int     ktqi_nt_pair_launch(const RadArgs* a, RadStream s);
+int64_t ktqi_nt_pair_scratch(const RadArgs* a);
+int     ktqi_nt_pair_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     ktqi_nt_pair_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                            const RadTensor* planes, int n_planes, RadLayout* out);
+int     ktqi_nt_pair_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                              const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes);
+int     ktqi_nt_pair_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                                const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes);
 int     ktqi_aq_launch(const RadArgs* a, RadStream s);                    /* ktqi_actq (AQ) */
 int     ktqi_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_aq_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
