@@ -166,6 +166,14 @@ __device__ __forceinline__ void kpar_fold_256(f8v& dst, const f8v& raw, const r4
 
 __device__ __forceinline__ void nemo_aload(const uint8_t* abase, uint32_t u, uint32_t aoff,
                                            Stage8 (&a)[2]) {
+#if defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+    uint32_t voff = (2u * u) * kTileBytes + aoff;
+    asm volatile("" : "+v"(voff));
+    a[0].v = __builtin_nontemporal_load((const r4d_u32x4*)(abase + voff));
+    a[0].w = __builtin_nontemporal_load((const r4d_u32x4*)(abase + voff + 16u));
+    a[1].v = __builtin_nontemporal_load((const r4d_u32x4*)(abase + voff + kTileBytes));
+    a[1].w = __builtin_nontemporal_load((const r4d_u32x4*)(abase + voff + kTileBytes + 16u));
+#else
     const uint8_t* const base = abase + (size_t)(2u * u) * kTileBytes;
 #pragma unroll
     for (uint32_t p = 0u; p < 2u; ++p) {
@@ -173,6 +181,7 @@ __device__ __forceinline__ void nemo_aload(const uint8_t* abase, uint32_t u, uin
         a[p].v = __builtin_nontemporal_load((const r4d_u32x4*)src);
         a[p].w = __builtin_nontemporal_load((const r4d_u32x4*)(src + 16));
     }
+#endif
 }
 
 __device__ __forceinline__ r4d_u32x4 nemo_saload(const uint16_t* sabase, uint32_t g,
