@@ -374,7 +374,9 @@ void test_aq_and_mixed_i8_bf16() {
     b.undeclared.insert("muse_rope_table");
     b.undeclared.insert("muse_qk_norm_rope_kv");
     b.undeclared.insert("muse_attn_paged_gate");
+    b.undeclared.insert("muse_attn_paged_gate_rot");
     b.undeclared.insert("muse_attn_paged_gate_tree");
+    b.undeclared.insert("muse_attn_paged_gate_tree_rot");
     b.undeclared.insert("muse_sigmoid_mul");
     b.undeclared.insert("muse_post_norm_add");
     b.undeclared.insert("muse_sandwich_norm");
@@ -1033,6 +1035,7 @@ void test_optimize_to_death_paths() {
         assert(report_lint(lint_step(b, view(p_mid))) == 0);
         assert(count_issued(b, *p_mid[0], "ktqi_dense") == 7 * kLayers - 5);
         assert(count_issued(b, *p_mid[0], "muse_attn_paged_gate") +
+               count_issued(b, *p_mid[0], "muse_attn_paged_gate_rot") +
                count_issued(b, *p_mid[0], "attn_paged") == kLayers - 1);
         assert(count_issued(b, *p_mid[0], "kv_store") == 1);  /* last layer KV-only */
 
@@ -1217,7 +1220,7 @@ void test_optimize_to_death_paths() {
         assert(report_lint(lint_step(b, view(p_mid))) == 0);
         assert(count_issued(b, *p_mid[0], "ktqi_nt_prep") == 6 * (kLayers - 1) + 1);
         assert(count_issued(b, *p_mid[0], "silu_mul") == 0);
-        assert(count_issued(b, *p_mid[0], "muse_attn_paged_gate") == 2 * (kLayers - 1));
+        assert(count_issued(b, *p_mid[0], "muse_attn_paged_gate_rot") == 2 * (kLayers - 1));
         assert(count_issued(b, *p_mid[0], "muse_sigmoid_mul") == 0);
 
         /* KTQ_FUSE_NT_PREP=0 disables ktqi_nt_prep declaration cleanly. */
@@ -1649,6 +1652,7 @@ void test_mixed_iq8r_bf16_attn_and_act_mul_fallback() {
         RadBuilder b;
         b.undeclared.insert("muse_sigmoid_mul");
         b.undeclared.insert("muse_attn_paged_gate");
+        b.undeclared.insert("muse_attn_paged_gate_rot");
         RadBuildCtx ctx = build_ctx(0, 2);
         ctx.max_tok = 1024;
         ctx.max_spec = 15;
@@ -1694,6 +1698,7 @@ void test_mixed_iq8r_bf16_attn_and_act_mul_fallback() {
         RadBuilder b_sep;
         b_sep.undeclared.insert("muse_sigmoid_mul");
         b_sep.undeclared.insert("muse_attn_paged_gate");
+        b_sep.undeclared.insert("muse_attn_paged_gate_rot");
         b_sep.undeclared.insert("act_mul");
         RadBuildCtx c1 = build_ctx(0, 1);
         c1.max_spec = 15;
