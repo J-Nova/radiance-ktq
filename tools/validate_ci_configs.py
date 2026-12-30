@@ -652,6 +652,27 @@ def main(argv: list[str]) -> int:
     else:
         print(f"CONTRIBUTORS OK: {contributors_path.relative_to(root)}")
 
+    bench_yaml_files = sorted(
+        set(root.glob("benchmarks/templates/*.yaml"))
+        | set(root.glob("benchmarks/releases/*/*/serve.yaml"))
+    )
+    for path in bench_yaml_files:
+        errs = validate_example_yaml(path)
+        if errs:
+            errors.extend(errs)
+        else:
+            print(f"BENCHMARK YAML OK: {path.relative_to(root)}")
+
+    if (root / "benchmarks" / "templates" / "matrix.json").is_file():
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import run_release_bb
+
+        errs = run_release_bb.validate_benchmarks_tree(root)
+        if errs:
+            errors.extend(errs)
+        else:
+            print("BENCHMARKS MATRIX OK: benchmarks/templates/matrix.json")
+
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
@@ -659,6 +680,7 @@ def main(argv: list[str]) -> int:
 
     print(
         f"CI CONFIG CHECK OK: {len(example_files)} example(s), "
+        f"{len(bench_yaml_files)} benchmark template(s), "
         f"{len(workflow_files)} workflow(s), {len(recipe_files)} recipe(s)."
     )
     return 0
