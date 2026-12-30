@@ -461,22 +461,22 @@ static const RadConstraint cMuseAttnGateGqa8I8[] = {
 };
 
 static const RadConstraint cMuseAttnGateRotGqa16Bf16[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_LE("q_len", 128), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnGateRotGqa16I8[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_GE("q_len", 1), C_LE("q_len", 128), C_EQ("head_dim", 128), C_EQ("gqa", 16),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cMuseAttnGateRotGqa8Bf16[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_LE("q_len", 128), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnGateRotGqa8I8[] = {
-    C_GE("q_len", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_GE("q_len", 1), C_LE("q_len", 128), C_EQ("head_dim", 128), C_EQ("gqa", 8),
     C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
@@ -673,7 +673,7 @@ static const RadKernelInfo kKernels[] = {
     { "muse_qk_norm_rope_kv_h128", "muse_qk_norm_rope_kv", "attn",
       "Wave-packed chained weightless Q/K RMSNorm + NeoX RoPE + paged KV store (head_dim=128)",
       "head_dim=128, bf16 Q/K/V, bf16/i8/f8e4m3 KV cache, rotary_dim 0 or 128, optional cos_sin",
-      "Flat 1D grid, 1 wave/head (8 waves/WG), zero LDS/barriers on all paths",
+      "Flat 1D grid for cos_sin/NoPE (zero LDS); 1 WG/row LDS cos/sin fallback without cos_sin",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseQkNormRopeKv), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_qk_norm_rope_kv, nullptr, nullptr, nullptr,
@@ -752,11 +752,11 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_muse_attn_paged_gate_gqa8_i8,
       r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
       r4d_shape_muse_attn_paged_gate, nullptr, nullptr, 0 },
-    /* 10..13: Trunk chained split-KV attention + fused sigmoid gate + suh + FWHT128 -> aq_f16 / nt_prep */
+    /* 10..13: Trunk chained split-KV attention + fused sigmoid gate + suh + FWHT128 -> aq_f16 */
     { "muse_attn_paged_gate_rot_h128_gqa16_bf16", "muse_attn_paged_gate_rot", "attn",
-      "Chained split-KV attention + sigmoid gate + suh FWHT128 -> f16 (gqa=16, bf16 KV)",
-      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len >= 1, bf16 KV -> f16",
-      "Eliminates b_attn HBM traffic and o_proj ktqi_nt_prep on decode, verify, and prefill",
+      "Chained split-KV attention + sigmoid gate + suh FWHT128 -> aq_f16 (gqa=16, bf16 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..128, bf16 KV -> f16",
+      "Eliminates b_attn HBM traffic and o_proj ktqi_nt_prep on decode/verify",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseAttnGateRotGqa16Bf16), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gate_rot_gqa16_bf16,
@@ -764,9 +764,9 @@ static const RadKernelInfo kKernels[] = {
       r4d_layout_muse_attn_gate_rot, r4d_relayout_muse_attn_gate_rot,
       r4d_shape_muse_attn_paged_gate_rot, r4d_unrelayout_muse_attn_gate_rot, nullptr, 0 },
     { "muse_attn_paged_gate_rot_h128_gqa16_i8", "muse_attn_paged_gate_rot", "attn",
-      "Chained split-KV attention + sigmoid gate + suh FWHT128 -> f16 (gqa=16, i8 KV)",
-      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len >= 1, i8 KV -> f16",
-      "Eliminates b_attn HBM traffic and o_proj ktqi_nt_prep on decode, verify, and prefill",
+      "Chained split-KV attention + sigmoid gate + suh FWHT128 -> aq_f16 (gqa=16, i8 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..128, i8 KV -> f16",
+      "Eliminates b_attn HBM traffic and o_proj ktqi_nt_prep on decode/verify",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseAttnGateRotGqa16I8), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gate_rot_gqa16_i8,
@@ -774,9 +774,9 @@ static const RadKernelInfo kKernels[] = {
       r4d_layout_muse_attn_gate_rot, r4d_relayout_muse_attn_gate_rot,
       r4d_shape_muse_attn_paged_gate_rot, r4d_unrelayout_muse_attn_gate_rot, nullptr, 0 },
     { "muse_attn_paged_gate_rot_h128_gqa8_bf16", "muse_attn_paged_gate_rot", "attn",
-      "Chained split-KV attention + sigmoid gate + suh FWHT128 -> f16 (gqa=8 TP4, bf16 KV)",
-      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len >= 1, bf16 KV -> f16",
-      "Eliminates b_attn HBM traffic and o_proj ktqi_nt_prep on TP4 decode, verify, and prefill",
+      "Chained split-KV attention + sigmoid gate + suh FWHT128 -> aq_f16 (gqa=8 TP4, bf16 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..128, bf16 KV -> f16",
+      "Eliminates b_attn HBM traffic and o_proj ktqi_nt_prep on TP4 decode/verify",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseAttnGateRotGqa8Bf16), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gate_rot_gqa8_bf16,
@@ -784,9 +784,9 @@ static const RadKernelInfo kKernels[] = {
       r4d_layout_muse_attn_gate_rot, r4d_relayout_muse_attn_gate_rot,
       r4d_shape_muse_attn_paged_gate_rot, r4d_unrelayout_muse_attn_gate_rot, nullptr, 0 },
     { "muse_attn_paged_gate_rot_h128_gqa8_i8", "muse_attn_paged_gate_rot", "attn",
-      "Chained split-KV attention + sigmoid gate + suh FWHT128 -> f16 (gqa=8 TP4, i8 KV)",
-      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len >= 1, i8 KV -> f16",
-      "Eliminates b_attn HBM traffic and o_proj ktqi_nt_prep on TP4 decode, verify, and prefill",
+      "Chained split-KV attention + sigmoid gate + suh FWHT128 -> aq_f16 (gqa=8 TP4, i8 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..128, i8 KV -> f16",
+      "Eliminates b_attn HBM traffic and o_proj ktqi_nt_prep on TP4 decode/verify",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseAttnGateRotGqa8I8), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gate_rot_gqa8_i8,
