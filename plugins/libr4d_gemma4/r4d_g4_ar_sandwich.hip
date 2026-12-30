@@ -598,9 +598,9 @@ __device__ __forceinline__ void g4_sandwich_row_tail(
                             (!POST || (((uintptr_t)wp & 15u) == 0u));
         if (vec_ok) {
             const uint32_t wpr = n >> 3;
-            const uint4* __restrict__ sr4 = reinterpret_cast<const uint4*>(SRC_IN_LDS ? ybuf : xr);
+            const uint4*              sr4 = reinterpret_cast<const uint4*>(SRC_IN_LDS ? ybuf : xr);
             uint4*       __restrict__ rr4 = RES ? reinterpret_cast<uint4*>(rr) : nullptr;
-            uint4*       __restrict__ yb4 = reinterpret_cast<uint4*>(ybuf);
+            uint4*                    yb4 = reinterpret_cast<uint4*>(ybuf);
             for (uint32_t q = tid; q < wpr; q += THR) {
                 uint4 vx = sr4[q];
                 if constexpr (RES) {
@@ -836,7 +836,9 @@ __device__ __forceinline__ void g4_ar2_sandwich_body(G4Ar2Args A) {
     r4d_ar_link_landed(A.gate, (tid == 0u) ? s_gate_word : 0LL, A.gate_ctr, nb, tid);
 
     const float sv = SCL ? g4_scalar_of(A.sc, A.sc_f32) : 1.0f;
-    const bool skip_x = ROT && (A.y == nullptr);
+    /* Only skip A.x writeback when RES is true (A.x is scratch folded into A.res).
+     * When RES is false (for example Gemma4Head::j_pre), A.x is the in-place all-reduced stream. */
+    const bool skip_x = RES && ROT && (A.y == nullptr);
 
     if (single_reg) {
         const uint32_t row = r0;
@@ -881,7 +883,7 @@ __device__ __forceinline__ void g4_ar2_sandwich_body(G4Ar2Args A) {
         uint16_t*       __restrict__ yr = A.y ? (A.y + (size_t)row * A.y_ld) : nullptr;
 
         if constexpr (ROT) {
-            /* 128-bit uint4 fold directly into LDS ybuf; skip dead A.x (m.b_h) writeback when A.y == nullptr. */
+            /* 128-bit uint4 fold directly into LDS ybuf; skip dead A.x writeback only when RES is true and A.y == nullptr. */
             const uint4* const xr4 = reinterpret_cast<const uint4*>(xr);
             const uint4* const pr4 = reinterpret_cast<const uint4*>(pr);
             uint4*       const yb4 = reinterpret_cast<uint4*>(ybuf);
