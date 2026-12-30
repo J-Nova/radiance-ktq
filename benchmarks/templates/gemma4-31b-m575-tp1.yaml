@@ -1,0 +1,21 @@
+# Standardized BetterBench release template: Gemma 4 31B m575 (cub, TP1).
+server:
+  host: 127.0.0.1
+  port: 8098
+
+models:
+  gemma4-31b-ktq-v1-m575:
+    model: /models/gemma4-31b-ktq-v1-m575.rad
+    tp: 1
+    kv-cache-dtype: i8
+    max-model-len: 131072
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    checkpoint-policy: tip-only
+    num-speculative-tokens: 6
+    draft-window: adaptive
+    vision-tower-placement: ram
+    embedding-placement: ram
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
