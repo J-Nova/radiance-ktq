@@ -1545,30 +1545,26 @@ static __device__ __forceinline__ void ktqi_gemm_t2_dq_body(KtqiGemm q, int t2_g
   const __amdgpu_buffer_rsrc_t wrs_dec =
       __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(wbase), (short)0, 0x7fffffff, 0x31004000);
   _Float16* const abuf = (_Float16*)lds;
-  unsigned xso[NLA], xsl[NLA];
-#pragma unroll
-  for (int i = 0; i < NLA; i++) {
-    const int idx = tid + NTH * i, r = idx / (2 * KC), qk = idx % (2 * KC);
-    const int gr_rel = (m0 + r < M) ? r : (M - 1 - m0);
-    xso[i] = (unsigned)(((size_t)gr_rel * (size_t)p.xr_pitch + (size_t)qk * 8u) * 2u);
-    const int rt = r / 16, n = r % 16, u = qk / 2, qh = qk % 2;
-    xsl[i] = (unsigned)(((rt * KC + u) * WAVE32 * 8 + qh * 4 + n * 8) * 2);
-  }
   v4u sa[NLA];
   auto load = [&](int c_idx) {
     const unsigned soff_x = (unsigned)c_idx * (unsigned)(KC * 32);
 #pragma unroll
-    for (int i = 0; i < NLA; i++)
-      sa[i] = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, xso[i], soff_x, 0));
+    for (int i = 0; i < NLA; i++) {
+      const int idx = tid + NTH * i, r = idx / (2 * KC), qk = idx % (2 * KC);
+      const int gr_rel = (m0 + r < M) ? r : (M - 1 - m0);
+      const unsigned voff_x = (unsigned)(((size_t)gr_rel * (size_t)p.xr_pitch + (size_t)qk * 8u) * 2u);
+      sa[i] = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, voff_x, soff_x, 0));
+    }
   };
   auto store = [&](int b) {
-    char* const ab_b = (char*)abuf + b * (ASLAB * 2);
+    _Float16* const ab_b = abuf + b * ASLAB;
 #pragma unroll
     for (int i = 0; i < NLA; i++) {
-      const v4u v = sa[i];
-      char* const dst = ab_b + xsl[i];
-      *(v2u*)dst = (v2u){v[0], v[1]};
-      *(v2u*)(dst + 256) = (v2u){v[2], v[3]};
+      const int idx = tid + NTH * i, r = idx / (2 * KC), qk = idx % (2 * KC);
+      const int rt = r / 16, n = r % 16, u = qk / 2, qh = qk % 2;
+      _Float16* const t0 = ab_b + (rt * KC + u) * WAVE32 * 8 + qh * 4;
+      *(v2u*)(t0 + n * 8) = (v2u){sa[i][0], sa[i][1]};
+      *(v2u*)(t0 + (n + 16) * 8) = (v2u){sa[i][2], sa[i][3]};
     }
   };
   const unsigned voff = (unsigned)lane * 16u;
@@ -1649,17 +1645,19 @@ static __device__ __forceinline__ void ktqi_gemm_t2_dq_body(KtqiGemm q, int t2_g
   const int cb = col0 / 128 + wn / 2;
   const float sgn_h = h ? -1.f : 1.f;
   float* const xs = lds + ((wm & 1) * 2 + wn / 2) * 2048;
-#pragma unroll
+#pragma nounroll
   for (int wh = 0; wh < kHalves; wh++) {
     const bool active = (kHalves == 1) || ((wm / 2) == wh);
-#pragma unroll
+#pragma nounroll
     for (int t = 0; t < MT; t++) {
       if (active) {
 #pragma unroll
         for (int j = 0; j < NPW; j++) {
+          const v8f aj = (t < 2) ? (t == 0 ? acc[0][j] : acc[1][j])
+                                 : (t == 2 ? acc[2][j] : acc[3][j]);
           float v[8];
 #pragma unroll
-          for (int e = 0; e < 8; e++) v[e] = acc[t][j][e];
+          for (int e = 0; e < 8; e++) v[e] = aj[e];
           had16_lane(v, sgn_h);
           lds_put(xs + (col_local * NPW + j) * 256 + lane * 8, v);
         }
@@ -1668,7 +1666,7 @@ static __device__ __forceinline__ void ktqi_gemm_t2_dq_body(KtqiGemm q, int t2_g
       const int row = m0 + 16 * (wm * MT + t) + nl;
       if (active && row < M) {
         [[maybe_unused]] float epc_e[8], epc_o[8];
-#pragma unroll
+#pragma nounroll
         for (int o = 0; o < 4; o++) {
           const int tt = col_local * 4 + o;
           const int n0_c = cb * 128 + 16 * tt + 8 * h;
@@ -1710,13 +1708,16 @@ static __device__ __forceinline__ void ktqi_gemm_t2_dq_body(KtqiGemm q, int t2_g
             float sv[8];
 #pragma unroll
             for (int e = 0; e < 8; e++) sv[e] = (float)sv_h[e];
-            if (p.y_dt == 1) {
+            if (__builtin_expect(p.y_dt == 1, 0)) {
               v4f o0, o1;
 #pragma unroll
               for (int e = 0; e < 4; e++) {
                 o0[e] = (r[e] * RS) * sv[e];
                 o1[e] = (r[4 + e] * RS) * sv[4 + e];
-                if (p.softcap > 0.f) {
+              }
+              if (__builtin_expect(p.softcap > 0.f, 0)) {
+#pragma nounroll
+                for (int e = 0; e < 4; e++) {
                   o0[e] = p.softcap * tanhf(o0[e] / p.softcap);
                   o1[e] = p.softcap * tanhf(o1[e] / p.softcap);
                 }
