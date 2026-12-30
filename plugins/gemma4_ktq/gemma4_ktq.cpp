@@ -977,14 +977,17 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                                   { &ln_o.xw }, w.aq, w.attn, 0, 0, 0, /*allow_xb=*/false));
     }
     /* Prefill zero-LDS fused attention + o_proj suh/FWHT128 rotation (g4_attn_paged_rot). */
-    if (!fused && w.nt_prep && !aq_o.op && ln_o.ktq && ln_o.xw.is_ktqi && !ln_o.xw.w_suh1 &&
-        rad::ktq::ktq_aq_f16_weight(ln_o.xw) && rad::ktq::ktq_nt_prep_enabled() &&
+    if (!fused && w.nt_prep && !aq_o.op && ln_o.ktq && ln_o.xw.is_ktqi && !ln_o.xw.r16 &&
+        !ln_o.xw.w_suh1 && rad::ktq::ktq_f16_or_fp8_cb(ln_o.xw.codebook) &&
+        std::strcmp(ln_o.xw.act, "f16") == 0 && rad::ktq::ktq_nt_prep_enabled() &&
+        (!w.nt_prep->buf || w.nt_prep->alloc_rows >= g.max_tok) &&
+        w.nt_prep->rows >= g.max_tok && w.nt_prep->width >= qd &&
         std::strcmp(g.dtype, "bf16") == 0 && g.kv_dtype &&
         (std::strcmp(g.kv_dtype, "bf16") == 0 || std::strcmp(g.kv_dtype, "i8") == 0) &&
         g.max_tok >= 129 && ((cls.head_dim == 256 && cls.window > 0) || cls.head_dim == 512) &&
         (qd % 128) == 0 && rad_op_declared(b, "g4_attn_paged_rot")) {
         const rad_buf pbuf = w.nt_prep->get(b, g.max_tok);
-        if (pbuf && w.nt_prep->width >= qd) {
+        if (pbuf && w.nt_prep->alloc_rows >= g.max_tok && w.nt_prep->width >= qd) {
             rad_weight ws_rot[1] = { ln_o.xw.w_suh };
             const RadParam pr[] = {
                 RAD_RANGE("q_len", 129, g.max_tok),
