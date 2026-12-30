@@ -272,11 +272,19 @@ const RadKernelInfo* find_kernel_by_name(void* dl, const char* name) {
 }
 
 void test_qk_norm_rope_kv(const RadKernelInfo* k) {
-    const int M = 16, nq = 16, nkv = 2, hd = 128, bs = 16, nblk = 4;
+    struct QkShape { int M, nq, nkv, nblk; };
+    const QkShape shapes[] = {
+        { 16, 16, 2, 4 },  /* even head count (18 heads/row, 288 waves) */
+        { 17, 16, 1, 5 },  /* TP2 odd head count (17 heads/row, crosses WG boundaries) */
+        {  1, 16, 1, 1 },  /* decode M=1 single-row tail */
+    };
+    const int hd = 128, bs = 16;
     const float eps = 1e-5f, q_mult = 3.87f, theta = 500000.0f;
 
-    for (int rope = 0; rope <= 1; ++rope) {
-        for (int kv_mode = 0; kv_mode < 3; ++kv_mode) {
+    for (const QkShape& sh : shapes) {
+        const int M = sh.M, nq = sh.nq, nkv = sh.nkv, nblk = sh.nblk;
+        for (int rope = 0; rope <= 1; ++rope) {
+            for (int kv_mode = 0; kv_mode < 3; ++kv_mode) {
             const uint32_t kvdt = kv_mode == 0 ? RAD_BF16 : (kv_mode == 1 ? RAD_I8 : RAD_F8E4M3);
             const char* kvd_str = kv_mode == 0 ? "bf16"   : (kv_mode == 1 ? "i8"   : "f8e4m3");
             const int row_elems = kv_mode == 1 ? (2 * hd + 4) : (2 * hd);
@@ -454,8 +462,9 @@ void test_qk_norm_rope_kv(const RadKernelInfo* k) {
 
             HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dk)); HIP_CHECK(hipFree(dv));
             HIP_CHECK(hipFree(dpos)); HIP_CHECK(hipFree(dslot)); HIP_CHECK(hipFree(dkv));
-            std::printf("  [OK] muse_qk_norm_rope_kv rope=%d kv=%s chain_eq=1 ulp=(%d,%d)\n",
-                        rope, kvd_str, max_ulp_q, max_ulp_k);
+            std::printf("  [OK] muse_qk_norm_rope_kv M=%d nq=%d nkv=%d rope=%d kv=%s chain_eq=1 ulp=(%d,%d)\n",
+                        M, nq, nkv, rope, kvd_str, max_ulp_q, max_ulp_k);
+        }
         }
     }
 }
