@@ -910,7 +910,7 @@ struct Ds41GatherArgs {
 };
 
 __device__ __forceinline__ int4 ds41_gather_word(
-    const Ds41GatherArgs& G, const int* __restrict__ s_i, const float* __restrict__ s_w,
+    const Ds41GatherArgs& G, const int16_t* __restrict__ s_i, const float* __restrict__ s_w,
     const float* __restrict__ s_g, unsigned int row, unsigned int r_loc, unsigned int i0) {
     const unsigned int K = (unsigned int)G.top_k();
     float acc[8];
@@ -923,7 +923,7 @@ __device__ __forceinline__ int4 ds41_gather_word(
         int  ii[kU];
 #pragma unroll
         for (unsigned int u = 0u; u < kU; ++u) {
-            ii[u] = (j0 + u < K) ? s_i[r_loc * K + j0 + u] : -1;
+            ii[u] = (j0 + u < K) ? (int)s_i[r_loc * K + j0 + u] : -1;
             v[u]  = *reinterpret_cast<const int4*>(
                 G.ye + (size_t)(unsigned int)(ii[u] < 0 ? 0 : ii[u]) * (size_t)(unsigned int)G.ye_ld +
                 (size_t)i0);
@@ -959,16 +959,17 @@ __device__ __forceinline__ int4 ds41_gather_word(
 
 __device__ __forceinline__ void ds41_build_gather_lds(
     const Ds41GatherArgs& G, unsigned int row_lo, unsigned int nrow,
-    int* s_i, float* s_w, float* s_g) {
+    int16_t* s_i, float* s_w, float* s_g) {
+    static_assert(kMaxGatherSlot <= 32767, "gather slot index fits in int16_t");
     const unsigned int tid = threadIdx.x, nt = blockDim.x;
     const unsigned int K = (unsigned int)G.top_k();
-    for (unsigned int i = tid; i < nrow * K; i += nt) s_i[i] = -1;
+    for (unsigned int i = tid; i < nrow * K; i += nt) s_i[i] = (int16_t)-1;
     lds_barrier();
     const int lo = (int)(row_lo * K), hi = (int)((row_lo + nrow) * K);
     const unsigned int total_t = (unsigned int)G.T();
     for (unsigned int i = tid; i < total_t; i += nt) {
         const int f = G.sorted[i];
-        if (f >= lo && f < hi) s_i[f - lo] = (int)i;
+        if (f >= lo && f < hi) s_i[f - lo] = (int16_t)i;
     }
     const int is_ew32 = G.ew_f32();
     const size_t ewld = (size_t)(unsigned int)G.ew_ld();
@@ -1000,9 +1001,9 @@ __global__ __launch_bounds__(THR) void ds41_ar8_gather_mhc_pcn_wide_kernel(
     DS41_UNPACK_PCN_ST(pcn_st0, pcn_st1);
     extern __shared__ __attribute__((aligned(16))) uint16_t x_lds[];
     __shared__ Ds41PcnLds pcn_lds;
-    __shared__ int   s_i[kOneShotGatherRows * 32];
-    __shared__ float s_w[kOneShotGatherRows * 32];
-    __shared__ float s_g[kOneShotGatherRows];
+    __shared__ int16_t s_i[kOneShotGatherRows * 32];
+    __shared__ float   s_w[kOneShotGatherRows * 32];
+    __shared__ float   s_g[kOneShotGatherRows];
     __shared__ unsigned int s_seq, s_slot;
 
     const unsigned int b = blockIdx.x, nb = gridDim.x;
@@ -1070,10 +1071,15 @@ __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
     if constexpr (CH::on) r4d_chain_wait();
     DS41_UNPACK_M_N_NBT(m_n_nbt);
     constexpr uint32_t THR = 1024;
-    __shared__ Ds41PcnLds pcn_lds;
-    __shared__ int   s_i[kMaxGatherSlot];
-    __shared__ float s_w[kMaxGatherSlot];
-    __shared__ float s_g[64];
+    struct TailGatherLds {
+        int16_t s_i[kMaxGatherSlot];
+        float   s_w[kMaxGatherSlot];
+        float   s_g[64];
+    };
+    __shared__ union {
+        Ds41PcnLds    pcn;
+        TailGatherLds gather;
+    } smem;
     __shared__ unsigned int s_seq, s_slot;
 
     const unsigned int b = blockIdx.x, u_nbt = (unsigned int)nbt;
@@ -1081,6 +1087,9 @@ __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
     r4d_ar8_seq_take_nbt(ptab->seq_ctrs, R4D_AR8_MAX_BLOCKS, nbt, s_seq, s_slot);
 
     if (b < u_nbt) {
+        int16_t* const s_i = smem.gather.s_i;
+        float* const   s_w = smem.gather.s_w;
+        float* const   s_g = smem.gather.s_g;
         const unsigned int gate_word = r4d_ar8_link_word(gate, tid);
         const int drain = (int)(ar_ctrl & 0xfu), acq = (int)((ar_ctrl >> 4) & 0xfu),
                   pub = (int)((ar_ctrl >> 8) & 0xfu), rank = (int)((ar_ctrl >> 16) & 0xffu);
@@ -1182,7 +1191,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
                 out + (size_t)row * (size_t)(unsigned int)op,
                 pre + (size_t)row * (size_t)(unsigned int)pp, pst,
                 xc ? xc + (size_t)row * xc_ld : nullptr, w, y + (size_t)row * y_ld,
-                n, hc, eps, wadd, mult, pcn_lds);
+                n, hc, eps, wadd, mult, smem.pcn);
             if (row + ep < uM) __syncthreads();
         }
         __syncthreads();

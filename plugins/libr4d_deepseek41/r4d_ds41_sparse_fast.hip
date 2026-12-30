@@ -78,7 +78,7 @@ struct SpScoreArgs {
     const int*           keep;
     float*               sc;
     long qr, wr, wc, btr, btc, nblk, ps, cs, kr, kcs, sr, scs, row0;
-    int  nbt, S, M, Mv, C, ratio, cbs, slot, block, bshift;
+    int  nbt, S, M, Mv, C, ratio, cbs, slot, block, bshift, n_cb;
     float wscale;
 };
 
@@ -95,8 +95,11 @@ __global__ __launch_bounds__(256) void ds41_index_score_fp8_fast_kernel(SpScoreA
     const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
     const int e = (wave >> 2) * 32 + (int)(threadIdx.x & 31u);
     const int h0 = (wave & 3) * N;
-    const long j = (long)blockIdx.x * EPB + e;
-    const long m = (long)blockIdx.y;
+    const int flat = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int m_i = flat / a.n_cb;
+    const int cb  = flat - m_i * a.n_cb;
+    const long j = (long)cb * EPB + e;
+    const long m = (long)m_i;
     const bool row_live = m < a.Mv;
     long blk = -1;
     if (row_live && j < a.C) {
@@ -351,7 +354,10 @@ template <int NT, int REP, int STAGE, class CH>
 __global__ __launch_bounds__(NT) void ds41_topk_select_512_kernel(SpSplitArgs a) {
     if constexpr (CH::on) r4d_chain_wait();
     constexpr int U = kSpChunk / NT;
-    const unsigned m = blockIdx.y, t = threadIdx.x, c = blockIdx.x;
+    const unsigned flat = (unsigned)__builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const unsigned m = (STAGE == 1) ? (flat / (unsigned)a.nch) : flat;
+    const unsigned c = (STAGE == 1) ? (flat - m * (unsigned)a.nch) : 0u;
+    const unsigned t = threadIdx.x;
     const long off = ((long)m * a.nch + (long)c) * 512L;
     const long base = (long)c * (long)kSpChunk;
     __shared__ SpTopkHist<REP> s;
@@ -437,16 +443,20 @@ __device__ __forceinline__ void sp_find_digit(SpSelShared* s, int nbins) {
 }
 
 template <class Get>
-__device__ void sp_select(const Get& get, uint32_t n, uint32_t K, uint32_t* cache, SpSelShared* s) {
+__device__ void sp_select(const Get& get, uint32_t n, uint32_t K, bool use_reg, uint32_t (&rc)[2],
+                          SpSelShared* s) {
     const int t = (int)threadIdx.x;
     for (int i = t; i < 2048; i += kSpSelThr) s->hist[i] = 0u;
     if (t == 0) { s->need = K; s->prefix = 0u; s->all = 0u; }
     __syncthreads();
     {
-        uint32_t cur = ~0u, cnt = 0u;
-        for (uint32_t i = (uint32_t)t; i < n; i += kSpSelThr) {
+        uint32_t cur = ~0u, cnt = 0u, step = 0u;
+        for (uint32_t i = (uint32_t)t; i < n; i += kSpSelThr, ++step) {
             const uint32_t key = get(i);
-            if (cache) cache[i] = key;
+            if (use_reg) {
+                if (step == 0u) rc[0] = key;
+                else rc[1] = key;
+            }
             if (key) {
                 const uint32_t d = key >> 21;
                 if (d == cur) ++cnt;
@@ -474,9 +484,9 @@ __device__ void sp_select(const Get& get, uint32_t n, uint32_t K, uint32_t* cach
         __syncthreads();
         for (int i = t; i < 2048; i += kSpSelThr) s->hist[i] = 0u;
         __syncthreads();
-        uint32_t cur = ~0u, cnt = 0u;
-        for (uint32_t i = (uint32_t)t; i < n; i += kSpSelThr) {
-            const uint32_t key = cache ? cache[i] : get(i);
+        uint32_t cur = ~0u, cnt = 0u, step = 0u;
+        for (uint32_t i = (uint32_t)t; i < n; i += kSpSelThr, ++step) {
+            const uint32_t key = use_reg ? (step == 0u ? rc[0] : rc[1]) : get(i);
             if (key && (key >> hi) == prefix) {
                 const uint32_t d = (key >> shift) & mask;
                 if (d == cur) ++cnt;
@@ -498,14 +508,14 @@ __device__ void sp_select(const Get& get, uint32_t n, uint32_t K, uint32_t* cach
 }
 
 template <class Get, class Emit, class Finish>
-__device__ void sp_emit(const Get& get, uint32_t n, const uint32_t* cache, SpSelShared* s,
-                        const Emit& emit, const Finish& finish) {
+__device__ void sp_emit(const Get& get, uint32_t n, bool use_reg, const uint32_t (&rc)[2],
+                        SpSelShared* s, const Emit& emit, const Finish& finish) {
     const bool all = s->all != 0u;
     const uint32_t T = all ? 0u : s->prefix, need = all ? 0u : s->need;
-    uint32_t base_gt = 0u, base_eq = 0u;
-    for (uint32_t i0 = 0; i0 < n; i0 += kSpSelThr) {
+    uint32_t base_gt = 0u, base_eq = 0u, step = 0u;
+    for (uint32_t i0 = 0; i0 < n; i0 += kSpSelThr, ++step) {
         const uint32_t i = i0 + threadIdx.x;
-        const uint32_t key = i < n ? (cache ? cache[i] : get(i)) : 0u;
+        const uint32_t key = i < n ? (use_reg ? (step == 0u ? rc[0] : rc[1]) : get(i)) : 0u;
         const uint32_t gt = key > T ? 1u : 0u;
         const uint32_t eq = (T != 0u && key == T) ? 1u : 0u;
         uint32_t tot;
@@ -524,19 +534,20 @@ template <class CH>
 __global__ __launch_bounds__(kSpSelThr) void ds41_topk_single_kernel(SpTopkArgs a) {
     if constexpr (CH::on) r4d_chain_wait();
     __shared__ SpSelShared s;
-    __shared__ uint32_t cache[kSpCache];
+    static_assert(kSpCache == 2 * kSpSelThr, "thread-private 2-key register cache covers kSpCache");
     const uint32_t uM = a.M > 0 ? (uint32_t)a.M : 0u;
     for (uint32_t m = blockIdx.x; m < uM; m += gridDim.x) {
         const long ml = (long)m;
         const uint32_t n = (uint32_t)sp_topk_reach(a, ml);
         const SpTopkKey get{ a.sc + ml * a.sr, a.keep ? a.keep + ml * a.kr : nullptr,
                              a.scs, a.kcs, 0, a.block, a.bshift };
-        uint32_t* c = n <= (uint32_t)kSpCache ? cache : nullptr;
-        sp_select(get, n, (uint32_t)a.K, c, &s);
+        const bool use_reg = n <= (uint32_t)kSpCache;
+        uint32_t rc[2] = { 0u, 0u };
+        sp_select(get, n, (uint32_t)a.K, use_reg, rc, &s);
         int* srow = a.sel + ml * a.selr;
         const long selc = a.selc;
         const int K = a.K;
-        sp_emit(get, n, c, &s,
+        sp_emit(get, n, use_reg, rc, &s,
                 [&](uint32_t i, bool take, uint32_t out) { if (take) srow[(long)out * selc] = (int)i; },
                 [&](uint32_t tot) {
                     for (long t = (long)tot + (long)threadIdx.x; t < K; t += kSpSelThr)
@@ -557,11 +568,12 @@ __global__ __launch_bounds__(kSpSelThr) void ds41_topk_split2_kernel(SpSplitArgs
         const unsigned long long* cr = a.cand + ml * (long)a.nch * (long)a.t.K;
         const uint32_t n = (uint32_t)a.nch * (uint32_t)a.t.K;
         const SpCandKey get{ cr, a.cnt + ml * a.nch, (uint32_t)a.t.K };
-        sp_select(get, n, (uint32_t)a.t.K, nullptr, &s);
+        uint32_t rc[2] = { 0u, 0u };
+        sp_select(get, n, (uint32_t)a.t.K, false, rc, &s);
         int* srow = a.t.sel + ml * a.t.selr;
         const long selc = a.t.selc;
         const int K = a.t.K;
-        sp_emit(get, n, nullptr, &s,
+        sp_emit(get, n, false, rc, &s,
                 [&](uint32_t i, bool take, uint32_t out) {
                     if (take) srow[(long)out * selc] = (int)(uint32_t)(cr[i] & 0xffffffffull);
                 },
@@ -679,9 +691,12 @@ extern "C" int r4d_rad_ds41_index_score_fp8(const RadArgs* a, RadStream stream) 
         if ((1LL << sh) == (long long)s.block) s.bshift = sh;
     s.wscale = wscale;
 
-    const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);
+    const int n_cb = (s.C + 63) / 64;
+    const long long grid_blocks = (long long)n_cb * (long long)s.M;
+    if (grid_blocks <= 0 || grid_blocks > INT_MAX) return R4D_NO(RAD_E_SHAPE);
+    s.n_cb = n_cb;
+    const dim3 grid((unsigned)grid_blocks);
     constexpr unsigned lds = 32u * 64u * (unsigned)sizeof(float);
-    const long long grid_blocks = (long long)grid.x * (long long)grid.y;
     /* 256 threads = 8 waves/block -> <= 48 blocks stays within 384-wave chain_room() budget
      * (lifted when RADIANCE_CHAIN_UNBOUNDED=1). */
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(s.M) &&
@@ -754,7 +769,7 @@ extern "C" int r4d_rad_ds41_index_topk_512(const RadArgs* a, RadStream stream) {
     if (t.C > 2048 && t.C <= kSpChunk) {
         SpSplitArgs sp{ t, nullptr, nullptr, 1, kSpChunk };
         return R4D_CH_EMIT(chain_1s, stream, (ds41_topk_select_512_kernel<1024, 4, 0, CH>),
-                           dim3(1, (unsigned)t.M), dim3(1024), 0, sp);
+                           dim3((unsigned)t.M), dim3(1024), 0, sp);
     }
 
     const int64_t need = sp_topk_split_bytes(t.M, t.C, t.K);
@@ -765,13 +780,15 @@ extern "C" int r4d_rad_ds41_index_topk_512(const RadArgs* a, RadStream stream) {
         sp.nch   = (t.C + kSpChunk - 1) / kSpChunk;
         sp.cand  = (unsigned long long*)a->scratch;
         sp.cnt   = (int*)((unsigned char*)a->scratch + (int64_t)t.M * sp.nch * t.K * 8);
+        const long long g1_blocks = (long long)sp.nch * (long long)t.M;
+        if (g1_blocks <= 0 || g1_blocks > INT_MAX) return R4D_NO(RAD_E_SHAPE);
         const bool chain_2s = want_chain && (unb || ((long long)(sp.nch + 1) * (long long)t.M <= 12LL));
-        const dim3 g1((unsigned)sp.nch, (unsigned)t.M);
+        const dim3 g1((unsigned)g1_blocks);
         const int rc = R4D_CH_EMIT(chain_2s, stream, (ds41_topk_select_512_kernel<1024, 4, 1, CH>),
                                    g1, dim3(1024), 0, sp);
         if (rc != RAD_OK) return rc;
         if (sp.nch <= 16) {
-            const dim3 g2(1u, (unsigned)t.M);
+            const dim3 g2((unsigned)t.M);
             return R4D_CH_EMIT(chain_2s, stream, (ds41_topk_select_512_kernel<1024, 4, 2, CH>),
                                g2, dim3(1024), 0, sp);
         }

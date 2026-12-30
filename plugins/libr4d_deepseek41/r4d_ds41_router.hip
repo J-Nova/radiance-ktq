@@ -310,13 +310,15 @@ __device__ __forceinline__ unsigned long long rs_wave_max_u64(unsigned long long
 template <uint32_t NW>
 struct RsScatterLds {
     static constexpr uint32_t kTiles = (kRsMaxExpert + NW * kRsWave - 1u) / (NW * kRsWave);
+    static_assert(kRsMaxExpert <= 32767u && kRsScatterSmall <= 65535u,
+                  "scatter LDS indices fit in 16 bits");
     float    bias[kRsMaxExpert];
-    int32_t  e[kRsScatterSmall];
-    int32_t  tk[kRsScatterSmall];
-    int32_t  run[kRsScatterSmall];
     int32_t  cnt[kRsMaxExpert + 1];
-    int32_t  off[kRsMaxExpert + 1];
     int32_t  wt[kTiles][NW];
+    int16_t  e[kRsScatterSmall];
+    uint16_t tk[kRsScatterSmall];
+    uint16_t run[kRsScatterSmall];
+    uint16_t off[kRsMaxExpert + 1];
     uint16_t pe[kRsMaxProtect];
 };
 
@@ -326,8 +328,8 @@ __device__ __forceinline__ void rs_scatter_place(
     uint32_t T, uint32_t n_local, RsScatterLds<NW>& sl, int32_t* __restrict__ inv) {
     const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
     for (uint32_t i = tid; i < T; i += blockDim.x) {
-        const int32_t e = sl.e[i];
-        if (e >= 0) sl.tk[i] = atomicAdd(&sl.cnt[e], 1);
+        const int32_t e = (int32_t)sl.e[i];
+        if (e >= 0) sl.tk[i] = (uint16_t)atomicAdd(&sl.cnt[e], 1);
     }
     __syncthreads();
 
@@ -347,7 +349,7 @@ __device__ __forceinline__ void rs_scatter_place(
         }
         if (e < n_local) {
             const int32_t o = carry + below + x - v;
-            sl.off[e] = o;
+            sl.off[e] = (uint16_t)o;
             off[e]    = o;
             cnt[e]    = v;
         }
@@ -358,19 +360,19 @@ __device__ __forceinline__ void rs_scatter_place(
 
     for (uint32_t i = (uint32_t)carry + tid; i < T; i += blockDim.x) sorted[i] = -1;
     for (uint32_t i = tid; i < T; i += blockDim.x) {
-        const int32_t e = sl.e[i];
-        if (e >= 0) sl.run[sl.off[e] + sl.tk[i]] = (int32_t)i;
+        const int32_t e = (int32_t)sl.e[i];
+        if (e >= 0) sl.run[(int32_t)sl.off[e] + (int32_t)sl.tk[i]] = (uint16_t)i;
     }
     __syncthreads();
     for (uint32_t i = tid; i < T; i += blockDim.x) {
-        const int32_t e = sl.e[i];
+        const int32_t e = (int32_t)sl.e[i];
         if (e < 0) {
             if constexpr (INV) inv[i] = -1;
             continue;
         }
-        const int32_t o = sl.off[e], n = sl.cnt[e];
+        const int32_t o = (int32_t)sl.off[e], n = sl.cnt[e];
         int32_t rank = 0;
-        for (int32_t k = 0; k < n; ++k) rank += sl.run[o + k] < (int32_t)i;
+        for (int32_t k = 0; k < n; ++k) rank += (int32_t)sl.run[o + k] < (int32_t)i;
         sorted[o + rank] = (int32_t)i;
         if constexpr (INV) inv[i] = o + rank;
     }
@@ -488,8 +490,8 @@ __global__ __launch_bounds__(NW * kRsWave) void ds41_router_scored_scatter_kerne
             ids[(long)r * ip + lane] = e;
             weights[(long)r * wp + lane] = chosen * mult;
             const int loc = e - base;
-            sl.e[r * k + (int)lane] =
-                (loc >= 0 && loc < n_local) ? rs_sort_place_lds(loc, (uint32_t)n_local, pn, sl.pe) : -1;
+            sl.e[r * k + (int)lane] = (int16_t)(
+                (loc >= 0 && loc < n_local) ? rs_sort_place_lds(loc, (uint32_t)n_local, pn, sl.pe) : -1);
         }
         if (gate && lane == 0u) gate[(long)r * gp] = 0x3f80u; /* bf16 1.0f */
     }
