@@ -189,7 +189,7 @@ struct AttnArgs {
     float*               part;                             /* split-KV partials, or null */
     int*                 tinfo;                            /* [tile] = (first row, positions) */
     float qscale;                                          /* softmax scale * log2(e) */
-    int   max_blocks, n_blocks, n_seq, q_len, tps, kv_heads, causal, window, n_split;
+    int   max_blocks, n_blocks, n_seq, q_len, tps, kv_heads, causal, window, n_split, n_tiles;
 };
 
 /* Tile `tile` of a ragged batch: its sequence and which BQ-position slice of that sequence's query
@@ -231,6 +231,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
     }
     s_out = s_res[0];
     lt_out = s_res[1];
+    ::lds_barrier();
 }
 
 /* ------------------------------------------------------------------ the attention kernel */
@@ -254,17 +255,28 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                   "tile must split over threads");
     static_assert(BK == 32 || BK == 16, "the reduce-scatter is written for 16 or 32 keys");
 
-    __shared__ uint4 s_kv[NPT * kThreads];
-    __shared__ int s_scan[kWaves];
-    __shared__ int s_res[2];
+    struct FindLds {
+        int scan[kWaves];
+        int res[2];
+    };
+    static_assert(sizeof(FindLds) <= sizeof(uint4) * NPT * kThreads, "find_tile fits in s_kv");
+    __shared__ union {
+        uint4 kv[NPT * kThreads];
+        FindLds find;
+    } smem;
+    uint4* const s_kv = smem.kv;
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int tile = (int)blockIdx.x, kh = (int)blockIdx.y, z = (int)blockIdx.z;
+    const int flat = (int)__builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int tk = flat / A.n_tiles;
+    const int tile = flat - tk * A.n_tiles;
+    const int z = tk / A.kv_heads;
+    const int kh = tk - z * A.kv_heads;
 
     /* ---- which sequence, and which slice of its query */
     int s = -1, lt = 0;
     if (A.cu) {
-        find_tile<BQ>(A.cu, A.n_seq, tile, s_scan, s_res, s, lt);
+        find_tile<BQ>(A.cu, A.n_seq, tile, smem.find.scan, smem.find.res, s, lt);
     } else {
         s = tile / A.tps;
         lt = tile - s * A.tps;
@@ -570,21 +582,30 @@ __global__ __launch_bounds__(WThreadsForGqa<GQA>::value) void attn_wmma_kernel(A
     static_assert(R % GQA == 0 && NS * G::RG == kWWaves, "rows must split over heads and waves");
     static_assert(KS % 16 == 0 && VS % 16 == 0, "16-byte LDS rows");
 
-    __shared__ uint4 s_k[16 * KS / 16];
+    struct WFindLds {
+        int scan[kWWaves];
+        int res[2];
+    };
+    static_assert(sizeof(WFindLds) <= sizeof(uint4) * (16 * KS / 16), "find_tile fits in s_k");
+    __shared__ union {
+        uint4 k[16 * KS / 16];
+        WFindLds find;
+    } sk_smem;
+    uint4* const s_k = sk_smem.k;
     __shared__ uint4 s_vt[HD * VS / 16];
     __shared__ float4 s_x[NS > 1 ? (kWWaves * 32 * 2) : 1];
     __shared__ unsigned s_sc[KV8 == 2 ? 16 : 1];  /* a key's scales: K's f16 low, V's high */
-    __shared__ int s_scan[kWWaves];
-    __shared__ int s_res[2];
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int rg = wave / NS, sl = wave - rg * NS;
-    const int tile = (int)blockIdx.x, kh = (int)blockIdx.y;
+    const int flat = (int)__builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int kh = flat / A.n_tiles;
+    const int tile = flat - kh * A.n_tiles;
 
     /* ---- which sequence, and which slice of its query: as the scalar kernel, at this BQ */
     int s = -1, lt = 0;
     if (A.cu) {
-        find_tile<BQ, kWThreads>(A.cu, A.n_seq, tile, s_scan, s_res, s, lt);
+        find_tile<BQ, kWThreads>(A.cu, A.n_seq, tile, sk_smem.find.scan, sk_smem.find.res, s, lt);
     } else {
         s = tile / A.tps;
         lt = tile - s * A.tps;
@@ -893,7 +914,9 @@ template <int HD, int GQA>
 __device__ __forceinline__ void merge_body(AttnArgs A) {
     constexpr int R = RowsG<HD, GQA>::R, NC = HD / 128;
     static_assert(kMaxSplit <= 64, "two splits a lane");
-    const int tile = (int)blockIdx.x, kh = (int)blockIdx.y;
+    const int flat = (int)__builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int kh = flat / A.n_tiles;
+    const int tile = flat - kh * A.n_tiles;
     const int lane = lane_id(), wave = (int)(threadIdx.x >> 5);
     const int tok0 = A.tinfo[2 * tile], npos = A.tinfo[2 * tile + 1];
     const int ns = A.n_split;
@@ -1154,7 +1177,7 @@ static int launch_attn(const RadArgs* a, RadStream stream) {
                 ntw = b1 < b2 ? b1 : b2;
             }
             if (ntw <= 0) return RAD_OK;
-            if (ntw > 0x7fffffff) return RAD_E_SHAPE;
+            if (ntw > 0x7fffffff || (uint64_t)ntw * (uint64_t)kvh > 0x7fffffffULL) return RAD_E_SHAPE;
             AttnArgs W{};
             W.q = (const uint16_t*)q->data;           W.q_rs = q_rs;  W.q_hs = q_hs;
             W.kv = (const unsigned char*)kv->data;    W.kv_sb = kv->stride[0];  W.kv_sh = kv->stride[1];
@@ -1175,7 +1198,8 @@ static int launch_attn(const RadArgs* a, RadStream stream) {
             W.causal = (int)causal;
             W.window = (int)window;
             W.n_split = 1;
-            R4D_KLAUNCH(R4D_KNAME(attn_wmma_kernel<HD, GQA, KV8>), dim3((unsigned)ntw, (unsigned)kvh, 1u),
+            W.n_tiles = (int)ntw;
+            R4D_KLAUNCH(R4D_KNAME(attn_wmma_kernel<HD, GQA, KV8>), dim3((unsigned)(ntw * kvh)),
                        dim3(WGeo<HD, GQA>::kWThreads), (hipStream_t)stream, W);
             return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
         }
@@ -1196,6 +1220,7 @@ static int launch_attn(const RadArgs* a, RadStream stream) {
                        !rad_ptr_aligned(a->scratch, 16)))
             ns = 1;   /* never wrong, only slower: the unsplit kernel writes the rows itself */
     }
+    if ((uint64_t)nt * (uint64_t)kvh * (uint64_t)ns > 0x7fffffffULL) return RAD_E_SHAPE;
     AttnArgs A{};
     A.q = (const uint16_t*)q->data;           A.q_rs = q_rs;  A.q_hs = q_hs;
     A.kv = (const unsigned char*)kv->data;    A.kv_sb = kv->stride[0];  A.kv_sh = kv->stride[1];
@@ -1218,22 +1243,25 @@ static int launch_attn(const RadArgs* a, RadStream stream) {
     A.causal = (int)causal;
     A.window = (int)window;
     A.n_split = (int)ns;
+    A.n_tiles = (int)nt;
 
     hipStream_t s = (hipStream_t)stream;
     /* Chained forms at decode/short-verify heights (<= kR4dChainMaxRows). */
     const bool chain = rad_args_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
+    const unsigned attn_grid = (unsigned)(nt * kvh * ns);
     if (chain)
         R4D_KLAUNCH(R4D_KNAME(r4dchain_attn_window<HD, GQA, KV8>),
-                   dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
+                   dim3(attn_grid), dim3(kThreads), s, A);
     else
         R4D_KLAUNCH(R4D_KNAME(attn_kernel<HD, GQA, KV8>),
-                   dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
+                   dim3(attn_grid), dim3(kThreads), s, A);
     if (ns > 1) {
+        const unsigned merge_grid = (unsigned)(nt * kvh);
         if (chain)
-            R4D_KLAUNCH(R4D_KNAME(r4dchain_merge_window<HD, GQA>), dim3((unsigned)nt, (unsigned)kvh),
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_merge_window<HD, GQA>), dim3(merge_grid),
                        dim3(kThreads), s, A);
         else
-            R4D_KLAUNCH(R4D_KNAME(merge_kernel<HD, GQA>), dim3((unsigned)nt, (unsigned)kvh),
+            R4D_KLAUNCH(R4D_KNAME(merge_kernel<HD, GQA>), dim3(merge_grid),
                        dim3(kThreads), s, A);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
