@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "hardware_baseline": "AMD Radeon AI PRO R9700 32 GiB (gfx1201)",
+  "power_cap_w": 230,
+  "prefill_mode": "off (lossless f16)",
+  "presets": {
+    "museglimmer-1.5-30b-m545-tp2": {
+      "display_name": "Muse Glimmer 1.5 30B v2.3 m545 (TP2)",
+      "model_id": "muse-glimmer-1.5-30b-ktq-v1-m545-dflash2",
+      "container": "muse-glimmer-1.5-30b-ktq-v1-m545-dflash2.rad",
+      "expected_codebook": "cub",
+      "expected_sha256": "fc05fe6fcc8671c89c877642772e72cae9f62eb4115e0c9e1bbdc7e04b494ffc",
+      "tp": 2,
+      "tp_wire": "exact",
+      "kv_cache_dtype": "i8",
+      "max_model_len": 1048576,
+      "mandatory": true,
+      "serve_yaml": "museglimmer-1.5-30b-m545-tp2.yaml",
+      "bb_config": "bb-t1-p95-k64.json"
+    },
+    "museglimmer-1.5-30b-m545-tp1": {
+      "display_name": "Muse Glimmer 1.5 30B v2.3 m545 (TP1)",
+      "model_id": "muse-glimmer-1.5-30b-ktq-v1-m545-dflash2",
+      "container": "muse-glimmer-1.5-30b-ktq-v1-m545-dflash2.rad",
+      "expected_codebook": "cub",
+      "expected_sha256": "fc05fe6fcc8671c89c877642772e72cae9f62eb4115e0c9e1bbdc7e04b494ffc",
+      "tp": 1,
+      "tp_wire": "none",
+      "kv_cache_dtype": "i8",
+      "max_model_len": 262144,
+      "mandatory": true,
+      "serve_yaml": "museglimmer-1.5-30b-m545-tp1.yaml",
+      "bb_config": "bb-t1-p95-k64.json"
+    },
+    "nemochonk-nano-95b-m382-tp2": {
+      "display_name": "NemoChonk-Nano 95B m382 (TP2)",
+      "model_id": "nemochonk-nano-95b-a7b-preview-ktq-v1-m382",
+      "container": "nemochonk-nano-95b-a7b-preview-ktq-v1-m382.rad",
+      "expected_codebook": "heph+iq8r",
+      "expected_sha256": "",
+      "tp": 2,
+      "tp_wire": "exact",
+      "kv_cache_dtype": "fp8",
+      "max_model_len": 1048576,
+      "mandatory": true,
+      "serve_yaml": "nemochonk-nano-95b-m382-tp2.yaml",
+      "bb_config": "bb-t1-p100-knull.json"
+    },
+    "gemma4-31b-m575-tp2": {
+      "display_name": "Gemma 4 31B m575 (TP2)",
+      "model_id": "gemma4-31b-ktq-v1-m575",
+      "container": "gemma4-31b-ktq-v1-m575.rad",
+      "expected_codebook": "cub",
+      "expected_sha256": "",
+      "tp": 2,
+      "tp_wire": "exact",
+      "kv_cache_dtype": "i8",
+      "max_model_len": 262144,
+      "mandatory": true,
+      "serve_yaml": "gemma4-31b-m575-tp2.yaml",
+      "bb_config": "bb-t1-p95-k64.json"
+    },
+    "gemma4-31b-m575-tp1": {
+      "display_name": "Gemma 4 31B m575 (TP1)",
+      "model_id": "gemma4-31b-ktq-v1-m575",
+      "container": "gemma4-31b-ktq-v1-m575.rad",
+      "expected_codebook": "cub",
+      "expected_sha256": "",
+      "tp": 1,
+      "tp_wire": "none",
+      "kv_cache_dtype": "i8",
+      "max_model_len": 131072,
+      "mandatory": true,
+      "serve_yaml": "gemma4-31b-m575-tp1.yaml",
+      "bb_config": "bb-t1-p95-k64.json"
+    },
+    "qwen4-35b-a3b-m575-tp2": {
+      "display_name": "Qwen4-35B-A3B m575 (TP2)",
+      "model_id": "qwen4-35b-a3b-ktq-v1-m575",
+      "container": "qwen4-35b-a3b-ktq-v1-m575-bf16lite-mtp.rad",
+      "expected_codebook": "mad",
+      "expected_sha256": "",
+      "tp": 2,
+      "tp_wire": "exact",
+      "kv_cache_dtype": "i8",
+      "max_model_len": 262144,
+      "mandatory": false,
+      "serve_yaml": "qwen4-35b-a3b-m575-tp2.yaml",
+      "bb_config": "bb-t1-p95-k64.json"
+    }
+  }
+}

@@ -1563,9 +1563,9 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                         groups.size(), c.expert_ggml ? "GGUF-block" : "plain bf16");
                 return RAD_E_UNSUPPORTED;
             }
-            /* The plain sigmoid router's rows and bias take the order below; HEPH layers alone ask. */
-            const bool own_sigmoid = c.expert_heph && c.sigmoid_router && c.n_group <= 1 &&
-                                     !src.router_bias_vl && ne == c.n_expert_all;
+            /* The plain sigmoid router's rows and bias take the order below; HEPH and KTQ layers ask. */
+            const bool own_sigmoid = (c.expert_heph || c.expert_ktqi) && c.sigmoid_router &&
+                                     c.n_group <= 1 && !src.router_bias_vl && ne == c.n_expert_all;
             if ((c.ext_router || c.sigmoid_router) && !own_sigmoid) {
                 fprintf(stderr, "radiance: layer %d's experts are at %zu rates, which needs its router "
                                 "read in that order; this layer's router is declared by the "
@@ -1700,7 +1700,10 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, gr_stem, rc, wire, rs));
         if (c.no_router_row_split) glm_router.split.min_rows = 0;
         w_router = glm_router.projection;
-        if (c.expert_heph && !label_ids.empty()) {
+        if ((c.expert_heph || c.expert_ktqi) && !label_ids.empty()) {
+            if ((int64_t)label_ids.size() != c.n_expert_all) return RAD_E_INVAL;
+            for (const int32_t id : label_ids)
+                if (id < 0 || id >= (int32_t)c.n_expert_all) return RAD_E_INVAL;
             RAD_ARCH_TRY(rad_weight_row_order(b, w_router, label_ids.data(), c.n_expert_all));
             if (glm_router.correction)
                 RAD_ARCH_TRY(rad_weight_row_order(b, glm_router.correction, label_ids.data(),
