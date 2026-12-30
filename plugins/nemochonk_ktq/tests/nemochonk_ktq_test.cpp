@@ -8211,12 +8211,12 @@ void test_issue752_sdsa_lane1_concurrent_and_mixed_quant() {
         RadBuilder b{};
         NanoMetaFixture::fill_encs(b, 128, false);
         /* Override default ffn_latent_in.weight to cub (all GDP+MoE layers), while pinning
-         * SDSA+MoE block (layer 5 mixer '*', layer 6 MoE 'E' in Nano) back to rotated INT8. */
-        const RadEncoding i8_g128 = mk_i8_fwht(128);
+         * SDSA+MoE block (sublayer 4 mixer '*', sublayer 5 MoE 'E' in pat="M-ME*EMEM-M")
+         * back to rotated INT8 before the generic substring entry. */
+        const RadEncoding i8_g128 = mk_iq8r(128);
         for (auto& kv : b.encs)
             if (kv.first == "ffn_latent_in.weight") kv.second = cub_fc1;
-        b.encs.push_back({ "blk.6.ffn_latent_in.weight", i8_g128 });
-        b.encs.push_back({ "model.layers.6.routed_expert_down_proj.weight", i8_g128 });
+        b.encs.insert(b.encs.begin(), { "blk.4.ffn_latent_in.weight", i8_g128 });
 
         RadBuildCtx ctx{};
         ctx.world_size = 2;
