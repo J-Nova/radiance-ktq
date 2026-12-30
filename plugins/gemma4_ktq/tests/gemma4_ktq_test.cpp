@@ -2451,6 +2451,45 @@ void test_g4_rope_table_and_shared_suh() {
         gemma4_ktq::step(&c, &bt);
         assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
     }
+
+    /* 3. Per-layer ktq.shared_suh.blk.<L>.attn_qkv=1 and blk.<L>.ffn_gate_up.weight=1 shrink
+     * max_e_planes to 1 (strictly reducing MoE nt_prep and aq_xb widths). */
+    {
+        fill_moe_container(40, 42, 26, kMoeWidth, kMoeExperts, 2);
+        MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
+        std::vector<std::string> skeys;
+        skeys.reserve(2 * (size_t)kMoeLayers);
+        for (int l = 0; l < kMoeLayers; ++l) {
+            skeys.push_back("ktq.shared_suh.blk." + std::to_string(l) + ".attn_qkv");
+            skeys.push_back("ktq.shared_suh.blk." + std::to_string(l) + ".ffn_gate_up.weight");
+        }
+        mm.keys.push_back("ktq.act.*");
+        mm.vals.push_back("a8g128");
+        for (const std::string& sk : skeys) {
+            mm.keys.push_back(sk.c_str());
+            mm.vals.push_back("1");
+        }
+        mm.m.n_kv = (int)mm.keys.size();
+        mm.m.kv_key = mm.keys.data();
+        mm.m.kv_val = mm.vals.data();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 512;
+        std::string err;
+        assert(declare_moe(b, mm, ctx, &err) == RAD_OK);
+        const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+        for (const auto& lay : gm.layers) {
+            assert(lay.attn.aq_qkv.op != 0 && lay.attn.aq_qkv.planes == 1 && lay.attn.aq_qkv.shared_suh);
+            assert(lay.moe.ln_gu.xw.w_suh1 == 0);
+            assert(lay.moe.aq_gu.op != 0 && lay.moe.aq_gu.planes == 1);
+        }
+        const int64_t qd_max = k26.heads * k26.hd_g;
+        assert(gm.nt_prep.width == rad::ktq::ktq_nt_prep_row_width({ { k26.embd, 1 } }));
+        assert(gm.nt_prep.width < rad::ktq::ktq_nt_prep_row_width({ { k26.embd, 2 } }));
+        assert(gm.aq.width_xb == rad::ktq::ktq_aq_xb_row_width({ { k26.embd, 1 }, { k26.ff, 1 } }));
+        assert(gm.aq.width_xb < rad::ktq::ktq_aq_xb_row_width({ { k26.embd, 2 }, { k26.ff, 1 } }));
+        assert(gm.aq.width == rad::ktq::ktq_aq_row_width({ { k26.embd, 1 }, { k26.ff, 1 }, { qd_max, 1 } }));
+    }
     printf("  -> OK\n");
 }
 

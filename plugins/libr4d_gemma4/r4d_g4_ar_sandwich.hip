@@ -254,11 +254,13 @@ int g4_build_inst(G4ArInst* in, long long group, int world, int rank,
         if (host) {
             in->my_scratch = g4_host_alloc(scratch_bytes);
             in->my_flags   = g4_host_alloc(flag_bytes);
-            if (world == 2) in->my_stage = g4_ipc_alloc(scratch_bytes, 0);
         } else {
             in->my_scratch = g4_ipc_alloc(scratch_bytes, 1);
             in->my_flags   = g4_ipc_alloc(flag_bytes, 1);
         }
+        /* Coarse-grained MALL-cached mirror for TP2 (avoids re-reading uncached fine-grained
+         * my_scratch or pinned host mailbox after the checksum pass). */
+        if (world == 2) in->my_stage = g4_ipc_alloc(scratch_bytes, 0);
         in->my_seq   = g4_ipc_alloc(g4_seq_words(in->max_blocks) * 4L, 0);
         in->gate_ctr = in->my_seq + 2L * (long)in->max_blocks * 4L;
     } catch (const std::exception& e) {
@@ -400,7 +402,7 @@ struct G4Ar2Args {
     uint32_t      sc_f32;
     uint32_t      slot_stride16;
     uint32_t      nbw;
-    uint32_t      _pad0;
+    uint32_t      host;
     float         eps;
     float         wadd;
 };
@@ -531,8 +533,9 @@ __device__ __forceinline__ void g4_rot_epilogue(
         const uint2 vx = *reinterpret_cast<const uint2*>(nr + off);
         float gg[4];
         if constexpr (WF32) {
-            const float* const gp = reinterpret_cast<const float*>(w) + off;
-            gg[0] = gp[0]; gg[1] = gp[1]; gg[2] = gp[2]; gg[3] = gp[3];
+            const float4 gp = *reinterpret_cast<const float4*>(
+                reinterpret_cast<const float*>(w) + off);
+            gg[0] = gp.x; gg[1] = gp.y; gg[2] = gp.z; gg[3] = gp.w;
         } else {
             const uint2 g2 = *reinterpret_cast<const uint2*>(
                 reinterpret_cast<const uint16_t*>(w) + off);
@@ -787,20 +790,34 @@ __device__ __forceinline__ void g4_ar2_sandwich_body(G4Ar2Args A) {
                     const uint32_t q = tid + it * THR;
                     if (q < wpr) {
                         const uint32_t k = wstart + q;
-                        const int4 v = r4d_archk_keep(&ms[k], md);
+                        const int4 v = ms[k];
                         v_peer[it] = *reinterpret_cast<const uint4*>(&v);
                         hh += r4d_archk_u4(v, 4u * k);
                     }
                 }
             });
     } else {
-        r4d_ar_word_handshake(
+        r4d_ar_word_handshake_prefetch(
             A.peer_flags, A.my_flags, A.nbw, slot, b, sq,
             [&](unsigned int& hh) {
                 for (uint32_t k = wstart + tid; k < wend; k += THR) {
                     const int4 v = x4[k];
                     ps[k] = v;
                     hh += r4d_archk_u4(v, 4u * k);
+                }
+            },
+            [&]() {
+                if constexpr (RES) {
+                    /* Touch one 128 B cache line per 64 bf16 elements of A.res during PCIe wait. */
+                    const uint32_t lpr = (A.n + 63u) >> 6;
+                    uint32_t pf = 0u;
+                    for (uint32_t r = r0; r < r1; ++r) {
+                        const uint16_t* const rr = A.res + (size_t)r * A.r_ld;
+                        for (uint32_t cl = tid; cl < lpr; cl += THR) {
+                            pf ^= (uint32_t)rr[cl << 6];
+                        }
+                    }
+                    asm volatile("" : : "v"(pf) : "memory");
                 }
             },
             [&](unsigned int& hh) {
@@ -811,7 +828,7 @@ __device__ __forceinline__ void g4_ar2_sandwich_body(G4Ar2Args A) {
             });
     }
 
-    if (md) {
+    if (!single_reg && md) {
         __threadfence_block();
         __syncthreads();
     }
@@ -930,7 +947,7 @@ __global__ __launch_bounds__(THR) void g4_ar2_sandwich_kernel(G4Ar2Args A) {
         if (__builtin_expect(r4d_z_ != 0u, 0)) return;
     }
 #endif
-    if (!A.stage && threadIdx.x == 0u)
+    if (!A.host && threadIdx.x == 0u)
         __hip_atomic_store(&A.peer_flags[3u * A.nbw], 1u, __ATOMIC_RELAXED,
                            __HIP_MEMORY_SCOPE_SYSTEM);
     if constexpr (CH::on) r4d_chain_wait();
@@ -1261,6 +1278,7 @@ int launch_g4_ar_common(const RadArgs* a, RadStream stream, bool quant_i8, bool 
             ka.sc_f32        = scf;
             ka.slot_stride16 = (uint32_t)in->slot16;
             ka.nbw           = (uint32_t)in->max_blocks;
+            ka.host          = (uint32_t)in->host;
             ka.eps           = eps;
             ka.wadd          = wadd;
 
