@@ -198,6 +198,46 @@ void nemo_ple_conv_w4_bf16_kernel(
                 const uint2 v = pc_pack4(ob);
                 *(pc_gu2)yt = pc_u32x2{ v.x, v.y };
             };
+#if defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+            /* Keep one wave-uniform SGPR tile base per tensor and step a 32-bit VGPR byte offset
+             * across the 128-row tile (<= 128 * ld * 2 B << 4 GiB, verified in the launcher),
+             * avoiding both multi-row SGPR base spills and 64-bit VGPR pointer carries. */
+            const uint8_t* x_tile = (const uint8_t*)(x + (size_t)(bos + t0) * xld);
+            const uint8_t* r_tile = HAS_RESID ? (const uint8_t*)(resid + (size_t)(bos + t0) * rld) : nullptr;
+            uint8_t*       y_tile = (uint8_t*)(y + (size_t)(bos + t0) * yld);
+            const uint32_t x_step = xld * 2u, r_step = rld * 2u, y_step = yld * 2u;
+            uint32_t x_voff = c4 * 2u, r_voff = c4 * 2u, y_voff = c4 * 2u;
+            auto rows = [&](auto CNT) {
+                constexpr int cnt = decltype(CNT)::value;
+                uint2 xv[cnt], rb[cnt];
+#pragma unroll
+                for (int i = 0; i < cnt; ++i) {
+                    uint32_t xv_i = x_voff + (uint32_t)i * x_step;
+                    asm volatile("" : "+v"(xv_i));
+                    const auto* xp_i = (const __attribute__((address_space(1))) pc_u32x2*)(x_tile + xv_i);
+                    pc_u32x2 u;
+                    if constexpr (ONCE) u = PC_LOAD_ONCE(xp_i);
+                    else                u = *xp_i;
+                    xv[i] = make_uint2(u[0], u[1]);
+                    rb[i] = make_uint2(0u, 0u);
+                    if constexpr (HAS_RESID) {
+                        uint32_t rv_i = r_voff + (uint32_t)i * r_step;
+                        asm volatile("" : "+v"(rv_i));
+                        const pc_u32x2 r = *(const __attribute__((address_space(1))) pc_u32x2*)(r_tile + rv_i);
+                        rb[i] = make_uint2(r[0], r[1]);
+                    }
+                }
+                x_voff += (uint32_t)cnt * x_step;
+                if constexpr (HAS_RESID) r_voff += (uint32_t)cnt * r_step;
+#pragma unroll
+                for (int i = 0; i < cnt; ++i) {
+                    uint32_t yv_i = y_voff + (uint32_t)i * y_step;
+                    asm volatile("" : "+v"(yv_i));
+                    row((__attribute__((address_space(1))) uint16_t*)(y_tile + yv_i), xv[i], rb[i]);
+                }
+                y_voff += (uint32_t)cnt * y_step;
+            };
+#else
             /* pointers that walk from row to row: offsets by t would take more scalar registers than there are */
             r4d_gu16 xp = (r4d_gu16)(xc + (size_t)t0 * xld), rp = (r4d_gu16)(HAS_RESID ? rc + (size_t)t0 * rld : nullptr);
             __attribute__((address_space(1))) uint16_t* yp = (__attribute__((address_space(1))) uint16_t*)(yc + (size_t)t0 * yld);
@@ -215,6 +255,7 @@ void nemo_ple_conv_w4_bf16_kernel(
 #pragma unroll
                 for (int i = 0; i < cnt; ++i) { row(yp, xv[i], rb[i]); yp += yld; }
             };
+#endif
             int32_t t = t0;
             if constexpr (AHEAD > 1)
                 for (; t + AHEAD <= t1; t += AHEAD) rows(std::integral_constant<int, AHEAD>{});
@@ -318,7 +359,9 @@ extern "C" int r4d_rad_nemo_ple_conv_w4_bf16(const RadArgs* a, RadStream s) {
     const long long yld = pc_rows_pitch(y, n, &ty);
     const long long rld = (resid && resid->data) ? pc_rows_pitch(resid, n, &tr) : 0;
     const long long wld = pc_rows_pitch(w, wid, &wrows);
-    if (xld < 0 || yld < 0 || wld < 0 || (resid && resid->data && rld < 0))
+    if (xld < 0 || yld < 0 || wld < 0 || (resid && resid->data && rld < 0) ||
+        n > 0x00ffffffLL || xld > 0x00ffffffLL || yld > 0x00ffffffLL ||
+        (resid && resid->data && rld > 0x00ffffffLL) || wld > 0xffffffffLL)
         return R4D_NO(RAD_E_STRIDE);
     if (T <= 0 || ty != T || (resid && resid->data && tr != T) || wrows < n)
         return R4D_NO(RAD_E_SHAPE);
