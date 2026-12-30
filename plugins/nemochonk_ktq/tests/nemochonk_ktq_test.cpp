@@ -715,6 +715,67 @@ void test_wide_write_prefill_fusions() {
     std::printf("  -> WideWrite prefill fusions (exact ARC2 + wht6 1/2/out fused + fallback) + lint_step OK\n");
 }
 
+/* Sizing-declare invariance: WideWrite on world=4, n=3072, exact wire must declare the
+ * same op-name sequence at max_tok=16 (sizing probe) and max_tok=16384 (real declare).
+ * With the fused ar_wres_write_read* rows undeclared, the TP4 prefill ar_wres_write
+ * variant must exist at both bounds (RANGE hi only), and fused_read must be false. */
+void test_wide_write_tp4_sizing_invariance() {
+    WideResid::Config wc{};
+    wc.streams = 3;
+    wc.max_forget = 0.1;
+    auto declare_seq = [&](int64_t max_tok, WideWrite* out_ww) {
+        RadBuilder b{};
+        b.undeclared.insert("ar_wres_write_read_norm_had_quant_i8g");
+        b.undeclared.insert("ar_wres_write_read2_norm_had_quant_i8g");
+        b.undeclared.insert("ar_wres_write_readout_rmsnorm");
+        Names nm{};
+        Geom g{};
+        g.n_embd = 3072;
+        g.n_head_all = 16;
+        g.head_dim = 256;
+        g.max_tok = max_tok;
+        g.max_seqs = 8;
+        g.world = 4;
+        g.rank = 0;
+        g.dtype = "bf16";
+        g.act_dtype = RAD_BF16;
+        g.eps = 1e-5;
+        g.i8_group = 256;
+        g.wire_exact = true;
+        rad_buf S = decl_b(&b, "S", RAD_BF16, { max_tok, 9216 }, RAD_BUF_PERSIST);
+        rad_buf u = decl_b(&b, "u", RAD_BF16, { max_tok, 3072 }, RAD_BUF_PERSIST);
+        rad_buf u2 = decl_b(&b, "u2", RAD_BF16, { max_tok, 3072 }, RAD_BUF_PERSIST);
+        ActQ o1{};
+        o1.x = decl_b(&b, "o1x", RAD_BF16, { max_tok, 3072 }, RAD_BUF_PERSIST);
+        o1.q8 = decl_b(&b, "o1q", RAD_I8, { max_tok, 3072 }, RAD_BUF_PERSIST);
+        o1.s8 = decl_b(&b, "o1s", RAD_F32, { max_tok, 12 }, RAD_BUF_PERSIST);
+        o1.g8 = 256; o1.q8_fed = true; o1.q8_rot = true;
+        WideWrite::NextRead nr{};
+        nr.ports = 1;
+        nr.r1 = decl_w(&b, "r1", RAD_F32, { 3 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        nr.w1 = decl_w(&b, "w1", RAD_F32, { 3072 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        nr.out1 = o1;
+        nr.want_x1 = false;
+        WideWrite ww{};
+        WideWrite::Src ws{ "w.wl", "w.rl" };
+        assert(ww.declare(&b, nm, g, wc, 0, "blk.0.w", ws, u, u2, S, true, &nr, true) == RAD_OK);
+        *out_ww = ww;
+        std::vector<std::string> seq;
+        for (const auto& o : b.ops) seq.push_back(o.op);
+        return seq;
+    };
+    WideWrite ww_small{}, ww_big{};
+    std::vector<std::string> small = declare_seq(16, &ww_small);
+    std::vector<std::string> big = declare_seq(16384, &ww_big);
+    assert(small == big);
+    assert(ww_small.op_ar_write_read == 0 && ww_big.op_ar_write_read == 0);
+    assert(ww_small.op_ar_write_pf != 0 && ww_big.op_ar_write_pf != 0);
+    assert(ww_small.op_ar_write != 0 && ww_big.op_ar_write != 0);
+    assert(ww_small.ar_write_max_rows == 64 && ww_big.ar_write_max_rows == 64);
+    std::printf("  -> WideWrite TP4 n=3072 sizing invariance max_tok 16 vs 16384 (%zu ops) OK\n",
+                small.size());
+}
+
 void test_sdsa_mtp_pruning_and_l3_slicing() {
     RadBuilder b{};
     b.encs = {
@@ -8100,6 +8161,7 @@ int main() {
     test_fc2_auto_col_shard();
     test_moe_wire6_ln_ar_and_mx_slots();
     test_wide_write_prefill_fusions();
+    test_wide_write_tp4_sizing_invariance();
     test_sdsa_mtp_pruning_and_l3_slicing();
     test_allg128_and_pack_ar3840();
     test_sdsa_tp2_row_shard();

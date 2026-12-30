@@ -322,6 +322,10 @@ void test_claims(const std::string& so) {
                          { RAD_INT("world_size", 4), RAD_INT("M", 4), RAD_INT("n", 3072),
                            RAD_INT("streams", 3), RAD_INT("group", 256), RAD_STR("dtype", "bf16") },
                          p2p, ("nemo_ar_wres_write_read2_nrank_n3072_i8g256" + sfx).c_str(), 2, 0, 2);
+            assert_claim("ar_wres_write_read2_norm_had_quant_i8g",
+                         { RAD_INT("world_size", 4), RAD_INT("M", 4), RAD_INT("n", 3072),
+                           RAD_INT("streams", 3), RAD_INT("group", 128), RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_wres_write_read2_nrank_n3072_i8g128" + sfx).c_str(), 2, 0, 2);
             assert_claim("ar_wres_write_readout_rmsnorm",
                          { RAD_INT("world_size", 4), RAD_INT("M", 4), RAD_INT("n", 3072),
                            RAD_INT("streams", 3), RAD_STR("dtype", "bf16") },
@@ -394,6 +398,34 @@ void test_claims(const std::string& so) {
                          { RAD_INT("world_size", 4), RAD_INT("M", 4), RAD_INT("n", 3072),
                            RAD_INT("group", 128), RAD_STR("dtype", "bf16") },
                          p2p, ("nemo_mtp_ar_add2_rmsnorm_nrank_n3072_quant_i8" + sfx).c_str(), 1, 0, 2);
+
+            /* Nano TP8: all six n=3072 nrank rows (write_read/read2 x g128/256, readout,
+             * moe_gather) at M=64, the top of the M 1..64 row range. */
+            assert_claim("ar_wres_write_read_norm_had_quant_i8g",
+                         { RAD_INT("world_size", 8), RAD_INT("M", 64), RAD_INT("n", 3072),
+                           RAD_INT("streams", 8), RAD_INT("group", 256), RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_wres_write_read_nrank_n3072_i8g256" + sfx).c_str(), 2, 0, 2);
+            assert_claim("ar_wres_write_read_norm_had_quant_i8g",
+                         { RAD_INT("world_size", 8), RAD_INT("M", 64), RAD_INT("n", 3072),
+                           RAD_INT("streams", 8), RAD_INT("group", 128), RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_wres_write_read_nrank_n3072_i8g128" + sfx).c_str(), 2, 0, 2);
+            assert_claim("ar_wres_write_read2_norm_had_quant_i8g",
+                         { RAD_INT("world_size", 8), RAD_INT("M", 64), RAD_INT("n", 3072),
+                           RAD_INT("streams", 8), RAD_INT("group", 256), RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_wres_write_read2_nrank_n3072_i8g256" + sfx).c_str(), 2, 0, 2);
+            assert_claim("ar_wres_write_read2_norm_had_quant_i8g",
+                         { RAD_INT("world_size", 8), RAD_INT("M", 64), RAD_INT("n", 3072),
+                           RAD_INT("streams", 8), RAD_INT("group", 128), RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_wres_write_read2_nrank_n3072_i8g128" + sfx).c_str(), 2, 0, 2);
+            assert_claim("ar_wres_write_readout_rmsnorm",
+                         { RAD_INT("world_size", 8), RAD_INT("M", 64), RAD_INT("n", 3072),
+                           RAD_INT("streams", 8), RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_wres_write_readout_nrank_n3072_rmsnorm" + sfx).c_str(), 2, 0, 2);
+            assert_claim("ar_wres_write_read_moe_gather_norm_had_quant_i8g",
+                         { RAD_INT("world_size", 8), RAD_INT("M", 64), RAD_INT("n", 3072),
+                           RAD_INT("n_lat", 768), RAD_INT("top_k", 10), RAD_INT("streams", 8),
+                           RAD_INT("group", 256), RAD_INT("lat_group", 128), RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_wres_write_read_moe_gather_nrank_n3072_i8g" + sfx).c_str(), 2, 0, 2);
 
             /* 2. Nano TP2 overlap=1 WHT6 (n=3072) & ar_rmsnorm_had_quant_i8g (n=768). */
             assert_claim("ar_wres_write_read_wht6_had_quant_i8g",

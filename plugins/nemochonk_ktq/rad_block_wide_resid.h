@@ -649,11 +649,14 @@ struct WideWrite {
                 }
                 /* Stock v2.13.0 windowed 16 MiB coded two-shot ar_wres_write_4rank covers prefill
                  * rows above the oneshot decode/verify cap on TP4 exact wire (n % 64 == 0). */
-                if (g.world == 4 && g.wire_exact && (g.n_embd & 63) == 0 &&
-                    g.max_tok > ar_write_max_rows) {
+                /* Declare the prefill variant at every max_tok (hi clamped to pf_lo, as for
+                 * the TP2/wht6 prefill variants): existence must not depend on max_tok or
+                 * sizing declares (small max_tok) differ from the real declare. */
+                if (g.world == 4 && g.wire_exact && (g.n_embd & 63) == 0) {
                     const int64_t pf_lo = ar_write_max_rows > 0 ? (ar_write_max_rows + 1) : 1;
                     const RadParam pfps[] = {
-                        RAD_RANGE("M", pf_lo, g.max_tok), RAD_INT("n", g.n_embd),
+                        RAD_RANGE("M", pf_lo, std::max<int64_t>(g.max_tok, pf_lo)),
+                        RAD_INT("n", g.n_embd),
                         RAD_INT("streams", c.streams), RAD_F64("max_forget", c.max_forget),
                         RAD_INT("world_size", g.world), RAD_STR("dtype", "bf16"),
                     };
