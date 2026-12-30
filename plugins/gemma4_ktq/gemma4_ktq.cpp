@@ -1018,6 +1018,8 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
     }
     RAD_ARCH_TRY(ln_o.finalize_ktq_proj(b, g, w.attn, w.h, aq_o.op ? &aq_o : nullptr, 0,
                                         op_attn_rot ? &prep_o : nullptr));
+    if (op_attn_rot && rad_op_reads(b, ln_o.op, &w.q, 1) < 0)
+        return RAD_E_INVAL;
 
     /* A replicated KV head: this rank's k and v rows are its head's, not an even share. q stays
      * an even share; a rank's q heads all read that head. */
@@ -1599,7 +1601,7 @@ void Gemma4Attn::step_back(RadCtx* c, const RadBatch* batch, int64_t T, bool tai
     if (q8_done) {
         ln_o.gemm(c, w.h, T);
     } else if (rot_done) {
-        ln_o.step(c, w.attn, w.h, T, nullptr, &prep_o);
+        ln_o.step(c, w.q, w.h, T, nullptr, &prep_o);
     } else {
         const rad::ktq::KtqAq* aqo = aq_o.issue(c, T);
         ln_o.step(c, w.attn, w.h, T, aqo);
@@ -1774,13 +1776,13 @@ void Gemma4Attn::out_proj(RadCtx* c, int64_t r0, int64_t n, bool q8_done,
         ln_o.gemm_rows(c, w.h, r0, n);
     } else if (rot_done && rot_at_r0) {
         RAD_ISSUE_N(c, ln_o.op, n,
-                    brow_slice(w.attn, r0, n, cls.q_dim()),
+                    brow_slice(w.q, r0, n, cls.q_dim()),
                     RAD_W(ln_o.xw.w_codes), RAD_W(ln_o.xw.w_suh), RAD_W(ln_o.xw.w_svh),
                     RAD_NONE,
                     brow_slice(w.h, r0, n, g.n_embd),
                     brow_slice(prep_o.buf, r0, n, w.nt_prep->width));
     } else if (rot_done) {
-        ln_o.step_rows(c, w.attn, w.h, r0, n, nullptr, -1, &prep_o);
+        ln_o.step_rows(c, w.q, w.h, r0, n, nullptr, -1, &prep_o);
     } else {
         const rad::ktq::KtqAq* aqo = aq_o.issue_rows(c, r0, n);
         ln_o.step_rows(c, w.attn, w.h, r0, n, aqo);
