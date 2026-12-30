@@ -1381,7 +1381,7 @@ static void test_mad() {
             const int cb_m5 = mode < 2 ? KTQI_CB_MAD : KTQI_CB_CUB;
             const char* cb_s = mode < 2 ? "mad" : "cub";
             const int m_gu = mode < 2 ? 58 : 88, m_dn = mode < 2 ? 64 : 112;
-            const int M = 512, N_gu = 1024, K_gu = 512, N_dn = 512, K_dn = 512;
+            const int M = mode == 1 ? 640 : 512, N_gu = 1024, K_gu = 512, N_dn = 512, K_dn = 512;
             Weight w_gu = make_weight(m_gu, cb_m5, N_gu, K_gu, true);
             Weight w_dn = make_weight(m_dn, cb_m5, N_dn, K_dn, false);
             Params p_gu_ref(1024, N_gu, K_gu, rate_s(m_gu).c_str(), cb_s, ac);
