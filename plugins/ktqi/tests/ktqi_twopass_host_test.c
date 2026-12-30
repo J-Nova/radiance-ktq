@@ -75,6 +75,7 @@ static void reset_calls(void) {
 }
 int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; memcpy(&last_nt, a, sizeof last_nt); return RAD_OK; }
 int ktqi_launch_nt_cub(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt_cub; memcpy(&last_nt, a, sizeof last_nt); return RAD_OK; }
+int ktqi_launch_nt_cub_pair(const KtqiGemmPair* pair, int npw, void* s) { (void)npw; (void)s; ++n_nt_cub; memcpy(&last_nt, &pair->q0, sizeof last_nt); return RAD_OK; }
 int ktqi_launch_mad_gemv(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; memcpy(&last_mad, a, sizeof last_mad); return RAD_OK; }
 int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* s) { (void)s; ++n_prep; memcpy(&last_prep, a, sizeof last_prep); return RAD_OK; }
 /* the routed-expert rows' (rows.c lists them; moe.c is compiled in) */
@@ -1314,9 +1315,9 @@ static void test_row_flags(void) {
     int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, up4 = -1, dg = -1, ur = -1, dr = -1, drg = -1;
     const int n = rad_kernel_count();
 #ifdef KTQ_SKIP_EBLOCK_OP
-    check(n == 30, "rows.c: the table's count (32 - 2 embed_lookup_eblock rows)");
+    check(n == 31, "rows.c: the table's count (33 - 2 embed_lookup_eblock rows)");
 #else
-    check(n == 32, "rows.c: the table's count");
+    check(n == 33, "rows.c: the table's count");
 #endif
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);

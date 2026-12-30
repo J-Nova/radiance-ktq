@@ -1874,3 +1874,235 @@ int ktqi_prep_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     }
     return RAD_OK;
 }
+
+/* ==================== Fused 2-weight cub dense pair (ktqi_dense_pair) ==================== */
+
+typedef struct {
+    int64_t M, N0, N1, K;
+    int     m0, m1, cb;
+    int64_t aq_planes, aq_p0, aq_p1;
+} KtqiPairGeom;
+
+static int pair_geom_parse(const RadParam* p, int n_p, KtqiPairGeom* g) {
+    memset(g, 0, sizeof *g);
+    g->M  = rad_param_geti(p, n_p, "M", -1);
+    g->N0 = rad_param_geti(p, n_p, "N0", -1);
+    g->N1 = rad_param_geti(p, n_p, "N1", -1);
+    g->K  = rad_param_geti(p, n_p, "K", -1);
+    g->aq_planes = rad_param_geti(p, n_p, "aq_planes", -1);
+    g->aq_p0     = rad_param_geti(p, n_p, "aq_plane0", -1);
+    g->aq_p1     = rad_param_geti(p, n_p, "aq_plane1", -1);
+    const char* r0 = rad_param_gets(p, n_p, "rate0", 0);
+    const char* r1 = rad_param_gets(p, n_p, "rate1", 0);
+    const char* cbs = rad_param_gets(p, n_p, "codebook", 0);
+    if (g->M < 1 || g->M > 128 || g->N0 < 128 || (g->N0 % 128) || g->N1 < 128 || (g->N1 % 128) ||
+        g->K < 128 || (g->K % 128))
+        return RAD_E_SHAPE;
+    if (g->aq_planes < 1 || g->aq_planes > KTQI_PREP_MAX_PLANES ||
+        g->aq_p0 < 0 || g->aq_p0 >= g->aq_planes || g->aq_p1 < 0 || g->aq_p1 >= g->aq_planes)
+        return RAD_E_SHAPE;
+    if (!cbs || strcmp(cbs, "cub") != 0) return RAD_E_DTYPE;
+    g->cb = KTQI_CB_CUB;
+    if (!r0 || !r1) return RAD_E_DTYPE;
+    g->m0 = ktqi_rate_parse(r0);
+    g->m1 = ktqi_rate_parse(r1);
+    if (g->m0 <= 0 || g->m1 <= 0) return RAD_E_DTYPE;
+    if (!ktqi_cb_rate_ok(g->cb, g->m0) || !ktqi_cb_rate_ok(g->cb, g->m1))
+        return RAD_E_DTYPE;
+    return RAD_OK;
+}
+
+static int pair_to_nt_opd(const RadParam* p, int n_p, int operand,
+                          RadParam out_p[6], int* out_np, int* out_opd) {
+    KtqiPairGeom g;
+    const int rc = pair_geom_parse(p, n_p, &g);
+    if (rc != RAD_OK) return rc;
+    int which = -1;
+    switch (operand) {
+        case KTQI_PAIR_RECORD0: which = 0; *out_opd = KTQI_OPD_RECORD; break;
+        case KTQI_PAIR_SUH0:    which = 0; *out_opd = KTQI_OPD_SUH;    break;
+        case KTQI_PAIR_SVH0:    which = 0; *out_opd = KTQI_OPD_SVH;    break;
+        case KTQI_PAIR_RECORD1: which = 1; *out_opd = KTQI_OPD_RECORD; break;
+        case KTQI_PAIR_SUH1:    which = 1; *out_opd = KTQI_OPD_SUH;    break;
+        case KTQI_PAIR_SVH1:    which = 1; *out_opd = KTQI_OPD_SVH;    break;
+        default: return RAD_E_INVAL;
+    }
+    const char* rs = rad_param_gets(p, n_p, which == 0 ? "rate0" : "rate1", 0);
+    out_p[0] = RAD_INT("M", g.M);
+    out_p[1] = RAD_INT("N", which == 0 ? g.N0 : g.N1);
+    out_p[2] = RAD_INT("K", g.K);
+    out_p[3] = RAD_STR("rate", rs);
+    out_p[4] = RAD_STR("codebook", "cub");
+    out_p[5] = RAD_STR("act", "f16");
+    *out_np = 6;
+    return RAD_OK;
+}
+
+int ktqi_nt_pair_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                        const RadTensor* planes, int n_planes, RadLayout* out) {
+    RadParam np[6]; int nnp = 0, opd = 0;
+    const int rc = pair_to_nt_opd(p, n_p, operand, np, &nnp, &opd);
+    if (rc != RAD_OK) return rc;
+    return ktqi_nt_layout(np, nnp, opd, enc, sel, planes, n_planes, out);
+}
+
+int ktqi_nt_pair_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                          const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes) {
+    RadParam np[6]; int nnp = 0, opd = 0;
+    const int rc = pair_to_nt_opd(p, n_p, operand, np, &nnp, &opd);
+    if (rc != RAD_OK) return rc;
+    return ktqi_nt_relayout(np, nnp, opd, enc, sel, planes, n_planes, dst, dst_bytes);
+}
+
+int ktqi_nt_pair_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                            const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes) {
+    RadParam np[6]; int nnp = 0, opd = 0;
+    const int rc = pair_to_nt_opd(p, n_p, operand, np, &nnp, &opd);
+    if (rc != RAD_OK) return rc;
+    return ktqi_nt_unrelayout(np, nnp, opd, enc, sel, src, src_bytes, planes, n_planes);
+}
+
+int ktqi_nt_pair_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    KtqiPairGeom g;
+    if (pair_geom_parse(p, n_p, &g) != RAD_OK) return RAD_E_UNSUPPORTED;
+    if (operand < 0 || operand >= KTQI_PAIR_N_OPD || !out) return RAD_E_SHAPE;
+    memset(out, 0, sizeof *out);
+    out->idx_const = -1;
+    switch (operand) {
+        case KTQI_PAIR_A:
+            out->dtype = RAD_BF16; out->rank = 2; out->shape[0] = g.M; out->shape[1] = g.K; out->fill = RAD_FILL_NORMAL;
+            return RAD_OK;
+        case KTQI_PAIR_RECORD0:
+            out->dtype = RAD_U32; out->rank = 2; out->shape[0] = g.N0 / 16; out->shape[1] = ktqi_row_words(g.K, g.m0);
+            out->fill = RAD_FILL_INDEX; out->idx_max = (int64_t)1 << 32;
+            return RAD_OK;
+        case KTQI_PAIR_SUH0:
+        case KTQI_PAIR_SUH1:
+            out->dtype = RAD_F16; out->rank = 1; out->shape[0] = g.K; out->fill = RAD_FILL_NORMAL;
+            return RAD_OK;
+        case KTQI_PAIR_SVH0:
+            out->dtype = RAD_F16; out->rank = 1; out->shape[0] = g.N0; out->fill = RAD_FILL_NORMAL;
+            return RAD_OK;
+        case KTQI_PAIR_RECORD1:
+            out->dtype = RAD_U32; out->rank = 2; out->shape[0] = g.N1 / 16; out->shape[1] = ktqi_row_words(g.K, g.m1);
+            out->fill = RAD_FILL_INDEX; out->idx_max = (int64_t)1 << 32;
+            return RAD_OK;
+        case KTQI_PAIR_SVH1:
+            out->dtype = RAD_F16; out->rank = 1; out->shape[0] = g.N1; out->fill = RAD_FILL_NORMAL;
+            return RAD_OK;
+        case KTQI_PAIR_Y0:
+            out->dtype = RAD_BF16; out->rank = 2; out->shape[0] = g.M; out->shape[1] = g.N0; out->fill = RAD_FILL_NORMAL;
+            return RAD_OK;
+        case KTQI_PAIR_Y1:
+            out->dtype = RAD_BF16; out->rank = 2; out->shape[0] = g.M; out->shape[1] = g.N1; out->fill = RAD_FILL_NORMAL;
+            return RAD_OK;
+        case KTQI_PAIR_AQ:
+            out->dtype = RAD_F16; out->rank = 2; out->shape[0] = g.M;
+            out->shape[1] = ktqi_prep_row_elems(g.K, (int)g.aq_planes); out->fill = RAD_FILL_NORMAL;
+            return RAD_OK;
+        default:
+            return RAD_E_SHAPE;
+    }
+}
+
+int64_t ktqi_nt_pair_scratch(const RadArgs* a) {
+    KtqiPairGeom g;
+    if (pair_geom_parse(a->p, a->n_p, &g) != RAD_OK) return -1;
+    const int64_t k_max = g.M < KTQI_KS_MAX_ROWS ? g.M : KTQI_KS_MAX_ROWS;
+    const int mm = g.m0 > g.m1 ? g.m0 : g.m1;
+    int64_t need = 0;
+    for (int64_t t = 1; t <= k_max; t = t < 16 ? t + 1 : t + 16) {
+        const int s = ks_slices(t, g.N0 + g.N1, g.K, mm, g.cb);
+        if (s > 1) {
+            const int64_t b0 = ((int64_t)s * t * g.N0 * 4 + 255) / 256 * 256;
+            const int64_t b1 = ((int64_t)s * t * g.N1 * 4 + 255) / 256 * 256;
+            if (b0 + b1 > need) need = b0 + b1;
+        }
+    }
+    return need;
+}
+
+static void pair_fill_one(KtqiGemm* q, const RadTensor* x, const RadTensor* y,
+                          const RadTensor* tr, const RadTensor* ts, const RadTensor* tv,
+                          const RadTensor* aq, int64_t p0, int64_t N, int64_t K, int m, int chain) {
+    memset(q, 0, sizeof *q);
+    Ktqr4dDenseGemm* d = &q->g;
+    d->cls[0].codes = tr->data;
+    d->cls[0].suh = ts->data;
+    d->cls[0].suh1 = 0;
+    d->cls[0].svh = tv->data;
+    d->cls[0].codes_s0 = 1;
+    d->cls[0].suh_s0 = 1;
+    d->cls[0].suh1_s0 = 0;
+    d->cls[0].svh_s0 = 1;
+    d->cls[0].rows = (int32_t)N;
+    d->cls[0].cols = (int32_t)K;
+    d->x = x->data;
+    d->y = y->data;
+    d->xr = (char*)aq->data + p0 * K * 2;
+    d->xr_pitch = aq->stride[0];
+    d->x_pitch = x->stride[0];
+    d->y_pitch = y->stride[0];
+    d->T = (int32_t)x->shape[0];
+    d->n_tok = d->T;
+    d->n_expert = 1;
+    d->top_k = 1;
+    d->n_class = 1;
+    d->y_cols = (int32_t)N;
+    d->x_bf16 = x->dtype == RAD_BF16;
+    d->y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
+    d->sk = 1;
+    d->chunk = 16;
+    d->nslot = 1;
+    q->m = m;
+    q->cb = KTQI_CB_CUB;
+    q->r16 = tr->dtype == KTQI_DT_TILES_R16;
+    q->chain = chain;
+    q->xr_ext = 1;
+}
+
+int ktqi_nt_pair_launch(const RadArgs* a, RadStream s) {
+    KtqiPairGeom g;
+    const int rc = pair_geom_parse(a->p, a->n_p, &g);
+    if (rc != RAD_OK) return rc;
+    if (a->n_t < KTQI_PAIR_N_OPD) return RAD_E_INVAL;
+    const RadTensor* x   = rad_arg_in(a, KTQI_PAIR_A);
+    const RadTensor* tr0 = rad_arg_in(a, KTQI_PAIR_RECORD0);
+    const RadTensor* ts0 = rad_arg_in(a, KTQI_PAIR_SUH0);
+    const RadTensor* tv0 = rad_arg_in(a, KTQI_PAIR_SVH0);
+    const RadTensor* tr1 = rad_arg_in(a, KTQI_PAIR_RECORD1);
+    const RadTensor* ts1 = rad_arg_in(a, KTQI_PAIR_SUH1);
+    const RadTensor* tv1 = rad_arg_in(a, KTQI_PAIR_SVH1);
+    const RadTensor* y0  = rad_arg_in(a, KTQI_PAIR_Y0);
+    const RadTensor* y1  = rad_arg_in(a, KTQI_PAIR_Y1);
+    const RadTensor* aq  = rad_arg_in(a, KTQI_PAIR_AQ);
+    if (!x || !tr0 || !ts0 || !tv0 || !tr1 || !ts1 || !tv1 || !y0 || !y1 || !aq) return RAD_E_INVAL;
+    if (!x->data || !tr0->data || !ts0->data || !tv0->data || !tr1->data || !ts1->data || !tv1->data ||
+        !y0->data || !y1->data || !aq->data)
+        return RAD_E_INVAL;
+    const int64_t T = x->shape[0];
+    if (T < 1 || T > 128) return RAD_E_SHAPE;
+    if (aq->dtype != RAD_F16 || aq->rank != 2 || aq->shape[0] < T ||
+        aq->stride[0] < ktqi_prep_row_elems(g.K, (int)g.aq_planes) || (aq->stride[0] % 8))
+        return RAD_E_SHAPE;
+    if (!rad_ptr_aligned(aq->data, 16) || !rad_ptr_aligned(y0->data, 16) || !rad_ptr_aligned(y1->data, 16))
+        return RAD_E_ALIGN;
+    const int chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
+    KtqiGemmPair pair;
+    pair_fill_one(&pair.q0, x, y0, tr0, ts0, tv0, aq, g.aq_p0, g.N0, g.K, g.m0, chain);
+    pair_fill_one(&pair.q1, x, y1, tr1, ts1, tv1, aq, g.aq_p1, g.N1, g.K, g.m1, chain);
+    const int mm = g.m0 > g.m1 ? g.m0 : g.m1;
+    const int ksn = ks_slices(T, g.N0 + g.N1, g.K, mm, g.cb);
+    if (ksn > 1 && a->scratch) {
+        const int64_t b0 = ((int64_t)ksn * T * g.N0 * 4 + 255) / 256 * 256;
+        const int64_t b1 = ((int64_t)ksn * T * g.N1 * 4 + 255) / 256 * 256;
+        if (a->scratch_bytes >= b0 + b1) {
+            pair.q0.ksn = ksn;
+            pair.q1.ksn = ksn;
+            pair.q0.part = (float*)a->scratch;
+            pair.q1.part = (float*)((char*)a->scratch + b0);
+            ktqi_wcache_clobber(a->scratch, 0, b0 + b1);
+        }
+    }
+    return ktqi_launch_nt_cub_pair(&pair, KTQI_NPW, s);
+}

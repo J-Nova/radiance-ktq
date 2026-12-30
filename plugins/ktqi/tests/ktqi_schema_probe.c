@@ -24,7 +24,7 @@ RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { return &k_info; }
 
 int rad_kernel_schema_count(void) {
-    return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 2;
+    return ktqi_schema_count() + 6 + ktqi_moe_schema_count() + 2;
 }
 
 const RadOpSchema* rad_kernel_schema_at(int i) {
@@ -34,11 +34,12 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
     if (i < n) return ktqi_schema_at(i);
     if (i == n) return ktqi_rerank_schema();
     if (i == n + 1) return ktqi_prep_schema();
-    if (i == n + 2) return embed_tq_schema();
-    if (i == n + 3) return embed_ktqi_schema();
-    if (i == n + 4) return embed_packed_schema();
-    if (i < n + 5 + nm) return ktqi_moe_schema_at(i - n - 5);
-    if (i == n + 5 + nm) return ktqi_moe_dnrkg_schema();
-    if (i == n + 6 + nm) return embed_eblock_schema();
+    if (i == n + 2) return ktqi_pair_schema();
+    if (i == n + 3) return embed_tq_schema();
+    if (i == n + 4) return embed_ktqi_schema();
+    if (i == n + 5) return embed_packed_schema();
+    if (i < n + 6 + nm) return ktqi_moe_schema_at(i - n - 6);
+    if (i == n + 6 + nm) return ktqi_moe_dnrkg_schema();
+    if (i == n + 7 + nm) return embed_eblock_schema();
     return 0;
 }
