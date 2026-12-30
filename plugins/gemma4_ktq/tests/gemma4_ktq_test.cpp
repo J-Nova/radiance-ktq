@@ -3321,7 +3321,8 @@ void test_issue_199_fva3_and_int8_verify() {
                 if (!o) continue;
                 n_logits += (o->op == "logits_gemm");
                 n_kv     += (o->op == "kv_store");
-                n_qrow   += (o->op == "attn_paged_qrow" || o->op == "g4_attn_paged_rot");
+                n_qrow   += (o->op == "attn_paged_qrow" ||
+                             (o->op == "g4_attn_paged_rot" && param_i(*o, "head_dim") == 512));
                 n_jlast  += (is.op == gemma4_ktq::g_model[0].j_last.op ||
                              is.op == gemma4_ktq::g_model[0].j_last.op_sw_bf16 ||
                              is.op == gemma4_ktq::g_model[0].j_last.op_ar ||
