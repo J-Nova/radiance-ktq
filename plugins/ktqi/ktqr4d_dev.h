@@ -17,12 +17,16 @@
 #include <stdint.h>
 
 /* T2 (the two-pass prefill form, ktqi_nt.hip.h): the dense op takes it from KTQR4D_T2_MIN rows when its scratch holds
- * the decoded weight chunk past the GSCR region (nt.c sizes it, overridable via KTQI_T2_CHUNK_MB in [16, 192] MiB;
- * the chunk pointer travels in the argument block's `raw`, which the dense op does not otherwise use). */
+ * the decoded weight chunk past the GSCR region (nt.c sizes it, overridable via KTQI_T2_CHUNK_MB in [16, 224] MiB,
+ * default 192 MiB; the chunk pointer travels in the argument block's `raw`, which the dense op does not otherwise use).
+ * K2 (single-pass cooperative-LDS GEMM) takes over from KTQR4D_K2_MIN rows using zero bytes of `raw`. */
 #ifndef KTQR4D_T2_MIN
 #define KTQR4D_T2_MIN 512
 #endif
-#define KTQR4D_T2_CHUNK_BYTES (192LL << 20)
+#ifndef KTQR4D_K2_MIN
+#define KTQR4D_K2_MIN 129
+#endif
+#define KTQR4D_T2_CHUNK_BYTES (224LL << 20)
 
 #ifdef __cplusplus
 extern "C" {

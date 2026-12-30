@@ -56,4 +56,18 @@ int r4d_rad_g4_attn_tree_h512_gqa8_bf16(const RadArgs*, RadStream) { return RAD_
 int r4d_rad_g4_attn_tree_h512_gqa8_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_attn_tree_h512_gqa16_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_g4_attn_tree_h512_gqa16_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h256_gqa2_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h256_gqa2_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h256_gqa4_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h256_gqa4_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h256_gqa8_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h256_gqa8_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h512_gqa2_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h512_gqa2_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h512_gqa4_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h512_gqa4_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h512_gqa8_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h512_gqa8_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h512_gqa16_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_g4_attn_rot_h512_gqa16_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 }

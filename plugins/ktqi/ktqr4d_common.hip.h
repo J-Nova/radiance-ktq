@@ -733,11 +733,15 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
         } else {
           had_tiles(xs, t, lane, r);
         }
+        v8h sv_h;
         if constexpr (PRE) {
-#pragma unroll
-          for (int e = 0; e < 8; e++) sv[e] = (float)svp[o][0][e];
+          sv_h = svp[o][0];
         } else {
-          load_h8(w.svh + n0, sv);
+          sv_h = *(const v8h*)(w.svh + n0);
+        }
+        if constexpr (RELU2 || ACC_OUT || __is_same(G, Ktqr4dGemm)) {
+#pragma unroll
+          for (int e = 0; e < 8; e++) sv[e] = (float)sv_h[e];
         }
         if constexpr (RELU2) {
           v8h out_hv;
@@ -811,33 +815,40 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
           st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + n0, out);
         } else {
         const int ny = yr16 ? t * (width / 8) + cb * 16 + 8 * h : n0;   // the store's column (R16: the vocabulary row)
-        if (p.y_dt == 2) {  // the dense GEMM's f16 y
+        if (p.y_dt == 2) {  // the dense GEMM's f16 y: keep sv_f16 block-local so all 8 lower to v_fma_mix{lo,hi}_f16
+          v8h sv_f16 = sv_h;
+          asm volatile("" : "+v"(sv_f16));
           v8h oh_hv;
 #pragma unroll
-          for (int e = 0; e < 8; e++) oh_hv[e] = live ? (_Float16)((r[e] * RS) * sv[e]) : (_Float16)0.f;
+          for (int e = 0; e < 8; e++)
+            oh_hv[e] = live ? (_Float16)((r[e] * RS) * (float)sv_f16[e]) : (_Float16)0.f;
           *(v4u*)((_Float16*)p.y + (size_t)row * p.y_pitch + ny) = __builtin_bit_cast(v4u, oh_hv);
-        } else if (p.y_dt == 1) {  // the dense GEMM's f32 y (the logits): the same values, unrounded
-          v4f o0, o1;
-#pragma unroll
-          for (int e = 0; e < 4; e++) {
-            o0[e] = live ? (r[e] * RS) * sv[e] : 0.f;
-            o1[e] = live ? (r[4 + e] * RS) * sv[4 + e] : 0.f;
-            if (p.softcap > 0.f) {  // fused logit_softcap (ktqi_abi.h v11): KS partials are summed into r above, so this caps the reduced value once
-              o0[e] = p.softcap * tanhf(o0[e] / p.softcap);
-              o1[e] = p.softcap * tanhf(o1[e] / p.softcap);
-            }
-          }
-          float* yf = (float*)p.y + (size_t)row * p.y_pitch + ny;
-          *(v4f*)yf = o0;
-          *(v4f*)(yf + 4) = o1;
         } else {
-          v4u out;
 #pragma unroll
-          for (int q = 0; q < 4; q++)
-            out[q] = live ? (unsigned)f32_to_bf16((r[2 * q] * RS) * sv[2 * q]) |
-                                ((unsigned)f32_to_bf16((r[2 * q + 1] * RS) * sv[2 * q + 1]) << 16)
-                          : 0u;
-          st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + ny, out);
+          for (int e = 0; e < 8; e++) sv[e] = (float)sv_h[e];
+          if (p.y_dt == 1) {  // the dense GEMM's f32 y (the logits): the same values, unrounded
+            v4f o0, o1;
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+              o0[e] = live ? (r[e] * RS) * sv[e] : 0.f;
+              o1[e] = live ? (r[4 + e] * RS) * sv[4 + e] : 0.f;
+              if (p.softcap > 0.f) {  // fused logit_softcap (ktqi_abi.h v11): KS partials are summed into r above, so this caps the reduced value once
+                o0[e] = p.softcap * tanhf(o0[e] / p.softcap);
+                o1[e] = p.softcap * tanhf(o1[e] / p.softcap);
+              }
+            }
+            float* yf = (float*)p.y + (size_t)row * p.y_pitch + ny;
+            *(v4f*)yf = o0;
+            *(v4f*)(yf + 4) = o1;
+          } else {
+            v4u out;
+#pragma unroll
+            for (int q = 0; q < 4; q++)
+              out[q] = live ? (unsigned)f32_to_bf16((r[2 * q] * RS) * sv[2 * q]) |
+                                  ((unsigned)f32_to_bf16((r[2 * q + 1] * RS) * sv[2 * q + 1]) << 16)
+                            : 0u;
+            st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + ny, out);
+          }
         }
         }
       }
