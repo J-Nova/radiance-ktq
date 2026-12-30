@@ -1220,7 +1220,7 @@ void test_optimize_to_death_paths() {
         assert(report_lint(lint_step(b, view(p_mid))) == 0);
         assert(count_issued(b, *p_mid[0], "ktqi_nt_prep") == 6 * (kLayers - 1) + 1);
         assert(count_issued(b, *p_mid[0], "silu_mul") == 0);
-        assert(count_issued(b, *p_mid[0], "muse_attn_paged_gate_rot") == 2 * (kLayers - 1));
+        assert(count_issued(b, *p_mid[0], "muse_attn_paged_gate") == 2 * (kLayers - 1));
         assert(count_issued(b, *p_mid[0], "muse_sigmoid_mul") == 0);
 
         /* KTQ_FUSE_NT_PREP=0 disables ktqi_nt_prep declaration cleanly. */
