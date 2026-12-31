@@ -366,6 +366,7 @@ __device__ __forceinline__ void nemo_gdp_scan3_body(ScanSmem3<HALVES>& sm, const
             }
             sched_barrier();
             St += Sl;
+            if constexpr (HALVES == 1) lds_barrier();
         }
     };
 

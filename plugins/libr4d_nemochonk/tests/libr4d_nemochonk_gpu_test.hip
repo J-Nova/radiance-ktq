@@ -8723,6 +8723,133 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
                     max_eo, max_es);
     }
 
+    /* Part B3 (Issue #751): Multi-sequence batched prefill (N >= 2, slices > 64 -> scan3 HALVES=1)
+     * verifying post-Phase-3 sm.kr LDS barrier across multi-block sequences against GVS=8 and CPU ref. */
+    {
+        ScopedEnv env_gvs("RADIANCE_NEMO_GDP_CHUNK_GVS");
+        struct BatchCase { int H; std::vector<int32_t> cu; };
+        const BatchCase bcases[] = {
+            { 12, { 0,  87, 192 } },       /* Nano TP2 N=2: slices = 12*4*2 = 96 > 64 -> HALVES=1 */
+            { 12, { 0,  71, 165, 270 } },  /* Nano TP2 N=3: slices = 12*4*3 = 144 > 64 -> HALVES=1 */
+            { 10, { 0,  95, 210 } },       /* Flash TP4 N=2: slices = 10*4*2 = 80 > 64 -> HALVES=1 */
+        };
+        double max_eo_ref = 0.0, max_es_ref = 0.0, max_eo_gvs = 0.0;
+        for (const BatchCase& bc : bcases) {
+            const int H = bc.H;
+            const int N = (int)bc.cu.size() - 1;
+            const int M = bc.cu.back();
+            auto hq     = flash_rbf((size_t)M * H * K, -0.5f, 0.5f);
+            auto hk     = flash_rbf((size_t)M * H * HN * K, -0.5f, 0.5f);
+            auto hv     = flash_rbf((size_t)M * H * HN * V, -0.5f, 0.5f);
+            auto ha     = flash_rbf((size_t)M * H, -2.5f, 0.5f);
+            auto hb     = flash_rbf((size_t)M * H * HN, -1.0f, 1.0f);
+            auto halog  = flash_rf32(H, 0.5f, 1.5f);
+            auto hdtb   = flash_rf32(H, 0.0f, 1.5f);
+            auto hstate = flash_rf32((size_t)(N + 1) * H * V * K, -0.15f, 0.15f);
+            std::vector<int32_t> hsidx(N), hinit(N, 1);
+            for (int s = 0; s < N; ++s) hsidx[s] = s;
+
+            std::vector<float> ref_st = hstate;
+            std::vector<uint16_t> ref_o((size_t)M * H * V, 0);
+            for (int s = 0; s < N; ++s) {
+                const int t0 = bc.cu[s], t1 = bc.cu[s + 1];
+                for (int h = 0; h < H; ++h) {
+                    std::vector<float> S(V * K);
+                    std::memcpy(S.data(), ref_st.data() + ((size_t)hsidx[s] * H + h) * V * K,
+                                (size_t)V * K * sizeof(float));
+                    for (int t = t0; t < t1; ++t) {
+                        const float gdec = std::fmax(
+                            -std::exp(halog[h]) * softplus20_(bf2f(ha[(size_t)t * H + h]) + hdtb[h]),
+                            dlb);
+                        const float alpha = std::exp(gdec);
+                        for (float& v : S) v *= alpha;
+                        for (int j = 0; j < HN; ++j) {
+                            float kn[128], nrm = 0.0f;
+                            for (int d = 0; d < K; ++d) {
+                                kn[d] = bf2f(hk[((size_t)t * H * HN + h * HN + j) * K + d]);
+                                nrm += kn[d] * kn[d];
+                            }
+                            const float inv = 1.0f / std::sqrt(nrm + l2_eps);
+                            for (int d = 0; d < K; ++d) kn[d] *= inv;
+                            const float bt = sigmoidf_(bf2f(hb[(size_t)t * H * HN + h * HN + j]));
+                            for (int e = 0; e < V; ++e) {
+                                float proj = 0.0f;
+                                for (int d = 0; d < K; ++d) proj += S[(size_t)e * K + d] * kn[d];
+                                const float u = bt * (bf2f(hv[((size_t)t * H * HN + h * HN + j) * V + e]) - proj);
+                                for (int d = 0; d < K; ++d) S[(size_t)e * K + d] += u * kn[d];
+                            }
+                        }
+                        float qn[128], qnrm = 0.0f;
+                        for (int d = 0; d < K; ++d) {
+                            qn[d] = bf2f(hq[((size_t)t * H + h) * K + d]);
+                            qnrm += qn[d] * qn[d];
+                        }
+                        const float qinv = scale / std::sqrt(qnrm + l2_eps);
+                        for (int d = 0; d < K; ++d) qn[d] *= qinv;
+                        for (int e = 0; e < V; ++e) {
+                            float acc = 0.0f;
+                            for (int d = 0; d < K; ++d) acc += S[(size_t)e * K + d] * qn[d];
+                            ref_o[(size_t)t * H * V + h * V + e] = f2bf(acc);
+                        }
+                    }
+                    std::memcpy(ref_st.data() + ((size_t)hsidx[s] * H + h) * V * K,
+                                S.data(), (size_t)V * K * sizeof(float));
+                }
+            }
+
+            DevBuf<uint16_t> dq(hq), dk(hk), dv(hv), da(ha), db(hb);
+            DevBuf<uint16_t> doa((size_t)M * H * V), do8((size_t)M * H * V);
+            DevBuf<float> dalog(halog), ddtb(hdtb), dsta(hstate), dst8(hstate);
+            DevBuf<int32_t> dsidx(hsidx), dcu(bc.cu), dinit(hinit);
+            RadParam ps[] = {
+                RAD_INT("M", M), RAD_INT("heads", H), RAD_INT("head_k", K), RAD_INT("head_v", V),
+                RAD_INT("householder", HN), RAD_INT("chunk", 64),
+                RAD_F64("scale", scale), RAD_F64("l2_eps", l2_eps),
+                RAD_STR("dtype", "bf16"), RAD_F64("decay_lower_bound", dlb),
+            };
+            RadTensor tsa[12] = {
+                mk_t(dq.ptr, RAD_BF16, {M, H, K}), mk_t(dk.ptr, RAD_BF16, {M, H, HN, K}),
+                mk_t(dv.ptr, RAD_BF16, {M, H, HN, V}), mk_t(da.ptr, RAD_BF16, {M, H}),
+                mk_t(db.ptr, RAD_BF16, {M, H, HN}), mk_t(dalog.ptr, RAD_F32, {H}),
+                mk_t(ddtb.ptr, RAD_F32, {H}), mk_t(dsta.ptr, RAD_F32, {N + 1, H, V, K}),
+                mk_t(dsidx.ptr, RAD_I32, {N, 1}), mk_t(dcu.ptr, RAD_I32, {N + 1}),
+                mk_t(dinit.ptr, RAD_I32, {N}), mk_t(doa.ptr, RAD_BF16, {M, H * V}),
+            };
+            RadArgs scr_a{ tsa, 12, ps, 10, nullptr, 0, nullptr };
+            const int64_t scr_bytes = k_chk->scratch(&scr_a);
+            check(scr_bytes > 0, "nemo_gdp_chunk multiseq scratch > 0");
+            DevBuf<uint8_t> dscr((size_t)scr_bytes);
+
+            HIPCHECK(hipMemset(dscr.ptr, 0xFF, (size_t)scr_bytes));
+            env_gvs.set("auto");
+            RadArgs aa{ tsa, 12, ps, 10, (void*)dscr.ptr, scr_bytes, nullptr };
+            check(k_chk->launch(&aa, nullptr) == RAD_OK, "nemo_gdp_chunk multiseq GVS=auto launch");
+
+            RadTensor ts8[12];
+            std::memcpy(ts8, tsa, sizeof(ts8));
+            ts8[7]  = mk_t(dst8.ptr, RAD_F32, {N + 1, H, V, K});
+            ts8[11] = mk_t(do8.ptr,  RAD_BF16, {M, H * V});
+            HIPCHECK(hipMemset(dscr.ptr, 0xFF, (size_t)scr_bytes));
+            env_gvs.set("8");
+            RadArgs a8{ ts8, 12, ps, 10, (void*)dscr.ptr, scr_bytes, nullptr };
+            check(k_chk->launch(&a8, nullptr) == RAD_OK, "nemo_gdp_chunk multiseq GVS=8 launch");
+            HIPCHECK(hipDeviceSynchronize());
+
+            auto goa = doa.to_host(), go8 = do8.to_host();
+            auto gsta = dsta.to_host(), gst8 = dst8.to_host();
+            const double eo_ref = rel_l2_bf(goa, ref_o);
+            const double es_ref = rel_l2_f(gsta, ref_st);
+            const double eo_gvs = rel_l2_bf(goa, go8);
+            max_eo_ref = std::max(max_eo_ref, eo_ref);
+            max_es_ref = std::max(max_es_ref, es_ref);
+            max_eo_gvs = std::max(max_eo_gvs, eo_gvs);
+            check(eo_ref < 6e-3 && es_ref < 6e-3 && eo_gvs < 2e-3,
+                  "nemo_gdp_chunk multiseq HALVES=1 parity (issue #751)");
+        }
+        std::printf("  ok flash_gdp_chunk_multiseq_halves1 (issue #751) eo_ref=%.2e es_ref=%.2e eo_gvs=%.2e\n",
+                    max_eo_ref, max_es_ref, max_eo_gvs);
+    }
+
     /* Part C: Env-gated RADIANCE_NEMO_BENCH_GDP_CHUNK=1 timing sweep (GVS=16 vs GVS=8). */
     const char* bench = std::getenv("RADIANCE_NEMO_BENCH_GDP_CHUNK");
     if (bench && bench[0] == '1' && !bench[1]) {
