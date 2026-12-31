@@ -3516,6 +3516,159 @@ void test_f16_prefill_opt_728() {
     std::printf("  -> OK\n");
 }
 
+void test_control_vector() {
+    std::printf("[TEST] Control vector (control_vector_ok, HcProject declare/step, steered sandwich/FVA3/overlap gates)...\n");
+    fill_ktq_trunk(64);
+    MetaKV mk = muse_meta();
+    const RadModelMeta* meta = mk.meta();
+
+    RadArchProbe pr{};
+    assert(museglimmer_ktq::probe(meta, &pr) == RAD_OK && pr.control_vector_ok == 1);
+
+    /* 1. TP1 dense KTQ: layer 0 skipped by HcProject, layer 1 steered (skips FFN->next sandwich),
+     * last layer steered (disables FV-A3 so row indices stay aligned with projection_on). */
+    {
+        std::vector<float> dirs((size_t)(kLayers * kEmbd), 0.125f);
+        std::vector<float> scales((size_t)kLayers, 0.0f);
+        scales[0] = 0.5f;             /* HcProject skips layer <= 0 */
+        scales[1] = 1.0f;             /* interior steered layer */
+        scales[kLayers - 1] = -0.25f; /* last layer steered */
+
+        RadControlVector cv{};
+        cv.dir      = dirs.data();
+        cv.scales   = scales.data();
+        cv.n_layers = kLayers;
+        cv.n_embd   = kEmbd;
+
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.cvec = &cv;
+        assert(museglimmer_ktq::declare(&b, meta, &ctx) == RAD_OK);
+
+        const RecBuf* pon = find_b(b, "projection_on");
+        assert(pon && pon->d.kind == RAD_BUF_DERIVED &&
+               std::string(pon->d.derive) == "projection_on_rows");
+        assert(count_op(b, "hc_project") == 2);
+
+        const auto& gm = museglimmer_ktq::g_model[0];
+        assert(!gm.layers[0].proj.steered());
+        assert(gm.layers[1].proj.steered());
+        assert(gm.layers[kLayers - 1].proj.steered());
+        /* Steered layer 1 must not fuse FFN->layer 2 Attention; unsteered layer 0 keeps its fusion. */
+        assert(gm.layers[1].op_sw_ffn_next == 0 && gm.layers[1].op_sw_ffn_next_rot == 0 &&
+               gm.layers[1].op_sw_ffn_next_rot_pf == 0 && gm.layers[1].op_ar_sw_ffn_next == 0 &&
+               gm.layers[1].op_ar_sw_ffn_next_rot == 0 && gm.layers[2].aq_attn.op_sw == 0 &&
+               gm.layers[2].prep_attn.op_sw == 0);
+        assert(gm.layers[0].op_sw_ffn_next != 0 || gm.layers[1].aq_attn.op_sw != 0);
+        /* Steered last layer must disable FV-A3 row elision. */
+        assert(!gm.fv_kv_only && !gm.fv_on);
+
+        for (int mask : { 1, 0, 3 }) {
+            auto dc = kit(b, { 1 }, {});
+            dc->b.control_vector = mask;
+            auto pf = kit(b, {}, { 32 });
+            pf->b.control_vector = mask;
+            auto passes = run_passes(b, museglimmer_ktq::step, { dc.get(), pf.get() }, 0, 1);
+            assert(passes.size() == 2);
+            const int want = (mask == 0) ? 0 : (mask == 3 ? 4 : 2);
+            for (const auto& p : passes) {
+                assert(p->step_fail.empty());
+                assert(count_issued(b, *p, "hc_project") == want);
+            }
+        }
+    }
+
+    /* 2. TP2 large prefill: active control_vector falls back to serial (0 overlap ARs, 1 hc_project);
+     * inactive control_vector=0 keeps 2-lane overlap active on the same server instance. */
+    {
+        setenv("RADIANCE_MUSE_PREFILL_PIPE", "1", 1);
+        std::vector<float> dirs((size_t)(kLayers * kEmbd), 0.125f);
+        std::vector<float> scales((size_t)kLayers, 0.0f);
+        scales[1] = 1.0f;
+
+        RadControlVector cv{};
+        cv.dir      = dirs.data();
+        cv.scales   = scales.data();
+        cv.n_layers = kLayers;
+        cv.n_embd   = kEmbd;
+
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.max_tok = 2048;
+        ctx.cvec = &cv;
+        assert(museglimmer_ktq::declare(&b, meta, &ctx) == RAD_OK);
+        assert(museglimmer_ktq::g_model[0].overlap);
+        assert(museglimmer_ktq::g_model[0].fv_kv_only); /* last layer unsteered */
+
+        auto count_ov_ar = [](const RadBuilder& rb, const RadCtx& rc) {
+            int n = 0;
+            for (const auto& is : rc.issues) {
+                const RecOp* ro = rb.op_of(is.op);
+                if (ro && ro->op == "all_reduce" && param_i(*ro, "overlap", 0) == 1) ++n;
+            }
+            return n;
+        };
+
+        auto pk_on = kit(b, {}, { 1024 });
+        pk_on->b.n_out = 0;
+        pk_on->b.out_ids = nullptr;
+        pk_on->b.control_vector = 1;
+        auto p_on = run_passes(b, museglimmer_ktq::step, { pk_on.get() }, 0, 2);
+        assert(p_on.size() == 1 && p_on[0]->step_fail.empty());
+        assert(count_ov_ar(b, *p_on[0]) == 0);
+        assert(count_issued(b, *p_on[0], "hc_project") == 1);
+
+        auto pk_off = kit(b, {}, { 1024 });
+        pk_off->b.n_out = 0;
+        pk_off->b.out_ids = nullptr;
+        pk_off->b.control_vector = 0;
+        auto p_off = run_passes(b, museglimmer_ktq::step, { pk_off.get() }, 0, 2);
+        assert(p_off.size() == 1 && p_off[0]->step_fail.empty());
+        assert(count_ov_ar(b, *p_off[0]) > 0);
+        assert(count_issued(b, *p_off[0], "hc_project") == 0);
+        unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
+    }
+
+    /* 3. Token-gate control vector (tgate_eval + tgate_add) declares and steps cleanly. */
+    {
+        std::vector<float> tg_tbl((size_t)(2 * kEmbd), 0.25f);
+        std::vector<float> tg_cfg(5, 0.5f);
+        std::vector<float> tg_dir((size_t)kEmbd, 0.125f);
+        RadControlVector cv_tg{};
+        cv_tg.n_layers         = kLayers;
+        cv_tg.n_embd           = kEmbd;
+        cv_tg.tgate_n_gates    = 1;
+        cv_tg.tgate_gate_layer = 1;
+        cv_tg.tgate_first      = 2;
+        cv_tg.tgate_last       = 3;
+        cv_tg.tgate_scale      = 0.5f;
+        cv_tg.tgate_tbl        = tg_tbl.data();
+        cv_tg.tgate_cfg        = tg_cfg.data();
+        cv_tg.tgate_dir        = tg_dir.data();
+
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.cvec = &cv_tg;
+        assert(museglimmer_ktq::declare(&b, meta, &ctx) == RAD_OK);
+        const RecBuf* rg = find_b(b, "cvec_row_gates");
+        assert(rg != nullptr);
+        assert(count_op(b, "hc_token_gate_eval") == 1);
+        assert(count_op(b, "hc_token_gate_add") == 2);
+        assert(museglimmer_ktq::g_model[0].layers[1].proj.steered());
+        assert(museglimmer_ktq::g_model[0].layers[2].proj.steered());
+        assert(museglimmer_ktq::g_model[0].layers[3].proj.steered());
+
+        auto dc = kit(b, { 2 }, {});
+        dc->b.control_vector = 1;
+        auto passes = run_passes(b, museglimmer_ktq::step, { dc.get() }, 0, 1);
+        assert(passes.size() == 1 && passes[0]->step_fail.empty());
+        assert(count_issued(b, *passes[0], "hc_token_gate_eval") == 1);
+        assert(count_issued(b, *passes[0], "hc_token_gate_add") == 2);
+    }
+
+    std::printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -3544,6 +3697,7 @@ int main() {
     test_tp4_sizing_declare_op_sequence();
     test_fleet_shared_suh_auto_collapse();
     test_f16_prefill_opt_728();
+    test_control_vector();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }

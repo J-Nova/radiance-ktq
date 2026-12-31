@@ -60,6 +60,7 @@ void check_probe(void* h) {
     RadArchProbe p_text{};
     check(probe_fn(&text_meta.m, &p_text) == RAD_OK && p_text.shape_probe_ok == 1 &&
           p_text.chain_pays == RAD_CHAIN_ALWAYS && p_text.ar_slots_bounded == 1 &&
+          p_text.control_vector_ok == 1 &&
           p_text.draft_depth == 0 && p_text.draft_depth_fixed == 0 && p_text.enc_merge == 0,
           "rad_arch_probe text-only fields");
 
@@ -68,7 +69,8 @@ void check_probe(void* h) {
     v10_meta.build();
     RadArchProbe p_v10{};
     check(probe_fn(&v10_meta.m, &p_v10) == RAD_OK && p_v10.enc_merge == 4 &&
-          p_v10.chain_pays == RAD_CHAIN_ALWAYS && p_v10.shape_probe_ok == 1,
+          p_v10.chain_pays == RAD_CHAIN_ALWAYS && p_v10.shape_probe_ok == 1 &&
+          p_v10.control_vector_ok == 1,
           "rad_arch_probe Muse 1.0 vision enc_merge == 4");
 
     MetaPack v15_meta = v10_meta;
@@ -81,7 +83,8 @@ void check_probe(void* h) {
     check(probe_fn(&v15_meta.m, &p_v15) == RAD_OK && p_v15.enc_merge == 16 &&
           p_v15.draft_depth == 15 && p_v15.draft_depth_fixed == 1 &&
           p_v15.tree_pays == 0 && p_v15.chain_pays == RAD_CHAIN_ALWAYS &&
-          p_v15.ar_slots_bounded == 1 && p_v15.shape_probe_ok == 1,
+          p_v15.ar_slots_bounded == 1 && p_v15.shape_probe_ok == 1 &&
+          p_v15.control_vector_ok == 1,
           "rad_arch_probe Muse 1.5 vision vcr=4 (enc_merge=16) + DFlash2 (depth=15 fixed, tree_pays=0 default)");
 
     setenv("RADIANCE_MUSE_DRAFT_TREE", "1", 1);
@@ -97,7 +100,7 @@ void check_probe(void* h) {
     RadArchProbe p_df1{};
     check(probe_fn(&df1_meta.m, &p_df1) == RAD_OK && p_df1.draft_depth == 15 &&
           p_df1.draft_depth_fixed == 1 && p_df1.tree_pays == 0 &&
-          p_df1.chain_pays == RAD_CHAIN_ALWAYS,
+          p_df1.chain_pays == RAD_CHAIN_ALWAYS && p_df1.control_vector_ok == 1,
           "rad_arch_probe Muse 1.0 DFlash1 fields");
     unsetenv("RADIANCE_MUSE_DRAFT_TREE");
 }

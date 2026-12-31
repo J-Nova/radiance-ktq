@@ -27,6 +27,7 @@
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_block_dflash1.h>
+#include <arch/rad_block_hc.h>
 #include <arch/rad_block_vit.h>
 #include <arch/rad_linear.h>
 #include "ktq_dense_op.h"
@@ -342,6 +343,7 @@ struct Layer {
     rad_weight pf_gu_w = 0, pf_next_w = 0;
     rad_weight ar_pf_gu_w = 0, ar_pf_next_w = 0;  /* Wave 17 hop-1 pf_w: next GEMM (gu / nx q) */
     rad_op     op_pf_gu = 0, op_pf_next = 0;
+    HcProject  proj{};
 };
 
 struct SliceTrim {
@@ -363,7 +365,8 @@ struct Model {
     rad_kvgroup kv_win = 0, kv_full = 0;
 
     /* Residual stream and trunk activations */
-    rad_buf  b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
+    rad_buf  b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0;
+    bool     cvec_has_pid = false;
     rad_buf  b_q = 0, b_gate = 0, b_k = 0, b_v = 0, b_attn = 0;
     rad_buf  b_gu = 0, b_ffn = 0;
     rad_buf  b_rope_cs = 0;
@@ -637,6 +640,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.b_x || !m.b_h || !m.b_q || !m.b_gate || !m.b_k || !m.b_v || !m.b_attn ||
         !m.b_gu || !m.b_ffn || !m.b_hout)
         return RAD_E_INVAL;
+
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf b_row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
+    if (ctx->shape_probe && slot >= 0 && slot < MAX_SLOTS && g_model[slot].g.max_tok > 0)
+        m.cvec_has_pid = g_model[slot].cvec_has_pid;
+    else
+        m.cvec_has_pid = (ctx->cvec && ctx->cvec->tgate_has_pid != 0);
 
     m.aq.name              = nm.f("ktqi_aq");
     m.aq.rows              = g.max_tok;
@@ -1455,6 +1465,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lay.op_ar_fpost = rw(b, oa, {m.b_x, m.b_h}, {m.b_x});
         }
 
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.b_x, 1, 0, b_row_gates));
+
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, kg));
     }
 
@@ -1541,7 +1554,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lay.op_ar_sw_attn_ffn_rot = rw(b, oar, {m.b_x, m.b_h}, {m.b_x, lay.aq_ffn.aq_f16});
         }
 
-        if (l + 1 < g.n_layer) {
+        if (l + 1 < g.n_layer && !lay.proj.steered()) {
             Layer& nx = m.layers[(size_t)(l + 1)];
             nx.aq_attn.declare_sandwich(b, &m.aq, m.b_x, m.b_h, nx.w_norm, lay.w_fpost, 0,
                                         g.eps, 1.0, true, m.post_eps);
@@ -1645,11 +1658,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* FV-A3: elide non-output prefill rows on the last layer when it is not tapped by DFlash. */
+    /* FV-A3: elide non-output prefill rows on the last layer when it is neither tapped by DFlash
+     * nor steered by a control vector (HcProject indexes projection_on by full-batch row). */
     bool last_tapped = false;
     for (int t = 0; t < m.taps.n; ++t)
         if (m.taps.layer[t] == g.n_layer - 1) last_tapped = true;
-    m.fv_kv_only = muse_env_on("RADIANCE_MUSE_FVA3", true) && g.n_layer >= 1 && !last_tapped;
+    const bool last_steered = !m.layers.empty() && m.layers.back().proj.steered();
+    m.fv_kv_only = muse_env_on("RADIANCE_MUSE_FVA3", true) && g.n_layer >= 1 &&
+                   !last_tapped && !last_steered;
     if (m.fv_kv_only && g.max_logit_rows > 0) {
         m.b_fv_x    = decl_b(b, nm.f("fv_x"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
         m.b_fv_attn = decl_b(b, nm.f("fv_attn"), g.act_dtype, {g.max_logit_rows, q_dim});
@@ -2562,8 +2578,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
                          !batch->spec_parent;
     const bool fv      = fv_kv || fv_rows;
 
+    const bool pid_serial = m.cvec_has_pid && (batch->n_tok_decode > 0 || batch->control_vector != 0);
     const int64_t min_ov_tok = std::max<int64_t>(2 * kMusePipeMinSlice, m.overlap_min_tok);
-    const int64_t cut = (m.overlap && !batch->spec_parent && T >= min_ov_tok)
+    const int64_t cut = (m.overlap && !batch->spec_parent && !batch->control_vector &&
+                         !pid_serial && T >= min_ov_tok)
                             ? ((T / 2) / 128 * 128) : 0;
     const bool use_overlap = cut >= kMusePipeMinSlice && (T - cut) >= kMusePipeMinSlice;
 
@@ -3039,6 +3057,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     }
                 }
             }
+            l.proj.step(c, batch, 0, T);
             /* Drafter taps capture the completed post-layer residual b_x (b_h/aq untouched). */
             m.taps.step(c, m.b_x, T, (int64_t)li, m.g.n_embd);
         } else {
@@ -3056,6 +3075,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                                 brows(m.b_x, R));
                 }
             }
+            l.proj.step(c, batch, 0, R);
             if (fv_last_rows) {
                 RAD_ISSUE_N(c, m.op_fv_ch, R, brows(m.b_x, R), brows(m.b_hout, R));
                 hout_ready = true;
@@ -3118,6 +3138,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->shape_probe_ok = 1;
     out->ar_slots_bounded = 1;
+    out->control_vector_ok = 1;
     if (MuseTowerKTQ::present(meta)) {
         const int64_t vcr = MuseTowerKTQ::compression_ratio(meta);
         out->enc_merge = (vcr == 4) ? 16 : 4;
