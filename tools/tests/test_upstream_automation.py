@@ -6,6 +6,7 @@ upstream_watch.py impact reports, and auto_release_gate.sh."""
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -166,6 +167,149 @@ class TestUpstreamAutomation(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertIn(f"Port radiance-ktq to Radiance {next_tag} (ABI {next_abi})", res.stdout)
             self.assertIn(f"feat/radiance-{next_ver}-port", res.stdout)
+
+    def test_dual_repo_vendored_headers_core_and_community_sync(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("git binary not available")
+        target = bump_radiance_version.load_target(REPO_ROOT)
+        headers = list(target.get("vendored_headers") or [])
+        self.assertGreaterEqual(len(headers), 10)
+        sources = {str(h.get("source", "")) for h in headers}
+        self.assertEqual(sources, {"core", "community"})
+        comm_headers = [h for h in headers if h.get("source") == "community"]
+        self.assertEqual(len(comm_headers), 5)
+        for h in headers:
+            self.assertTrue((REPO_ROOT / h["local"]).is_file(), f"missing local header {h['local']}")
+        # Public radiance-target.json must never embed private repo URLs.
+        raw_target = (REPO_ROOT / "radiance-target.json").read_text(encoding="utf-8")
+        self.assertNotIn("radiance-community.git", raw_target)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            core_dir = Path(tmp) / "core"
+            comm_dir = Path(tmp) / "community"
+            core_dir.mkdir()
+            comm_dir.mkdir()
+            env = {
+                "GIT_AUTHOR_NAME": "Deadcode",
+                "GIT_AUTHOR_EMAIL": "dev@example.invalid",
+                "GIT_COMMITTER_NAME": "Deadcode",
+                "GIT_COMMITTER_EMAIL": "dev@example.invalid",
+                "GIT_AUTHOR_DATE": "2026-12-31T12:00:00Z",
+                "GIT_COMMITTER_DATE": "2026-12-31T12:00:00Z",
+            }
+            for repo in (core_dir, comm_dir):
+                subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            def write_file(repo: Path, rel: str, content: str) -> None:
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            # Core v1 -> v2 deletes community-moved radio.h (split transition) and keeps core headers unchanged.
+            write_file(core_dir, "abi/rad_abi.h", "#define RAD_ABI_VERSION 54u\n")
+            write_file(core_dir, "arch/nemotronh/radio.h", "// moved in split\n")
+            subprocess.run(["git", "-C", str(core_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(core_dir), "commit", "-q", "-m", "v1"], env=env, check=True)
+            subprocess.run(["git", "-C", str(core_dir), "tag", "v2.14.0"], check=True)
+
+            write_file(core_dir, "abi/rad_abi.h", "#define RAD_ABI_VERSION 56u\n")
+            (core_dir / "arch/nemotronh/radio.h").unlink()
+            subprocess.run(["git", "-C", str(core_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(core_dir), "commit", "-q", "-m", "v2"], env=env, check=True)
+            subprocess.run(["git", "-C", str(core_dir), "tag", "v2.15.0"], check=True)
+
+            # Without --community-dir, community headers are gracefully skipped (no crash, split deletion noted).
+            a_skip = upstream_watch.analyze_upstream_diff(core_dir, "v2.14.0", "v2.15.0", headers)
+            self.assertFalse(a_skip["community_checked"])
+            self.assertEqual(a_skip["vendored_hits"], [])
+            self.assertEqual(len(a_skip["skipped_community_headers"]), 5)
+            radio_skip = [x for x in a_skip["skipped_community_headers"] if x["upstream"] == "arch/nemotronh/radio.h"][0]
+            self.assertIn("moved/deleted in core", radio_skip["reason"])
+            md_skip = upstream_watch.render_impact_report(a_skip, target_version="2.15.0")
+            self.assertIn("Community vendored headers skipped (5)", md_skip)
+            self.assertTrue(all(ord(c) < 128 for c in md_skip))
+
+            # Community repo v2.15.0 -> v2.15.1 edits radio.h and ds41_vision.h.
+            write_file(comm_dir, "arch/nemotronh/radio.h", "// comm v1\n")
+            write_file(comm_dir, "arch/deepseek41/ds41_vision.h", "// comm v1\n")
+            subprocess.run(["git", "-C", str(comm_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(comm_dir), "commit", "-q", "-m", "comm v1"], env=env, check=True)
+            subprocess.run(["git", "-C", str(comm_dir), "tag", "v2.15.0"], check=True)
+
+            # Initial-tag mode (c_from=v2.14.0 missing, c_to=v2.15.0 present) finds both present headers.
+            a_init = upstream_watch.analyze_upstream_diff(
+                core_dir,
+                "v2.14.0",
+                "v2.15.0",
+                headers,
+                community_repo_dir=comm_dir,
+                community_from_ref="v2.14.0",
+                community_to_ref="v2.15.0",
+            )
+            self.assertTrue(a_init["community_checked"])
+            self.assertTrue(a_init["community_initial_tag"])
+            self.assertEqual(len(a_init["vendored_hits"]), 2)
+            self.assertEqual(a_init["skipped_community_headers"], [])
+
+            write_file(comm_dir, "arch/nemotronh/radio.h", "// comm v2\n")
+            subprocess.run(["git", "-C", str(comm_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(comm_dir), "commit", "-q", "-m", "comm v2"], env=env, check=True)
+            subprocess.run(["git", "-C", str(comm_dir), "tag", "v2.15.1"], check=True)
+
+            a_dual = upstream_watch.analyze_upstream_diff(
+                core_dir,
+                "v2.14.0",
+                "v2.15.0",
+                headers,
+                community_repo_dir=comm_dir,
+                community_from_ref="v2.15.0",
+                community_to_ref="v2.15.1",
+            )
+            self.assertTrue(a_dual["community_checked"])
+            self.assertFalse(a_dual["community_initial_tag"])
+            self.assertEqual(len(a_dual["vendored_hits"]), 1)
+            self.assertEqual(a_dual["vendored_hits"][0]["source"], "community")
+            self.assertEqual(a_dual["vendored_hits"][0]["local"], "plugins/nemotronh_ktq/radio.h")
+            self.assertEqual(upstream_watch.classify_risk(a_dual)["level"], "high")
+            md_dual = upstream_watch.render_impact_report(
+                a_dual, target_version="2.15.1", docker_tag="community-2.15.1", docker_image_ready=True
+            )
+            self.assertIn("[community] arch/nemotronh/radio.h", md_dual)
+            self.assertIn("stilldeadcode/radiance:community-2.15.1", md_dual)
+            self.assertTrue(all(ord(c) < 128 for c in md_dual))
+
+            # CLI env override RADIANCE_COMMUNITY_REPO_DIR works end-to-end.
+            cli_env = dict(os.environ)
+            cli_env["RADIANCE_COMMUNITY_REPO_DIR"] = str(comm_dir)
+            cli_env["RADIANCE_COMMUNITY_FROM_REF"] = "v2.15.0"
+            cli_env["RADIANCE_COMMUNITY_TO_REF"] = "v2.15.1"
+            res_cli = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(TOOLS_DIR / "upstream_watch.py"),
+                    "report",
+                    "--repo",
+                    str(REPO_ROOT),
+                    "--upstream-dir",
+                    str(core_dir),
+                    "--from-ref",
+                    "v2.14.0",
+                    "--to-ref",
+                    "v2.15.0",
+                ],
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_cli.returncode, 0, res_cli.stderr + res_cli.stdout)
+            self.assertIn("[community] arch/nemotronh/radio.h", res_cli.stdout)
+
+        # resolve_docker_tag preserves core-/community- prefixes when configured.
+        self.assertEqual(upstream_watch.resolve_docker_tag({"radiance_image": "stilldeadcode/radiance:2.14.0"}, "2.15.0"), "2.15.0")
+        self.assertEqual(upstream_watch.resolve_docker_tag({"radiance_image": "stilldeadcode/radiance:community-2.15.0"}, "2.15.1"), "community-2.15.1")
+        self.assertEqual(upstream_watch.resolve_docker_tag({"radiance_image": "stilldeadcode/radiance:core-2.15.0"}, "2.15.1"), "core-2.15.1")
 
     def test_auto_release_gate_dry_run_and_syntax(self) -> None:
         script = TOOLS_DIR / "auto_release_gate.sh"

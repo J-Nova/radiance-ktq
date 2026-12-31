@@ -39,6 +39,11 @@ DOCKER_HUB_TAG_API = "https://hub.docker.com/v2/repositories/{repo}/tags/{tag}"
 ABI_DEFINE_RE = re.compile(r"^\s*#\s*define\s+RAD_ABI_VERSION\s+(\d+)u?\b", re.MULTILINE)
 CONFIG_FLAG_RE = re.compile(r'^\+.*"(?:--)([a-z][a-z0-9-]{2,})"', re.MULTILINE)
 SEMVER_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+IMAGE_FLAVOR_RE = re.compile(r":(core|community)-\d+\.\d+\.\d+$")
+VALID_HEADER_SOURCES = frozenset({"core", "community"})
+ENV_COMMUNITY_REPO_DIR = "RADIANCE_COMMUNITY_REPO_DIR"
+ENV_COMMUNITY_FROM_REF = "RADIANCE_COMMUNITY_FROM_REF"
+ENV_COMMUNITY_TO_REF = "RADIANCE_COMMUNITY_TO_REF"
 
 # Forgejo ktquant/radiance-ktq label IDs (attached via POST /issues/<N>/labels).
 LABEL_FEATURE = 12
@@ -84,6 +89,41 @@ def check_docker_tag(image_repo: str, tag: str) -> bool:
     url = DOCKER_HUB_TAG_API.format(repo=image_repo, tag=tag)
     status, _ = _http_json(url)
     return status == 200
+
+
+def resolve_docker_tag(target: dict, version: str) -> str:
+    """Return the Docker Hub tag matching the flavor configured in radiance-target.json."""
+    cur_img = str(target.get("radiance_image", "")).strip()
+    m = IMAGE_FLAVOR_RE.search(cur_img)
+    if m:
+        return f"{m.group(1)}-{version}"
+    return version
+
+
+def _resolve_community_options(
+    args: argparse.Namespace,
+    target: dict,
+    default_from: str,
+    default_to: str,
+) -> tuple[Path | None, str, str]:
+    raw_dir = (
+        getattr(args, "community_dir", "")
+        or os.environ.get(ENV_COMMUNITY_REPO_DIR, "")
+        or str(target.get("community_repo_dir", ""))
+    ).strip()
+    if not raw_dir:
+        return None, "", ""
+    c_from = (
+        getattr(args, "community_from_ref", "")
+        or os.environ.get(ENV_COMMUNITY_FROM_REF, "")
+        or default_from
+    ).strip()
+    c_to = (
+        getattr(args, "community_to_ref", "")
+        or os.environ.get(ENV_COMMUNITY_TO_REF, "")
+        or default_to
+    ).strip()
+    return Path(raw_dir).resolve(), c_from, c_to
 
 
 def fetch_latest_upstream_release(upstream_repo: str, token: str = "") -> dict:
@@ -142,22 +182,44 @@ def _git_show(repo: Path, ref: str, relpath: str) -> str:
     return res.stdout if res.returncode == 0 else ""
 
 
+def _git_ref_exists(repo: Path, ref: str) -> bool:
+    if not ref:
+        return False
+    res = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def _git_name_status(repo: Path, from_ref: str, to_ref: str) -> list[tuple[str, str]]:
+    name_status_raw = _git(repo, "diff", "--name-status", f"{from_ref}..{to_ref}")
+    changed: list[tuple[str, str]] = []
+    for line in name_status_raw.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            changed.append((parts[0], parts[-1]))
+    return changed
+
+
 def analyze_upstream_diff(
     upstream_repo_dir: Path,
     from_ref: str,
     to_ref: str,
     vendored_headers: list[dict],
+    *,
+    community_repo_dir: Path | None = None,
+    community_from_ref: str = "",
+    community_to_ref: str = "",
 ) -> dict:
-    """Analyze git diff between from_ref and to_ref in an upstream Radiance checkout."""
+    """Analyze git diff between from_ref and to_ref in upstream Core (and optional Community) checkouts."""
     old_abi = parse_abi_version(_git_show(upstream_repo_dir, from_ref, "abi/rad_abi.h"))
     new_abi = parse_abi_version(_git_show(upstream_repo_dir, to_ref, "abi/rad_abi.h"))
 
-    name_status_raw = _git(upstream_repo_dir, "diff", "--name-status", f"{from_ref}..{to_ref}")
-    changed_files: list[tuple[str, str]] = []
-    for line in name_status_raw.splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 2:
-            changed_files.append((parts[0], parts[-1]))
+    changed_files = _git_name_status(upstream_repo_dir, from_ref, to_ref)
+    core_status_map = {f: st for st, f in changed_files}
 
     abi_files = [f for _, f in changed_files if f.startswith("abi/")]
     arch_common_files = [f for _, f in changed_files if f.startswith("arch/common/")]
@@ -180,13 +242,89 @@ def analyze_upstream_diff(
         if any(f.startswith(pfx) for pfx in tracked_arch_prefixes)
     ]
 
+    community_checked = False
+    community_initial_tag = False
+    community_changed_files: list[tuple[str, str]] = []
+    community_status_map: dict[str, str] = {}
+    community_commits: list[str] = []
+    community_arch_files: list[str] = []
+    community_libr4d_files: list[str] = []
+    c_from = community_from_ref or from_ref
+    c_to = community_to_ref or to_ref
+
+    if community_repo_dir is not None and community_repo_dir.is_dir():
+        if _git_ref_exists(community_repo_dir, c_from) and _git_ref_exists(community_repo_dir, c_to):
+            community_checked = True
+            community_changed_files = _git_name_status(community_repo_dir, c_from, c_to)
+            c_commits_raw = _git(community_repo_dir, "log", "--oneline", f"{c_from}..{c_to}")
+            community_commits = [line.strip() for line in c_commits_raw.splitlines() if line.strip()]
+        elif _git_ref_exists(community_repo_dir, c_to):
+            # First split tag (for example v2.15.0) where c_from does not exist in community repo yet.
+            community_checked = True
+            community_initial_tag = True
+            tree_raw = _git(community_repo_dir, "ls-tree", "-r", "--name-only", c_to)
+            community_changed_files = [("A", line.strip()) for line in tree_raw.splitlines() if line.strip()]
+            c_commits_raw = _git(community_repo_dir, "log", "--oneline", "-n", "20", c_to)
+            community_commits = [line.strip() for line in c_commits_raw.splitlines() if line.strip()]
+        community_status_map = {f: st for st, f in community_changed_files}
+        community_arch_files = [
+            f for _, f in community_changed_files
+            if any(f.startswith(pfx) for pfx in tracked_arch_prefixes)
+        ]
+        community_libr4d_files = [
+            f for _, f in community_changed_files
+            if f.startswith(("libr4d/", "libr4d_community/", "kernels/libr4d"))
+        ]
+
     vendored_hits: list[dict] = []
-    changed_set = {f for _, f in changed_files}
+    skipped_community_headers: list[dict] = []
     for entry in vendored_headers:
         up = str(entry.get("upstream", ""))
         loc = str(entry.get("local", ""))
-        if up in changed_set:
-            vendored_hits.append({"local": loc, "upstream": up})
+        src = str(entry.get("source", "core")).strip().lower() or "core"
+        if src not in VALID_HEADER_SOURCES:
+            raise ValueError(
+                f"invalid vendored_headers source {src!r} for {loc} (expected one of {sorted(VALID_HEADER_SOURCES)})"
+            )
+        if src == "community":
+            if community_checked:
+                if up in community_status_map:
+                    vendored_hits.append({
+                        "local": loc,
+                        "upstream": up,
+                        "source": "community",
+                        "status": community_status_map[up],
+                    })
+            else:
+                core_st = core_status_map.get(up, "")
+                if core_st and not core_st.startswith("D"):
+                    # Legacy <= 2.14.0 range where the header was edited while still in core.
+                    vendored_hits.append({
+                        "local": loc,
+                        "upstream": up,
+                        "source": "core",
+                        "status": core_st,
+                    })
+                else:
+                    reason = (
+                        "moved/deleted in core; pass --community-dir to diff"
+                        if core_st.startswith("D")
+                        else "community checkout not provided"
+                    )
+                    skipped_community_headers.append({
+                        "local": loc,
+                        "upstream": up,
+                        "source": "community",
+                        "reason": reason,
+                    })
+        else:
+            if up in core_status_map:
+                vendored_hits.append({
+                    "local": loc,
+                    "upstream": up,
+                    "source": "core",
+                    "status": core_status_map[up],
+                })
 
     # Inspect ABI layout rows added/removed in abi/rad_abi_layout_rows.h.
     abi_layout_diff = _git(
@@ -232,6 +370,15 @@ def analyze_upstream_diff(
         "removed_abi_rows": removed_abi_rows,
         "arch_common_files": arch_common_files,
         "vendored_hits": vendored_hits,
+        "skipped_community_headers": skipped_community_headers,
+        "community_checked": community_checked,
+        "community_initial_tag": community_initial_tag,
+        "community_from_ref": c_from if community_checked else "",
+        "community_to_ref": c_to if community_checked else "",
+        "community_changed_files_count": len(community_changed_files),
+        "community_commits": community_commits,
+        "community_arch_files": community_arch_files,
+        "community_libr4d_files": community_libr4d_files,
         "arch_files": arch_files,
         "libr4d_files": libr4d_files,
         "new_config_flags": new_cfg_flags,
@@ -286,11 +433,13 @@ def render_impact_report(
     *,
     target_version: str,
     docker_image_ready: bool | None = None,
+    docker_tag: str = "",
 ) -> str:
     old_abi = analysis["old_abi"]
     new_abi = analysis["new_abi"]
     risk = classify_risk(analysis)
     risk_badge = risk["level"].upper()
+    resolved_docker_tag = docker_tag or target_version
     abi_line = (
         f"ABI `{old_abi}` -> **`{new_abi}`** (ABI bump required across all 24 OOT plugins)"
         if analysis["abi_bumped"]
@@ -306,9 +455,21 @@ def render_impact_report(
         f"- **Changed upstream files:** `{analysis['total_changed_files']}`",
         f"- **Commits in range:** `{len(analysis['commits'])}`",
     ]
+    if analysis.get("community_checked"):
+        if analysis.get("community_initial_tag"):
+            lines.append(
+                f"- **Community checkout:** initial tag `{analysis['community_to_ref']}` "
+                f"(`{analysis['community_changed_files_count']}` files indexed)"
+            )
+        else:
+            lines.append(
+                f"- **Community checkout:** `{analysis['community_from_ref']}..{analysis['community_to_ref']}` "
+                f"(`{analysis['community_changed_files_count']}` changed files, "
+                f"`{len(analysis.get('community_commits') or [])}` commits)"
+            )
     if docker_image_ready is not None:
         img_status = "available" if docker_image_ready else "not yet published (wait for Docker image before VM GPU gate)"
-        lines.append(f"- **Stock Docker image (`stilldeadcode/radiance:{target_version}`):** {img_status}")
+        lines.append(f"- **Stock Docker image (`stilldeadcode/radiance:{resolved_docker_tag}`):** {img_status}")
 
     lines.extend(["", "## High-Priority OOT Impact Checks"])
 
@@ -331,9 +492,20 @@ def render_impact_report(
     if analysis["vendored_hits"]:
         lines.append("- **Vendored headers touched upstream (manual 3-way sync needed):**")
         for hit in analysis["vendored_hits"]:
-            lines.append(f"  - `{hit['local']}` <- `{hit['upstream']}`")
+            src = hit.get("source", "core")
+            lines.append(f"  - `{hit['local']}` <- `[{src}] {hit['upstream']}`")
     else:
-        lines.append("- **Vendored headers touched upstream:** None (all tracked vendored headers unchanged)")
+        lines.append("- **Vendored headers touched upstream:** None (all checked vendored headers unchanged)")
+
+    skipped_comm = analysis.get("skipped_community_headers") or []
+    if skipped_comm:
+        lines.append(
+            f"- **Community vendored headers skipped ({len(skipped_comm)}):** "
+            f"pass `--community-dir` or set `{ENV_COMMUNITY_REPO_DIR}` to diff community headers:"
+        )
+        for item in skipped_comm:
+            reason = item.get("reason", "community checkout not provided")
+            lines.append(f"  - `{item['local']}` <- `[community] {item['upstream']}` ({reason})")
 
     if analysis["arch_common_files"]:
         lines.append("- **`arch/common/` changed:** " + ", ".join(f"`{f}`" for f in analysis["arch_common_files"][:20]))
@@ -344,6 +516,13 @@ def render_impact_report(
         lines.append("- **Tracked reference architectures changed:** " + ", ".join(f"`{f}`" for f in analysis["arch_files"][:20]))
     else:
         lines.append("- **Tracked reference architectures changed:** None")
+
+    comm_arch = analysis.get("community_arch_files") or []
+    if analysis.get("community_checked"):
+        if comm_arch:
+            lines.append("- **Tracked community architectures changed:** " + ", ".join(f"`{f}`" for f in comm_arch[:20]))
+        else:
+            lines.append("- **Tracked community architectures changed:** None")
 
     if analysis["libr4d_files"]:
         lines.append(
@@ -366,7 +545,7 @@ def render_impact_report(
         f"- [ ] Run `python3 tools/bump_radiance_version.py --version {target_version} --abi {new_abi or old_abi}` and review ABI/header diff",
         "- [ ] Sync any touched vendored headers and mirror relevant upstream architecture/kernel bugfixes",
         "- [ ] CPU CI green on port PR (GCC + Clang `HIP=OFF`, `ctest -L host`, `rad-schemas` `0 disagree`, 16 isolated builds, `lint_repo.py --privacy`)",
-        f"- [ ] Extract `stilldeadcode/radiance:{target_version}` SDK and run full `tools/auto_release_gate.sh` (`verify_oot.sh`, `radisa`, `package_release.sh`, `smoke_docker_oot.sh --tarball`)",
+        f"- [ ] Extract `stilldeadcode/radiance:{resolved_docker_tag}` SDK and run full `tools/auto_release_gate.sh` (`verify_oot.sh`, `radisa`, `package_release.sh`, `smoke_docker_oot.sh --tarball`)",
         "- [ ] Live RDNA 4 smoke / parity gate PASS on affected Tier 1 / Tier 2 models",
         "- [ ] Update `CHANGELOG.md` (with per-contributor summaries and `CONTRIBUTORS.md` link), `README.md`, and cut release after maintainer approval",
     ])
@@ -414,9 +593,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     lat_t = parse_semver(latest_ver)
     has_update = bool(cur_t and lat_t and lat_t > cur_t)
 
+    docker_tag = resolve_docker_tag(target, latest_ver)
     docker_ready: bool | None = None
     if args.check_docker:
-        docker_ready = check_docker_tag("stilldeadcode/radiance", latest_ver)
+        docker_ready = check_docker_tag("stilldeadcode/radiance", docker_tag)
 
     result = {
         "current_version": cur_ver,
@@ -457,14 +637,24 @@ def cmd_report(args: argparse.Namespace) -> int:
     to_ref = args.to_ref
     target_ver = args.target_version or to_ref.lstrip("v")
 
+    community_dir, c_from, c_to = _resolve_community_options(args, target, from_ref, to_ref)
     analysis = analyze_upstream_diff(
         upstream_dir,
         from_ref,
         to_ref,
         list(target.get("vendored_headers") or []),
+        community_repo_dir=community_dir,
+        community_from_ref=c_from,
+        community_to_ref=c_to,
     )
-    docker_ready = check_docker_tag("stilldeadcode/radiance", target_ver) if args.check_docker else None
-    md = render_impact_report(analysis, target_version=target_ver, docker_image_ready=docker_ready)
+    docker_tag = resolve_docker_tag(target, target_ver)
+    docker_ready = check_docker_tag("stilldeadcode/radiance", docker_tag) if args.check_docker else None
+    md = render_impact_report(
+        analysis,
+        target_version=target_ver,
+        docker_image_ready=docker_ready,
+        docker_tag=docker_tag,
+    )
 
     if args.out:
         out_path = Path(args.out)
@@ -494,15 +684,25 @@ def cmd_sync(args: argparse.Namespace) -> int:
     from_ref = args.from_ref or f"v{cur_ver}"
     to_ref = args.to_ref or f"v{target_ver}"
 
+    community_dir, c_from, c_to = _resolve_community_options(args, target, from_ref, to_ref)
     analysis = analyze_upstream_diff(
         upstream_dir,
         from_ref,
         to_ref,
         list(target.get("vendored_headers") or []),
+        community_repo_dir=community_dir,
+        community_from_ref=c_from,
+        community_to_ref=c_to,
     )
     new_abi = analysis["new_abi"] or cur_abi
-    docker_ready = check_docker_tag("stilldeadcode/radiance", target_ver) if args.check_docker else None
-    report_md = render_impact_report(analysis, target_version=target_ver, docker_image_ready=docker_ready)
+    docker_tag = resolve_docker_tag(target, target_ver)
+    docker_ready = check_docker_tag("stilldeadcode/radiance", docker_tag) if args.check_docker else None
+    report_md = render_impact_report(
+        analysis,
+        target_version=target_ver,
+        docker_image_ready=docker_ready,
+        docker_tag=docker_tag,
+    )
 
     issue_title = f"Port radiance-ktq to Radiance v{target_ver} (ABI {new_abi})"
     branch_name = f"feat/radiance-{target_ver}-port"
@@ -568,7 +768,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             "- Pending automated CPU CI and RDNA 4 GPU release gate (`tools/auto_release_gate.sh` -> "
             "`tools/check_release_ready.py` -> `tools/create_draft_release.py`).\n\n"
             "## Breaking or Config Changes\n\n"
-            f"- Targets stock `stilldeadcode/radiance:{target_ver}` (Plugin ABI `{new_abi}`).\n"
+            f"- Targets stock `stilldeadcode/radiance:{docker_tag}` (Plugin ABI `{new_abi}`).\n"
         )
         time.sleep(2.0)
         st, resp = _http_json(
@@ -617,6 +817,9 @@ def main(argv: list[str]) -> int:
     p_rep.add_argument("--upstream-dir", required=True)
     p_rep.add_argument("--from-ref", default="")
     p_rep.add_argument("--to-ref", required=True)
+    p_rep.add_argument("--community-dir", default="")
+    p_rep.add_argument("--community-from-ref", default="")
+    p_rep.add_argument("--community-to-ref", default="")
     p_rep.add_argument("--target-version", default="")
     p_rep.add_argument("--check-docker", action="store_true")
     p_rep.add_argument("--out", default="")
@@ -629,6 +832,9 @@ def main(argv: list[str]) -> int:
     p_sync.add_argument("--target-version", required=True)
     p_sync.add_argument("--from-ref", default="")
     p_sync.add_argument("--to-ref", default="")
+    p_sync.add_argument("--community-dir", default="")
+    p_sync.add_argument("--community-from-ref", default="")
+    p_sync.add_argument("--community-to-ref", default="")
     p_sync.add_argument("--target-repo", default="ktquant/radiance-ktq")
     p_sync.add_argument("--token-env", default="CODEBERG_TOKEN")
     p_sync.add_argument("--check-docker", action="store_true")
