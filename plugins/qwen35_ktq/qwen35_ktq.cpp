@@ -10,8 +10,8 @@
  * (rad_block_gdn_ktq.h, rad_block_attn_gated_ktq.h, rad_block_mlp_ktq.h) and replace
  * dense projections with ktqi_dense (or per-tensor stock i8a8h gemm_nt_q).
  *
- * Media and speculation reuse stock Radiance blocks unchanged: VisionTower (BF16 vision/video)
- * and DFlash2 / DFlash1 drafters.
+ * The vision/video tower is the stock VisionTower with linears that can be int8 (rad_block_vit_ktq.h).
+ * The DFlash2 / DFlash1 drafters reuse stock Radiance blocks unchanged.
  *
  * One source compiles twice into qwen35_ktq.so via qwen35_ktq_plugin.cpp:
  *   - QWEN35_KTQ_MOE == 0: dense claim ("qwen35", "ktq").
@@ -32,6 +32,7 @@
 #include "rad_block_dflash2_ktq.h"
 #include <arch/rad_block_hc.h>
 #include <arch/rad_block_vit.h>
+#include "rad_block_vit_ktq.h"
 #if QWEN35_KTQ_MOE
 #include "rad_block_moe_q_ktq.h"
 #endif
@@ -151,9 +152,10 @@ struct Model {
     KtqAqBuf aq{};
     KtqNtPrepBuf nt_prep{};
 
-    /* ---- media (arch/common/rad_block_vit.h), as qwen35_bf16: the vision tower and the scatter of its rows */
-    bool        media = false;
-    VisionTower vit{};
+    /* ---- media: the vision tower (rad_block_vit_ktq.h: stock's, each linear bf16 or int8 as stored) and the scatter of
+     * its rows (arch/common/rad_block_vit.h), as qwen35_bf16 */
+    bool           media = false;
+    VisionTowerKtq vit{};
     MediaRows   mrows{};
     MediaRows   mrows_mtp{};
 
@@ -373,7 +375,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->state_f16_ok = 1;
     out->control_vector_ok = 1;
     out->ckpt_snap_ok = 1;
-    if (VisionTower::present(meta)) {
+    if (VisionTowerKtq::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
         if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
@@ -824,15 +826,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_pipe_cu));
     }
 #endif
-    /* Media: the vision tower (rad_block_vit.h, bf16) and the scatter of its rows into x (MediaRows), as qwen35_bf16
-     * declares them, when the deployment asked for media and the container carries the tower's weights -- not only its
+    /* Media: the vision tower (rad_block_vit_ktq.h: stock's, its linears bf16 or int8) and the scatter of its rows
+     * into x (MediaRows), as qwen35_bf16 declares them, when the deployment asked for media and the container carries the tower's weights -- not only its
      * config: a container packed text-only (an older build of this plugin, or a recipe without the tower) keeps the
      * checkpoint's vision_config. The tower's own gate (gate_weights: the stem's map, then its encoding, which convert
      * answers from the checkpoint and load from the container) decides, so it is declared here, ahead of the trunk
      * (the stock archs declare it last; its encoder pass runs alone and hands its rows over through the engine's media
      * staging, so the order only moves its activations in the arena plan), and MediaRows follows its answer. */
-    if (VisionTower::present(meta) && ctx->max_enc_patches > 0) {
-        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64, false, true));
+    if (VisionTowerKtq::present(meta) && ctx->max_enc_patches > 0) {
+        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
         m.media = m.vit.on;
         if (!m.media)
             rad_note(b, QWEN35_KTQ_TAG ": vision_config names a tower this container does not carry; serving text only");

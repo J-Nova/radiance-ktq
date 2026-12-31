@@ -15,7 +15,7 @@ This plugin declares the model graph, weight map, and step ops. It runs linear p
 - **KTQ linears:** Serves KTQ weights at any 1/8-bit rate with codebook `mad` (`f16`, `a8t`, `a8g<N>`). Unknown modes fail load by name; V1/V2 containers are refused.
 - **Stock int8 records:** Runs Radiance rotated int8 (`i8*bf16[1x128]/fwht128`) trunk weights per tensor via `gemm_nt_q` (`i8a8h`). Shared-input groups (`attn_qg/k/v` and `ssm_qkv/z/ab`) must be all int8 or all non-int8; mixed groups and int8 `output.weight` fail load by name. `attn_output`, `ssm_out`, `ffn_gate_up`, and `ffn_down` select int8 independently.
 - **Token embedding and head:** Serves `token_embd.weight` as `embed_ktqi`, `embed_tq`, host-packed tables (`ktq_hpack` or per-row `i8` via `embed_lookup_packed`), or BF16. Serves `output.weight` replicated (R16) or row-sharded (natural), and rescores DFlash2 candidates via `ktqi_rerank` across TP1/TP2/TP4.
-- **Speculation and media:** Supports native MTP, DFlash (`rad_block_dflash1_ktq.h`), and DFlash2 (with `tree_pays = 1` on dense models), plus the BF16 vision/video tower.
+- **Speculation and media:** Supports native MTP, DFlash (`rad_block_dflash1_ktq.h`), and DFlash2 (with `tree_pays = 1` on dense models), plus the vision/video tower. Each tower linear runs as the container stores it: BF16 through stock `gemm_nt_bias`, or weight-only int8 (`rtn codes=i8 scale=bf16`, per row or per group) through `ktq_gemm_nt_w8_bias`. An int8 tower takes half the memory and computes the same bits as a BF16 tower with the dequantized weights.
 - **Fusions and engine contracts:** Fuses decode ops (`addnorm`, `gdn`, `qk`, `gate`) via `ktq_fuse.h` and runs `ktqi_actq` down into decode. Sets `chain_pays = RAD_CHAIN_ALWAYS`, `shape_probe_ok = 1`, `control_vector_ok = 1`, and `RAD_ARCH_MULTI_INSTANCE`.
 - **Tensor parallelism (TP2 / TP4):** Row-shards `q|k|v`, `z`, `gate|up`, and `qg`, and column-shards `o`, `ssm_out`, and `down`. Replicates `ssm_ab` and R16 `output.weight`, and zeroes non-media rows on ranks `> 0` before all-reducing scattered media embeddings.
 
@@ -25,7 +25,7 @@ Compiled from the same `qwen35_ktq.cpp` source (`QWEN35_KTQ_MOE`) inside `qwen35
 
 - **Routed and shared experts:** Runs KTQ routed experts through `MoeQKTQ` (`moe_ktq_gate_up` / `moe_ktq_down`) and serves the shared expert in plain BF16 or KTQ.
 - **Tensor parallelism:** Width-shards experts when `moe_intermediate_size % (128 * world) == 0` (unless `RADIANCE_EXPERTS_WHOLE=1`), or assigns whole experts per rank (`n_expert / world` even). Replicates KV projections via `rad_weight_shard_span` when `world > num_key_value_heads`.
-- **Speculation and media:** Supports native MTP (with its own routed leg), DFlash/DFlash2 (`tree_pays = 0` on MoE; `--draft-tree` still enables trees), and BF16 vision.
+- **Speculation and media:** Supports native MTP (with its own routed leg), DFlash/DFlash2 (`tree_pays = 0` on MoE; `--draft-tree` still enables trees), and the vision tower (BF16 or int8 linears, as on the dense claim).
 - **Refusals:** Refuses dense containers on the MoE claim, plain BF16 routed experts, uneven expert splits, and non-128-aligned shared widths by name.
 
 ## Files
