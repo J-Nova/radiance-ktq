@@ -73,7 +73,6 @@ bool is_unchained_prefill_name(const char* name) {
     return std::strcmp(name, "nemo_gemm_nt_f32_bf16_wmma") == 0 ||
            std::strncmp(name, "nemo_gemm_i8a8_prefill_", 23) == 0 ||
            std::strncmp(name, "nemo_mqa_attn_sparse_", 21) == 0 ||
-           std::strcmp(name, "nemo_gdp_chunk_k128_c64_bf16") == 0 ||
            std::strcmp(name, "nemo_dsa_token_score_fp8_h4_fast") == 0 ||
            std::strcmp(name, "nemo_dsa_token_score_fp8_h8_fast") == 0;
 }
@@ -263,8 +262,8 @@ void test_claims(const std::string& so) {
                 check(p2p == nullptr, "non-AR kernel omits RAD_FACT_P2P");
             }
         }
-        check(n_chained == 230, "230 chained kernels (includes default-ON IQ8R, non-ov N-rank WHT6, sdsa_sparse_prep)");
-        check(n_unchained == 54, "54 unchained prefill/overlap kernels");
+        check(n_chained == 231, "231 chained kernels (includes default-ON IQ8R, non-ov N-rank WHT6, sdsa_sparse_prep)");
+        check(n_unchained == 53, "53 unchained prefill/overlap kernels");
         check(n_coll == 182, "182 collective kernels (91 P2P + 91 host twins)");
         check(n_coll_early == 132, "132 early-releasing collective kernels (rad_kernel_collective == 2)");
         check(n_coll_ov == 42, "42 overlap=1 concurrent collective kernels (21 P2P + 21 host)");

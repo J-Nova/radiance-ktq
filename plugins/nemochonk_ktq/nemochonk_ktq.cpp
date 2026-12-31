@@ -393,6 +393,32 @@ static bool want_tbo() {
     return e && e[0] == '1' && !e[1];
 }
 
+/* Env flag defaulting on; opt-out with 0/false/off/no. */
+static bool env_on_default1(const char* name) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return true;
+    return !(e[0] == '0' && !e[1]) && std::strcmp(e, "false") && std::strcmp(e, "False") &&
+           std::strcmp(e, "off") && std::strcmp(e, "no");
+}
+
+/* Mixer-window host-expert prefetch (W37-P1 / ML5-3): predict the next routed layer's
+ * experts from this block's normed input (route_read's output for a shortcut block, else
+ * the mixer's) and mark the DMA before the GDP / SDSA mixer runs, so cold host-RAM
+ * experts land during the mixer window. Core rad_expert_prefetch internally no-ops when
+ * rows > kXpMaxRows (32 in the core), so a prefill chunk passes a bounded prefix of at
+ * most 64 rows (r0 offsets it) and decode passes its full row count. Sets
+ * xp_mixer_fired so MoeQKTQ::route() does not duplicate the prediction. */
+static void mixer_xp_prefetch(RadCtx* c, const MoeQKTQ& moe, rad_buf x_in, int64_t r0,
+                              int64_t rows, int64_t n_embd) {
+    if (!env_on_default1("RADIANCE_NEMO_MIXER_XP")) return;
+    const MoeQKTQ* xp_next = moe.xp_next;
+    if (!xp_next || xp_next->xp.n_parts <= 0 || rows <= 0 || !x_in) return;
+    const int64_t xp_rows = rows < 64 ? rows : 64;
+    (void)rad_expert_prefetch(c, &xp_next->xp, x_in, r0, xp_rows, n_embd);
+    moe.xp_mixer_fired = true;
+    (void)rad_expert_prefetch_mark(c);
+}
+
 /* One all-reduce of [rows, n_embd] in place, or 0 at one rank. */
 static rad_op reduce(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false) {
     if (g.world <= 1) return 0;
@@ -2667,6 +2693,8 @@ static void step_tbo(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* 
         }
     };
     auto issue_mixer = [&](const Layer& l, int64_t r0, bool warm_init) {
+        if (l.bl.ffn == 'E')
+            mixer_xp_prefetch(c, l.moe.moe, m.route.x ? m.route.x : m.act.x, r0, H, E);
         if (l.bl.mixer == 'M') l.gdp.step_piece(c, batch, r0, H, cu_piece, warm_init, true);
         else                   l.sdsa.step_slice(c, batch, r0, H, true);
     };
@@ -2935,6 +2963,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool route_ahead = m.route_marked && l.bl.ffn == 'E' && l.moe.can_route_ahead(T) &&
                                  (T <= kRouteAheadDecodeRows ||
                                   (T >= dual_lane_min_t && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)));
+        if (l.bl.ffn == 'E')
+            mixer_xp_prefetch(c, l.moe.moe, m.route.x ? m.route.x : m.act.x, 0, T, E);
         if (l.bl.mixer == 'M')
             l.gdp.step(c, batch, route_ahead ? &RouteAhead::issue : nullptr, &ra);
         else

@@ -636,6 +636,9 @@ struct MoeQKTQ {
      * handles its table entries hold and its place in the routing counts. Quantised experts only;
      * a layer without a description gets no prediction. */
     const MoeQKTQ*           xp_next = nullptr;
+    /* Set by a mixer-window prefetch (nemochonk_ktq) issued before the mixer; route()
+     * consumes it so the same next-layer prediction is not issued twice. */
+    mutable bool             xp_mixer_fired = false;
     RadPrefetchNext         xp{};
     std::vector<rad_weight> xp_parts;
     std::vector<int32_t>    xp_count_at;
@@ -3778,9 +3781,14 @@ inline void MoeQKTQ::route(RadCtx* c_, int64_t r0, int64_t rows, const int32_t* 
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
     /* Predict the next routed layer's experts from this router's input, on the compute stream
      * (rad_expert_prefetch). A failure only loses the prediction. */
-    if (xp_next && xp_next->xp.n_parts > 0)
-        (void)rad_expert_prefetch(c_, &xp_next->xp, c.router_k ? w.route : w.h.x, r0, rows,
-                                  c.router_k ? c.router_k : g.n_embd);
+    if (xp_next && xp_next->xp.n_parts > 0) {
+        if (xp_mixer_fired) {
+            xp_mixer_fired = false;  /* mixer-window prefetch already issued this pass */
+        } else {
+            (void)rad_expert_prefetch(c_, &xp_next->xp, c.router_k ? w.route : w.h.x, r0, rows,
+                                      c.router_k ? c.router_k : g.n_embd);
+        }
+    }
     /* Bind the block's own ecnt buffer, never the core's raw routing row: a raw-pointer operand
      * does not survive the step tape's replay (the decode path re-issues ops from the tape), so
      * the histogram the kernel writes there never lands, and a consumer reading the reported
