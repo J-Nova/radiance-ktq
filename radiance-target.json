@@ -7,43 +7,53 @@
   "vendored_headers": [
     {
       "local": "plugins/gemma4_ktq/rad_block_gemma4_unified.h",
-      "upstream": "arch/gemma4_bf16/rad_block_gemma4_unified.h"
+      "upstream": "arch/gemma4_bf16/rad_block_gemma4_unified.h",
+      "source": "core"
     },
     {
       "local": "plugins/qwen4_ktq/rad_block_ple.h",
-      "upstream": "arch/qwen4exp_fp8/rad_block_ple.h"
+      "upstream": "arch/qwen4exp_fp8/rad_block_ple.h",
+      "source": "core"
     },
     {
       "local": "plugins/qwen4_ktq/rad_qsa.h",
-      "upstream": "arch/qwen4exp_fp8/rad_qsa.h"
+      "upstream": "arch/qwen4exp_fp8/rad_qsa.h",
+      "source": "core"
     },
     {
       "local": "plugins/nemotronh_ktq/radio.h",
-      "upstream": "arch/nemotronh/radio.h"
+      "upstream": "arch/nemotronh/radio.h",
+      "source": "community"
     },
     {
       "local": "plugins/nemotron35_embed_ktq/pixtral.h",
-      "upstream": "arch/nemotron35_embed/pixtral.h"
+      "upstream": "arch/nemotron35_embed/pixtral.h",
+      "source": "community"
     },
     {
       "local": "plugins/deepseek41_ktq/ds41_vision.h",
-      "upstream": "arch/deepseek41/ds41_vision.h"
+      "upstream": "arch/deepseek41/ds41_vision.h",
+      "source": "community"
     },
     {
       "local": "plugins/deepseek41_ktq/ds41_walk_geom.h",
-      "upstream": "arch/deepseek41/ds41_walk_geom.h"
+      "upstream": "arch/deepseek41/ds41_walk_geom.h",
+      "source": "community"
     },
     {
       "local": "plugins/deepseek41_ktq/rad_deepseek41_chat.h",
-      "upstream": "arch/deepseek41/rad_deepseek41_chat.h"
+      "upstream": "arch/deepseek41/rad_deepseek41_chat.h",
+      "source": "community"
     },
     {
       "local": "plugins/deepseek41_ktq/ggml/lq_ggml_planes.h",
-      "upstream": "quant/libquant/lq_ggml_planes.h"
+      "upstream": "quant/libquant/lq_ggml_planes.h",
+      "source": "core"
     },
     {
       "local": "plugins/deepseek41_ktq/ggml/lq_ggml_planes.cpp",
-      "upstream": "quant/libquant/lq_ggml_planes.cpp"
+      "upstream": "quant/libquant/lq_ggml_planes.cpp",
+      "source": "core"
     }
   ]
 }
