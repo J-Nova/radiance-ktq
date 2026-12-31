@@ -1138,9 +1138,9 @@ struct NemoChonkMoe {
             }
         }
         /* Column-shard fc2 on TP2 (k_loc=384 for Nano latent=768) and TP4 (k_loc=384 for Flash
-         * latent=1536) when g8=128 and k_loc satisfies the encoding's column alignment (128 for
-         * rotated i8, 256 for W8hForm::Trellis); never shard on TP8 (k_loc=192 % 128 != 0) or on
-         * trellis weights where k_loc=384 % 256 != 0. */
+         * latent=1536) for rotated g8=128 i8 or ktqi (cub/mad) when k_loc satisfies the encoding's
+         * column alignment (128 for rotated i8 / ktqi WHT128, 256 for W8hForm::Trellis); never
+         * shard on TP8 (k_loc=192 % 128 != 0) or on trellis weights where k_loc=384 % 256 != 0. */
         int64_t fc2_ca = 128;
         {
             RadEncoding fc2_enc{};
@@ -1149,9 +1149,11 @@ struct NemoChonkMoe {
                 if (ca > fc2_ca) fc2_ca = ca;
             }
         }
+        const bool fc2_i8_ok = (fc2.probed_i8 && fc2.probed_g8 == 128 &&
+                                w.ln.q8_fed && w.ln.q8_rot && w.ln.g8 == 128);
+        const bool fc2_ktqi_ok = (fc2.is_ktqi && fc2_ca == 128);
         fc2_sharded = (want_shard_fc2() && (g.world == 2 || g.world == 4) &&
-                       fc2.probed_i8 && fc2.probed_g8 == 128 &&
-                       w.ln.q8_fed && w.ln.q8_rot && w.ln.g8 == 128 &&
+                       (fc2_i8_ok || fc2_ktqi_ok) &&
                        (s.latent % ((int64_t)g.world * fc2_ca)) == 0);
         RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", fc2_base), s.embd,
                                          fc2_sharded ? (s.latent / g.world) : s.latent));

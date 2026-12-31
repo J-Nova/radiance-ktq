@@ -577,6 +577,116 @@ static void test_tp_slices() {
     std::printf("G TP slices: %d launches (row / column shard, ranks 0 / 1), %d failed\n", n, bad);
 }
 
+// G2: strided 2D column-sliced cub fc2 ([5632, 1536] split into 4 x [5632, 384] across ranks
+// reading [T, 384] views with row pitch 1536) summed across ranks vs full [T, 1536] launch and
+// double oracle for T in {1, 4, 17, 256}.
+static void test_tp_col_slice_cub_fc2() {
+    const int m = 88, cb = KTQI_CB_CUB, N = 5632, K = 1536, W = 4;
+    const int nk = K / W;
+    const int64_t words = ktqi_row_words(K, m);
+    const int64_t sub_words = ktqi_row_words(nk, m);
+    Weight w = make_weight(m, cb, N, K, false);
+    RadEncoding e{};
+    ktqi_encoding_make(m, cb, 0, N, K, &e);
+    const int Ts[] = { 1, 4, 17, 256 };
+
+    Dev dfull{};
+    Params pa_full(1, N, K, rate_s(m).c_str(), ktqi_codebook_name(cb), "f16");
+    if (store_weight(w, pa_full, &dfull) != RAD_OK) {
+        fail("G2 cub fc2 full store_weight failed");
+        return;
+    }
+
+    Dev dr[W]{};
+    Weight wr[W]{};
+    for (int rank = 0; rank < W; ++rank) {
+        wr[rank].m = m;
+        wr[rank].cb = cb;
+        wr[rank].N = N;
+        wr[rank].K = nk;
+        wr[rank].stacked = false;
+        wr[rank].rec.resize((size_t)(N / 16) * sub_words);
+        for (int64_t t = 0; t < N / 16; ++t) {
+            std::memcpy(wr[rank].rec.data() + t * sub_words,
+                        w.rec.data() + t * words + rank * sub_words,
+                        (size_t)sub_words * 4);
+        }
+        wr[rank].suh.assign(w.suh.begin() + rank * nk, w.suh.begin() + (rank + 1) * nk);
+        wr[rank].svh = w.svh;
+        Params pa_sub(1, N, nk, rate_s(m).c_str(), ktqi_codebook_name(cb), "f16");
+        if (store_weight(wr[rank], pa_sub, &dr[rank]) != RAD_OK) {
+            fail("G2 cub fc2 shard store_weight failed at rank " + std::to_string(rank));
+            return;
+        }
+    }
+
+    int n = 0, bad = 0;
+    for (int T : Ts) {
+        Run rf{ T, RAD_BF16, RAD_BF16, 0, false };
+        void* dx_full = nullptr;
+        std::vector<float> xf = make_x(rf, K, &dx_full);
+        std::vector<char> y_full;
+        Params pa_f(T, N, K, rate_s(m).c_str(), ktqi_codebook_name(cb), "f16");
+        int rc = launch(PI, pa_f, w, dfull.rec, dfull.suh, nullptr, dfull.svh,
+                        rf, dx_full, &y_full, KTQI_DT_TILES, N / 16, words);
+        if (rc != RAD_OK) {
+            dfree(dx_full);
+            fail("G2 full cub fc2 launch failed T=" + std::to_string(T));
+            ++bad;
+            continue;
+        }
+        std::vector<double> sum_y((size_t)T * N, 0.0);
+        bool ok = true;
+        for (int rank = 0; rank < W; ++rank) {
+            Run rs{ T, RAD_BF16, RAD_BF16, K - nk, false };
+            Params pa_s(T, N, nk, rate_s(m).c_str(), ktqi_codebook_name(cb), "f16");
+            const void* dx_sub = (const uint8_t*)dx_full + (size_t)rank * nk * 2;
+            std::vector<char> yr;
+            rc = launch(PI, pa_s, wr[rank], dr[rank].rec, dr[rank].suh, nullptr, dr[rank].svh,
+                        rs, dx_sub, &yr, KTQI_DT_TILES, N / 16, sub_words);
+            if (rc != RAD_OK) {
+                fail("G2 shard cub fc2 launch failed T=" + std::to_string(T) +
+                     " rank=" + std::to_string(rank));
+                ok = false;
+                break;
+            }
+            for (size_t i = 0; i < sum_y.size(); ++i) sum_y[i] += out_val(yr, RAD_BF16, i);
+        }
+        dfree(dx_full);
+        if (!ok) { ++bad; continue; }
+
+        double se_full = 0.0, sr_full = 0.0, se_ref = 0.0, sr_ref = 0.0;
+        for (int t = 0; t < T; ++t) {
+            for (int row = 0; row < N; ++row) {
+                const size_t idx = (size_t)t * N + row;
+                const double yf = out_val(y_full, RAD_BF16, idx);
+                const double df = sum_y[idx] - yf;
+                se_full += df * df;
+                sr_full += yf * yf;
+                double acc = 0.0;
+                const float* xr = xf.data() + (size_t)t * K;
+                const float* wrow = w.W.data() + (size_t)row * K;
+                for (int k = 0; k < K; ++k) acc += (double)xr[k] * (double)wrow[k];
+                const double drf = sum_y[idx] - acc;
+                se_ref += drf * drf;
+                sr_ref += acc * acc;
+            }
+        }
+        const double rel_full = std::sqrt(se_full / sr_full);
+        const double rel_ref = std::sqrt(se_ref / sr_ref);
+        if (rel_full > 1e-2 || rel_ref > 1e-2) {
+            char msg[160];
+            std::snprintf(msg, sizeof msg,
+                          "G2 cub fc2 TP4 strided T=%d: rel_vs_full=%.3g rel_vs_ref=%.3g",
+                          T, rel_full, rel_ref);
+            fail(msg);
+            ++bad;
+        }
+        ++n;
+    }
+    std::printf("G2 TP4 strided cub fc2 [5632,1536]: %d T cases (1,4,17,256), %d failed\n", n, bad);
+}
+
 // ============================================================================= F: refusals
 static void test_refusals() {
     int n = 0, bad = 0;
@@ -795,6 +905,7 @@ int main(int argc, char** argv) {
     test_shapes();
     test_t2();
     test_tp_slices();
+    test_tp_col_slice_cub_fc2();
     test_refusals();
     test_chain_parity();
     test_shared_suh_a8();
