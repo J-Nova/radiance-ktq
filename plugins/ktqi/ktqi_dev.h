@@ -19,6 +19,12 @@ extern "C" {
 #define KTQI_CHAIN_MAX_M 128
 #endif
 
+/* AQL-chained ktqi_dense_pair (Q+GATE / K+V) ceiling: chained pair forms only up to
+ * M=64; unchained pair support extends to M <= 128 (ktqi_launch_pair_impl). */
+#ifndef KTQI_PAIR_CHAIN_MAX_M
+#define KTQI_PAIR_CHAIN_MAX_M 64
+#endif
+
 /* KS's rows: the decode form's (T <= 16, one 16-row tile a workgroup) and the staged-slab form's past it (workgroup rows
  * of KTQR4D_NT_MT tiles: the speculative verify's rows, up to the A8 path's threshold) */
 #define KTQI_KS_MAX_ROWS 128

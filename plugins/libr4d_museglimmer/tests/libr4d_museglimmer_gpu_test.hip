@@ -1165,6 +1165,12 @@ void test_attn_kernels(void* dl) {
         { "muse_attn_paged_gate_h128_gqa8_bf16",        8, 1, 1, 128, 384,   0, 1, 0, 1, 0, 2 },
         { "muse_attn_paged_gate_h128_gqa8_i8",          8, 1, 1, 128, 384, 128, 1, 1, 1, 0, 2 },
         { "muse_attn_paged_h128_gqa16_bf16",           16, 1, 1, 128, 384,   0, 1, 0, 0, 0, 2 },
+        /* GLIM-2 q_len 65/128/256 gate coverage (ctx >= q_len, WMMA). */
+        { "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1,  65, 256,   0, 1, 0, 1, 0, 2 },
+        { "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1, 128, 384,   0, 1, 0, 1, 0, 2 },
+        { "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1, 256, 512,   0, 1, 0, 1, 0, 2 },
+        { "muse_attn_paged_gate_h128_gqa16_i8",        16, 1, 1,  65, 256,   0, 1, 1, 1, 0, 2 },
+        { "muse_attn_paged_gate_h128_gqa16_i8",        16, 1, 1, 256, 512,   0, 1, 1, 1, 0, 2 },
         { "muse_attn_paged_h128_gqa16w_i8",            16, 1, 1, 128, 384, 128, 1, 1, 0, 0, 2 },
     };
     constexpr int hd = 128, bs = 16;
@@ -1394,6 +1400,12 @@ void test_attn_gate_rot_kernels(void* dl) {
         { "muse_attn_paged_gate_tree_rot_h128_gqa16_i8",   "muse_attn_paged_gate_tree_h128_gqa16_i8",   16, 1, 1, 17, 1024,   0, 1, 1, 2 },
         { "muse_attn_paged_gate_tree_rot_h128_gqa8_bf16",  "muse_attn_paged_gate_tree_h128_gqa8_bf16",   8, 1, 1, 17,   81,  64, 0, 1, 2 },
         { "muse_attn_paged_gate_tree_rot_h128_gqa8_i8",    "muse_attn_paged_gate_tree_h128_gqa8_i8",     8, 1, 1, 17,   81,   0, 1, 1, 0 },
+        /* GLIM-2 gate_rot q_len 65/128/256 (ctx >= q_len, WMMA). */
+        { "muse_attn_paged_gate_rot_h128_gqa16_bf16",      "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1,  65,  256,   0, 0, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa16_bf16",      "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1, 128,  384,   0, 0, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa16_bf16",      "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1, 256,  512,   0, 0, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa16_i8",        "muse_attn_paged_gate_h128_gqa16_i8",        16, 1, 1,  65,  256,   0, 1, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa16_i8",        "muse_attn_paged_gate_h128_gqa16_i8",        16, 1, 1, 256,  512,   0, 1, 0, 2 },
     };
     constexpr int hd = 128, bs = 16;
 

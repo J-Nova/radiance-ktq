@@ -126,10 +126,27 @@ class TestOotPluginLists(unittest.TestCase):
         ]
         units = chain_scalar_audit_oot.select_audit_units(cc)
         self.assertEqual(
-            [u["file"] for u in units],
+            sorted(u["file"] for u in units),
             ["/src/plugins/ktqi/embed_ktqi.hip", "/src/plugins/libr4d_ricursive/r4d_rows.hip"],
         )
         self.assertIn("-fPIC", units[0]["command"])
+
+    def test_pair_chain_tus_covered_by_chain_scalar_audit(self) -> None:
+        # All 3 ktqi_dense_pair TUs must be selected by chain_scalar_audit_oot.
+        cc = [
+            {"file": f"/src/plugins/ktqi/ktqi_nt_cub_pair_{name}.hip",
+             "command": "clang++ -O3 -fPIC ktqi_nt_cub_pair.hip"}
+            for name in ("same", "mix0", "mix1")
+        ]
+        units = chain_scalar_audit_oot.select_audit_units(cc)
+        self.assertEqual(
+            sorted(u["file"] for u in units),
+            sorted(c["file"] for c in cc),
+            "pair TUs must all be chain_scalar_audit units",
+        )
+        cmake = (REPO_ROOT / "plugins" / "ktqi" / "CMakeLists.txt").read_text(encoding="utf-8")
+        for name in ("same", "mix0", "mix1"):
+            self.assertIn(f"ktqi_nt_cub_pair_{name}.hip", cmake)
 
     def test_every_rad_add_plugin_has_binary_ident_wiring(self) -> None:
         root_cmake = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")

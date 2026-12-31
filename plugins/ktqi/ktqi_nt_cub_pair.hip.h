@@ -145,7 +145,7 @@ static int ktqi_launch_pair_impl(const KtqiGemmPair* pa, int npw, void* stream) 
     kctr1 = ktqi_kctr_for(stream, pa->q1.g.y);
     if (!kctr0 || !kctr1) ks = false;
   }
-  const bool use_chain = pa->q0.chain != 0 && T <= KTQI_CHAIN_MAX_M;
+  const bool use_chain = pa->q0.chain != 0 && T <= KTQI_PAIR_CHAIN_MAX_M;
   const bool pl = ktqi_plain_loads<R0>(pa->q0.m, T) && ktqi_plain_loads<R1>(pa->q1.m, T);
   const bool alds1 = mt == 1 && T >= ktqi_alds_min_rows();
   const void* fn = use_chain

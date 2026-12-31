@@ -219,6 +219,27 @@ int main(int argc, char** argv) {
         assert(k->opd_shape(p, 11, 9, &d) == RAD_OK && d.dtype == RAD_I32 && d.shape[0] == 17);
     }
     {
+        /* GLIM-2: gate + gate_rot q_len cap 256; tree / tree_rot stay at 64. */
+        for (const char* nm : { "muse_attn_paged_gate_h128_gqa16_bf16", "muse_attn_paged_gate_h128_gqa16_i8",
+                                "muse_attn_paged_gate_h128_gqa8_bf16", "muse_attn_paged_gate_h128_gqa8_i8",
+                                "muse_attn_paged_gate_rot_h128_gqa16_bf16", "muse_attn_paged_gate_rot_h128_gqa16_i8",
+                                "muse_attn_paged_gate_rot_h128_gqa8_bf16", "muse_attn_paged_gate_rot_h128_gqa8_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr);
+            const RadConstraint* hi = find_constraint_op(k, "q_len", RAD_C_LE);
+            assert(hi != nullptr && hi->ival == 256);
+        }
+        for (const char* nm : { "muse_attn_paged_gate_tree_h128_gqa16_bf16", "muse_attn_paged_gate_tree_h128_gqa16_i8",
+                                "muse_attn_paged_gate_tree_h128_gqa8_bf16", "muse_attn_paged_gate_tree_h128_gqa8_i8",
+                                "muse_attn_paged_gate_tree_rot_h128_gqa16_bf16", "muse_attn_paged_gate_tree_rot_h128_gqa16_i8",
+                                "muse_attn_paged_gate_tree_rot_h128_gqa8_bf16", "muse_attn_paged_gate_tree_rot_h128_gqa8_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr);
+            const RadConstraint* hi = find_constraint_op(k, "q_len", RAD_C_LE);
+            assert(hi != nullptr && hi->ival == 64);
+        }
+    }
+    {
         /* Dropped gqa4w scalar rows: stock libr4d chained WMMA attn_decode_h128_gqa4 serves gqa=4. */
         assert(by_name.count("muse_attn_paged_h128_gqa4w_bf16") == 0);
         assert(by_name.count("muse_attn_paged_h128_gqa4w_i8") == 0);
