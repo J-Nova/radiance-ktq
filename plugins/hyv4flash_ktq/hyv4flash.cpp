@@ -2214,11 +2214,10 @@ extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
 /* The model's state is indexed by slot (rad_build_slot). */
 RAD_ARCH_PROBE(hyv4flash)
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN_CLAIMS(
-    hyv4flash, "0.2.0",
+RAD_ARCH_PLUGIN_CLAIMS_NAMED(
+    hyv4flash, "hyv4flash_ktq", "0.2.0",
     "Tencent Hy4-flash: the text trunk at 1, 2 or 4 ranks, pictures and video through its "
     "tower, the weight manifest and checkpoint name map",
-    {"hyv4flash", "",     0,                        0},
     {"hyv4flash", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
     {"hyv4flash", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_CHAT_FORMAT(hyv4flash)

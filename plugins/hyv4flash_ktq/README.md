@@ -1,10 +1,10 @@
 # hyv4flash_ktq
 
-Output plugin: `architectures/hyv4flash.so` (Plugin ABI 53, stock Radiance `v2.13.0`).
+Output plugin: `architectures/hyv4flash_ktq.so` (Plugin ABI 53, stock Radiance `v2.13.0`).
 
 Out-of-tree architecture plugin for **Tencent Hy4-flash** and **Hy4.1-flash** (Tier 3: Good Support).
-Registers `("hyv4flash", "")`, `("hyv4flash", "ktq")`, and legacy `("hyv4flash", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS`.
-The empty `""` claim keeps compatibility with legacy Hy4-flash KTQ containers and stock BF16/FP8/MXFP4 imports.
+Registers `("hyv4flash", "ktq")` and legacy `("hyv4flash", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS`, under plugin name `hyv4flash_ktq`.
+There is deliberately no empty-`""` catch-all claim: unquantized IQ-R / plain BF16 models are served by the built-in `hyv4flash.so`, so this plugin does not shadow it under `RADIANCE_HOME`.
 The legacy `"exl3"` claim emits a deprecation note and is scheduled for removal in `r0.9.0`.
 
 ## Capabilities
@@ -33,7 +33,7 @@ See the [Build Guide](../../docs/BUILD.md) for SDK setup, and run the host suite
 cmake -S . -B build-hy4 -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.13.0-sdk> \
   -DKTQ_BUILD_HIP=OFF
-cmake --build build-hy4 --target hyv4flash hyv4flash_test hyv4flash_claim_test libr4d_hy4flash_host_test -j
+cmake --build build-hy4 --target hyv4flash_ktq hyv4flash_test hyv4flash_claim_test libr4d_hy4flash_host_test -j
 ctest --test-dir build-hy4 -R '^(hyv4flash|libr4d_hy4flash)' -L host --output-on-failure
 ```
 

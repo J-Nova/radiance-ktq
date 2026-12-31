@@ -217,7 +217,7 @@ foreach(_ktq_plugin IN ITEMS
   nemotronh_ktq
   nemotron35_embed_ktq
   nemotron35_decision_ktq
-  hyv4flash
+  hyv4flash_ktq
   ricursive_ktq
   deepseek41_ktq
   museglimmer_ktq

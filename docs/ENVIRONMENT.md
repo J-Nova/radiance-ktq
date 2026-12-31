@@ -107,7 +107,7 @@ Radiance `v2.14.0` (Plugin ABI 54) supports per-model plugin options in YAML (`p
 | `RADIANCE_G4_WHT6_OVERLAP` | `0` | `0`, `1` | Tuning | Opt into 2-lane TP prefill overlap under `--tp-wire wht6` (`gemma4_ktq.cpp`). |
 | `RADIANCE_G4_WHT6_EXACT_KB` | `160` | integer (`KiB`) | Tuning | Override TP2 exact fused-junction crossover floor under `--tp-wire wht6` (`gemma4_ktq.cpp`). |
 
-## Hy4-Flash Architecture Plugin (`hyv4flash.so`)
+## Hy4-Flash Architecture Plugin (`hyv4flash_ktq.so`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|

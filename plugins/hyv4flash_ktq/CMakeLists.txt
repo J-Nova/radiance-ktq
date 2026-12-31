@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 # plugins/hyv4flash_ktq/CMakeLists.txt -- Tencent Hy4-flash KTQ architecture plugin.
 
-rad_add_plugin(hyv4flash architectures
+rad_add_plugin(hyv4flash_ktq architectures
   SOURCES hyv4flash.cpp
   INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
   LIBS ktq_arch_common ${CMAKE_DL_LIBS}
@@ -17,5 +17,5 @@ if(KTQ_BUILD_TESTS)
   set_tests_properties(hyv4flash_test PROPERTIES LABELS "host;unit;fast")
 
   ktq_add_claim_test(hyv4flash_claim_test tests/hyv4flash_claim_test.cpp
-    PLUGIN_TARGETS hyv4flash)
+    PLUGIN_TARGETS hyv4flash_ktq)
 endif()

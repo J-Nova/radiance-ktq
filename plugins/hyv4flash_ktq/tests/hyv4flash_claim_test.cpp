@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* hyv4flash_claim_test.cpp -- verify Plugin ABI claim exports, probe, and declare contracts for hyv4flash.so via dlopen. */
+/* hyv4flash_claim_test.cpp -- verify Plugin ABI claim exports, probe, and declare contracts for hyv4flash_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <rad_runtime.h>
@@ -196,20 +196,24 @@ void claims(const std::string& so) {
     check(claims_fn != nullptr, "rad_arch_claims exported");
     int n_claims = 0;
     const RadArchClaim* arr = claims_fn ? claims_fn(&n_claims) : nullptr;
-    check(arr != nullptr && n_claims == 3, "rad_arch_claims returns 3 claims");
-    if (arr && n_claims == 3) {
-        check(std::string(arr[0].arch_id) == "hyv4flash" && std::string(arr[0].quant) == "" &&
-                  arr[0].flags == 0,
-              "claim[0]: (hyv4flash, \"\", flags=0)");
-        check(std::string(arr[1].arch_id) == "hyv4flash" && std::string(arr[1].quant) == "ktq" &&
+    check(arr != nullptr && n_claims == 2,
+          "rad_arch_claims returns 2 claims (ktq + exl3, no empty-quant catch-all)");
+    if (arr && n_claims == 2) {
+        check(std::string(arr[0].arch_id) == "hyv4flash" && std::string(arr[0].quant) == "ktq" &&
+                  (arr[0].flags & RAD_ARCH_CLAIM_NO_IMPORTS) != 0,
+              "claim[0]: (hyv4flash, \"ktq\", RAD_ARCH_CLAIM_NO_IMPORTS)");
+        check(std::string(arr[1].arch_id) == "hyv4flash" && std::string(arr[1].quant) == "exl3" &&
                   (arr[1].flags & RAD_ARCH_CLAIM_NO_IMPORTS) != 0,
-              "claim[1]: (hyv4flash, \"ktq\", RAD_ARCH_CLAIM_NO_IMPORTS)");
-        check(std::string(arr[2].arch_id) == "hyv4flash" && std::string(arr[2].quant) == "exl3" &&
-                  (arr[2].flags & RAD_ARCH_CLAIM_NO_IMPORTS) != 0,
-              "claim[2]: (hyv4flash, \"exl3\", RAD_ARCH_CLAIM_NO_IMPORTS)");
+              "claim[1]: (hyv4flash, \"exl3\", RAD_ARCH_CLAIM_NO_IMPORTS)");
     }
     check(mi_fn != nullptr && mi_fn() == 1, "rad_arch_multi_instance == 1");
-    check(dlsym(h, "rad_plugin_info") != nullptr, "rad_plugin_info");
+    const auto info_fn = reinterpret_cast<const RadPluginInfo* (*)()>(dlsym(h, "rad_plugin_info"));
+    check(info_fn != nullptr, "rad_plugin_info");
+    if (info_fn) {
+        const RadPluginInfo* info = info_fn();
+        check(info != nullptr && info->name && std::string(info->name) == "hyv4flash_ktq",
+              "rad_plugin_info.name == \"hyv4flash_ktq\"");
+    }
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
     check(dlsym(h, "rad_arch_probe") != nullptr, "rad_arch_probe");
@@ -222,7 +226,7 @@ void claims(const std::string& so) {
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::fprintf(stderr, "usage: %s hyv4flash.so\n", argv[0]);
+        std::fprintf(stderr, "usage: %s hyv4flash_ktq.so\n", argv[0]);
         return 2;
     }
     claims(argv[1]);

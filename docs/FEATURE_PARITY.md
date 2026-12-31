@@ -33,7 +33,7 @@ Legend:
 | Runtime LoRA on `ktqi` | `--lora` (`core/lora`) | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE |
 
 Notes:
-- All 12 shipped architecture plugins register canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` claims (`hyv4flash.so` dual-claims alongside legacy unquantized). Existing EXL3-V3 containers load unchanged.
+- All 12 shipped architecture plugins register canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` claims (`hyv4flash_ktq.so` claims only `ktq` and `exl3`; the built-in `hyv4flash.so` serves unquantized IQ-R / plain BF16 models). Existing EXL3-V3 containers load unchanged.
 - Non-autoregressive TP1 encoder plugins: [`nemotron35_embed_ktq`](../plugins/nemotron35_embed_ktq/README.md) serves `/v1/embeddings` and `/v1/rerank` with Pixtral vision (`RAD_CHAIN_ALWAYS`); [`nemotron35_decision_ktq`](../plugins/nemotron35_decision_ktq/README.md) serves single-pass decision logits over `/v1/completions`, `--kld`, and `tools/decision_proxy.py`.
 - Model-specific architecture and kernel details live in each plugin README: [`nemochonk_ktq`](../plugins/nemochonk_ktq/README.md), [`museglimmer_ktq`](../plugins/museglimmer_ktq/README.md), and [`deepseek41_ktq`](../plugins/deepseek41_ktq/README.md).
 - `kv_stream_ok` applies only to sparse or block-addressed attention (`qwen4_ktq`, `hyv4flash`, `nemochonk_ktq`).
