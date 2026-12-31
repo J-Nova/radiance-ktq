@@ -4,10 +4,6 @@
 #pragma once
 #include "../../common/r4d_chain.h"
 
-/* Chained launch cap for libr4d_qwen4moe: up to 32 token rows. */
-constexpr long long kR4dChainMaxRows = 32;
-inline bool r4d_chain_rows_ok(long long rows) { return rows <= kR4dChainMaxRows; }
-
 /* Entry scalar D-cache flush for chained kernels that touch s[0:1] kernel arguments
  * (weight preload or early PCIe link wake) ahead of r4d_chain_wait(). Splits the entry
  * basic block on an opaque uniform SGPR predicate so LLVM CodeGenPrepare sinks all

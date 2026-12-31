@@ -3775,7 +3775,6 @@ static bool is_unchained_prefill(const RadKernelInfo* k) {
     return k->launch == r4d_rad_nemo_gemm_nt_f32_wmma ||
            k->launch == r4d_rad_nemo_gemm_i8a8_prefill ||
            k->launch == r4d_rad_nemo_mqa_sparse_pair_h256 ||
-           k->launch == r4d_rad_nemo_gdp_chunk ||
            k->launch == r4d_rad_nemo_dsa_token_score_h4 ||
            k->launch == r4d_rad_nemo_dsa_token_score_h8 ||
            k->launch == r4d_rad_nemo_ar_wres_write_read_wht6_i8g ||

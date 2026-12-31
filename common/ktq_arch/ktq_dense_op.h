@@ -604,22 +604,27 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
             if (!r16 && ktq_apply_prefill_env(name, out->act) != RAD_OK) return RAD_E_FORMAT;
         }
 
-        /* ktqi_dense takes K and N in whole 128-feature blocks (the rank's extents at tp > 1) */
+        /* ktqi_dense takes K and N in whole 128-feature blocks (the rank's extents at tp > 1)
+         * because WHT128 operates along 128-element blocks of both rows and columns. */
         if ((rows % 128 != 0) || (cols % 128 != 0)) {
-            std::fprintf(stderr, "radiance: %s: '%s' is a ktqi weight of [%lld, %lld] on this rank: "
-                                 "ktqi_dense takes rows and columns in multiples of 128\n", ktq_log_tag(), name,
-                         (long long)rows, (long long)cols);
+            std::fprintf(stderr, "radiance: %s: '%s' is a ktqi weight of [%lld, %lld] on this rank "
+                                 "(world=%d, shard=%d): ktqi_dense applies WHT128 along 128-element "
+                                 "blocks of both rows and columns (for TP8 Flash-422B, gdp_in "
+                                 "requires i8a8h/BF16 and gdp_out requires BF16)\n",
+                         ktq_log_tag(), name, (long long)rows, (long long)cols, world, shard);
             return RAD_E_SHAPE;
         }
         if (spanned && shard == RAD_SHARD_ROW &&
             ((span_lo % 128 != 0) || (span_hi % 128 != 0) || (span_total % 128 != 0))) {
-            std::fprintf(stderr, "radiance: %s: '%s' span [%lld, %lld) / %lld must align to 128-row blocks\n",
+            std::fprintf(stderr, "radiance: %s: '%s' span [%lld, %lld) / %lld must align to "
+                                 "128-row WHT128 blocks\n",
                          ktq_log_tag(), name, (long long)span_lo, (long long)span_hi, (long long)span_total);
             return RAD_E_SHAPE;
         }
         if (spanned && shard == RAD_SHARD_COL &&
             ((span_lo % 128 != 0) || ((span_hi - span_lo) % 128 != 0))) {
-            std::fprintf(stderr, "radiance: %s: '%s' column span [%lld, %lld) must align to 128-col blocks\n",
+            std::fprintf(stderr, "radiance: %s: '%s' column span [%lld, %lld) must align to "
+                                 "128-col WHT128 blocks\n",
                          ktq_log_tag(), name, (long long)span_lo, (long long)span_hi);
             return RAD_E_SHAPE;
         }
@@ -646,7 +651,13 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         if (n_parts > 0 && parts) {
             dc.n_row_parts = n_parts;
             for (int i = 0; i < n_parts; ++i) {
-                if (parts[i] % 128) return RAD_E_SHAPE;
+                if (parts[i] % 128) {
+                    std::fprintf(stderr, "radiance: %s: '%s' row_parts[%d]=%lld must align to "
+                                         "128-row WHT128 blocks (world=%d, local [%lld, %lld])\n",
+                                 ktq_log_tag(), name, i, (long long)parts[i], world,
+                                 (long long)rows, (long long)cols);
+                    return RAD_E_SHAPE;
+                }
                 dc.row_parts[i] = parts[i] / 16;
             }
         }
@@ -2028,6 +2039,38 @@ inline void issue_ktq_proj_out_opd(RadCtx* c, rad_op op, int64_t T,
     } else {
         RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T),
                     RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_NONE, out_opd);
+    }
+}
+
+/* Issue a ktqi projection from a pre-sliced 2D input operand (e.g. bcol_at(x, r0, full_k, col_off,
+ * K, rows)) without an extra pack/cast copy. Caller ensures wt.is_ktqi, 8-byte alignment of column
+ * offset and row pitch, and that in_opd already covers rows [r0, r0 + rows). */
+inline void issue_ktq_proj_in_opd(RadCtx* c, rad_op op, int64_t rows, int64_t r0,
+                                  const KtqDenseWeight& wt, const RadOperand& in_opd,
+                                  rad_buf out_act, int64_t out_w, const KtqAq* aq = nullptr,
+                                  int64_t out_r0 = -1, const KtqNtPrep* prep = nullptr) {
+    using rad::arch::brow_slice;
+    const int64_t yr0 = out_r0 >= 0 ? out_r0 : r0;
+    if (wt.is_ktq && aq) {
+        RAD_ISSUE_N(c, op, rows, in_opd,
+                    RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
+                    wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
+                    brow_slice(out_act, yr0, rows, out_w),
+                    rad::arch::brows(aq->buf_at(rows), rows));
+    } else if (wt.is_ktq && prep && prep->serves(&wt)) {
+        RAD_ISSUE_N(c, op, rows, in_opd,
+                    RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
+                    wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
+                    brow_slice(out_act, yr0, rows, out_w),
+                    rad::arch::brows(prep->buf, rows));
+    } else if (wt.w_suh1) {
+        RAD_ISSUE_N(c, op, rows, in_opd,
+                    RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_W(wt.w_suh1),
+                    brow_slice(out_act, yr0, rows, out_w));
+    } else {
+        RAD_ISSUE_N(c, op, rows, in_opd,
+                    RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_NONE,
+                    brow_slice(out_act, yr0, rows, out_w));
     }
 }
 

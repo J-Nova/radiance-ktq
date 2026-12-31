@@ -76,9 +76,12 @@ __device__ __forceinline__ void quant_block(float* v, uint8_t* __restrict__ code
     m = fmaxf(m, fabsf(v[3]));
     m = r4d_wave_max(m);
     const bool live = block_live(m);
-    if (lane == 0) scales[block] = live ? block_scale(m) : 1.0f;
+    const float qsc = block_qscale(m);
+    const float inv = (live && qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
+    const bool ok = live && isfinite(inv);
+    if (lane == 0) scales[block] = ok ? block_scale(m) : 1.0f;
     *(uint32_t*)(codes + block * kBlock + lane * 4u) =
-        live ? q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / block_qscale(m)) : 0u;
+        ok ? q8_pack4<true>(v[0], v[1], v[2], v[3], inv) : 0u;
 }
 
 /* Quantise a whole row of `L` latent columns held as bf16 in `row` (L a multiple of kBlock).

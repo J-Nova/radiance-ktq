@@ -636,6 +636,9 @@ struct MoeQKTQ {
      * handles its table entries hold and its place in the routing counts. Quantised experts only;
      * a layer without a description gets no prediction. */
     const MoeQKTQ*           xp_next = nullptr;
+    /* Set by a mixer-window prefetch (nemochonk_ktq) issued before the mixer; route()
+     * consumes it so the same next-layer prediction is not issued twice. */
+    mutable bool             xp_mixer_fired = false;
     RadPrefetchNext         xp{};
     std::vector<rad_weight> xp_parts;
     std::vector<int32_t>    xp_count_at;
@@ -2563,7 +2566,9 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
         }
         if (rad_op_declared(b, "moe_mxfp4_down_decode")) {
-            const int64_t k_max_m_dn = g.n_embd <= 768 ? 32 : 16;
+            /* On Flash-422B WS4 (D=1536, wq[0]>=1792), stock libr4d WMMA overtakes scalar-dot
+             * moe_mxfp4_down_decode above M=8 (306 vs 330 us at M=16, 470 vs 678 us at M=32). */
+            const int64_t k_max_m_dn = g.n_embd <= 768 ? 32 : (g.n_embd == 1536 && wq[0] >= 1792 ? 8 : 16);
             const int64_t cap_dn = std::min<int64_t>(c.rows, std::min<int64_t>(k_max_m_dn, slot_cap));
             if (cap_dn >= 1) {
                 const std::vector<rad_weight> tab_dn = tables(co, w_dn, w_dns);
@@ -3776,9 +3781,14 @@ inline void MoeQKTQ::route(RadCtx* c_, int64_t r0, int64_t rows, const int32_t* 
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
     /* Predict the next routed layer's experts from this router's input, on the compute stream
      * (rad_expert_prefetch). A failure only loses the prediction. */
-    if (xp_next && xp_next->xp.n_parts > 0)
-        (void)rad_expert_prefetch(c_, &xp_next->xp, c.router_k ? w.route : w.h.x, r0, rows,
-                                  c.router_k ? c.router_k : g.n_embd);
+    if (xp_next && xp_next->xp.n_parts > 0) {
+        if (xp_mixer_fired) {
+            xp_mixer_fired = false;  /* mixer-window prefetch already issued this pass */
+        } else {
+            (void)rad_expert_prefetch(c_, &xp_next->xp, c.router_k ? w.route : w.h.x, r0, rows,
+                                      c.router_k ? c.router_k : g.n_embd);
+        }
+    }
     /* Bind the block's own ecnt buffer, never the core's raw routing row: a raw-pointer operand
      * does not survive the step tape's replay (the decode path re-issues ops from the tape), so
      * the histogram the kernel writes there never lands, and a consumer reading the reported

@@ -155,11 +155,12 @@ template <int BM, int CT, int TR, int TURNS, int OWN> struct Tile {
     static constexpr int KS = OWN == 2 ? 2 * kStage : kStage, KP = KS + 8, IN = AP + kCols * KP, OUT = BM * 2 * kCols, STAGE = IN > OUT ? IN : OUT, LDS = STAGE + 4 * kCols + 128 + 16 * AS + 4 * BM * TURNS, ALLOC = (LDS + 511) & ~511;
     static constexpr int WAVES = OWN ? 8 : 2 * (131072 / ALLOC > 8 ? 8 : 131072 / ALLOC);      /* the waves a SIMD the LDS admits; OWN: the registers */
 };
-template <int BM, int CT, int TR, int TURNS, int OWN, bool UP, int R4>
+template <int BM, int CT, int TR, int TURNS, int OWN, bool UP, int R4, int WIDE = 0>
 __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR, TURNS, OWN>::WAVES)) void heph_prefill_kernel(const uint8_t* a, const float* as, const int* sorted, const int* offset, void* y_out, float* s_out,
                                                                                                int run, int experts, int last, Deal d0, HephMeta m) {
     using G = Tile<BM, CT, TR, TURNS, OWN>;
     static_assert(!OWN || (TR == 1 && TURNS == 2));
+    static_assert(!WIDE || (!UP && OWN));
     constexpr bool TEAM = OWN == 2;
     constexpr int THREADS = TEAM ? 512 : 256, KS = G::KS, KP = G::KP;      /* a stage of K, its pitch in LDS */
     constexpr int WC = G::WC, TC = G::TC, TA = G::TA, JM = BM * TURNS, SHIFT = __builtin_ctz(JM), AS = G::AS;
@@ -169,7 +170,7 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
     __shared__ uint32_t s_mag[32];
     __shared__ __align__(16) float s_as[4 * AS];
     __shared__ int s_src[JM];
-    constexpr bool TAB = UP && BM >= 64;      /* the 32-row form has no 4 KB to spare: a workgroup less would fit */
+    constexpr bool TAB = UP && (BM >= 64 || OWN);      /* OWN keeps AP = 16 B, leaving room for the 4 KB table even at BM = 32 */
     __shared__ uint16_t s_tab[TAB ? kRelu2Codes : 1];
     const int tid = threadIdx.x, lane = tid & 31, wave = uni(tid >> 5);
     const int blocks = (m.N + kCols - 1) / kCols, wide_groups = (d0.jobs - d0.tail) * deal_groups(blocks, CT), at = blockIdx.x;
@@ -200,27 +201,38 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
     lds_barrier();
     const int seg_sh = (!UP && m.erow != (int)heph_exp_bytes(m.K)) ? (m.K % 256 == 0 ? 8 : 7) : 11;
     const int seg = 1 << seg_sh, seg_b = 1 + (seg >> 7), seg_mask = seg - 1;
-    if (end - first <= kFewRows && (UP ? m.K == HEPH_UP_K : (seg == HEPH_SEG && (m.K == 1024 || m.K == 2048)))) {      /* a nearly empty job: its weights decoded in registers, no stages */
+    const bool few_ok = UP ? (m.K == HEPH_UP_K || m.K == HEPH_UP_K_FLASH)
+                           : ((seg == HEPH_SEG && (m.K == 1024 || m.K == 2048)) ||
+                              ((seg == 256 || seg == HEPH_SEG) && m.K == 1792) ||
+                              ((seg == 128 || seg == HEPH_SEG) && m.K == 896));
+    if (end - first <= kFewRows && few_ok) {      /* a nearly empty job: its weights decoded in registers, no stages */
         const int n = end - first, tiles = min(width, (m.N - colb) / kCols);
         const uint8_t *const wc = w + (long)colb * wrow, *const ec = ws + (long)colb * m.erow;
         if constexpr (UP) {
             uint32_t *const ob = reinterpret_cast<uint32_t*>(s_t.out), *const act = ob + 1024;      /* the outputs of four blocks take 4 KB */
             static_assert(CT <= 4);
-            float* const scl = reinterpret_cast<float*>(act + 4 * 192);
-            few_up_stage(a, as, m.ar, m.asr, s_src, n, act, scl);
-            lds_barrier();
-            with_rows<kFewRows>(n, [&](auto NR) { few_up<decltype(NR)::value, R4, TEAM ? 8 : 16>(wc, ec, wrow, m.erow, s_src, act, scl, ob, tiles); });
+            static_assert(sizeof(Stage) >= (1024 + 4 * (HEPH_UP_K_FLASH / 4) + 4 * (HEPH_UP_K_FLASH / 32)) * 4);
+            float* const scl = reinterpret_cast<float*>(act + 4 * (m.K / 4));
+            if (m.K == HEPH_UP_K_FLASH) {
+                few_up_stage<HEPH_UP_K_FLASH, THREADS>(a, as, m.ar, m.asr, s_src, n, act, scl);
+                lds_barrier();
+                with_rows<kFewRows>(n, [&](auto NR) { few_up<decltype(NR)::value, R4, TEAM ? 8 : 16, HEPH_UP_K_FLASH, (OWN != 0)>(wc, ec, wrow, m.erow, s_src, act, scl, ob, tiles); });
+            } else {
+                few_up_stage<HEPH_UP_K, THREADS>(a, as, m.ar, m.asr, s_src, n, act, scl);
+                lds_barrier();
+                with_rows<kFewRows>(n, [&](auto NR) { few_up<decltype(NR)::value, R4, TEAM ? 8 : 16, HEPH_UP_K>(wc, ec, wrow, m.erow, s_src, act, scl, ob, tiles); });
+            }
             lds_barrier();
             for (int t = 0; t < tiles; ++t) relu2_out<false, THREADS>(ob + t * 256, n, first, colb + t * kCols, reinterpret_cast<uint8_t*>(y_out), s_out, m, nullptr);
         } else
-            with_rows<kFewRows>(n, [&](auto NR) { few_down<decltype(NR)::value, R4, TEAM ? 8 : 16>(wc, ec, wrow, m.erow, a + (long)first * m.ar, as + (long)first * m.asr, m.ar, m.asr, s_src, reinterpret_cast<uint16_t*>(y_out) + (long)first * m.yr + colb, m.yr, tiles, 2048 / m.K); });
+            with_rows<kFewRows>(n, [&](auto NR) { few_down<decltype(NR)::value, R4, TEAM ? 8 : 16>(wc, ec, wrow, m.erow, a + (long)first * m.ar, as + (long)first * m.asr, m.ar, m.asr, s_src, reinterpret_cast<uint16_t*>(y_out) + (long)first * m.yr + colb, m.yr, tiles, 2048 / m.K, m.K / 64, seg_sh - 6, seg_b); });
         return;
     }
     /* a thread's activation loads share one row, its weight block one column; lanes 0 .. 15 of a half wave take 16 neighbouring columns at one place of K, so their LDS writes hit different banks */
     const int arow = tid / TA, a0 = tid % TA, wcol = (TEAM ? wave & 7 : tid / 32) * 16 + (tid & 15), wb = (tid >> 4 & 1) + (TEAM ? wave >> 3 << 1 : 0);      /* wb: the 64 of K of the stage */
     const int a_to = arow * kPitch + a0 * 16;
     const int rows = end - first;
-    const bool wide = !UP && !OWN && m.K > seg;      /* more than one exponent byte a weight row */
+    const bool wide = !UP && (WIDE || !OWN) && m.K > seg;      /* more than one exponent byte a weight row */
     /* A band of at most 32 rows in a form of four row waves: two row waves by four column waves of two tiles instead, so that eight waves have products and not four (to 16 rows four and not two), half as many each */
     struct Band { bool a_valid, s_valid, a_load, a_store, s_load, few, live[TR], any; int wave_row, colw; uint32_t ap, asp; } bd[TURNS];
     each<TURNS>([&](auto Q) {
@@ -349,8 +361,8 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
         f8v (&total)[TR][TC] = sums[decltype(Q)::value];
         const bool (&live)[TR] = bd[decltype(Q)::value].live;
         /* the sums without the weights' scale over the whole row, or (rows of several segments) over one stage: two loops, not a branch in one */
-        auto groups = [&](auto WIDE) {
-            constexpr bool by_stage = decltype(WIDE)::value != 0;
+        auto groups = [&](auto IS_WIDE) {
+            constexpr bool by_stage = decltype(IS_WIDE)::value != 0;
             if constexpr (by_stage) asm volatile("// scaled by stage"); else asm volatile("// scaled at the end");      /* so that nothing both begin with moves in front of the branch */
             f8v acc[NT][NC];
             if constexpr (NT == 1 && !by_stage) {      /* one row tile: the next product's fragments leave LDS while the present one is computed. Not by stage: no registers left */
@@ -455,8 +467,61 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
             }
         }
     };
+    /* WIDE OWN: per-stage weight scale with seg % KS == 0. Loop tile c outer, group g inner so
+     * only acc[NB] (not acc[NB][NC]) stays live. For TEAM, groups 0..3 read preloaded own[] and
+     * groups 4..7 read directly from L1 so own[0..3] stays valid for every tile c. */
+    auto compute_own_wide = [&](auto Q, auto BANDS, auto COLS, int k0) {
+        constexpr int q0 = decltype(Q)::value, NB = decltype(BANDS)::value, NC = decltype(COLS)::value;
+        int colw = bd[q0].colw;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("" : "+s"(colw));
+#endif
+        const int h = lane >> 4;
+        constexpr int GS = KS / 32;
+        struct Col { i2v b0, b1; };
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            f8v acc[NB];
+#pragma unroll
+            for (int t = 0; t < NB; ++t) acc[t] = zero8();
+            auto col_at = [&](int g) { return Col{ frag_own<KP>(s_t.in.b, colw + c * 16, g * 32, lane), frag_own<KP>(s_t.in.b, colw + c * 16, g * 32 + 8, lane) }; };
+            Col col = col_at(0);
+#pragma unroll
+            for (int g = 0; g < GS; ++g) {
+                Col b = col;
+                if (g + 1 < GS) col = col_at(g + 1);
+                sched_barrier();
+#pragma unroll
+                for (int t = 0; t < NB; ++t) {
+                    hu4 v;
+                    float sc;
+                    if (g < 4) {
+                        v = own[q0 + t][g];
+                        sc = __uint_as_float(own_s[q0 + t][g]);
+                    } else {
+                        const uint8_t* const ab = a + k0 + g * 32;
+                        const uint8_t* const sb = (const uint8_t*)as + (k0 >> 5) * 4 + g * 4;
+                        v = ldg16(ab + own_ap[q0 + t]);
+                        sc = __uint_as_float(*(HEPH_G(uint32_t))(sb + own_asp[q0 + t]));
+                    }
+                    dual_fma8(acc[t], mma(b.b1, i2v{ (int)v[2], (int)v[3] }, mma(b.b0, i2v{ (int)v[0], (int)v[1] }, zero8())), sc);
+                    asm volatile("" : "+v"(acc[t]));
+                    sched_barrier();
+                }
+            }
+            const float* const wsc = s_ws + colw + c * 16 + h * 8;
+            const float4 w0 = *reinterpret_cast<const float4*>(wsc), w1 = *reinterpret_cast<const float4*>(wsc + 4);
+            const float ws1[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
+#pragma unroll
+            for (int t = 0; t < NB; ++t)
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    sums[q0 + t][0][c][r] = fmaf(acc[t][r], ws1[r], sums[q0 + t][0][c][r]);
+        }
+    };
     auto compute = [&](auto Q) {
-        if constexpr (OWN) in_place_either(bd[decltype(Q)::value].few, [&]() { compute_own(Q, Int<1>{}, Int<2>{}, 0); }, [&]() { compute_own(Q, Int<1>{}, Int<TC>{}, 0); });
+        if constexpr (WIDE) in_place_either(bd[decltype(Q)::value].few, [&]() { compute_own_wide(Q, Int<1>{}, Int<2>{}, 0); }, [&]() { compute_own_wide(Q, Int<1>{}, Int<TC>{}, 0); });
+        else if constexpr (OWN) in_place_either(bd[decltype(Q)::value].few, [&]() { compute_own(Q, Int<1>{}, Int<2>{}, 0); }, [&]() { compute_own(Q, Int<1>{}, Int<TC>{}, 0); });
         else if constexpr (G::WR == 4) in_place_either(bd[decltype(Q)::value].few, [&]() { compute_as(Q, Int<1>{}, Int<2>{}); }, [&]() { compute_as(Q, Int<TR>{}, Int<TC>{}); });
         else compute_as(Q, Int<TR>{}, Int<TC>{});
     };
@@ -533,9 +598,13 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
 #pragma unroll
         for (int k = 0; k < TC; ++k) {
             if (few && k >= 2) continue;
-            const float* const wsc = s_ws + d.colw + k * 16 + h * 8;
-            const float4 w0 = *reinterpret_cast<const float4*>(wsc), w1 = *reinterpret_cast<const float4*>(wsc + 4);
-            const float ws1[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
+            float ws1[8] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+            if constexpr (!WIDE) {
+                const float* const wsc = s_ws + d.colw + k * 16 + h * 8;
+                const float4 w0 = *reinterpret_cast<const float4*>(wsc), w1 = *reinterpret_cast<const float4*>(wsc + 4);
+                ws1[0] = w0.x; ws1[1] = w0.y; ws1[2] = w0.z; ws1[3] = w0.w;
+                ws1[4] = w1.x; ws1[5] = w1.y; ws1[6] = w1.z; ws1[7] = w1.w;
+            }
             float x[8], y[8];
             uint32_t nan = 0u;      /* the lanes that hold one */
 #pragma unroll
@@ -588,7 +657,7 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
     load(0);
     if constexpr (OWN) { lds_fence(); load_own(0); }      /* in the loop's order: store's waits count the loads behind its own on every path */
     if constexpr (TAB) relu2_fill<THREADS>(s_tab, m);      /* beside the first loads' trip; the first stage's barrier publishes it */
-    const bool pair = OWN && rows > BM + 32 && bd[TURNS - 1].any;      /* neither band is short and this wave has rows of both: one pass over the staged weights */
+    const bool pair = OWN && !WIDE && rows > BM + 32 && bd[TURNS - 1].any;      /* neither band is short and this wave has rows of both: one pass over the staged weights */
     for (int s = 0, k = 0, c = 0; s < S; ++s) {
         const bool done = k + 1 == stages, more = s + 1 < S;
         const int here = k * KS, next = done ? 0 : here + KS;
@@ -619,7 +688,10 @@ __global__ __launch_bounds__((OWN == 2 ? 512 : 256)) R4D_WAVES((Tile<BM, CT, TR,
 #if defined(__HIP_DEVICE_COMPILE__)
                     asm volatile("" : "+s"(f));
 #endif
-                    if (f == i) compute_own(Int<0>{}, Int<1 + (i >> 1)>{}, Int<i & 1 ? 2 : TC>{}, here);
+                    if (f == i) {
+                        if constexpr (WIDE) compute_own_wide(Int<0>{}, Int<1 + (i >> 1)>{}, Int<i & 1 ? 2 : TC>{}, here);
+                        else compute_own(Int<0>{}, Int<1 + (i >> 1)>{}, Int<i & 1 ? 2 : TC>{}, here);
+                    }
                 });
             } else in_place_either(pair, [&]() { compute_own(Int<0>{}, Int<2>{}, Int<TC>{}, 0); }, [&]() {
                 if (bd[0].any) compute(Int<0>{});
@@ -662,15 +734,35 @@ template <bool UP, int R4> int launch(const uint8_t* a, const float* as, const i
     const int n = m.lo[b + 1] - m.lo[b], rows = m.T / m.experts, last = b + 1 == m.runs, blocks = (m.N + kCols - 1) / kCols;
     auto deal_of = [&](int jm, int ct) { return deal((m.T + jm - 1) / jm + n, blocks, ct, jm == 256 ? kSlots / 2 : kSlots); };      /* 256 rows: a team, of sixteen waves */
     auto groups = [&](const Deal& d, int ct) { return (unsigned)((d.jobs - d.tail) * deal_groups(blocks, ct) + d.tail * blocks); };
-#define HEPH_PF(BM, CT, TR, TURNS, OWN) R4D_EMIT(st, (heph_prefill_kernel<BM, CT, TR, TURNS, OWN, UP, R4>), dim3(groups(deal_of(BM * TURNS, CT), CT)), dim3((OWN) == 2 ? 512 : 256), 0, \
+#define HEPH_PF_W(BM, CT, TR, TURNS, OWN, WIDE) R4D_EMIT(st, (heph_prefill_kernel<BM, CT, TR, TURNS, OWN, UP, R4, WIDE>), dim3(groups(deal_of(BM * TURNS, CT), CT)), dim3((OWN) == 2 ? 512 : 256), 0, \
                                      a, as, sorted, offset + m.lo[b], y, s, b, n, last, deal_of(BM * TURNS, CT), m)
+#define HEPH_PF(BM, CT, TR, TURNS, OWN) HEPH_PF_W(BM, CT, TR, TURNS, OWN, 0)
     /* also from 64 rows on: two bands share a decode as one band of 128 rows does, in the LDS of 64 rows (eight waves a SIMD, not six), and their one-tile loop looks ahead */
     const int seg = (!UP && m.erow != (int)heph_exp_bytes(m.K)) ? (int)heph_dev_seg(m.K) : HEPH_SEG;
-    if constexpr (!UP) if (m.K > seg) return rows >= 24 ? HEPH_PF(64, 3, 1, 2, 0) : HEPH_PF(32, 3, 1, 1, 0);      /* a scale a stage: no registers left for the activations */
+    if constexpr (!UP) if (m.K > seg) {
+        if (rows >= kTeamRows && m.K % 256 == 0 && seg % 256 == 0) {
+            if (blocks % 4 == 0) return HEPH_PF_W(128, 4, 1, 2, 2, 1);
+            return HEPH_PF_W(128, 3, 1, 2, 2, 1);
+        }
+        if (rows >= 56) {
+            if (blocks % 4 == 0) return HEPH_PF_W(64, 4, 1, 2, 1, 1);
+            return HEPH_PF_W(64, 3, 1, 2, 1, 1);
+        }
+        if (rows >= 24) {
+            if (blocks % 4 == 0) return HEPH_PF_W(32, 4, 1, 2, 1, 1);
+            return HEPH_PF_W(32, 3, 1, 2, 1, 1);
+        }
+        return HEPH_PF(32, 3, 1, 1, 0);
+    }
+    if constexpr (UP) {
+        if (m.K == HEPH_UP_K_FLASH && rows < 8 && blocks % 4 != 0 && blocks % 2 == 0)
+            return HEPH_PF(32, 2, 1, 1, 0);
+    }
     if (rows >= kTeamRows && m.K % 256 == 0) return HEPH_PF(128, (UP ? 4 : 3), 1, 2, 2);      /* many rows lie in experts of more than 128 */
     if (rows >= 24) return HEPH_PF(64, (UP ? 4 : 3), 1, 2, 1);      /* a second band costs no second read and decode of the weights */
     return HEPH_PF(32, (UP ? 4 : 3), 1, 1, 0);
 #undef HEPH_PF
+#undef HEPH_PF_W
 }
 }  // namespace
 

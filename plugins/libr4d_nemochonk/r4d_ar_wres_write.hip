@@ -433,7 +433,9 @@ __device__ __forceinline__ void apply_wres_word8(
             uv[2 * q + 1] = rnd_bf16(uv[2 * q + 1] + bf_f32((uint16_t)(wb[q] >> 16)));
         }
     }
-    for (int k = 0; k < ns; ++k) {
+#pragma unroll
+    for (int k = 0; k < kMaxStreams; ++k) {
+        if (k >= ns) break;
         const uint4 in = ar2_load_s_pre(s_pre, k, (const uint4*)(srow + (long)k * n + col));
         const uint32_t w[4] = { in.x, in.y, in.z, in.w };
         const float g = gamma[k], b = beta[k];

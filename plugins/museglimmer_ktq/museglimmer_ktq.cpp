@@ -71,7 +71,7 @@ static int64_t muse_env_i64(const char* name, int64_t dflt) {
 }
 
 constexpr int64_t kMuseArMaxM         = 128;
-constexpr int64_t kMuseAttnGateMaxQ   = 64;
+constexpr int64_t kMuseAttnGateMaxQ   = 256;
 constexpr int64_t kMuseTreeMaxQ       = 64;
 constexpr int64_t kMuseLogitsCapMaxM  = 64;
 constexpr int64_t kMusePipeMinSlice   = 256;
@@ -1279,7 +1279,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (lay.aq_o.aq_f16 != 0 && lay.wo.is_ktqi && !lay.wo.r16 &&
             ktq_f16_or_fp8_cb(lay.wo.codebook) && lay.wo.w_suh != 0 && !lay.wo.w_suh1) {
             const int64_t attn_gate_rot_hi =
-                std::min<int64_t>(g.max_tok, std::min<int64_t>(kMuseAttnGateMaxQ, lay.aq_o.f16_max_rows));
+                std::min<int64_t>(g.max_tok, std::min<int64_t>(
+                    muse_env_i64("RADIANCE_MUSE_ATTN_GATE_MAX_Q", kMuseAttnGateMaxQ),
+                    lay.aq_o.f16_max_rows));
             if (fuse_attn_gate_rot && attn_gate_rot_hi > 0) {
                 const rad_op ogr = RAD_OP_OPT(b, "muse_attn_paged_gate_rot",
                                               RAD_PARAMS(RAD_RANGE("q_len", 1, attn_gate_rot_hi),

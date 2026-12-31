@@ -148,19 +148,34 @@ struct NemoLinKTQ : LinearQ {
             return RAD_E_UNSUPPORTED;
         }
         if (ec != n_in || (n_out % 128) != 0 || (n_in % 128) != 0) {
-            fprintf(stderr, "radiance: nemochonk_ktq: '%s' [%lld, %lld] declared as [%lld, %lld] "
-                            "(requires 128-aligned local extents and matching K)\n",
+            fprintf(stderr, "radiance: nemochonk_ktq: '%s' [%lld, %lld] declared as [%lld, %lld]: "
+                            "ktqi (cub/mad) applies WHT128 along 128-element blocks of both rows "
+                            "and columns and requires matching K (for TP8 Flash-422B, gdp_in "
+                            "requires i8a8h/BF16 and gdp_out requires BF16)\n",
                     wn, (long long)er, (long long)ec, (long long)n_out, (long long)n_in);
             return RAD_E_SHAPE;
         }
         ktq_n_parts = 0;
         int64_t psum = 0;
         for (int64_t p : row_parts) {
-            if (ktq_n_parts >= RAD_MAX_ROW_PARTS || p <= 0 || (p % 128) != 0) return RAD_E_SHAPE;
+            if (ktq_n_parts >= RAD_MAX_ROW_PARTS || p <= 0 || (p % 128) != 0) {
+                fprintf(stderr, "radiance: nemochonk_ktq: '%s' [%lld, %lld] row_parts[%d]=%lld "
+                                "must be positive and a multiple of 128 (ktqi WHT128 applies along "
+                                "128-element blocks; for TP8 Flash-422B, gdp_in requires "
+                                "i8a8h/BF16 and gdp_out requires BF16)\n",
+                        wn, (long long)er, (long long)ec, ktq_n_parts, (long long)p);
+                return RAD_E_SHAPE;
+            }
             ktq_parts[ktq_n_parts++] = p;
             psum += p;
         }
-        if (ktq_n_parts < 2 || psum != n_out) return RAD_E_SHAPE;
+        if (ktq_n_parts < 2 || psum != n_out) {
+            fprintf(stderr, "radiance: nemochonk_ktq: '%s' [%lld, %lld] row_parts count=%d "
+                            "sum=%lld must be >= 2 and equal local N=%lld\n",
+                    wn, (long long)er, (long long)ec, ktq_n_parts, (long long)psum,
+                    (long long)n_out);
+            return RAD_E_SHAPE;
+        }
         ktq_er = er;
 
         ktq_w = rad::ktq::KtqDenseWeight{};
@@ -269,7 +284,18 @@ struct NemoLinKTQ : LinearQ {
                                 "no bf16 plane\n", wn);
                 return RAD_E_DTYPE;
             }
-            if (a_full_k > 0) return RAD_E_UNSUPPORTED;
+            const bool col_sliced = (a_full_k > 0);
+            if (col_sliced &&
+                (shard != RAD_SHARD_COL || a_full_k < n_in || a_col_off < 0 ||
+                 a_col_off + n_in > a_full_k || (a_col_off * 2) % 8 != 0 ||
+                 (a_full_k * 2) % 8 != 0 || (n_in % 128) != 0)) {
+                fprintf(stderr, "radiance: nemochonk_ktq: '%s' invalid ktqi column slice "
+                                "(shard=%d, a_full_k=%lld, a_col_off=%lld, n_in=%lld; requires "
+                                "RAD_SHARD_COL, 8-byte aligned offset/pitch, and 128-aligned "
+                                "local K)\n",
+                        wn, shard, (long long)a_full_k, (long long)a_col_off, (long long)n_in);
+                return RAD_E_UNSUPPORTED;
+            }
             bf16 = false;
             i8 = false;
             i8_rot = false;
@@ -309,17 +335,17 @@ struct NemoLinKTQ : LinearQ {
             }
 
             const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
-            if (aq_buf) {
+            if (!col_sliced && aq_buf) {
                 RAD_ARCH_TRY(aq.declare(b, hi, K, "none", 0.0, 0.0, g.act_dtype,
                                         { &ktq_w }, aq_buf, a.x, 0, 0, 0));
             }
-            if (nt_prep_buf) {
+            if (!col_sliced && nt_prep_buf) {
                 RAD_ARCH_TRY(nt_prep.declare(b, hi, K, g.act_dtype, { &ktq_w }, nt_prep_buf, a.x,
                                              aq.any() ? &aq : nullptr));
             }
             op = rad::ktq::decl_ktq_proj(b, hi, N, K, g.dtype, ktq_w, a.x, y,
-                                         aq.any() ? &aq : nullptr, 0,
-                                         nt_prep.op ? &nt_prep : nullptr);
+                                         col_sliced ? nullptr : (aq.any() ? &aq : nullptr), 0,
+                                         col_sliced ? nullptr : (nt_prep.op ? &nt_prep : nullptr));
             w = ktq_w.w_codes;
             return op ? RAD_OK : RAD_E_INVAL;
         }
@@ -365,7 +391,10 @@ struct NemoLinKTQ : LinearQ {
         }
         const int64_t n = rows > 0 ? rows : (T - r0);
         if (n <= 0) return;
-        if (r0 == 0 && n == T && y0 < 0) {
+        if (a_full_k > 0) {
+            const RadOperand in_opd = rad::arch::bcol_at(a.x, r0, a_full_k, a_col_off, K, n);
+            rad::ktq::issue_ktq_proj_in_opd(c, op, n, r0, ktq_w, in_opd, y, N, nullptr, y0, nullptr);
+        } else if (r0 == 0 && n == T && y0 < 0) {
             const rad::ktq::KtqAq* aqp = aq.issue(c, T);
             const rad::ktq::KtqNtPrep* p = aqp ? nullptr : nt_prep.issue(c, T);
             rad::ktq::issue_ktq_proj(c, op, T, ktq_w, a.x, y, aqp, p);

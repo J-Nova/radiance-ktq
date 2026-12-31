@@ -393,6 +393,32 @@ static bool want_tbo() {
     return e && e[0] == '1' && !e[1];
 }
 
+/* Env flag defaulting on; opt-out with 0/false/off/no. */
+static bool env_on_default1(const char* name) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return true;
+    return !(e[0] == '0' && !e[1]) && std::strcmp(e, "false") && std::strcmp(e, "False") &&
+           std::strcmp(e, "off") && std::strcmp(e, "no");
+}
+
+/* Mixer-window host-expert prefetch (W37-P1 / ML5-3): predict the next routed layer's
+ * experts from this block's normed input (route_read's output for a shortcut block, else
+ * the mixer's) and mark the DMA before the GDP / SDSA mixer runs, so cold host-RAM
+ * experts land during the mixer window. Core rad_expert_prefetch internally no-ops when
+ * rows > kXpMaxRows (32 in the core), so a prefill chunk passes a bounded prefix of at
+ * most 64 rows (r0 offsets it) and decode passes its full row count. Sets
+ * xp_mixer_fired so MoeQKTQ::route() does not duplicate the prediction. */
+static void mixer_xp_prefetch(RadCtx* c, const MoeQKTQ& moe, rad_buf x_in, int64_t r0,
+                              int64_t rows, int64_t n_embd) {
+    if (!env_on_default1("RADIANCE_NEMO_MIXER_XP")) return;
+    const MoeQKTQ* xp_next = moe.xp_next;
+    if (!xp_next || xp_next->xp.n_parts <= 0 || rows <= 0 || !x_in) return;
+    const int64_t xp_rows = rows < 64 ? rows : 64;
+    (void)rad_expert_prefetch(c, &xp_next->xp, x_in, r0, xp_rows, n_embd);
+    moe.xp_mixer_fired = true;
+    (void)rad_expert_prefetch_mark(c);
+}
+
 /* One all-reduce of [rows, n_embd] in place, or 0 at one rank. */
 static rad_op reduce(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false) {
     if (g.world <= 1) return 0;
@@ -1385,30 +1411,13 @@ static int buffers(RadBuilder* b, Model& m) {
             m.aq_route.allow_f16_weights = true;
         }
     }
-    if (s.n_gdp) {
-        m.gdp_wire.h = m.act;
-        m.gdp_wire.out = m.y;
-        m.gdp_wire.aq = m.any_ktqi ? &m.aq : nullptr;
-        m.gdp_wire.nt_prep = &m.nt_prep_buf;
-        const bool gdp_o_i8 = m.gdp_out_i8 && m.gdp_out_g8 > 0 &&
-                              (m.gdp_cfg.z_dim() % m.gdp_out_g8) == 0;
-        RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, gdp_o_i8, m.gdp_out_g8));
-    }
-    if (need_sdsa) {
-        m.sdsa_wire.in = m.act;
-        m.sdsa_wire.out = m.y;
-        m.sdsa_wire.aq = m.any_ktqi ? &m.aq : nullptr;
-        m.sdsa_wire.nt_prep = &m.nt_prep_buf;
-        RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire, s.idx_heads));
-    }
-    if (s.n_dense) {
-        m.dense_wire.in = m.ffn_act;
-        m.dense_wire.out = m.y;
-        m.dense_wire.aq = m.any_ktqi ? &m.aq : nullptr;
-        m.dense_wire.nt_prep = &m.nt_prep_buf;
-        RAD_ARCH_TRY(NemoChonkDense::declare_wire(b, nm, g, m.moe_shape, &m.dense_wire, m.dff_g8,
-                                                  m.need_dense_ff_x, m.dff_align));
-    }
+    /* Per-block transient wires (gdp, sdsa, dense, and MoE egu/eff) are declared per layer in
+     * declare() and declare_mtp() so rad_bufplan aliases non-overlapping layers instead of keeping
+     * global [0..last_op] lifetimes. Only shared routing/latent/shared-expert wires stay here. */
+    m.gdp_wire = {};
+    m.sdsa_wire = {};
+    m.dense_wire = {};
+    m.moe_exp_wires.clear();
     if (need_moe) {
         const int64_t trunk_sff = NemoChonkRelu2Mlp::local_width(
             g, m.moe_shape.shared_ff, NemoChonkRelu2Mlp::want_shard_shared(), m.sff_align);
@@ -1447,28 +1456,6 @@ static int buffers(RadBuilder* b, Model& m) {
                                                     m.need_moe_eff_x, m.fc2_g8, m.sff_g8,
                                                     m.need_moe_mx_act, m.need_shared_ff_x,
                                                     /*with_expert_wire=*/false, m.sff_align));
-            /* One egu/eff scratch pair per unique local expert width so `brows()` keeps the exact
-             * trailing row stride for every layer (Radiance's arena aliases them automatically). */
-            std::set<int64_t> uniq_eff_w;
-            for (const Layer& lay : m.layers)
-                if (lay.bl.ffn == 'E') uniq_eff_w.insert(lay.local_eff_w);
-            if (m.mtp_same_wire) uniq_eff_w.insert(m.mtp_local_eff_w);
-            if (uniq_eff_w.empty())
-                uniq_eff_w.insert(NemoChonkMoe::local_expert_ff(m.moe_shape, m.moe_cfg));
-            const bool multi_w = uniq_eff_w.size() > 1;
-            m.moe_exp_wires.clear();
-            for (int64_t ew : uniq_eff_w) {
-                char tag[32] = {};
-                if (multi_w) std::snprintf(tag, sizeof tag, ".w%lld", (long long)ew);
-                MoeQKTQ::Wire tmp = m.moe_wire.moe;
-                RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(
-                    b, nm, g, m.moe_shape, m.moe_cfg, ew, multi_w ? tag : nullptr, &tmp,
-                    m.need_moe_eff_x, m.need_moe_mx_act));
-                m.moe_exp_wires[ew] = Model::ExpertWire{ tmp.egu, tmp.eff };
-            }
-            const auto& first = m.moe_exp_wires.begin()->second;
-            m.moe_wire.moe.egu = first.egu;
-            m.moe_wire.moe.eff = first.eff;
         }
         if (m.want_mtp) {
             if (m.mtp_same_wire) {
@@ -1477,10 +1464,8 @@ static int buffers(RadBuilder* b, Model& m) {
                 m.mtp_moe_wire.aq_route = m.any_ktqi ? &m.aq : nullptr;
                 m.mtp_moe_wire.nt_prep = &m.nt_prep_buf;
                 m.mtp_moe_wire.nt_prep_route = &m.nt_prep_buf;
-                const auto ewit = m.moe_exp_wires.find(m.mtp_local_eff_w);
-                if (ewit == m.moe_exp_wires.end()) return RAD_E_INVAL;
-                m.mtp_moe_wire.moe.egu = ewit->second.egu;
-                m.mtp_moe_wire.moe.eff = ewit->second.eff;
+                m.mtp_moe_wire.moe.egu = 0;
+                m.mtp_moe_wire.moe.eff = ActQ{};
                 if (!m.mtp_shortcut_moe) m.mtp_moe_wire.shortcut = m.act;
             } else {
                 m.mtp_moe_wire.shortcut = m.mtp_shortcut_moe ? m.route : m.act;
@@ -1494,7 +1479,7 @@ static int buffers(RadBuilder* b, Model& m) {
                                                         m.mtp_moe_cfg, &m.mtp_moe_wire,
                                                         m.need_moe_eff_x, m.fc2_g8, m.sff_g8,
                                                         m.need_moe_mx_act, m.need_shared_ff_x,
-                                                        /*with_expert_wire=*/true,
+                                                        /*with_expert_wire=*/false,
                                                         m.mtp_sff_align));
             }
         }
@@ -1596,7 +1581,13 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     Sdsa::Config sc = m.mtp_sdsa_cfg;
     sc.reduce_out = (g.world > 1);
     sc.prune_history = !m.mtp_calib && g.max_seqs > 1;
-    RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
+    Sdsa::Wire mtp_sdsa_wire{};
+    mtp_sdsa_wire.in = m.act;
+    mtp_sdsa_wire.out = m.y;
+    mtp_sdsa_wire.aq = m.any_ktqi ? &m.aq : nullptr;
+    mtp_sdsa_wire.nt_prep = &m.nt_prep_buf;
+    RAD_ARCH_TRY(Sdsa::declare_wire(b, m.mtp.nm, g, &mtp_sdsa_wire, m.mtp_sdsa_cfg.idx_heads));
+    RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, mtp_sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), hc, sc));
     char sh_buf[64], fc1_buf[64];
     std::snprintf(sh_buf, sizeof sh_buf, "blk.%d.ffn_up_shexp", l);
@@ -1622,7 +1613,11 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     mc.combine = true;
     m.mtp_moe.shared_own_reduce = true;
     m.mtp_moe.fc2_own_reduce = true;
-    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.mtp_moe_shape, mc, m.mtp_moe_wire,
+    NemoChonkMoe::Wire mtp_mw = m.mtp_moe_wire;
+    RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(b, m.mtp.nm, g, m.mtp_moe_shape, mc,
+                                                   m.mtp_local_eff_w, ".mtp", &mtp_mw.moe,
+                                                   m.need_moe_eff_x, m.need_moe_mx_act));
+    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.mtp_moe_shape, mc, mtp_mw,
                                    Ml5Mtp::kPre,
                                    m.mtp_moe_is_probed ? &m.mtp_moe_probed : nullptr));
     /* Do not issue join_ahead (mtp.blk.72.ffn_latent_in.weight, 2.25 MiB) via r4dchain_prefetch:
@@ -2105,6 +2100,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     bool any_route_moe_ov = false, any_sdsa_lane1_exch = false;
     bool l1_uses_route_q8 = false, l1_uses_lat_fp8 = false;
     bool l1_uses_route_inv = false;
+    std::vector<rad_buf> sdsa_conc_bufs;
     auto make_next_block_read = [&](const Layer& nxt) -> WideWrite::NextRead {
         WideWrite::NextRead nr{};
         if (nxt.bl.ffn == 'E') {
@@ -2150,14 +2146,32 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                 rs, m.S, m.rd, m.route, true, !read2_ok));
         }
         const char* pre = nm.ckpt("layers.%d.attention", i);
+        Sdsa::Wire cur_sw{};
         if (bl.mixer == 'M') {
             lay.gdp.own_reduce = !can_ar_write;
+            Names lnm(nm.f("blk.%d", i));
+            GdpQ::Wire gw{};
+            gw.h = m.act;
+            gw.out = m.y;
+            gw.aq = m.any_ktqi ? &m.aq : nullptr;
+            gw.nt_prep = &m.nt_prep_buf;
+            const bool gdp_o_i8 = m.gdp_out_i8 && m.gdp_out_g8 > 0 &&
+                                  (m.gdp_cfg.z_dim() % m.gdp_out_g8) == 0;
+            RAD_ARCH_TRY(GdpQ::buffers(b, lnm, g, m.gdp_cfg, &gw, gdp_o_i8, m.gdp_out_g8));
+            if (!m.gdp_wire.h.x) m.gdp_wire = gw;
             RAD_ARCH_TRY(lay.gdp.declare(b, nm, g, m.gdp_cfg, i, m.gdp_state, m.gdp_conv,
-                                         m.gdp_wire, GdpQ::Src::from(nm, pre)));
+                                         gw, GdpQ::Src::from(nm, pre)));
         } else {
             Sdsa::Config sc = m.sdsa_cfg;
             sc.reduce_out = !can_ar_write;
-            RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, m.sdsa_wire, pre, &m.sdsa_caches, sc));
+            Names lnm(nm.f("blk.%d", i));
+            cur_sw.in = m.act;
+            cur_sw.out = m.y;
+            cur_sw.aq = m.any_ktqi ? &m.aq : nullptr;
+            cur_sw.nt_prep = &m.nt_prep_buf;
+            RAD_ARCH_TRY(Sdsa::declare_wire(b, lnm, g, &cur_sw, s.idx_heads));
+            if (!m.sdsa_wire.qkv) m.sdsa_wire = cur_sw;
+            RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, cur_sw, pre, &m.sdsa_caches, sc));
         }
         bool need_ffn_x = !m.trunk_i8;
         if (bl.ffn) {
@@ -2184,10 +2198,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lay.moe.shared_own_reduce = !can_ar_write;
                 lay.moe.fc2_own_reduce = !(can_ar_write && sh_will_shard);
                 NemoChonkMoe::Wire mw = m.moe_wire;
-                const auto ewit = m.moe_exp_wires.find(lay.local_eff_w);
-                if (ewit == m.moe_exp_wires.end()) return RAD_E_INVAL;
-                mw.moe.egu = ewit->second.egu;
-                mw.moe.eff = ewit->second.eff;
+                char etag[32] = {};
+                std::snprintf(etag, sizeof etag, ".L%d", j);
+                RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(
+                    b, nm, g, lay.moe_shape, lay.moe_cfg, lay.local_eff_w, etag, &mw.moe,
+                    m.need_moe_eff_x, m.need_moe_mx_act));
+                m.moe_exp_wires[lay.local_eff_w] = Model::ExpertWire{ mw.moe.egu, mw.moe.eff };
+                if (!m.moe_wire.moe.egu) {
+                    m.moe_wire.moe.egu = mw.moe.egu;
+                    m.moe_wire.moe.eff = mw.moe.eff;
+                }
                 RAD_ARCH_TRY(lay.moe.declare_pre_ar(
                     b, nm, g, j, lay.moe_shape, lay.moe_cfg, mw,
                     nm.ckpt("layers.%d", j),
@@ -2238,7 +2258,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         bool ffn_reduce_u2 = false;
         if (bl.ffn == '-') {
             lay.dense.mlp.own_reduce = !can_ar_write;
-            RAD_ARCH_TRY(lay.dense.declare(b, nm, g, j, m.moe_shape, m.dense_wire,
+            Names lnm(nm.f("blk.%d", j));
+            NemoChonkDense::Wire dw{};
+            dw.in = m.ffn_act;
+            dw.out = m.y;
+            dw.aq = m.any_ktqi ? &m.aq : nullptr;
+            dw.nt_prep = &m.nt_prep_buf;
+            RAD_ARCH_TRY(NemoChonkDense::declare_wire(b, lnm, g, m.moe_shape, &dw, m.dff_g8,
+                                                      m.need_dense_ff_x, m.dff_align));
+            if (!m.dense_wire.in.x) m.dense_wire = dw;
+            RAD_ARCH_TRY(lay.dense.declare(b, nm, g, j, m.moe_shape, dw,
                                            nm.ckpt("layers.%d", j)));
             ffn_fuse_ar = can_ar_write && lay.dense.mlp.sharded;
         } else {
@@ -2265,7 +2294,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (bl.mixer == '*' && lay.sdsa.op_q_exch != 0 && lay.sdsa.op_o_exch != 0);
                 if (bl.mixer == 'M' || sdsa_exch_ov) {
                     any_route_moe_ov = true;
-                    if (sdsa_exch_ov) any_sdsa_lane1_exch = true;
+                    if (sdsa_exch_ov) {
+                        any_sdsa_lane1_exch = true;
+                        m.sdsa_wire = cur_sw;
+                        for (const rad_buf sb : { cur_sw.qkv, cur_sw.q_sh,
+                                                  cur_sw.o_sh_q8, cur_sw.o_sh_s8,
+                                                  cur_sw.attn.q8, cur_sw.attn.s8 })
+                            if (sb) sdsa_conc_bufs.push_back(sb);
+                    }
                     if (lay.moe.fc1.i8) l1_uses_route_q8 = true;
                     if (lay.moe.has_lat_q) l1_uses_lat_fp8 = true;
                     if (lay.moe.moe.scatter_inv) l1_uses_route_inv = true;
@@ -2349,8 +2385,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* Mark only buffers genuinely touched concurrently by lane 1 (Overlap #0 GDP/SDSA
          * route-ahead, SDSA row-sharded q_ahead/o_beside exchanges, Overlap #1 mix_write/ffn_read,
          * Overlap #2 lat AR/norm, plus opt-in TBO) to trim VRAM while obeying Ctx::lane1_ Rule 3. */
-        rad_buf cbufs[96];
-        size_t ncb = 0;
+        std::vector<rad_buf> cbufs;
+        cbufs.reserve(96 + sdsa_conc_bufs.size());
         if (any_route_moe_ov) {
             /* Overlap #0: what fc1 and the router read and write across GDP+MoE and SDSA+MoE blocks. */
             const MoeQKTQ::Wire& mw = m.moe_wire.moe;
@@ -2363,30 +2399,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       m.aq_route.buf, m.aq_route.buf_xb, m.aq_route.buf_f16,
                                       mw.logits, mw.ids, mw.ew, mw.eoff, mw.sorted,
                                       l1_uses_route_inv ? mw.inv : (rad_buf)0 })
-                if (rb) cbufs[ncb++] = rb;
+                if (rb) cbufs.push_back(rb);
         }
         if (any_sdsa_lane1_exch) {
-            for (const rad_buf sb : { m.sdsa_wire.qkv, m.sdsa_wire.q_sh,
-                                      m.sdsa_wire.o_sh_q8, m.sdsa_wire.o_sh_s8,
-                                      m.sdsa_wire.attn.q8, m.sdsa_wire.attn.s8 })
-                if (sb) cbufs[ncb++] = sb;
+            for (const rad_buf sb : sdsa_conc_bufs)
+                if (sb) cbufs.push_back(sb);
         }
-        if (m.nt_prep_buf.buf) cbufs[ncb++] = m.nt_prep_buf.buf;
-        if (m.aq.buf)          cbufs[ncb++] = m.aq.buf;
-        if (m.aq.buf_xb)       cbufs[ncb++] = m.aq.buf_xb;
-        if (m.aq.buf_f16)      cbufs[ncb++] = m.aq.buf_f16;
-        cbufs[ncb++] = m.S;
-        cbufs[ncb++] = m.y;
-        if (l1_uses_rd && m.rd) cbufs[ncb++] = m.rd;
-        if (l1_uses_ffn_x && m.ffn_act.x) cbufs[ncb++] = m.ffn_act.x;
-        if (l1_uses_ffn_q8 && m.ffn_act.q8) cbufs[ncb++] = m.ffn_act.q8;
-        if (l1_uses_ffn_q8 && m.ffn_act.s8) cbufs[ncb++] = m.ffn_act.s8;
-        cbufs[ncb++] = m.moe_wire.lat.x;
-        if (l1_uses_ln_x && m.moe_wire.ln.x) cbufs[ncb++] = m.moe_wire.ln.x;
-        if (l1_uses_ln_q8 && m.moe_wire.ln.q8) cbufs[ncb++] = m.moe_wire.ln.q8;
-        if (l1_uses_ln_q8 && m.moe_wire.ln.s8) cbufs[ncb++] = m.moe_wire.ln.s8;
-        if (l1_uses_ln_fp8 && m.moe_wire.ln.q) cbufs[ncb++] = m.moe_wire.ln.q;
-        if (l1_uses_ln_fp8 && m.moe_wire.ln.s) cbufs[ncb++] = m.moe_wire.ln.s;
+        if (m.nt_prep_buf.buf) cbufs.push_back(m.nt_prep_buf.buf);
+        if (m.aq.buf)          cbufs.push_back(m.aq.buf);
+        if (m.aq.buf_xb)       cbufs.push_back(m.aq.buf_xb);
+        if (m.aq.buf_f16)      cbufs.push_back(m.aq.buf_f16);
+        cbufs.push_back(m.S);
+        cbufs.push_back(m.y);
+        if (l1_uses_rd && m.rd) cbufs.push_back(m.rd);
+        if (l1_uses_ffn_x && m.ffn_act.x) cbufs.push_back(m.ffn_act.x);
+        if (l1_uses_ffn_q8 && m.ffn_act.q8) cbufs.push_back(m.ffn_act.q8);
+        if (l1_uses_ffn_q8 && m.ffn_act.s8) cbufs.push_back(m.ffn_act.s8);
+        cbufs.push_back(m.moe_wire.lat.x);
+        if (l1_uses_ln_x && m.moe_wire.ln.x) cbufs.push_back(m.moe_wire.ln.x);
+        if (l1_uses_ln_q8 && m.moe_wire.ln.q8) cbufs.push_back(m.moe_wire.ln.q8);
+        if (l1_uses_ln_q8 && m.moe_wire.ln.s8) cbufs.push_back(m.moe_wire.ln.s8);
+        if (l1_uses_ln_fp8 && m.moe_wire.ln.q) cbufs.push_back(m.moe_wire.ln.q);
+        if (l1_uses_ln_fp8 && m.moe_wire.ln.s) cbufs.push_back(m.moe_wire.ln.s);
         if (m.tbo_enabled) {
             /* TBO overlaps write(A)+read(A) on lane 1 beside compute(B) on lane 0: keep the
              * block-boundary wires and transient final_hidden non-aliasable across the window. */
@@ -2395,9 +2429,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       m.aq_route.buf, m.aq_route.buf_xb, m.aq_route.buf_f16,
                                       m.ffn_act.x, m.ffn_act.q8, m.ffn_act.s8,
                                       (!m.want_mtp) ? m.final_hidden : (rad_buf)0 })
-                if (rb) cbufs[ncb++] = rb;
+                if (rb) cbufs.push_back(rb);
         }
-        for (size_t ci = 0; ci < ncb; ++ci) {
+        for (size_t ci = 0; ci < cbufs.size(); ++ci) {
             const rad_buf cb = cbufs[ci];
             if (!cb) continue;
             bool dup = false;
@@ -2659,6 +2693,8 @@ static void step_tbo(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* 
         }
     };
     auto issue_mixer = [&](const Layer& l, int64_t r0, bool warm_init) {
+        if (l.bl.ffn == 'E')
+            mixer_xp_prefetch(c, l.moe.moe, m.route.x ? m.route.x : m.act.x, r0, H, E);
         if (l.bl.mixer == 'M') l.gdp.step_piece(c, batch, r0, H, cu_piece, warm_init, true);
         else                   l.sdsa.step_slice(c, batch, r0, H, true);
     };
@@ -2839,6 +2875,21 @@ static void step_tbo(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* 
     }
 }
 
+static int64_t nemo_dual_lane_min_t() {
+    static const int64_t v = []() -> int64_t {
+        const char* e = std::getenv("RADIANCE_NEMO_DUAL_LANE_MIN_T");
+        if (!e || !*e) e = std::getenv("RADIANCE_ML5_DUAL_LANE_MIN_T");
+        if (e && *e) {
+            char* end = nullptr;
+            const long long parsed = std::strtoll(e, &end, 10);
+            if (end && end != e && parsed >= 65) return (int64_t)parsed;
+            if (end && end != e && parsed >= 1) return 65;
+        }
+        return 256;
+    }();
+    return v;
+}
+
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
@@ -2907,19 +2958,23 @@ static void step(RadCtx* c, const RadBatch* batch) {
         /* Overlap #0: the routed arm's fc1 + router, which read the block input alone, beside the
          * mixer: a prefill's on lane 1 beside gdp_chunk or on lane 0 beside the sparse attention's
          * exchange, a small decode step's on lane 0 between the mixer's launches. */
+        const int64_t dual_lane_min_t = nemo_dual_lane_min_t();
         RouteAhead ra{ &l, batch, false };
         const bool route_ahead = m.route_marked && l.bl.ffn == 'E' && l.moe.can_route_ahead(T) &&
                                  (T <= kRouteAheadDecodeRows ||
-                                  (T > 64 && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)));
+                                  (T >= dual_lane_min_t && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)));
+        if (l.bl.ffn == 'E')
+            mixer_xp_prefetch(c, l.moe.moe, m.route.x ? m.route.x : m.act.x, 0, T, E);
         if (l.bl.mixer == 'M')
             l.gdp.step(c, batch, route_ahead ? &RouteAhead::issue : nullptr, &ra);
         else
-            l.sdsa.step(c, batch, route_ahead && T > 64 ? &RouteAhead::issue_here : nullptr, &ra,
+            l.sdsa.step(c, batch, route_ahead && T >= dual_lane_min_t ? &RouteAhead::issue_here : nullptr, &ra,
                         route_ahead && T <= kRouteAheadDecodeRows ? &RouteAhead::issue_part : nullptr);
-        if (ra.routed && T > 64 && l.bl.mixer == 'M') rad_lane_join(c, 1, 0);
+        if (ra.routed && T >= dual_lane_min_t && l.bl.mixer == 'M') rad_lane_join(c, 1, 0);
         if (l.bl.ffn == 'E') {
-            if (m.dual_lane && T > 64 && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)) {
-                /* Dual-lane prefill overlap (T > 64 only; decode stays 100% single-lane):
+            if (m.dual_lane && T >= dual_lane_min_t && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)) {
+                /* Dual-lane prefill overlap (T >= dual_lane_min_t, default 256; smaller batches stay single-lane
+                 * to avoid the CWSR/MES REMOVE_QUEUE deadlock window on bare chains):
                  * Overlap #1: mixer wide-residual write (+ read) on lane 1 beside routed compute
                  * (fc1 + router + routed experts over m.route) on lane 0.
                  * Overlap #2: latent AR + norm on lane 1 beside shared expert on lane 0. */

@@ -143,7 +143,7 @@ for rel in \
   architectures/nemotronh_ktq.so \
   architectures/nemotron35_embed_ktq.so \
   architectures/nemotron35_decision_ktq.so \
-  architectures/hyv4flash.so \
+  architectures/hyv4flash_ktq.so \
   architectures/ricursive_ktq.so \
   architectures/deepseek41_ktq.so \
   architectures/museglimmer_ktq.so \

@@ -7,13 +7,14 @@ find_library(KTQI_DL dl)
 
 set(KTQI_C_FLAGS -ffp-contract=off -Wall -Wextra)
 
-# Host embedding gather objects exposed internally so embed parity tests do not reach across
-# plugin directories with relative paths.
+# Host objects of the embedding gathers and of ktq_gemm_nt_w8_bias (schemas, hooks, host rows), exposed
+# internally so the parity tests do not reach across plugin directories with relative paths.
 add_library(ktq_embed_host OBJECT
   embed_ktqi.cpp
   embed_tq.cpp
   embed_packed.cpp
   embed_eblock.cpp
+  gemm_w8_bias.cpp
 )
 set_target_properties(ktq_embed_host PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(ktq_embed_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -210,6 +211,7 @@ if(KTQ_OOT_HIP)
       embed_ktqi.hip
       embed_tq.hip
       embed_eblock.hip
+      gemm_w8_bias.hip
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     LIBS ktq_import_headers Threads::Threads
     GPU_TARGETS ${KTQI_TARGETS}
@@ -294,7 +296,17 @@ if(KTQ_OOT_HIP AND KTQ_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/../ktquant
   )
 
-  foreach(t ktqi_gpu_test test_twopass test_ks test_r16 test_aq test_rerank test_moe bench_twopass embed_ktqi_gpu_test)
+  add_executable(gemm_w8_bias_gpu_test
+    tests/gemm_w8_bias_gpu_test.hip
+    gemm_w8_bias.hip
+    $<TARGET_OBJECTS:ktq_embed_host>
+    $<TARGET_OBJECTS:ktq_import_c>
+  )
+  set_source_files_properties(tests/gemm_w8_bias_gpu_test.hip PROPERTIES LANGUAGE HIP)
+  target_include_directories(gemm_w8_bias_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+  foreach(t ktqi_gpu_test test_twopass test_ks test_r16 test_aq test_rerank test_moe bench_twopass embed_ktqi_gpu_test
+            gemm_w8_bias_gpu_test)
     target_link_libraries(${t} PRIVATE ktq_import_headers)
     if(KTQI_DL)
       target_link_libraries(${t} PRIVATE ${KTQI_DL})
@@ -323,4 +335,13 @@ if(KTQ_OOT_HIP AND KTQ_BUILD_TESTS)
   set_tests_properties(ktqi_moe PROPERTIES LABELS "gpu" RESOURCE_LOCK card TIMEOUT 900)
   add_test(NAME embed_ktqi_gpu_test COMMAND embed_ktqi_gpu_test --check-only)
   set_tests_properties(embed_ktqi_gpu_test PROPERTIES LABELS "gpu" RESOURCE_LOCK card TIMEOUT 180)
+  # bit-for-bit against stock libr4d's tower GEMM when the SDK's libr4d.so is found
+  find_file(KTQI_LIBR4D_SO libr4d.so PATHS ${CMAKE_PREFIX_PATH} PATH_SUFFIXES share/radiance/kernels lib/radiance/kernels
+            NO_DEFAULT_PATH)
+  if(KTQI_LIBR4D_SO)
+    add_test(NAME gemm_w8_bias_gpu_test COMMAND gemm_w8_bias_gpu_test --libr4d ${KTQI_LIBR4D_SO})
+  else()
+    add_test(NAME gemm_w8_bias_gpu_test COMMAND gemm_w8_bias_gpu_test)
+  endif()
+  set_tests_properties(gemm_w8_bias_gpu_test PROPERTIES LABELS "gpu" RESOURCE_LOCK card TIMEOUT 600)
 endif()

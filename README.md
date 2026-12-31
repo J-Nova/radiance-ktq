@@ -86,7 +86,7 @@ The release tarball ships **24 plugins** (`11` RDNA 4 kernel libraries, `1` impo
 | [`architectures/qwen35_ktq.so`](plugins/qwen35_ktq/README.md) | Qwen 3.5-3.8 dense (`qwen35`) and legacy MoE (`qwen35moe`) architecture plugin | Tier 1 / Legacy |
 | [`architectures/museglimmer_ktq.so`](plugins/museglimmer_ktq/README.md) | Meta Muse Glimmer 1.0 / 1.5 30B architecture plugin | Tier 2 |
 | [`architectures/bailing_ktq.so`](plugins/bailing_ktq/README.md) | InclusionAI Ling 3.0 / 3.1 Air VL / 3.2 architecture plugin | Tier 2 |
-| [`architectures/hyv4flash.so`](plugins/hyv4flash_ktq/README.md) | Tencent Hy4-flash and Hy4.1-flash architecture plugin | Tier 3 |
+| [`architectures/hyv4flash_ktq.so`](plugins/hyv4flash_ktq/README.md) | Tencent Hy4-flash and Hy4.1-flash architecture plugin | Tier 3 |
 | [`architectures/ricursive_ktq.so`](plugins/ricursive_ktq/README.md) | Ricursive Ripple-65B-Preview architecture plugin | Tier 3 |
 | [`architectures/nemotronh_ktq.so`](plugins/nemotronh_ktq/README.md) | NVIDIA Nemotron-H / Bolt 74B-A9B architecture plugin | Tier 3 |
 | [`architectures/deepseek41_ktq.so`](plugins/deepseek41_ktq/README.md) | DeepSeek-V4.1-Flash architecture plugin | Tier 4 |

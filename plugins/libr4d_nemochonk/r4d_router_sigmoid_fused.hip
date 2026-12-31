@@ -1270,7 +1270,8 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     if (r4d_rows_of(x, &M, &K) != RAD_OK) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(x)) return R4D_NO(RAD_E_STRIDE);
     if (r4d_geti_or(a, "K", K) != K) return R4D_NO(RAD_E_SHAPE);
-    if (M < 1 || M > kRgMaxM || K < 16 || (K % 16) != 0) return R4D_NO(RAD_E_SHAPE);
+    if (M < 1 || M > kRgMaxM || K < 16 || K >= (1LL << 31) || (K % 16) != 0)
+        return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(wr->data, 16)) return R4D_NO(RAD_E_ALIGN);
     if (r4d_numel(wr) < n_expert * K || r4d_numel(bias) < n_expert) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(lg) || r4d_numel(lg) < M * n_expert) return R4D_NO(RAD_E_STRIDE);
@@ -1496,11 +1497,11 @@ extern "C" int r4d_rad_nemo_router_sigmoid_topk(const RadArgs* a, RadStream stre
         return R4D_NO(RAD_E_SHAPE);
 
     if (lg->rank != 2 || lg->stride[1] != 1 || lg->shape[1] < n_expert ||
-        r4d_numel(bias) < n_expert)
+        lg->stride[0] < n_expert || lg->stride[0] > 0xffffffffLL || r4d_numel(bias) < n_expert)
         return R4D_NO(RAD_E_SHAPE);
     const long long M_lg = lg->shape[0];
     const long long M    = std::min<long long>(M_lg, r4d_geti_or(a, "M", M_lg));
-    if (M < 1) return R4D_NO(RAD_E_SHAPE);
+    if (M < 1 || M > 0xffffffffLL) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(ids) || !r4d_contig(ew) || r4d_numel(ids) < M * top_k ||
         r4d_numel(ew) < M * top_k)
         return R4D_NO(RAD_E_SHAPE);
@@ -1590,7 +1591,7 @@ extern "C" int r4d_rad_nemo_router_sigmoid_topk_scatter(const RadArgs* a, RadStr
         return R4D_NO(RAD_E_SHAPE);
 
     if (lg->rank != 2 || lg->stride[1] != 1 || lg->shape[1] < n_expert ||
-        r4d_numel(bias) < n_expert)
+        lg->stride[0] < n_expert || lg->stride[0] > 0xffffffffLL || r4d_numel(bias) < n_expert)
         return R4D_NO(RAD_E_SHAPE);
     const long long M_lg = lg->shape[0];
     const long long M    = std::min<long long>(M_lg, r4d_geti_or(a, "M", M_lg));
@@ -1605,10 +1606,13 @@ extern "C" int r4d_rad_nemo_router_sigmoid_topk_scatter(const RadArgs* a, RadStr
     uint32_t sgate_ld = 1u;
     if (sgate) {
         if (sgate->rank == 2) {
-            if (sgate->shape[0] < M || sgate->shape[1] < 1) return R4D_NO(RAD_E_SHAPE);
+            if (sgate->shape[0] < M || sgate->shape[1] < 1 ||
+                sgate->stride[0] < 0 || sgate->stride[0] > 0xffffffffLL)
+                return R4D_NO(RAD_E_SHAPE);
             sgate_ld = (uint32_t)sgate->stride[0];
         } else if (sgate->rank == 1) {
-            if (sgate->shape[0] < M || sgate->stride[0] < 1) return R4D_NO(RAD_E_SHAPE);
+            if (sgate->shape[0] < M || sgate->stride[0] < 1 || sgate->stride[0] > 0xffffffffLL)
+                return R4D_NO(RAD_E_SHAPE);
             sgate_ld = (uint32_t)sgate->stride[0];
         } else {
             return R4D_NO(RAD_E_SHAPE);

@@ -27,12 +27,9 @@ __device__ __forceinline__ float ds_round_bf16(float f) {
     return __uint_as_float((uint32_t)ds_bf16_rne(f) << 16);
 }
 
-/* Chained launches only at decode/verify heights (matching stock libr4d/r4d_chain.h and
- * kernelcommon/rad_ar_entry.h) so spinning r4d_chain_wait blocks cannot starve a wide prefill
- * predecessor of WGP slots on gfx12xx. */
-constexpr long long kR4dChainMaxRows    = 32;
+/* Chained launch element cap for 8-rank all-reduce (row cap kR4dChainMaxRows / r4d_chain_rows_ok
+ * is provided by common/r4d_chain.h). */
 constexpr long long kR4dArChainMaxElems = 64LL * 8192LL;
-inline bool r4d_chain_rows_ok(long long rows) { return rows <= kR4dChainMaxRows; }
 
 #define R4D_CH_EMIT(chain, ...)                                                                    \
     ((chain) ? [&] { using CH = r4dchain; return R4D_EMIT(__VA_ARGS__); }()                        \

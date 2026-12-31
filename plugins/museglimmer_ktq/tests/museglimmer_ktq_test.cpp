@@ -2157,10 +2157,11 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
             auto p256 = run_passes(bon, museglimmer_ktq::step, { pk256.get() }, 0, 2);
             assert(p256.size() == 1 && p256[0]->step_fail.empty());
             assert(report_lint(lint_step(bon, view(p256))) == 0);
-            assert(count_issued(bon, *p256[0], "muse_attn_paged_gate") == 0);
-            assert(count_issued(bon, *p256[0], "attn_paged") == kLayers);
+            /* GLIM-2: gate cap 256, so prefill T=256 now uses muse_attn_paged_gate (not stock attn_paged). */
+            assert(count_issued(bon, *p256[0], "muse_attn_paged_gate") == kLayers - 1);
+            assert(count_issued(bon, *p256[0], "attn_paged") == 1);
             assert(count_issued(bon, *p256[0], "muse_attn_paged_gate_rot") == 0);
-            /* Prefill T=256 > 128 uses stock WMMA attn_paged + muse_sigmoid_mul, muse_sandwich_norm_rot
+            /* Prefill T=256 uses muse_attn_paged_gate + muse_sandwich_norm_rot
              * across all 2*(L-1) prefill sandwich junctions (writing compact nt_prep.buf), and
              * prep_attn(L0) + prep_down(0..L-2); the last-layer fv_last_rows (R=1) takes aq_o(f16) +
              * muse_ar_sandwich_norm_rot + aq_down(f16). */
@@ -2168,7 +2169,7 @@ void test_r080_glimmer_tuning_fusions_and_parity() {
             assert(count_issued(bon, *p256[0], "muse_sandwich_norm_rot") == 2 * (kLayers - 1));
             assert(count_issued(bon, *p256[0], "muse_sandwich_norm") == 0);
             assert(count_issued(bon, *p256[0], "ktqi_nt_prep") == kLayers);
-            assert(count_issued(bon, *p256[0], "muse_sigmoid_mul") == kLayers - 1);
+            assert(count_issued(bon, *p256[0], "muse_sigmoid_mul") == 0);
             assert(count_issued(bon, *p256[0], "silu_mul") == 0);
             assert(count_issued(bon, *p256[0], "ktqi_actq") == 2);  /* last-layer R=1 o + down */
         }
@@ -2850,11 +2851,14 @@ void test_hybrid_cub_and_mad_a8g128() {
         }
         assert(saw_cub_f16 && saw_cub_head_f16 && saw_mad_a8);
 
-        for (int T : { 1, 16, 128 }) {
+        /* GLIM-2 pair chain boundary: M=64 chained, M=65/96 unchained fallback (chain=1
+         * passed, pair still issued up to M=128 via ktqi_dense_pair K+V). */
+        for (int T : { 1, 16, 64, 65, 96, 128 }) {
             auto pk = (T == 128) ? kit(b, {}, { T }) : kit(b, { T }, {});
             auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
             assert(passes.size() == 1 && passes[0]->step_fail.empty());
             assert(report_lint(lint_step(b, view(passes))) == 0);
+            assert(count_issued(b, *passes[0], "ktqi_dense_pair") >= 1);
         }
     }
 
@@ -3237,10 +3241,10 @@ void test_f16_prefill_opt_728() {
         assert(p.size() == 1 && p[0]->step_fail.empty());
         assert(report_lint(lint_step(b, view(p))) == 0);
         assert(count_issued(b, *p[0], "silu_mul") == 0);
-        assert(count_issued(b, *p[0], "muse_sigmoid_mul") == kLayers - 1);
+        assert(count_issued(b, *p[0], "muse_sigmoid_mul") == 0);
         assert(count_issued(b, *p[0], "muse_attn_paged_gate_rot") == 0);
-        assert(count_issued(b, *p[0], "muse_attn_paged_gate") == 0);
-        assert(count_issued(b, *p[0], "attn_paged") == kLayers - 1);
+        assert(count_issued(b, *p[0], "muse_attn_paged_gate") == kLayers - 1);
+        assert(count_issued(b, *p[0], "attn_paged") == 0);
     }
 
     /* 2. f16 pipe policy: auto enables overlap on exact_wire at 512 floor (2 * kMusePipeMinSlice),
@@ -3285,7 +3289,7 @@ void test_f16_prefill_opt_728() {
             const auto& gm = museglimmer_ktq::g_model[0];
             assert(gm.f16_prefill && gm.overlap && gm.overlap_min_tok == 512);
             assert(gm.overlap_min_tok == museglimmer_ktq::kMusePipeF16AutoMin);
-            assert(gm.attn_gate_hi == museglimmer_ktq::kMuseAttnGateMaxQ);
+            assert(gm.attn_gate_hi == museglimmer_ktq::kMuseAttnGateMaxQ); assert(museglimmer_ktq::kMuseAttnGateMaxQ == 256);
 
             auto pk256 = kit(b, {}, { 256 });
             pk256->b.n_out = 0;
@@ -3295,9 +3299,9 @@ void test_f16_prefill_opt_728() {
             assert(report_lint(lint_step(b, view(p256))) == 0);
             assert(count_ov_ar(b, *p256[0]) == 0);
             assert(count_issued(b, *p256[0], "silu_mul") == 0);
-            assert(count_issued(b, *p256[0], "muse_attn_paged_gate") == 0);
-            assert(count_issued(b, *p256[0], "attn_paged") == kLayers - 1);
-            assert(count_issued(b, *p256[0], "muse_sigmoid_mul") == kLayers - 1);
+            assert(count_issued(b, *p256[0], "muse_attn_paged_gate") == kLayers - 1);
+            assert(count_issued(b, *p256[0], "attn_paged") == 0);
+            assert(count_issued(b, *p256[0], "muse_sigmoid_mul") == 0);
             assert(count_issued(b, *p256[0], "muse_sandwich_norm_rot") == 2 * (kLayers - 1));
 
             auto pk1024 = kit(b, {}, { 1024 });

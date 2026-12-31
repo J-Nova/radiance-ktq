@@ -612,6 +612,18 @@ __device__ __forceinline__ void w6n_push_shard(
     }
 }
 
+/* Force row index addition into a non-VOPD VGPR op so high SGPR pressure on GFX12 Wave32
+ * never pairs vcc_hi (s107) inside a v_dual_add_nc_u32 Y-op (radisa VOPD_SOURCE_HI). */
+__device__ __forceinline__ uint32_t w6n_add_u32_vgpr(uint32_t a, uint32_t b) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    uint32_t out;
+    asm volatile("v_add_nc_u32 %0, %1, %2" : "=v"(out) : "v"(a), "v"(b));
+    return out;
+#else
+    return a + b;
+#endif
+}
+
 template <class T>
 __device__ __forceinline__ const T* w6n_karg_reload() {
     const auto* p4 = __builtin_amdgcn_kernarg_segment_ptr();
@@ -972,7 +984,7 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
                         lig, u_sub[sub][0], u_sub[sub][1], u_sub[sub][2], u_sub[sub][3],
                         u_sub[sub][4], u_sub[sub][5], u_sub[sub][6], u_sub[sub][7]);
                 }
-                process_row(c_base + my_r0 + lr0, u_sub);
+                process_row(w6n_add_u32_vgpr(lr0, c_base + my_r0), u_sub);
                 if (has1) {
 #pragma unroll
                     for (int sub = 0; sub < kSub; ++sub) {
@@ -981,7 +993,7 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
                             lig, u_sub[sub][0], u_sub[sub][1], u_sub[sub][2], u_sub[sub][3],
                             u_sub[sub][4], u_sub[sub][5], u_sub[sub][6], u_sub[sub][7]);
                     }
-                    process_row(c_base + my_r0 + lr1, u_sub);
+                    process_row(w6n_add_u32_vgpr(lr1, c_base + my_r0), u_sub);
                 }
             }
         };
@@ -1022,7 +1034,7 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
                             lig, u_sub[sub][0], u_sub[sub][1], u_sub[sub][2], u_sub[sub][3],
                             u_sub[sub][4], u_sub[sub][5], u_sub[sub][6], u_sub[sub][7]);
                     }
-                    process_row(c_base + o_r0 + lr0, u_sub);
+                    process_row(w6n_add_u32_vgpr(lr0, c_base + o_r0), u_sub);
                     if (has1) {
 #pragma unroll
                         for (int sub = 0; sub < kSub; ++sub) {
@@ -1033,7 +1045,7 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
                                 lig, u_sub[sub][0], u_sub[sub][1], u_sub[sub][2], u_sub[sub][3],
                                 u_sub[sub][4], u_sub[sub][5], u_sub[sub][6], u_sub[sub][7]);
                         }
-                        process_row(c_base + o_r0 + lr1, u_sub);
+                        process_row(w6n_add_u32_vgpr(lr1, c_base + o_r0), u_sub);
                     }
                 }
             }
@@ -1059,6 +1071,10 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
     }
 
     if constexpr (CH::on) r4d_chain_done();
+}
+
+inline bool w6n_fits_u32(long long v) {
+    return v >= 0 && v <= 0xffffffffLL;
 }
 
 int w6n_coef_ok(const RadTensor* t, int ns, int* is_bf16, long* st) {
@@ -1190,6 +1206,15 @@ int w6n_launch_read_impl(const RadArgs* a, RadStream s, int ports) {
     const long early = h.host ? 0L : gate;
     long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
     unsigned int* const gc_ptr = early ? (h.seq_ctrs + 2u * cap_nbw) : nullptr;
+
+    if (!w6n_fits_u32(h.slot_bytes) || !w6n_fits_u32(h.loc_slot_bytes) ||
+        !w6n_fits_u32(tu->stride[0]) || !w6n_fits_u32(u2_ld) || !w6n_fits_u32(ts->stride[0]) ||
+        !w6n_fits_u32(tq1->stride[0]) || !w6n_fits_u32(tc1->stride[0]) || !w6n_fits_u32(x1_ld) ||
+        (ports == 2 && (!w6n_fits_u32(tq2->stride[0]) || !w6n_fits_u32(tc2->stride[0]) ||
+                        !w6n_fits_u32(x2_ld))) ||
+        !w6n_fits_u32(w_st) || !w6n_fits_u32(r_st) || !w6n_fits_u32(r1_st) ||
+        (ports == 2 && !w6n_fits_u32(r2_st)))
+        return R4D_NO(RAD_E_UNSUPPORTED);
 
     W6NrankKargs ka{};
     std::memset(&ka, 0, sizeof(ka));
@@ -1348,6 +1373,12 @@ extern "C" int r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm(const RadAr
     const long early = h.host ? 0L : gate;
     long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
     unsigned int* const gc_ptr = early ? (h.seq_ctrs + 2u * cap_nbw) : nullptr;
+
+    if (!w6n_fits_u32(h.slot_bytes) || !w6n_fits_u32(h.loc_slot_bytes) ||
+        !w6n_fits_u32(tu->stride[0]) || !w6n_fits_u32(u2_ld) || !w6n_fits_u32(ts->stride[0]) ||
+        !w6n_fits_u32(ty->stride[0]) || !w6n_fits_u32(w_st) || !w6n_fits_u32(r_st) ||
+        !w6n_fits_u32(ro_st))
+        return R4D_NO(RAD_E_UNSUPPORTED);
 
     W6NrankKargs ka{};
     std::memset(&ka, 0, sizeof(ka));
@@ -1830,6 +1861,12 @@ extern "C" int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a
     const long early = h.host ? 0L : gate;
     long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
     unsigned int* const gc_ptr = early ? (h.seq_ctrs + 2u * cap_nbw) : nullptr;
+
+    if (!w6n_fits_u32(h.slot_bytes) || !w6n_fits_u32(h.loc_slot_bytes) ||
+        !w6n_fits_u32(tx->stride[0]) || !w6n_fits_u32(tq->stride[0]) ||
+        !w6n_fits_u32(ts8->stride[0]) || (res_ptr && !w6n_fits_u32(trs->stride[0])) ||
+        (ob_ptr && !w6n_fits_u32(tob->stride[0])))
+        return R4D_NO(RAD_E_UNSUPPORTED);
 
     W6LatRmsKargs ka{};
     std::memset(&ka, 0, sizeof(ka));

@@ -10,7 +10,7 @@ namespace {
 
 /* 8 waves, RM = 2 rows in LDS (24 KB + 3 KB <= 32 KB: 4 WGs/WGP), two 768-column halves piped through one UpSet<R4>. */
 template <int MAXM, class RATES, class CH>
-__global__ __launch_bounds__(256) R4D_WAVES(8) HEPH_CODE_AT(256) void heph_up_1536_kernel(
+__global__ __launch_bounds__(256) R4D_WAVES(8) HEPH_CODE_AT(MAXM <= 8 ? 65536 : 256) void heph_up_1536_kernel(
     const uint16_t* __restrict__ x, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
     uint8_t* __restrict__ q_out, float* __restrict__ s_out, HephMeta m) {
     if constexpr (CH::on) r4d_chain_wait();

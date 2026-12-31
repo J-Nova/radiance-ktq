@@ -126,7 +126,7 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 | `KTQ_BUILD_NEMOTRONH` | `ON` | Build `plugins/nemotronh_ktq` (`nemotronh_ktq.so`) |
 | `KTQ_BUILD_NEMOTRON35_EMBED` | `ON` | Build `plugins/nemotron35_embed_ktq` (`nemotron35_embed_ktq.so`) |
 | `KTQ_BUILD_NEMOTRON35_DECISION` | `ON` | Build `plugins/nemotron35_decision_ktq` (`nemotron35_decision_ktq.so`) |
-| `KTQ_BUILD_HY4` | `ON` | Build `plugins/hyv4flash_ktq` (`hyv4flash.so`) and `plugins/libr4d_hy4flash` (`libr4d_hy4flash.so`) |
+| `KTQ_BUILD_HY4` | `ON` | Build `plugins/hyv4flash_ktq` (`hyv4flash_ktq.so`) and `plugins/libr4d_hy4flash` (`libr4d_hy4flash.so`) |
 | `KTQ_BUILD_RICURSIVE` | `ON` | Build `plugins/ricursive_ktq` (`ricursive_ktq.so`) and `plugins/libr4d_ricursive` (`libr4d_ricursive.so`) |
 | `KTQ_BUILD_DEEPSEEK41` | `ON` | Build `plugins/deepseek41_ktq` (`deepseek41_ktq.so`) and `plugins/libr4d_deepseek41` (`libr4d_deepseek41.so`) |
 | `KTQ_BUILD_MUSEGLIMMER` | `ON` | Build `plugins/museglimmer_ktq` (`museglimmer_ktq.so`) and `plugins/libr4d_museglimmer` (`libr4d_museglimmer.so`) |

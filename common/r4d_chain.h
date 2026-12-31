@@ -185,3 +185,12 @@ __device__ __forceinline__ void r4d_chain_done() {
         __hip_atomic_fetch_add(ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 #endif  /* __HIP__ */
+
+/* A chained launch only at steps of up to 32 token rows: above that the waiting blocks hold room
+ * a wide predecessor needs. Plugins that intentionally use a different cap may define
+ * R4D_CHAIN_MAX_ROWS_DEFINED before including this header. */
+#ifndef R4D_CHAIN_MAX_ROWS_DEFINED
+#define R4D_CHAIN_MAX_ROWS_DEFINED 1
+constexpr long long kR4dChainMaxRows = 32;
+inline bool r4d_chain_rows_ok(long long rows) { return rows <= kR4dChainMaxRows; }
+#endif

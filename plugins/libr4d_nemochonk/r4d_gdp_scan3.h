@@ -402,9 +402,10 @@ __device__ __forceinline__ void nemo_gdp_scan3_body(ScanSmem3<HALVES>& sm, const
     *(float4*)(sp + 4) = make_float4(St[4], St[5], St[6], St[7]);
 }
 
-template <int DEPTH, int HALVES>
+template <int DEPTH, int HALVES, class CH>
 __global__ __launch_bounds__(256 * HALVES) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_gdp_scan3_kernel(NemoGdpChunkArgs g, GdpScr sc, int from, int to) {
+    if constexpr (CH::on) r4d_chain_wait();  /* before any field of g (kernarg) is read */
     extern __shared__ __align__(16) unsigned char sm_raw[];
     auto& sm = *reinterpret_cast<ScanSmem3<HALVES>*>(sm_raw);
     const int lin = (int)__builtin_amdgcn_readfirstlane(blockIdx.x);
@@ -414,6 +415,7 @@ void nemo_gdp_scan3_kernel(NemoGdpChunkArgs g, GdpScr sc, int from, int to) {
     const int sl  = rem % nsl;
     const int s   = rem / nsl;
     nemo_gdp_scan3_body<DEPTH, HALVES>(sm, h, sl, s, g, sc, from, to);
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* One launch, two kinds of workgroups (one sequence, an even number of heads): the first H V / 32 scan blocks from .. to - 1; the others prepare blocks to .. next - 1, a block of two heads each, for the launch after this
@@ -425,8 +427,10 @@ static_assert(sizeof(ScanPrepSmem) <= 65536, "two workgroups a WGP");
 constexpr int kGpart = 48;      /* blocks a part: keys, queries and factors of two parts are 50 MB at 12 heads, which the caches hold until the scan reads them */
 constexpr int kGpartShort = 32, kGpartsShort = 112;      /* prompts of up to so many blocks (some 2,400 tokens): smaller parts, since the first one's prep has nothing beside it (1,024 to 1,400 tokens -6 %, 2,048 -2 %) */
 
+template <class CH>
 __global__ __launch_bounds__(512) R4D_WAVES(8)
 void nemo_gdp_scan3_prep_kernel(NemoGdpChunkArgs g, GdpScr sc, int from, int to, int next) {
+    if constexpr (CH::on) r4d_chain_wait();  /* before any field of g (kernarg) is read */
     __shared__ ScanPrepSmem sm;
     const int at = (int)blockIdx.x, scans = g.H * (g.V / (2 * kGvs16));
     if (at < scans) {
@@ -435,4 +439,5 @@ void nemo_gdp_scan3_prep_kernel(NemoGdpChunkArgs g, GdpScr sc, int from, int to,
         const int i = at - scans, two = g.H / 2, blk = to + i / two, half = (int)threadIdx.x >> 8;
         if (blk < next) nemo_gdp_prep_body<3>(sm.prep[half], blk, 2 * (i % two) + half, (int)threadIdx.x & 255, g, sc);
     }
+    if constexpr (CH::on) r4d_chain_done();
 }

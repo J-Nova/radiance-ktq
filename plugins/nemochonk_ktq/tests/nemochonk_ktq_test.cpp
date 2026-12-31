@@ -6600,7 +6600,15 @@ void test_issue508_cub_fp8g128_trunk_and_mtp_ws4() {
                 } else if (lay.bl.ffn == 'E') {
                     ++n_moe;
                     assert(lay.moe.fc1.is_ktqi && lay.moe.fc2.is_ktqi);
-                    assert(!lay.moe.fc2_sharded);
+                    const bool expect_fc2_sharded =
+                        (world == 2 || world == 4) && (LAT % ((int64_t)world * 128) == 0);
+                    assert(lay.moe.fc2_sharded == expect_fc2_sharded);
+                    if (expect_fc2_sharded) {
+                        assert(lay.moe.fc2.K == LAT / world);
+                        assert(lay.moe.fc2.a_full_k == LAT);
+                        assert(lay.moe.fc2.a_col_off == (int64_t)rank * (LAT / world));
+                        assert(!lay.moe.fc2.aq.any() && lay.moe.fc2.nt_prep.op == 0);
+                    }
                     assert(lay.moe.op_lat_gather_ar == 0 && lay.moe.op_pack_ar3840 == 0);
                     assert(lay.moe.shared.up.is_ktqi && lay.moe.shared.down.is_ktqi);
                     assert(lay.moe.shared.sharded == (world > 1));
@@ -6636,10 +6644,13 @@ void test_issue508_cub_fp8g128_trunk_and_mtp_ws4() {
                 if (ro->op == "ktqi_nt_prep") ++pf_nt_prep;
                 if (ro->op == "ktqi_dense") ++pf_ktqi_dense;
             }
+            const bool expect_fc2_sharded =
+                (world == 2 || world == 4) && (LAT % ((int64_t)world * 128) == 0);
             const int want_pf_actq = (world > 1) ? n_sdsa : 0;
             assert(dec_ktqi_dense > 0 && pf_ktqi_dense == dec_ktqi_dense);
             assert(dec_relu2 == n_dense + n_moe);
-            assert(dec_actq == dec_ktqi_dense - 1 && pf_actq == want_pf_actq);
+            assert(dec_actq == dec_ktqi_dense - 1 - (expect_fc2_sharded ? n_moe : 0) &&
+                   pf_actq == want_pf_actq);
             assert(dec_nt_prep == 0 && pf_nt_prep == 0);
             if (gdp_stacked && world == 1) {
                 /* With aq_f16_off=true, stacked cub+fp8g128 falls back to ktqi_nt_prep at T=4. */
@@ -7591,25 +7602,32 @@ void test_heph_experts() {
         }
         assert(find_weight(h->b, "blk.4.glm_router.weight") == nullptr || find_weight(h->b, "blk.4.glm_router.weight")->row_order.empty());
     }
-    /* Two rates in turn: the router is read in the experts' new order; runs of 8 fit tables of 2, so it stays one launch. */
+    /* Two rates in turn: the router is read in the experts' new order; mixed rates split one launch per rate run. */
     {
         std::vector<std::pair<int, int>> r(16);
         for (int e = 0; e < 16; ++e) r[(size_t)e] = e % 2 ? std::make_pair(9, 8) : std::make_pair(15, 13);
         auto h = heph_case(1, 0, true, r);
-        assert(h->rc == RAD_OK && h->moe.moe.heph_bank.launches.size() == 1);
-        const auto* up = find_op(h->b, HEPH_OP_UP);
-        assert(up && op_param_i(*up, "r4") == 15 && op_param_i(*up, "r4_3") == 15 && op_param_i(*up, "r4_4") == 9 && op_param_i(*up, "r4_7") == 9);
-        const auto* dn = find_op(h->b, HEPH_OP_DOWN);
-        assert(op_param_i(*dn, "r4_3") == 13 && op_param_i(*dn, "r4_4") == 8);
+        assert(h->rc == RAD_OK && h->moe.moe.heph_bank.launches.size() == 2);
         const std::vector<int32_t> order = { 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15 };
         int ordered = 0;
         for (const auto& w : h->b.weights)
             if (!w.row_order.empty()) { assert(w.row_order == order && w.d.shape[0] == 16); ++ordered; }
         assert(ordered == 2);   /* the projection and the bias */
         const auto v = issued(*h, 4);
-        assert(v.size() == 2 && v[0].opd.size() == HEPH_UP_N && v[1].opd.size() == HEPH_DN_N);
-        /* table 4's first expert is the file's expert 1 */
-        const auto& first = h->b.weights[(size_t)v[0].opd[HEPH_UP_W0 + 8].handle - 1];
+        assert(v.size() == 4 && v[0].opd.size() == HEPH_UP_N && v[1].opd.size() == HEPH_UP_N &&
+               v[2].opd.size() == HEPH_DN_N && v[3].opd.size() == HEPH_DN_N);
+        assert(v[0].opd[HEPH_UP_OFFSET].offset == 0 && v[0].opd[HEPH_UP_OFFSET].rows == 9 &&
+               v[1].opd[HEPH_UP_OFFSET].offset == 8 && v[1].opd[HEPH_UP_OFFSET].rows == 9);
+        const auto* up0 = h->b.op_of(v[0].op);
+        const auto* up1 = h->b.op_of(v[1].op);
+        const auto* dn0 = h->b.op_of(v[2].op);
+        const auto* dn1 = h->b.op_of(v[3].op);
+        assert(up0 && op_param_i(*up0, "r4") == 15 && op_param_i(*up0, "r4_7") == 15);
+        assert(up1 && op_param_i(*up1, "r4") == 9 && op_param_i(*up1, "r4_7") == 9);
+        assert(dn0 && op_param_i(*dn0, "r4") == 13 && op_param_i(*dn0, "r4_7") == 13);
+        assert(dn1 && op_param_i(*dn1, "r4") == 8 && op_param_i(*dn1, "r4_7") == 8);
+        /* launch 1 table 0's first expert is the file's expert 1 */
+        const auto& first = h->b.weights[(size_t)v[1].opd[HEPH_UP_W0].handle - 1];
         assert(first.name == "blk.4.ffn_up_exps.1.weight.labels" && first.d.shape[1] == 768 / 128 * 9);
     }
     /* Runs of 9 and 23 fit no equal tables: a launch a run, over its own window of the counts. */
@@ -7847,6 +7865,7 @@ void test_issue573_ktq_aq_kernel_opts_and_parity() {
                buf_is_concurrent(b, m.aq_route.buf_f16));
 
         const int64_t expect_min_rows = iv_on ? (int64_t)KTQI_AQ_I8V_MIN_ROWS : (int64_t)KTQI_AQ_MIN_ROWS;
+        int n_moe_fc2_sharded = 0;
         for (const auto& lay : m.layers) {
             if (lay.bl.mixer == 'M') {
                 assert(lay.gdp.in.aq.op != 0 && lay.gdp.in.aq.op_xb != 0 &&
@@ -7863,7 +7882,8 @@ void test_issue573_ktq_aq_kernel_opts_and_parity() {
             }
             if (lay.bl.ffn == 'E') {
                 assert(lay.moe.fc1.aq.any() && lay.moe.fc1.aq.aq == m.aq_route.buf);
-                assert(lay.moe.fc2.aq.any() && lay.moe.fc2.aq.aq == m.aq.buf);
+                assert(lay.moe.fc2_sharded && !lay.moe.fc2.aq.any() && lay.moe.fc2.nt_prep.op == 0);
+                ++n_moe_fc2_sharded;
                 assert(lay.moe.shared.up.aq.any() && lay.moe.shared.down.aq.any());
             }
         }
@@ -7883,7 +7903,8 @@ void test_issue573_ktq_aq_kernel_opts_and_parity() {
                     else ++n_i8;
                 }
             }
-            const int trunk_nt = n_nt - 1; /* exclude replicated/sharded lm_head */
+            /* Exclude replicated/sharded lm_head and column-sharded ktqi fc2 (which skips aq). */
+            const int trunk_nt = n_nt - 1 - n_moe_fc2_sharded;
             assert(trunk_nt > 0);
             if (T == 1) {
                 assert(n_xb == trunk_nt && n_f16 == 0 && n_i8 == 0);
@@ -8248,6 +8269,233 @@ void test_issue752_sdsa_lane1_concurrent_and_mixed_quant() {
     std::printf("  -> Issue #752 SDSA Lane-1 exchange concurrent buffers + mixed-quant route tracking OK\n");
 }
 
+void test_issue763_ktqi_fc2_sharding_and_per_layer_wires() {
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    unsetenv("RADIANCE_NEMO_SHARD_FC2");
+    constexpr int64_t E = 5632, DFF = 22528, SFF = 7168, LAT = 1536;
+    constexpr int64_t GDPIN = 30720, GDPO = 2560, QKV = 8704, WQB = 1024, VOCAB = 262144;
+
+    auto mk_ktqi_enc = [](int m, int cb, int stacked, int64_t rows, int64_t cols) {
+        RadEncoding e{};
+        assert(ktqi_encoding_make(m, cb, stacked, rows, cols, &e) == RAD_OK);
+        return e;
+    };
+
+    auto fill_cub_flash = [&](RadBuilder& b, bool tp8_gdp_compat) {
+        auto add = [&](const std::string& k, RadEncoding e) { b.encs.push_back({ k, e }); };
+        add("token_embd.weight", mk_bf16());
+        add("ffn_up.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, DFF, E));
+        add("ffn_down.weight", mk_ktqi_enc(72, KTQI_CB_CUB, 0, E, DFF));
+        add("ffn_up_shexp.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, SFF, E));
+        add("ffn_down_shexp.weight", mk_ktqi_enc(72, KTQI_CB_CUB, 0, E, SFF));
+        add("ffn_latent_in.weight", mk_ktqi_enc(88, KTQI_CB_CUB, 0, LAT, E));
+        add("ffn_latent_out.weight", mk_ktqi_enc(88, KTQI_CB_CUB, 0, E, LAT));
+        add("ffn_gate_inp.weight", mk_bf16());
+        add("ffn_up_exps.weight", mk_mxfp4());
+        add("ffn_down_exps.weight", mk_mxfp4());
+        add("gdp_in.weight", tp8_gdp_compat ? mk_iq8r(128) : mk_ktqi_enc(80, KTQI_CB_CUB, 0, GDPIN, E));
+        add("gdp_out.weight", tp8_gdp_compat ? mk_bf16() : mk_ktqi_enc(80, KTQI_CB_CUB, 0, E, GDPO));
+        add("attn_qkv.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, QKV, E));
+        add("attn_idx_wq_b.weight", mk_ktqi_enc(72, KTQI_CB_CUB, 0, WQB, E));
+        add("attn_idx_wkw.weight", mk_bf16());
+        add("attn_output.weight", mk_ktqi_enc(80, KTQI_CB_CUB, 0, E, 8192));
+        add("output.weight", mk_ktqi_enc(96, KTQI_CB_CUB, 0, VOCAB, E));
+    };
+
+    /* 1. Flash-422B cub fc2 sharding at TP2 (768), TP4 (384), and TP8 fallback (1536),
+     *    plus per-layer distinct transient buffer names and chunked r0 > 0 step operands. */
+    for (const auto& tc : { std::pair<int, int>{ 2, 1 },
+                            std::pair<int, int>{ 4, 2 },
+                            std::pair<int, int>{ 8, 3 } }) {
+        const int world = tc.first;
+        const int rank = tc.second;
+        Flash422bMetaFixture ffx;
+        RadBuilder b{};
+        fill_cub_flash(b, world == 8);
+        RadBuildCtx ctx{};
+        ctx.world_size = world;
+        ctx.rank = rank;
+        ctx.max_tok = 512;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 4;
+        ctx.max_spec = 0;
+        ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &ffx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[rad_build_slot(&ctx)];
+        const bool expect_sharded = (world == 2 || world == 4);
+
+        std::set<std::string> gdp_in_names, sdsa_qkv_names, dense_up_names, moe_egu_names;
+        int n_gdp = 0, n_sdsa = 0, n_dense = 0, n_moe = 0;
+        const NemoLinKTQ* sample_fc2 = nullptr;
+        rad_buf sample_ln_x = 0, sample_y = 0;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.mixer == 'M') {
+                ++n_gdp;
+                const std::string want = "blk." + std::to_string(lay.bl.mix) + ".gdp_in";
+                const auto* buf = find_buf(b, lay.gdp.w.in);
+                assert(buf != nullptr && buf->name == want);
+                assert(gdp_in_names.insert(buf->name).second);
+            } else {
+                ++n_sdsa;
+                const std::string want = "blk." + std::to_string(lay.bl.mix) + ".sdsa.qkv";
+                const auto* buf = find_buf(b, lay.sdsa.w.qkv);
+                assert(buf != nullptr && buf->name == want);
+                assert(sdsa_qkv_names.insert(buf->name).second);
+            }
+            if (lay.bl.ffn == '-') {
+                ++n_dense;
+                const std::string want = "blk." + std::to_string(lay.bl.ffn_at) + ".mistrallarge5_dense.up";
+                const auto* buf = find_buf(b, lay.dense.w.up);
+                assert(buf != nullptr && buf->name == want);
+                assert(dense_up_names.insert(buf->name).second);
+            } else if (lay.bl.ffn == 'E') {
+                ++n_moe;
+                const std::string want = "mistrallarge5_moe.egu.L" + std::to_string(lay.bl.ffn_at);
+                const auto* buf = find_buf(b, lay.moe.w.moe.egu);
+                assert(buf != nullptr && buf->name == want);
+                assert(moe_egu_names.insert(buf->name).second);
+
+                assert(lay.moe.fc2.is_ktqi);
+                assert(lay.moe.fc2_sharded == expect_sharded);
+                const std::string rec_nm =
+                    "blk." + std::to_string(lay.bl.ffn_at) + ".ffn_latent_out.weight.record";
+                const std::string suh_nm =
+                    "blk." + std::to_string(lay.bl.ffn_at) + ".ffn_latent_out.weight.suh";
+                const auto* wrec = find_weight(b, rec_nm.c_str());
+                const auto* wsuh = find_weight(b, suh_nm.c_str());
+                assert(wrec != nullptr && wsuh != nullptr);
+                assert(wrec->d.shard == (expect_sharded ? RAD_SHARD_COL : RAD_SHARD_NONE));
+                assert(wsuh->d.shard == (expect_sharded ? RAD_SHARD_COL : RAD_SHARD_NONE));
+                if (expect_sharded) {
+                    const int64_t k_loc = LAT / world;
+                    assert(lay.moe.fc2.K == k_loc);
+                    assert(lay.moe.fc2.a_full_k == LAT);
+                    assert(lay.moe.fc2.a_col_off == (int64_t)rank * k_loc);
+                    assert(!lay.moe.fc2.aq.any() && lay.moe.fc2.nt_prep.op == 0);
+                    if (!sample_fc2) {
+                        sample_fc2 = &lay.moe.fc2;
+                        sample_ln_x = lay.moe.w.ln.x;
+                        sample_y = lay.moe.w.out;
+                    }
+                } else {
+                    assert(lay.moe.fc2.K == LAT && lay.moe.fc2.a_full_k == 0);
+                }
+            }
+        }
+        assert((int)gdp_in_names.size() == n_gdp && n_gdp > 0);
+        assert((int)sdsa_qkv_names.size() == n_sdsa && n_sdsa > 0);
+        assert((int)dense_up_names.size() == n_dense && n_dense > 0);
+        assert((int)moe_egu_names.size() == n_moe && n_moe > 0);
+
+        if (expect_sharded) {
+            assert(sample_fc2 != nullptr && sample_ln_x != 0 && sample_y != 0);
+            RadBatch batch{};
+            batch.n_tok = 256;
+            batch.n_seq = 1;
+            RadCtx c_chunk{ &b, &batch };
+            c_chunk.rank = rank;
+            c_chunk.world = world;
+            ActQ ln_act{};
+            ln_act.x = sample_ln_x;
+            sample_fc2->step(&c_chunk, ln_act, sample_y, 256, 64, 32, 16);
+            assert(c_chunk.step_fail.empty() && c_chunk.issues.size() == 1);
+            const auto& is = c_chunk.issues[0];
+            assert(is.op == sample_fc2->op);
+            assert(is.opd[0].handle == sample_ln_x);
+            assert(is.opd[0].offset == 64 * LAT + sample_fc2->a_col_off);
+            assert(is.opd[0].rows == 32 && is.opd[0].cols == LAT / world);
+            assert(is.opd[5].handle == sample_y);
+            assert(is.opd[5].offset == 16 * E);
+            assert(is.opd[5].rows == 32 && is.opd[5].cols == 0);
+        }
+
+        for (int64_t T : { (int64_t)1, (int64_t)4, (int64_t)17, (int64_t)256 }) {
+            std::vector<int32_t> seq_ids(1, 0), tok((size_t)T, 1), pos((size_t)T, 0);
+            std::vector<int32_t> slots((size_t)T, 0), bt(16, 0), seqused(1, (int32_t)T), sidx(4, 0);
+            for (int64_t t = 0; t < T; ++t) {
+                pos[(size_t)t] = (int32_t)t;
+                slots[(size_t)t] = (int32_t)t;
+            }
+            std::vector<int32_t> cu = { 0, (int32_t)T };
+            std::vector<int32_t> ctxl = { (int32_t)T };
+            std::vector<int32_t> nacc = { 0 };
+            std::vector<int32_t> out_ids = { (int32_t)(T - 1) };
+            std::vector<RadKVGroupBatch> kvb;
+            for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) {
+                RadKVGroupBatch kb{};
+                kb.group = (rad_kvgroup)(gi + 1);
+                kb.slot_mapping = slots.data();
+                kb.block_table = bt.data();
+                kb.block_table_pitch = 16;
+                kb.seqused = seqused.data();
+                kb.state_index = sidx.data();
+                kb.state_index_pitch = 4;
+                kb.block_size = 16;
+                kvb.push_back(kb);
+            }
+            RadBatch batch{};
+            batch.n_tok = T;
+            batch.n_seq = 1;
+            batch.phase = (T >= 64) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+            batch.max_q_len = (int32_t)T;
+            batch.max_q_len_prefill = (batch.phase == RAD_PHASE_PREFILL) ? (int32_t)T : 0;
+            batch.n_tok_decode = (batch.phase == RAD_PHASE_PREFILL) ? 0 : T;
+            batch.n_seq_decode = (batch.phase == RAD_PHASE_PREFILL) ? 0 : 1;
+            batch.n_out = 1;
+            batch.out_ids = out_ids.data();
+            batch.seq_ids = seq_ids.data();
+            batch.token_ids = tok.data();
+            batch.positions = pos.data();
+            batch.cu_seqlens = cu.data();
+            batch.ctx_lens = ctxl.data();
+            batch.num_accepted = nacc.data();
+            batch.kv = kvb.data();
+            batch.n_kv_groups = (int)kvb.size();
+            RadCtx rc{ &b, &batch };
+            rc.rank = rank;
+            rc.world = world;
+            nemochonk_ktq::step(&rc, &batch);
+            assert(rc.step_fail.empty());
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &rc })) == 0);
+        }
+    }
+
+    /* 2. Reject invalid ktqi column slice parameters in NemoLinKTQ::declare. */
+    {
+        RadBuilder b{};
+        b.encs.push_back({ "blk.0.bad_fc2.weight", mk_ktqi_enc(88, KTQI_CB_CUB, 0, E, LAT) });
+        Names nm("");
+        Geom g{};
+        g.world = 4; g.rank = 1; g.max_tok = 64; g.n_embd = E; g.dtype = "bf16"; g.act_dtype = RAD_BF16;
+        ActQ a{};
+        a.x = decl_b(&b, "bad_in", RAD_BF16, { 64, LAT });
+        rad_buf y = decl_b(&b, "bad_out", RAD_BF16, { 64, E });
+        NemoLinKTQ bad{};
+        bad.a_full_k = LAT;
+        bad.a_col_off = 384;
+        assert(bad.declare(&b, nm, g, "blk.0.bad_fc2", E, 384, RAD_SHARD_NONE, grp_layer(0),
+                           { "layers.0.fc2.weight" }, a, y) == RAD_E_UNSUPPORTED);
+        NemoLinKTQ bad_align{};
+        bad_align.a_full_k = LAT;
+        bad_align.a_col_off = 384;
+        assert(bad_align.declare(&b, nm, g, "blk.0.bad_fc2", E, 192, RAD_SHARD_COL, grp_layer(0),
+                                 { "layers.0.fc2.weight" }, a, y) == RAD_E_UNSUPPORTED);
+    }
+
+    /* 3. TP8 Flash-422B with misaligned cub gdp_out fails cleanly with RAD_E_SHAPE. */
+    {
+        Flash422bMetaFixture ffx;
+        RadBuilder b{};
+        fill_cub_flash(b, false);
+        RadBuildCtx ctx{};
+        ctx.world_size = 8; ctx.rank = 0; ctx.max_tok = 64; ctx.max_ctx = 4096;
+        ctx.max_seqs = 1; ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &ffx.meta, &ctx) == RAD_E_SHAPE);
+    }
+
+    std::printf("  -> Issue #763 TP2/TP4 ktqi fc2 col-shard + per-layer transient wires + TP8 WHT128 diag OK\n");
+}
+
 int main() {
     test_configure_tp_and_pass_rows();
     test_declare_wire_eff_x_omission();
@@ -8289,6 +8537,7 @@ int main() {
     test_issue573_ktq_aq_kernel_opts_and_parity();
     test_tp4_pre_gather_ktqi_rerank_and_couple_depth();
     test_issue752_sdsa_lane1_concurrent_and_mixed_quant();
+    test_issue763_ktqi_fc2_sharding_and_per_layer_wires();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

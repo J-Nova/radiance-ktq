@@ -29,11 +29,11 @@ Legend:
 | Tree Verification | `tree_pays`, `--draft-tree` | YES | Opt-in (`0`) | N/A | YES | N/A | N/A | N/A | N/A | N/A | Opt-in (`0`) | N/A |
 | KTQ Rerank (TP2/TP4) | `ktqi_rerank` (`vocab_off`) | YES | YES | DFlash2 | DFlash2 | N/A | N/A | N/A | YES | N/A | DFlash2 | YES |
 | Disk N-gram / Engram | `--ngram-placement disk` | N/A | N/A | YES (PLE) | N/A | N/A | N/A | YES | N/A | YES (Engram) | N/A | N/A |
-| Multimodal Towers | `max_enc_patches` / audio | ViT BF16 | ViT BF16 | ViT BF16 | ViT + Audio | ViT BF16 | RADIO | ViT BF16 | N/A | ViT BF16 | ViT + Video | Pixtral BF16 |
+| Multimodal Towers | `max_enc_patches` / audio | ViT BF16 / int8 | ViT BF16 / int8 | ViT BF16 | ViT + Audio | ViT BF16 | RADIO | ViT BF16 | N/A | ViT BF16 | ViT + Video | Pixtral BF16 |
 | Runtime LoRA on `ktqi` | `--lora` (`core/lora`) | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE |
 
 Notes:
-- All 12 shipped architecture plugins register canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` claims (`hyv4flash.so` dual-claims alongside legacy unquantized). Existing EXL3-V3 containers load unchanged.
+- All 12 shipped architecture plugins register canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` claims (`hyv4flash_ktq.so` claims only `ktq` and `exl3`; the built-in `hyv4flash.so` serves unquantized IQ-R / plain BF16 models). Existing EXL3-V3 containers load unchanged.
 - Non-autoregressive TP1 encoder plugins: [`nemotron35_embed_ktq`](../plugins/nemotron35_embed_ktq/README.md) serves `/v1/embeddings` and `/v1/rerank` with Pixtral vision (`RAD_CHAIN_ALWAYS`); [`nemotron35_decision_ktq`](../plugins/nemotron35_decision_ktq/README.md) serves single-pass decision logits over `/v1/completions`, `--kld`, and `tools/decision_proxy.py`.
 - Model-specific architecture and kernel details live in each plugin README: [`nemochonk_ktq`](../plugins/nemochonk_ktq/README.md), [`museglimmer_ktq`](../plugins/museglimmer_ktq/README.md), and [`deepseek41_ktq`](../plugins/deepseek41_ktq/README.md).
 - `kv_stream_ok` applies only to sparse or block-addressed attention (`qwen4_ktq`, `hyv4flash`, `nemochonk_ktq`).

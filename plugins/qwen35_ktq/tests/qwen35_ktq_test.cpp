@@ -1380,6 +1380,78 @@ static std::unique_ptr<EncKit> enc_pass(int32_t mod, int64_t n, int64_t patch_di
     return k;
 }
 
+/* The int8 vision tower (rad_block_vit_ktq.h): the linears the container stores as affine int8 (rtn codes=i8
+ * scale=bf16, one scale a row or a group of 128) run on ktqi's ktq_gemm_nt_w8_bias over two views (codes i8 [N, K],
+ * scale bf16 [N, G]); every other linear stays stock gemm_nt_bias, and the encoder pass lints clean. Without ktqi's op
+ * the int8 tower is refused by name. */
+void test_int8_vision_tower() {
+    printf("[TEST] Checking the int8 vision tower (ktq_gemm_nt_w8_bias where the container stores int8)...\n");
+    MetaKV mk(make_qwen35_meta(8));
+    mk.set("rope_parameters.mrope_section", "11 11 10").set("rope_parameters.mrope_interleaved", "1")
+      .set("vision_config.depth", "2").set("vision_config.hidden_size", "1152").set("vision_config.num_heads", "16")
+      .set("vision_config.intermediate_size", "4304").set("vision_config.patch_size", "16")
+      .set("vision_config.temporal_patch_size", "2").set("vision_config.in_channels", "3")
+      .set("vision_config.spatial_merge_size", "2").set("vision_config.out_hidden_size", "5120")
+      .set("vision_config.num_position_embeddings", "2304").set("vision_config.deepstack_visual_indexes", "")
+      .set("vision_config.hidden_act", "gelu_pytorch_tanh");
+    reg_all_ktqi(*mk.meta(), false);
+    const RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 0), g128 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    auto build = [&](RadBuilder& b) {
+        b.encs = { { "v.patch.weight", r8 }, { "v.blk.0.qkv.weight", r8 }, { "v.blk.1.fc2.weight", g128 },
+                   { "v.merger.fc1.weight", g128 }, { "v.", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+        ctx.max_seqs = 4;
+        ctx.max_enc_patches = 1024;
+        return qwen35_ktq::declare(&b, mk.meta(), &ctx);
+    };
+    RadBuilder b;
+    assert(build(b) == RAD_OK && b.encoder_name == "vision");
+    auto weight = [&](const char* n) -> const RecWeight* {
+        for (const auto& w : b.weights) if (w.name == n) return &w;
+        return nullptr;
+    };
+    struct Want { const char* w; int64_t N, K, G, group; };
+    const Want want[] = { { "v.patch.weight", 1152, 1536, 1, 0 }, { "v.blk.0.qkv.weight", 3456, 1152, 1, 0 },
+                          { "v.blk.1.fc2.weight", 1152, 4304, 34, 128 }, { "v.merger.fc1.weight", 4608, 4608, 36, 128 } };
+    for (const Want& x : want) {
+        const RecWeight* w = weight(x.w);
+        const RecWeight* sc = weight((std::string(x.w) + ".scale").c_str());
+        assert(w && w->d.dtype == RAD_I8 && w->d.shape[0] == x.N && w->d.shape[1] == x.K && w->d.planes &&
+               !std::strcmp(w->d.planes, "codes"));
+        assert(sc && sc->d.dtype == RAD_BF16 && sc->d.shape[0] == x.N && sc->d.shape[1] == x.G && sc->d.planes &&
+               !std::strcmp(sc->d.planes, "scale") && sc->d.source && !std::strcmp(sc->d.source, x.w));
+        int n = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != "ktq_gemm_nt_w8_bias" || o.w.empty() || b.weights[o.w[0] - 1].name != x.w) continue;
+            ++n;
+            assert(o.w.size() == 3 && b.weights[o.w[1] - 1].name == std::string(x.w) + ".scale");
+            int64_t grp = -1, K = -1;
+            for (const auto& p : o.p) { if (p.key == "group") grp = p.ival; if (p.key == "K") K = p.ival; }
+            assert(grp == x.group && K == x.K);
+        }
+        assert(n == 1);
+    }
+    int n_w8 = 0, n_bf = 0;
+    for (const auto& o : b.ops) { n_w8 += o.op == "ktq_gemm_nt_w8_bias"; n_bf += o.op == "gemm_nt_bias"; }
+    assert(n_w8 == 4 && n_bf == 4 * 2 + 3 - 4);   /* 2 blocks x 4 linears + patch + 2 merger, 4 of them int8 */
+    assert(weight("v.blk.0.proj.weight") && weight("v.blk.0.proj.weight")->d.dtype == RAD_BF16);
+    const auto en = enc_pass(RAD_MM_IMAGE, 256, 3 * 2 * 16 * 16);
+    {
+        std::vector<std::unique_ptr<RadCtx>> ve;
+        ve.push_back(std::make_unique<RadCtx>());
+        ve[0]->b = &b; ve[0]->batch = &en->b; ve[0]->rank = 0; ve[0]->world = 1;
+        qwen35_ktq::step(ve[0].get(), &en->b);
+        assert(steps_ok(ve) && !ve[0]->issues.empty() && report_lint(lint_step(b, view(ve))) == 0);
+    }
+    {
+        RadBuilder b0;
+        b0.undeclared = { "ktq_gemm_nt_w8_bias" };
+        assert(build(b0) == RAD_E_UNSUPPORTED);
+    }
+    printf("  -> OK (4 int8 linears on ktq_gemm_nt_w8_bias with codes / scale views, the rest gemm_nt_bias; encoder pass "
+           "clean; refused without ktqi's op)\n");
+}
+
 void test_media_and_dflash2() {
     printf("[TEST] Checking the vision tower and the DFlash2 drafter (stock blocks over the ktqi trunk)...\n");
     MetaKV mk(make_qwen35_meta(8));
@@ -6171,6 +6243,7 @@ int main() {
     test_mtp_dense_step();
     test_mtp_dense_refusals();
     test_media_and_dflash2();
+    test_int8_vision_tower();
     test_two_engines_in_one_process();
     test_moe_dflash2_tp4();
     test_moe_dflash1();

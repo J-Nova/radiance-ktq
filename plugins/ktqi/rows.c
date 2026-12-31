@@ -23,7 +23,10 @@
  * ktqi_dense stores it (its layout hooks: one copy of the head).
  * And the two token-embedding gathers (embed_ktqi.h: the token table as an ktqi trellis,
  * embed_tq.h: the rtn fwht128 table): a device row and a host row each, with the same ops, priorities and domains as
- * the dense op's rows. The host rows are the references (rad_kernel_reference); neither gather is concurrent. */
+ * the dense op's rows. The host rows are the references (rad_kernel_reference); neither gather is concurrent.
+ * And ktq_gemm_nt_w8_bias (gemm_w8_bias.h): gemm_nt_bias over an int8 weight (codes i8 + bf16 scale per row or per
+ * group), libr4d's tower GEMM with the weight decoded first; a device row and its host reference, the last
+ * two rows, neither concurrent nor chained. */
 #include "ktqi.h"
 #include "ktqi_rerank.h"
 #include "embed_ktqi.h"
@@ -34,6 +37,7 @@
  * (libquant); -DKTQ_SKIP_EBLOCK_OP=ON omits ktqi's 7-param rows/schema/freed below. */
 #include "embed_eblock.h"
 #endif
+#include "gemm_w8_bias.h"
 #include "ktqi_moe.h"
 #include "ktqi_dev.h"
 #include "ktqi_a8_dev.h"
@@ -317,6 +321,21 @@ static const RadConstraint c_embed_eblock_dev[] = {
  * embed_ktqi, device then host); the two embed_lookup_eblock rows (28 .. 29) are omitted under
  * KTQ_SKIP_EBLOCK_OP, shifting only the two trailing down-gather ref rows (see rad_kernel_reference) */
 #define KTQI_N_DENSE_ROWS 5
+
+/* ktq_gemm_nt_w8_bias: K in 16s (the codes' rows on 16-byte boundaries), one scale a row or a group in 32s. */
+static const RadConstraint c_gw8[] = {
+    RAD_CGE("M", 1),
+    RAD_CGE("K", 16),
+    RAD_CDIV("K", 16),
+    RAD_CGE("N", 1),
+    RAD_CDIV("group", 32),
+    RAD_CIN("dtype", "bf16"),
+};
+#define N_GW8 (int)(sizeof c_gw8 / sizeof c_gw8[0])
+
+/* its device and host row are the last two; ktqi_gemm_nt_pair is the row before them */
+#define KTQI_GW8_ROW (rad_kernel_count() - 2)
+#define KTQI_NT_PAIR_ROW (rad_kernel_count() - 3)
 
 static const RadKernelInfo k_rows[] = {
     {
@@ -689,6 +708,28 @@ static const RadKernelInfo k_rows[] = {
         .layout = ktqi_nt_pair_layout, .relayout = ktqi_nt_pair_relayout,
         .opd_shape = ktqi_nt_pair_shape, .unrelayout = ktqi_nt_pair_unrelayout,
     },
+    {
+        .name = "ktq_gemm_nt_w8_bias_tiled", .op = KTQ_GEMM_W8_BIAS_OP, .family = "gemm",
+        .computes = "biased GEMM C = res + act(A @ W^T + bias) over an int8 weight, W = bf16(code x scale): "
+                    "libr4d's tower GEMM (r4d_vit_bf16.hip), its 64 x 64 LDS tile below 32 blocks of 128 x 128 (the "
+                    "weight decoded as it is staged) and its 128 x 128 tile above (the weight decoded into scratch "
+                    "first), the K order and the three RNE roundings of the store unchanged",
+        .shape = "any M, N; K % 16; group 0 (a scale a row) or % 32; A rows 16-byte aligned; `res` may be the output",
+        .dtypes = "bf16 A / C / res; i8 codes, bf16 scale; bf16 or f32 bias; f32 accumulate",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 50,
+        .constraints = c_gw8, .n_constraints = N_GW8,
+        .launch = gemm_w8_bias_device_launch, .scratch = gemm_w8_bias_scratch,
+        .layout = gemm_w8_bias_layout, .opd_shape = gemm_w8_bias_shape,
+    },
+    {
+        .name = "ref_gemm_nt_w8_bias", .op = KTQ_GEMM_W8_BIAS_OP, .family = "gemm",
+        .computes = "the host row: the weight decoded as the device row decodes it, then gemm_nt_bias k ascending in f32",
+        .shape = "any M, N; K % 16; group 0 or % 32",
+        .dtypes = "bf16 A / C / res; i8 codes, bf16 scale; bf16 or f32 bias",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_gw8, .n_constraints = N_GW8,
+        .launch = gemm_w8_bias_host_launch, .layout = gemm_w8_bias_layout, .opd_shape = gemm_w8_bias_shape,
+    },
 };
 
 #ifndef KTQI_BUILD_TARGET
@@ -775,9 +816,9 @@ const RadOptionSpec* rad_plugin_option_at(int i) {
 
 int                rad_kernel_schema_count(void) {
 #ifdef KTQ_SKIP_EBLOCK_OP
-    return ktqi_schema_count() + 6 + ktqi_moe_schema_count() + 1;  /* +pair, dnrkg only; no embed_eblock */
+    return ktqi_schema_count() + 6 + ktqi_moe_schema_count() + 2;  /* +pair, dnrkg, gemm_w8_bias; no embed_eblock */
 #else
-    return ktqi_schema_count() + 6 + ktqi_moe_schema_count() + 2;  /* +pair, dnrkg + embed_eblock */
+    return ktqi_schema_count() + 6 + ktqi_moe_schema_count() + 3;  /* +pair, dnrkg, gemm_w8_bias + embed_eblock */
 #endif
 }
 const RadOpSchema* rad_kernel_schema_at(int i) {
@@ -792,8 +833,9 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
     if (i == n + 5) return embed_packed_schema();
     if (i < n + 6 + nm) return ktqi_moe_schema_at(i - n - 6);
     if (i == n + 6 + nm) return ktqi_moe_dnrkg_schema();
+    if (i == n + 7 + nm) return gemm_w8_bias_schema();
 #ifndef KTQ_SKIP_EBLOCK_OP
-    if (i == n + 7 + nm) return embed_eblock_schema();
+    if (i == n + 8 + nm) return embed_eblock_schema();
 #endif
     return 0;
 }
@@ -818,7 +860,7 @@ void rad_plugin_freed(const void* base, int64_t bytes) {
  * keep no __device__ counters across launches. Embedding gathers and host references stay non-concurrent. */
 int rad_kernel_concurrent(int i) {
     const int moe0 = KTQI_N_DENSE_ROWS + 4;   /* ktqi_moe_gate_up, _down, _up, _gate_up_mod4, _down_mod4, _up_mod4, _down_gather, _up_ragged, _down_ragged, _down_ragged_gather */
-    return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 9) || i == rad_kernel_count() - 1);
+    return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 9) || i == KTQI_NT_PAIR_ROW);
 }
 
 /* Chaining (RadKernelChainFn, rad_abi.h): every decode/verify device row (dense, actq, rerank, embed,
@@ -826,18 +868,18 @@ int rad_kernel_concurrent(int i) {
  * M <= 64 for embed_ktqi and MoE).
  * Returns 2 because every chained form invalidates the scalar data cache behind its agent-scope
  * acquire, so the engine can omit the packet processor's acquire. Prefill-only moe_ktq_down_gather,
- * moe_ktq_down_ragged_gather, and host reference rows stay 0. */
+ * moe_ktq_down_ragged_gather, ktq_gemm_nt_w8_bias (encoder passes), and host reference rows stay 0. */
 int rad_kernel_chain(int i) {
     const int dng_row   = KTQI_N_DENSE_ROWS + 10; /* ktqi_moe_down_gather */
     const int dnrkg_row = KTQI_N_DENSE_ROWS + 13; /* ktqi_moe_down_ragged_gather */
     if (i < 0 || i >= rad_kernel_count()) return 0;
-    if (i == dng_row || i == dnrkg_row) return 0;
+    if (i == dng_row || i == dnrkg_row || i == KTQI_GW8_ROW) return 0;
     return k_rows[i].domain == RAD_DOMAIN_DEVICE ? 2 : 0;
 }
 
 /* the host rows of the two embedding gathers (rows 6 and 8) and of the routed-expert ops (19 .. 26,
  * plus 30 .. 31 -- 28 .. 29 with KTQ_SKIP_EBLOCK_OP -- for down_gather and down_ragged_gather)
- * are their references; every other row serves */
+ * and of ktq_gemm_nt_w8_bias (the last row) are their references; every other row serves */
 int rad_kernel_reference(int i) {
     const int ref0 = KTQI_N_DENSE_ROWS + 14;
     /* The two down-gather refs sit after the (optionally skipped) eblock rows. */
@@ -847,5 +889,6 @@ int rad_kernel_reference(int i) {
     const int ref_g0 = KTQI_N_DENSE_ROWS + 25;
 #endif
     return i == KTQI_N_DENSE_ROWS + 1 || i == KTQI_N_DENSE_ROWS + 3 ||
-           (i >= ref0 && i <= ref0 + 7) || (i >= ref_g0 && i <= ref_g0 + 1);
+           (i >= ref0 && i <= ref0 + 7) || (i >= ref_g0 && i <= ref_g0 + 1) ||
+           i == KTQI_GW8_ROW + 1;
 }

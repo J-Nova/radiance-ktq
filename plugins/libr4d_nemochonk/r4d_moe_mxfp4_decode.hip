@@ -1287,7 +1287,7 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs* a, RadStream s)
     const long T_y = (long)ty->shape[0];
     const long M_p = (long)r4d_geti_or(a, "M", T_y / tk);
     const long T   = std::min<long>(T_y, M_p * tk);
-    if (T < 1 || T > kMxMaxSlots) return R4D_NO(RAD_E_SHAPE);
+    if (T < 1 || T > kMxMaxSlots || (T % tk) != 0) return R4D_NO(RAD_E_SHAPE);
     if (taq->rank != 2 || taq->stride[1] != 1 || (long)taq->shape[0] < T || (long)taq->shape[1] < K ||
         ((uintptr_t)taq->data & 15u) || (taq->stride[0] & 15) ||
         tas->rank != 2 || tas->stride[1] != 1 || (long)tas->shape[0] < T || (long)tas->shape[1] < K / 32 ||
