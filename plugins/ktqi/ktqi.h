@@ -155,7 +155,8 @@ static inline const RadOpSchema* ktqi_pair_schema(void) {
     static const RadOpSchema s = {
         KTQI_OP_NT_PAIR, p_pair, (int)(sizeof p_pair / sizeof p_pair[0]), pair_opd, KTQI_PAIR_N_OPD,
         "Fused 2-weight KTQ dense linear (Q+GATE) sharing pre-rotated f16 planes (ktqi_nt_prep): "
-        "runs two cub dense projections in one workgroup grid with halved K-split and launch count, bit-exact with ktqi_dense."
+        "runs two cub dense projections in one workgroup grid with halved K-split and launch count, "
+        "bit-exact with ktqi_dense at equal K-split."
     };
     return &s;
 }

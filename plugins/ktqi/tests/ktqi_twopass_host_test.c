@@ -5746,6 +5746,47 @@ static void test_issue_621_wcache_suballoc_overlap(void) {
     printf("Z Issue #621 sub-allocated scratch overlap: %d checks\n", CHECKS - n0);
 }
 
+static void test_issue_758_nt_pair_scratch_non16(void) {
+    const int n0 = CHECKS;
+    const RadKernelInfo* rpr = NULL;
+    for (int i = 0; i < rad_kernel_count(); ++i)
+        if (!strcmp(rad_kernel_at(i)->name, "ktqi_gemm_nt_pair")) rpr = rad_kernel_at(i);
+    check(rpr != NULL && rpr->scratch != NULL, "Issue758: ktqi_gemm_nt_pair row present");
+    if (!rpr || !rpr->scratch) return;
+    /* Unpinned narrow pair (N0=128, N1=128 -> cbs=2 <= KTQI_KS_NARROW_MAX_CBS, K=1024 -> ksn=2 at T=33)
+     * and pinned N0=256, N1=256, K=512 with KTQI_PIN_KSPLIT=2: M=33 must size scratch for T=33, not T=32. */
+    {
+        RadParam pp[] = {
+            RAD_INT("M", 33), RAD_INT("N0", 128), RAD_INT("N1", 128), RAD_INT("K", 1024),
+            RAD_STR("rate0", "6"), RAD_STR("rate1", "6"), RAD_STR("codebook", "cub"),
+            RAD_INT("aq_planes", 2), RAD_INT("aq_plane0", 0), RAD_INT("aq_plane1", 1),
+        };
+        RadArgs a;
+        memset(&a, 0, sizeof a);
+        a.p = pp; a.n_p = (int)(sizeof pp / sizeof pp[0]); a.world_size = 1;
+        const int s33 = ktqi_ks_slices_cb_for_test(33, 256, 1024, 96, KTQI_CB_CUB);
+        const int64_t b0 = ((int64_t)s33 * 33 * 128 * 4 + 255) / 256 * 256;
+        const int64_t sb = rpr->scratch(&a);
+        check(s33 > 1 && sb >= 2 * b0, "Issue758: unpinned M=33 narrow pair scratch covers T=33 K-split");
+    }
+    {
+        ktqi_test_pin(KTQI_PIN_KSPLIT, 2);
+        RadParam pp[] = {
+            RAD_INT("M", 33), RAD_INT("N0", 256), RAD_INT("N1", 256), RAD_INT("K", 512),
+            RAD_STR("rate0", "6"), RAD_STR("rate1", "6"), RAD_STR("codebook", "cub"),
+            RAD_INT("aq_planes", 2), RAD_INT("aq_plane0", 0), RAD_INT("aq_plane1", 1),
+        };
+        RadArgs a;
+        memset(&a, 0, sizeof a);
+        a.p = pp; a.n_p = (int)(sizeof pp / sizeof pp[0]); a.world_size = 1;
+        const int64_t b0 = ((int64_t)2 * 33 * 256 * 4 + 255) / 256 * 256;
+        const int64_t sb = rpr->scratch(&a);
+        ktqi_test_pin(KTQI_PIN_KSPLIT, 0);
+        check(sb >= 2 * b0, "Issue758: pinned M=33 pair scratch covers T=33 K-split");
+    }
+    printf("Z2 Issue #758 nt_pair non-16 M scratch: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -5771,6 +5812,7 @@ int main(void) {
     test_ragged_ssuh_ws4_dispatch();
     test_fp8_host();
     test_issue_621_wcache_suballoc_overlap();
+    test_issue_758_nt_pair_scratch_non16();
     if (CHECKS == 0) { printf("KTQI TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("KTQI TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

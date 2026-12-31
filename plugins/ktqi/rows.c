@@ -680,7 +680,7 @@ static const RadKernelInfo k_rows[] = {
     },
     {
         .name = "ktqi_gemm_nt_pair", .op = KTQI_OP_NT_PAIR, .family = "gemm",
-        .computes = "Fused 2-weight KTQ cub dense linear (Q+GATE) sharing pre-rotated f16 planes (ktqi_nt_prep), bit-exact with ktqi_dense",
+        .computes = "Fused 2-weight KTQ cub dense linear (Q+GATE) sharing pre-rotated f16 planes (ktqi_nt_prep), bit-exact with ktqi_dense at equal K-split",
         .shape = "M 1..128; K % 128, N0 % 128, N1 % 128; codebook cub",
         .dtypes = "ktqi (codebook=cub); a bf16/f16; aq f16; y0/y1 bf16/f16/f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
