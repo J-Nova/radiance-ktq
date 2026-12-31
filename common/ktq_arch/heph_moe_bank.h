@@ -6,8 +6,8 @@
  * slice of each: up rows at multiples of the ring, down columns at multiples of HEPH_SEG, or at 1024. A slice narrower than HEPH_SEG loads the exponents of the whole segment it lies in, and the down
  * op's layout hook keeps its part (heph_abi.h, `col`).
  *
- * Launches: an op takes HEPH_TABLES tables of equally many experts and a rate a table (heph_abi.h). So a layer is one launch a projection when every run is a multiple of
- * n / HEPH_TABLES experts, one rate included; else each run is a launch. */
+ * Launches: an op takes HEPH_TABLES tables of equally many experts and a rate a table (heph_abi.h).
+ * Decode kernels only instantiate single-rate sets (Rates::B == 1), so each rate run is its own launch. */
 #ifndef HEPH_MOE_BANK_H
 #define HEPH_MOE_BANK_H
 
@@ -132,9 +132,9 @@ struct HephMoeBank {
                     }
             }
         }
-        bool one = s.n % HEPH_TABLES == 0;
-        for (const Run& r : runs) one = one && r.len % (s.n / HEPH_TABLES) == 0;
-        if (one || runs.size() == 1) launches.push_back({ 0, s.n });
+        /* Decode kernels only instantiate single-rate sets (Rates::B == 1),
+         * so emit one launch per rate run for both decode and prefill. */
+        if (runs.size() == 1) launches.push_back({ 0, s.n });
         else for (const Run& r : runs) launches.push_back({ r.base, r.len });
         for (const Launch& a : launches)
             if (a.len < HEPH_TABLES) {

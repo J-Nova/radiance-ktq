@@ -112,6 +112,36 @@ int main() {
         n += 1; bad += launch(false, m, 4096, 3584, m * 10, true, 1536, 7168) != RAD_OK || g_calls != 1 || g_m.erow != 42;
         n += 1; bad += launch(false, m, 4096, 896,  m * 10, true, 1536, 7168) != RAD_OK || g_calls != 1 || g_m.erow != 14;
     }
+    /* Reject 32-bit scale-offset overflow in prefill up (M * asr * 4) and down (T * asr * 4). */
+    for (int up = 0; up < 2; ++up) {
+        const int ne = 512, tk = 10, r4 = 12, M = 1024, F = 2048, D = 768, N = up ? F : D, K = up ? D : F, T = M * tk, w0 = up ? (int)HEPH_UP_W0 : (int)HEPH_DN_W0;
+        std::vector<RadTensor> t(up ? (int)HEPH_UP_N : (int)HEPH_DN_N);
+        if (up) {
+            t[HEPH_UP_A] = tensor(RAD_F8E4M3, { M, K });
+            t[HEPH_UP_AS] = tensor(RAD_F32, { M, K / 32 });
+            t[HEPH_UP_AS].stride[0] = ((int64_t)(0xffffffffULL / (4ULL * (uint64_t)M)) + 4 + 3) & ~3LL;
+            t[HEPH_UP_Q] = tensor(RAD_F8E4M3, { T, N });
+            t[HEPH_UP_S] = tensor(RAD_F32, { T, N / 32 });
+        } else {
+            t[HEPH_DN_A] = tensor(RAD_F8E4M3, { T, K });
+            t[HEPH_DN_AS] = tensor(RAD_F32, { T, K / 32 });
+            t[HEPH_DN_AS].stride[0] = ((int64_t)(0xffffffffULL / (4ULL * (uint64_t)T)) + 4 + 3) & ~3LL;
+            t[HEPH_DN_Y] = tensor(RAD_BF16, { T, N });
+        }
+        t[up ? (int)HEPH_UP_SORTED : (int)HEPH_DN_SORTED] = tensor(RAD_I32, { T });
+        t[up ? (int)HEPH_UP_OFFSET : (int)HEPH_DN_OFFSET] = tensor(RAD_I32, { ne + 1 });
+        for (int b = 0; b < HEPH_TABLES; ++b) {
+            t[w0 + 2 * b] = tensor(RAD_U32, { ne / HEPH_TABLES, N, heph_row_words(K, r4) });
+            t[w0 + 2 * b + 1] = tensor(RAD_U8, { ne / HEPH_TABLES, N, heph_exp_bytes(K) });
+            t[w0 + 2 * b].stride[0] = t[w0 + 2 * b + 1].stride[0] = 0;
+        }
+        std::vector<RadParam> p = { RAD_INT("M", M), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", ne), RAD_INT("top_k", tk), RAD_INT("ring", up ? HEPH_UP_RING : HEPH_DOWN_RING), RAD_F64("limit", 16), RAD_INT("round", 1), RAD_INT("chain", 0) };
+        static const char* const kR4[HEPH_TABLES] = { "r4", "r4_1", "r4_2", "r4_3", "r4_4", "r4_5", "r4_6", "r4_7" };
+        for (const char* k : kR4) p.push_back(RAD_INT(k, r4));
+        RadArgs a{}; a.t = t.data(); a.n_t = (int)t.size(); a.p = p.data(); a.n_p = (int)p.size();
+        ++n;
+        bad += rad_kernel_at(up ? 0 : 1)->launch(&a, nullptr) != RAD_E_STRIDE;
+    }
     const long cut = pieces(); if (cut) std::fprintf(stderr, "layout hook: %ld wrong\n", cut); bad += cut;
     std::printf("%s: %ld launches, %ld wrong\n", bad ? "FAIL" : "PASS", n, bad); return bad != 0;
 }

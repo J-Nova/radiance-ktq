@@ -5506,7 +5506,7 @@ void test_flash422b_mxfp4_k1536(const RadKernelInfo* k_up) {
     for (auto& v : hs1) v = (uint8_t)(123 + (rnd() % 5));
     DevBuf<uint8_t> dw0(hw0), dw1(hw1), ds0(hs0), ds1(hs1);
 
-    for (int M : {1, 4, 8}) {
+    for (int M : {1, 4, 8, 16, 32}) {
         const int T = M * top_k;
         auto hx = flash_rbf((size_t)M * K, -0.75f, 0.75f);
         std::vector<int32_t> hoff(ne + 1, 0), hsor(T, -1);
@@ -5629,7 +5629,7 @@ void test_flash422b_mxfp4_down_k1792(const RadKernelInfo* k_dn) {
         for (auto& v : hs1) v = (uint8_t)(123 + (rnd() % 5));
         DevBuf<uint8_t> dw0(hw0), dw1(hw1), ds0(hs0), ds1(hs1);
 
-        for (int M : {1, 4, 8}) {
+        for (int M : {1, 4, 8, 16, 32}) {
             const int T = M * top_k;
             std::vector<uint8_t> ha((size_t)T * K);
             for (auto& v : ha) {
@@ -5702,6 +5702,33 @@ void test_flash422b_mxfp4_down_k1792(const RadKernelInfo* k_dn) {
             std::printf("  ok flash_mxfp4_down_k%d (M=%d,E=8,k=2) max_e=%.2e ch_eq=%d\n",
                         K, M, max_rel, (int)ch_eq);
         }
+    }
+    /* Verify down rejects T % top_k != 0 (ty->shape[0] not divisible by top_k). */
+    {
+        const int K = 1792, n_grp = K / 32, tk = 4, T_bad = 5;
+        std::vector<uint8_t> hw0((size_t)n0 * N * (K / 2), 0), hw1((size_t)n1 * N * (K / 2), 0);
+        std::vector<uint8_t> hs0((size_t)n0 * N * n_grp, 127), hs1((size_t)n1 * N * n_grp, 127);
+        std::vector<uint8_t> ha((size_t)T_bad * K, 0);
+        std::vector<float> has((size_t)T_bad * n_grp, 1.0f);
+        std::vector<int32_t> hsor(T_bad, 0), hoff(ne + 1, 0);
+        DevBuf<uint8_t> dw0(hw0), dw1(hw1), ds0(hs0), ds1(hs1), da(ha);
+        DevBuf<float> das(has);
+        DevBuf<int32_t> dsor(hsor), doff(hoff);
+        DevBuf<uint16_t> dy((size_t)T_bad * N);
+        RadTensor ts[] = {
+            mk_t(da.ptr, RAD_F8E4M3, {T_bad, K}), mk_t(das.ptr, RAD_F32, {T_bad, n_grp}),
+            mk_t(dw0.ptr, RAD_FP4E2M1, {n0, N, K}), mk_t(ds0.ptr, RAD_E8M0, {n0, N, n_grp}),
+            mk_t(dsor.ptr, RAD_I32, {T_bad}), mk_t(doff.ptr, RAD_I32, {ne + 1}),
+            mk_t(dw1.ptr, RAD_FP4E2M1, {n1, N, K}), mk_t(ds1.ptr, RAD_E8M0, {n1, N, n_grp}),
+            mk_t(dy.ptr, RAD_BF16, {T_bad, N}),
+        };
+        RadParam ps[] = {
+            RAD_INT("M", 2), RAD_INT("N", N), RAD_INT("K", K),
+            RAD_INT("n_expert", ne), RAD_INT("top_k", tk),
+            RAD_STR("dtype", "mxfp4a8"), RAD_INT("chain", 0),
+        };
+        RadArgs a{ ts, 9, ps, 7, nullptr, 0, nullptr };
+        check(k_dn->launch(&a, nullptr) == RAD_E_SHAPE, "flash mxfp4 down rejects T % top_k != 0");
     }
 }
 

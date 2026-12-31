@@ -2563,7 +2563,9 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
         }
         if (rad_op_declared(b, "moe_mxfp4_down_decode")) {
-            const int64_t k_max_m_dn = g.n_embd <= 768 ? 32 : 16;
+            /* On Flash-422B WS4 (D=1536, wq[0]>=1792), stock libr4d WMMA overtakes scalar-dot
+             * moe_mxfp4_down_decode above M=8 (306 vs 330 us at M=16, 470 vs 678 us at M=32). */
+            const int64_t k_max_m_dn = g.n_embd <= 768 ? 32 : (g.n_embd == 1536 && wq[0] >= 1792 ? 8 : 16);
             const int64_t cap_dn = std::min<int64_t>(c.rows, std::min<int64_t>(k_max_m_dn, slot_cap));
             if (cap_dn >= 1) {
                 const std::vector<rad_weight> tab_dn = tables(co, w_dn, w_dns);

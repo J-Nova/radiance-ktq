@@ -324,6 +324,96 @@ static int test(const Plugin& P) {
                     Tally t; if (run(P, W, s, o, M <= 64) == RAD_OK) { HC(hipDeviceSynchronize()); t = judge(W, s, o, 16, 1); }
                     say("flash-ws", false, { 13 }, 256, K, M, "sliced", t);
                 }
+    /* Flash-422B WS4 full shapes: up 1536 -> 1792 and down 1792 -> 5632 (e2s256 sliced from 7168). */
+    for (int r4 : { 11, 12, 13, 14 }) {
+        /* few (1..4 rows/expert), medium (32..48), BM=64 (64..96), TEAM (128+) */
+        for (auto mc : { std::pair<int, int>{ 1, 512 }, { 4, 512 }, { 65, 64 }, { 240, 64 }, { 400, 64 }, { 800, 64 } }) {
+            const int M = mc.first, hot = mc.second;
+            {
+                std::vector<Weights> v; v.push_back(make_weights(r4, true, 1792, 1536, 4, 0));
+                Bank W(std::move(v), 512, true);
+                Step s; random_step(s, M, 10, true, 1536, 512, M <= 65, hot);
+                Out o; room(o, s, 1792);
+                Tally t; if (run(P, W, s, o, M <= 64) == RAD_OK) { HC(hipDeviceSynchronize()); t = judge(W, s, o, 16, 1); }
+                say("flash-u4", true, { r4 }, 1792, 1536, M, M <= 64 ? "chained" : "", t);
+            }
+            {
+                std::vector<Weights> v; v.push_back(hooked(P, make_weights(r4, false, 5632, 7168, 2, 0), 1792, 1792));
+                Bank W(std::move(v), 512, true);
+                Step s; random_step(s, M, 10, false, 1792, 512, M <= 65, hot);
+                Out o; room(o, s, 5632);
+                Tally t; if (run(P, W, s, o, M <= 64) == RAD_OK) { HC(hipDeviceSynchronize()); t = judge(W, s, o, 16, 1); }
+                say("flash-d4", false, { r4 }, 5632, 1792, M, M <= 64 ? "chained" : "e2s256", t);
+            }
+        }
+    }
+    /* Mixed-rate asymmetric runs (separate single-rate launches per run, matching HephMoeBank). */
+    for (int up = 1; up >= 0; --up) {
+        const int N = up ? 1792 : 5632, K = up ? 1536 : 1792;
+        std::vector<Weights> v0, v1;
+        if (up) { v0.push_back(make_weights(11, true, N, K, 2, 0)); v1.push_back(make_weights(14, true, N, K, 2, 0)); }
+        else { v0.push_back(hooked(P, make_weights(12, false, N, 7168, 2, 0), K, 0)); v1.push_back(hooked(P, make_weights(13, false, N, 7168, 2, 0), K, 1792)); }
+        Bank W0(std::move(v0), 256, true), W1(std::move(v1), 256, true);
+        for (int M : { 1, 4, 16, 32, 65, 300 }) {
+            Step s; random_step(s, M, 10, up, K, 512, false, 64);
+            Out o; room(o, s, N);
+            const bool ok0 = run(P, W0, s, o, M <= 64, 16, 1, 0) == RAD_OK;
+            Tally t;
+            if (ok0) {
+                HC(hipDeviceSynchronize());
+                Step s0, s1;
+                s0.band = s1.band = s.band;
+                s0.M = s1.M = s.M;
+                s0.tk = s1.tk = s.tk;
+                s0.up = s1.up = s.up;
+                s0.K = s1.K = s.K;
+                s0.so = s1.so = s.so;
+                s0.x = s1.x = s.x;
+                s0.a = s1.a = s.a;
+                s0.as = s1.as = s.as;
+                s0.off.assign(s.off.begin(), s.off.begin() + 257);
+                s1.off.assign(s.off.begin() + 256, s.off.end());
+                const Tally t0 = judge(W0, s0, o, 16, 1);
+                Out o_before;
+                if (up) {
+                    o_before.q.set(o.q.get<uint8_t>());
+                    o_before.s.set(o.s.get<float>());
+                } else {
+                    o_before.y.set(o.y.get<uint16_t>());
+                }
+                const bool ok1 = run(P, W1, s, o, M <= 64, 16, 1, 256) == RAD_OK;
+                if (ok1) {
+                    HC(hipDeviceSynchronize());
+                    const size_t split_r = (size_t)s.off[256];
+                    const size_t T = (size_t)M * 10;
+                    Out o_chk;
+                    room(o_chk, s, N);
+                    long clobber = 0;
+                    if (up) {
+                        const auto qb = o_before.q.get<uint8_t>(), qa = o.q.get<uint8_t>();
+                        const auto sb = o_before.s.get<float>(), sa = o.s.get<float>();
+                        for (size_t i = 0; i < split_r * (size_t)N; ++i) clobber += qa[i] != qb[i];
+                        for (size_t i = 0; i < split_r * (size_t)(N / 32); ++i) clobber += sa[i] != sb[i];
+                        HC(hipMemcpy((char*)o_chk.q.p + split_r * (size_t)N, (const char*)o.q.p + split_r * (size_t)N, (T - split_r) * (size_t)N, hipMemcpyDeviceToDevice));
+                        HC(hipMemcpy((char*)o_chk.s.p + split_r * (size_t)(N / 32) * 4, (const char*)o.s.p + split_r * (size_t)(N / 32) * 4, (T - split_r) * (size_t)(N / 32) * 4, hipMemcpyDeviceToDevice));
+                    } else {
+                        const auto yb = o_before.y.get<uint16_t>(), ya = o.y.get<uint16_t>();
+                        for (size_t i = 0; i < split_r * (size_t)N; ++i) clobber += ya[i] != yb[i];
+                        HC(hipMemcpy((char*)o_chk.y.p + split_r * (size_t)N * 2, (const char*)o.y.p + split_r * (size_t)N * 2, (T - split_r) * (size_t)N * 2, hipMemcpyDeviceToDevice));
+                    }
+                    const Tally t1 = judge(W1, s1, o_chk, 16, 1);
+                    t.n = t0.n + t1.n;
+                    t.bad = t0.bad + t1.bad;
+                    t.nan = t0.nan + t1.nan;
+                    t.drop = t0.drop + t1.drop;
+                    t.over = t0.over + t1.over + clobber;
+                    t.nans = t0.nans + t1.nans;
+                    t.worst = std::max(t0.worst, t1.worst);
+                }
+            }
+            say("mixed-2r", up, { up ? 11 : 12, up ? 14 : 13 }, N, K, M, M <= 64 ? "chained" : "", t);
+        }
+    }
     puts(g_ok ? "PASS" : "FAIL"); return g_ok ? 0 : 1;
 }
 
@@ -408,6 +498,97 @@ static int bench(const Plugin& P, const Plugin* nemo, const Plugin* stock, const
     return 0;
 }
 
+/* Flash-422B WS4 hipEvent microbench: 512 experts, top_k=10, up 1536x1792, down 1792x5632 (e2s256). */
+static int bench_flash(const Plugin& P, const Plugin* nemo, const Plugin* stock, const std::vector<int>& Ms, int rounds, int r4) {
+    const int ne = 512, tk = 10, D = 1536, F = 1792, N_dn = 5632, pool = 8;
+    const uint64_t keep_seed = g_s;
+    g_s = 0x517cc1b727220a95ull;
+    Weights wu = make_weights(r4, true, F, D, pool, 0);
+    Weights wd = hooked(P, make_weights(r4, false, N_dn, 7168, 2, 0), F, 1792);
+    Bank Bu({ wu }, ne, false);
+    Bank Bd({ wd }, ne, false);
+    Native *Zu = nullptr, *Zd = nullptr;
+    if (nemo && stock) {
+        Zu = new Native(wu, ne);
+        Zd = new Native(wd, ne);
+    }
+    Buf mx_scratch;
+    mx_scratch.alloc(256 * 1024);
+    hipEvent_t e0, e1;
+    HC(hipEventCreate(&e0));
+    HC(hipEventCreate(&e1));
+    for (int M : Ms) {
+        g_s = 0x123456789abcdef0ull ^ (uint64_t)M * 2654435761ull;
+        Step su, sd;
+        random_step(su, M, tk, true, D, ne, false, ne);
+        random_step(sd, M, tk, false, F, ne, false, ne);
+        int live = 0;
+        for (int e = 0; e < ne; ++e) live += su.off[e + 1] > su.off[e];
+        Out ou, od;
+        room(ou, su, F);
+        room(od, sd, N_dn);
+        const int rep = M >= 2048 ? 2 : (M >= 64 ? 5 : 20);
+        const double wbytes_up = (double)live * (double)F * (double)D * (r4 / 32.0) + (double)live * (double)F * (double)heph_exp_bytes(D);
+        const double wbytes_dn = (double)live * (double)N_dn * (double)F * (r4 / 32.0) + (double)live * (double)N_dn * (double)heph_dev_exp_bytes(F);
+        const double flops_up = 2.0 * (double)M * (double)tk * (double)F * (double)D;
+        const double flops_dn = 2.0 * (double)M * (double)tk * (double)N_dn * (double)F;
+        auto time_it = [&](auto&& fn) -> float {
+            std::vector<float> us;
+            for (int r = -1; r < rounds; ++r) {
+                HC(hipDeviceSynchronize());
+                HC(hipEventRecord(e0, nullptr));
+                for (int k = 0; k < rep; ++k) {
+                    if (fn() != RAD_OK) return -1.0f;
+                }
+                HC(hipEventRecord(e1, nullptr));
+                HC(hipEventSynchronize(e1));
+                float ms = 0.0f;
+                HC(hipEventElapsedTime(&ms, e0, e1));
+                if (r >= 0) us.push_back(ms * 1e3f / rep);
+            }
+            std::sort(us.begin(), us.end());
+            return us[us.size() / 2];
+        };
+        const float hu = time_it([&]() { return run(P, Bu, su, ou, false); });
+        const float hd = time_it([&]() { return run(P, Bd, sd, od, false); });
+        printf("flash_bench heph r4=%d M=%4d live=%3d up=%8.2f us (%6.1f GB/s, %5.2f TF/s)  down=%8.2f us (%6.1f GB/s, %5.2f TF/s)  pair=%8.2f us\n",
+               r4, M, live, hu, (wbytes_up / 1e9) / (hu / 1e6), (flops_up / 1e12) / (hu / 1e6),
+               hd, (wbytes_dn / 1e9) / (hd / 1e6), (flops_dn / 1e12) / (hd / 1e6), hu + hd);
+        if (nemo && stock && M <= 32) {
+            const double mx_up_b = (double)live * (double)F * (double)D * 0.5 + (double)live * (double)F * (double)(D / 32);
+            const double mx_dn_b = (double)live * (double)N_dn * (double)F * 0.5 + (double)live * (double)N_dn * (double)(F / 32);
+            auto run_mx = [&](const Native& Z, const Step& s, Out& o) -> int {
+                const int N = Z.N, K = Z.K, T = s.M * s.tk, n = Z.ne / 2;
+                const size_t a = (size_t)N * K / 2, b = (size_t)N * K / 32;
+                RadTensor w[4] = { tensor(Z.w.p, RAD_FP4E2M1, { n, N, K }), tensor(Z.s.p, RAD_E8M0, { n, N, K / 32 }),
+                                   tensor((char*)Z.w.p + a, RAD_FP4E2M1, { n, N, K }), tensor((char*)Z.s.p + b, RAD_E8M0, { n, N, K / 32 }) };
+                for (auto& t : w) t.stride[0] *= 2;
+                const RadTensor so = tensor(s.dso.p, RAD_I32, { T }), of = tensor(s.doff.p, RAD_I32, { Z.ne + 1 });
+                const RadTensor q = tensor(o.q.p, RAD_F8E4M3, { T, N }), qs = tensor(o.s.p, RAD_F32, { T, N / 32 }), y = tensor(o.y.p, RAD_BF16, { T, N });
+                std::vector<RadParam> p = { RAD_INT("M", s.M), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", Z.ne), RAD_INT("top_k", s.tk), RAD_STR("dtype", "mxfp4a8"), RAD_INT("chain", 0) };
+                if (s.up) { p.push_back(RAD_F64("limit", 16)); p.push_back(RAD_INT("round", 1)); }
+                std::vector<RadTensor> t = s.up ? std::vector<RadTensor>{ tensor(s.dx.p, RAD_BF16, { s.M, K }), w[0], w[1], so, of, w[2], w[3], q, qs }
+                                                : std::vector<RadTensor>{ tensor(s.da.p, RAD_F8E4M3, { T, K }), tensor(s.das.p, RAD_F32, { T, K / 32 }), w[0], w[1], so, of, w[2], w[3], y };
+                const RadKernelInfo* k = nemo->get(s.up ? "nemo_moe_mxfp4_up_relu2_fp8" : "nemo_moe_mxfp4_down_decode");
+                RadArgs g{}; g.t = t.data(); g.n_t = (int)t.size(); g.p = p.data(); g.n_p = (int)p.size();
+                if (s.up && s.M > 16) { g.scratch = mx_scratch.p; g.scratch_bytes = (int64_t)mx_scratch.n; }
+                return k->launch(&g, nullptr);
+            };
+            const float mu = time_it([&]() { return run_mx(*Zu, su, ou); });
+            const float md = time_it([&]() { return run_mx(*Zd, sd, od); });
+            printf("flash_bench mxfp4      M=%4d live=%3d up=%8.2f us (%6.1f GB/s, %5.2f TF/s)  down=%8.2f us (%6.1f GB/s, %5.2f TF/s)  pair=%8.2f us\n",
+                   M, live, mu, (mx_up_b / 1e9) / (mu / 1e6), (flops_up / 1e12) / (mu / 1e6),
+                   md, (mx_dn_b / 1e9) / (md / 1e6), (flops_dn / 1e12) / (md / 1e6), mu + md);
+        }
+        fflush(stdout);
+    }
+    delete Zu; delete Zd;
+    HC(hipEventDestroy(e0));
+    HC(hipEventDestroy(e1));
+    g_s = keep_seed;
+    return 0;
+}
+
 int main(int n, char** v) {
     if (n < 2) { fprintf(stderr, "usage: see the head of heph_gpu_test.cpp\n"); return 2; }
     int cards = 0; hipDeviceProp_t pr; if (hipGetDeviceCount(&cards) != hipSuccess || !cards || hipGetDeviceProperties(&pr, 0) != hipSuccess || strncmp(pr.gcnArchName, "gfx12", 5)) { puts("no gfx12 card: skipped"); return 77; }
@@ -415,6 +596,16 @@ int main(int n, char** v) {
     for (int i = 2; i + 1 < n; ++i) if (!strcmp(v[i], "--patch")) { void* h = dlopen(v[i + 1], RTLD_NOW | RTLD_LOCAL); g_patch = h ? (int (*)(const RadArgs*, RadStream))dlsym(h, "r4d_rad_moe_mxfp4") : nullptr; if (!g_patch) { fprintf(stderr, "no patch\n"); return 2; } }
     for (int i = 2; i + 1 < n; ++i) if (!strcmp(v[i], "--width")) g_width = atoi(v[i + 1]);
     auto ints = [](const char* s) { std::vector<int> r; for (auto& x : split(s, ',')) r.push_back(atoi(x.c_str())); return r; };
+    if (n > 2 && !strcmp(v[2], "--bench-flash")) {
+        int rounds = 7, r4 = 12;
+        std::vector<int> ms = { 1, 4, 8, 16, 32, 2048, 8192 };
+        for (int i = 3; i + 1 < n; ++i) {
+            if (!strcmp(v[i], "--rounds")) rounds = atoi(v[i + 1]);
+            if (!strcmp(v[i], "--r4")) r4 = atoi(v[i + 1]);
+            if (!strcmp(v[i], "--ms")) ms = ints(v[i + 1]);
+        }
+        return bench_flash(P, nemo, stock, ms, rounds, r4);
+    }
     if (n > 6 && !strcmp(v[2], "--bench")) return bench(P, nemo, stock, v[3], ints(v[4]), atoi(v[5]), split(v[6], ','));
     if (n > 6 && !strcmp(v[2], "--same") && nemo) return same(P, *nemo, *stock, ints(v[3]));
     return test(P);

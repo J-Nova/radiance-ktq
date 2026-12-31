@@ -7602,25 +7602,32 @@ void test_heph_experts() {
         }
         assert(find_weight(h->b, "blk.4.glm_router.weight") == nullptr || find_weight(h->b, "blk.4.glm_router.weight")->row_order.empty());
     }
-    /* Two rates in turn: the router is read in the experts' new order; runs of 8 fit tables of 2, so it stays one launch. */
+    /* Two rates in turn: the router is read in the experts' new order; mixed rates split one launch per rate run. */
     {
         std::vector<std::pair<int, int>> r(16);
         for (int e = 0; e < 16; ++e) r[(size_t)e] = e % 2 ? std::make_pair(9, 8) : std::make_pair(15, 13);
         auto h = heph_case(1, 0, true, r);
-        assert(h->rc == RAD_OK && h->moe.moe.heph_bank.launches.size() == 1);
-        const auto* up = find_op(h->b, HEPH_OP_UP);
-        assert(up && op_param_i(*up, "r4") == 15 && op_param_i(*up, "r4_3") == 15 && op_param_i(*up, "r4_4") == 9 && op_param_i(*up, "r4_7") == 9);
-        const auto* dn = find_op(h->b, HEPH_OP_DOWN);
-        assert(op_param_i(*dn, "r4_3") == 13 && op_param_i(*dn, "r4_4") == 8);
+        assert(h->rc == RAD_OK && h->moe.moe.heph_bank.launches.size() == 2);
         const std::vector<int32_t> order = { 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15 };
         int ordered = 0;
         for (const auto& w : h->b.weights)
             if (!w.row_order.empty()) { assert(w.row_order == order && w.d.shape[0] == 16); ++ordered; }
         assert(ordered == 2);   /* the projection and the bias */
         const auto v = issued(*h, 4);
-        assert(v.size() == 2 && v[0].opd.size() == HEPH_UP_N && v[1].opd.size() == HEPH_DN_N);
-        /* table 4's first expert is the file's expert 1 */
-        const auto& first = h->b.weights[(size_t)v[0].opd[HEPH_UP_W0 + 8].handle - 1];
+        assert(v.size() == 4 && v[0].opd.size() == HEPH_UP_N && v[1].opd.size() == HEPH_UP_N &&
+               v[2].opd.size() == HEPH_DN_N && v[3].opd.size() == HEPH_DN_N);
+        assert(v[0].opd[HEPH_UP_OFFSET].offset == 0 && v[0].opd[HEPH_UP_OFFSET].rows == 9 &&
+               v[1].opd[HEPH_UP_OFFSET].offset == 8 && v[1].opd[HEPH_UP_OFFSET].rows == 9);
+        const auto* up0 = h->b.op_of(v[0].op);
+        const auto* up1 = h->b.op_of(v[1].op);
+        const auto* dn0 = h->b.op_of(v[2].op);
+        const auto* dn1 = h->b.op_of(v[3].op);
+        assert(up0 && op_param_i(*up0, "r4") == 15 && op_param_i(*up0, "r4_7") == 15);
+        assert(up1 && op_param_i(*up1, "r4") == 9 && op_param_i(*up1, "r4_7") == 9);
+        assert(dn0 && op_param_i(*dn0, "r4") == 13 && op_param_i(*dn0, "r4_7") == 13);
+        assert(dn1 && op_param_i(*dn1, "r4") == 8 && op_param_i(*dn1, "r4_7") == 8);
+        /* launch 1 table 0's first expert is the file's expert 1 */
+        const auto& first = h->b.weights[(size_t)v[1].opd[HEPH_UP_W0].handle - 1];
         assert(first.name == "blk.4.ffn_up_exps.1.weight.labels" && first.d.shape[1] == 768 / 128 * 9);
     }
     /* Runs of 9 and 23 fit no equal tables: a launch a run, over its own window of the counts. */
