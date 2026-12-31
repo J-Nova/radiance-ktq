@@ -186,8 +186,14 @@ __device__ __forceinline__ void nemo_aload(const uint8_t* abase, uint32_t u, uin
 
 __device__ __forceinline__ r4d_u32x4 nemo_saload(const uint16_t* sabase, uint32_t g,
                                                  uint32_t saoff) {
+#if defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+    uint32_t voff = g * 32u + saoff;
+    asm volatile("" : "+v"(voff));
+    return *(const r4d_u32x4*)((const uint8_t*)sabase + voff);
+#else
     const uint8_t* const sa_g = (const uint8_t*)(sabase + (size_t)g * 16u);
     return *(const r4d_u32x4*)(sa_g + saoff);
+#endif
 }
 
 __device__ __forceinline__ float nemo_fast_tanh_pos(float x) {
@@ -251,17 +257,34 @@ __device__ __forceinline__ void nemo_kpar2_accum_sb(
     const uint16_t* const sabase1 = sabase0 + (size_t)ngrp * 16u;
 
     auto bload = [&](uint32_t j, uint32_t u, r4d_u32x4 (&b)[4]) {
+#if defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+        uint32_t voff = u * kBlock128 + xoff[j];
+        asm volatile("" : "+v"(voff));
+#pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            const u32x4_a8 ld = *(const u32x4_a8*)((const uint8_t*)Bp + voff + p * 32u);
+            b[p] = r4d_u32x4{ ld[0], ld[1], ld[2], ld[3] };
+        }
+#else
         const uint8_t* const base = (const uint8_t*)Bp + (size_t)u * kBlock128;
 #pragma unroll
         for (uint32_t p = 0u; p < 4u; ++p) {
             const u32x4_a8 ld = *(const u32x4_a8*)(base + xoff[j] + p * 32u);
             b[p] = r4d_u32x4{ ld[0], ld[1], ld[2], ld[3] };
         }
+#endif
     };
     auto sbload = [&](uint32_t g, float (&as)[NT]) {
 #pragma unroll
-        for (uint32_t j = 0u; j < NT; ++j)
+        for (uint32_t j = 0u; j < NT; ++j) {
+#if defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+            uint32_t voff = (xsoff[j] + g) * (uint32_t)sizeof(float);
+            asm volatile("" : "+v"(voff));
+            as[j] = *(const float*)((const uint8_t*)Sb + voff);
+#else
             as[j] = Sb[(size_t)xsoff[j] + g];
+#endif
+        }
     };
 
     if constexpr (SINGLE) {
@@ -468,17 +491,34 @@ __device__ __forceinline__ void nemo_kpar1_accum_sb(
     const uint16_t* const sabase = Sa + (size_t)u_rt * ngrp * 16u;
 
     auto bload = [&](uint32_t j, uint32_t u, r4d_u32x4 (&b)[4]) {
+#if defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+        uint32_t voff = u * kBlock128 + xoff[j];
+        asm volatile("" : "+v"(voff));
+#pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            const u32x4_a8 ld = *(const u32x4_a8*)((const uint8_t*)Bp + voff + p * 32u);
+            b[p] = r4d_u32x4{ ld[0], ld[1], ld[2], ld[3] };
+        }
+#else
         const uint8_t* const base = (const uint8_t*)Bp + (size_t)u * kBlock128;
 #pragma unroll
         for (uint32_t p = 0u; p < 4u; ++p) {
             const u32x4_a8 ld = *(const u32x4_a8*)(base + xoff[j] + p * 32u);
             b[p] = r4d_u32x4{ ld[0], ld[1], ld[2], ld[3] };
         }
+#endif
     };
     auto sbload = [&](uint32_t g, float (&as)[NT]) {
 #pragma unroll
-        for (uint32_t j = 0u; j < NT; ++j)
+        for (uint32_t j = 0u; j < NT; ++j) {
+#if defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+            uint32_t voff = (xsoff[j] + g) * (uint32_t)sizeof(float);
+            asm volatile("" : "+v"(voff));
+            as[j] = *(const float*)((const uint8_t*)Sb + voff);
+#else
             as[j] = Sb[(size_t)xsoff[j] + g];
+#endif
+        }
     };
 
     if constexpr (SINGLE) {
@@ -1394,11 +1434,16 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
     const long long asp = r4d_rows_pitch_ge(as, nkb, &asr);
     const long long yp  = r4d_rows_pitch_ge(yt, N, &yr);
     if (ap < K || asp < nkb || yp < N || ap > 0xffffffffLL || asp > 0xffffffffLL ||
-        yp > 0xffffffffLL || ar < 1 || asr < 1 || yr < 1)
+        yp > 0xffffffffLL || ar < 1 || asr < 1 || yr < 1 ||
+        127ULL * (uint64_t)ap + (uint64_t)K + 64ULL > 0xffffffffULL ||
+        (127ULL * (uint64_t)asp + (uint64_t)nkb) * 4ULL > 0xffffffffULL)
         return R4D_NO(RAD_E_STRIDE);
 
     const long long M = std::min<long long>(yr, r4d_geti_or(a, "M", yr));
     if (M < 1 || M > 32 || ar < M || asr < M) return R4D_NO(RAD_E_SHAPE);
+    if ((uint64_t)(M - 1) * (uint64_t)ap + (uint64_t)K + 128ULL > 0xffffffffULL ||
+        ((uint64_t)(M - 1) * (uint64_t)asp + (uint64_t)nkb) * 4ULL > 0xffffffffULL)
+        return R4D_NO(RAD_E_STRIDE);
     const bool tall_ok = (grp == 128) &&
                          ((N == 3072 && (K == 384 || K == 768)) ||
                           (N == 5632 && (K == 384 || K == 640)));
@@ -1616,6 +1661,20 @@ __device__ __forceinline__ void nemo_gemm_8a8_prefill_body(
         for (uint32_t j = 0u; j < kPfTA; ++j)
             out[i][j] = acc_zero();
 
+#if defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+    uint32_t a_voff0 = a_off;
+    uint32_t w_voff0 = w_lane_off;
+    uint32_t s_voff0 = s_off;
+    uint32_t s_voff1 = min(1u, nkb - 1u) * (uint32_t)sizeof(float) + s_off;
+    asm volatile("" : "+v"(a_voff0), "+v"(w_voff0), "+v"(s_voff0), "+v"(s_voff1));
+    r4d_u32x4 pa = ld_a(a_blk + a_voff0);
+    Stage8 w0[kPfTW], w1[kPfTW];
+#pragma unroll
+    for (uint32_t i = 0u; i < kPfTW; ++i)
+        w0[i] = nemo_pf_load(w_wave[i] + w_voff0);
+    s_as[0][tid % kBM] = *(const float*)((const uint8_t*)s_blk + s_voff0);
+    float scn = *(const float*)((const uint8_t*)s_blk + s_voff1);
+#else
     r4d_u32x4 pa = ld_a(a_blk + a_off);
     Stage8 w0[kPfTW], w1[kPfTW];
 #pragma unroll
@@ -1623,6 +1682,7 @@ __device__ __forceinline__ void nemo_gemm_8a8_prefill_body(
         w0[i] = nemo_pf_load(w_wave[i] + w_lane_off);
     s_as[0][tid % kBM] = *(const float*)((const uint8_t*)s_blk + s_off);
     float scn = *(const float*)((const uint8_t*)(s_blk + min(1u, nkb - 1u)) + s_off);
+#endif
     st_a(s_a[0], pa);
 
     float asv[kPfTA];
@@ -1636,6 +1696,20 @@ __device__ __forceinline__ void nemo_gemm_8a8_prefill_body(
         lds_barrier();
         if constexpr (kPf) {
             const uint32_t c1 = kb * SB + (H + 1u) * kPfK;
+#if defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+            uint32_t a_voff = c1 + a_off;
+            uint32_t w_voff = (c1 / kSuperK) * kTileBytes + w_lane_off;
+            asm volatile("" : "+v"(a_voff), "+v"(w_voff));
+            pa = ld_a(a_blk + a_voff);
+#pragma unroll
+            for (uint32_t i = 0u; i < kPfTW; ++i)
+                nxt[i] = nemo_pf_load(w_wave[i] + w_voff);
+            if constexpr (H == kTPB - 1u) {
+                uint32_t s_voff = min(kb + 2u, nkb - 1u) * (uint32_t)sizeof(float) + s_off;
+                asm volatile("" : "+v"(s_voff));
+                scn = *(const float*)((const uint8_t*)s_blk + s_voff);
+            }
+#else
             pa = ld_a((a_blk + c1) + a_off);
 #pragma unroll
             for (uint32_t i = 0u; i < kPfTW; ++i)
@@ -1643,6 +1717,7 @@ __device__ __forceinline__ void nemo_gemm_8a8_prefill_body(
                                       w_lane_off);
             if constexpr (H == kTPB - 1u)
                 scn = *(const float*)((const uint8_t*)(s_blk + min(kb + 2u, nkb - 1u)) + s_off);
+#endif
         }
 #pragma unroll
         for (uint32_t ks = 0u; ks < kPfK / kPfStepK - 1u; ++ks) {
@@ -1709,9 +1784,17 @@ __device__ __forceinline__ void nemo_gemm_8a8_prefill_body(
     auto run_block = [&](uint32_t kb, auto has_next_c) {
         constexpr bool kHasNext = decltype(has_next_c)::value;
         r4d_u32x4 w8[kPfTW];
+#if defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+        uint32_t sw_voff = kb * 32u + sw_lane_off;
+        asm volatile("" : "+v"(sw_voff));
+#pragma unroll
+        for (uint32_t i = 0u; i < kPfTW; ++i)
+            w8[i] = *(const r4d_u32x4*)((const uint8_t*)sw_wave_t[i] + sw_voff);
+#else
 #pragma unroll
         for (uint32_t i = 0u; i < kPfTW; ++i)
             w8[i] = *(const r4d_u32x4*)((const uint8_t*)(sw_wave_t[i] + kb * 16u) + sw_lane_off);
+#endif
 
         if constexpr (kTPB == 2u) {
             tile(kb, NemoPfHalf<0u>{}, std::true_type{}, has_next_c, w0, w1);
@@ -1826,7 +1909,9 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_prefill(const RadArgs* a, RadStream stream
     const long long asp = r4d_rows_pitch_ge(as, nkb, &asr);
     const long long yp  = r4d_rows_pitch_ge(yt, N, &yr);
     if (ap < K || asp < nkb || yp < N || ap > 0xffffffffLL || asp > 0xffffffffLL ||
-        yp > 0xffffffffLL || ar < 1 || asr < 1 || yr < 1)
+        yp > 0xffffffffLL || ar < 1 || asr < 1 || yr < 1 ||
+        127ULL * (uint64_t)ap + (uint64_t)K + 64ULL > 0xffffffffULL ||
+        (127ULL * (uint64_t)asp + (uint64_t)nkb) * 4ULL > 0xffffffffULL)
         return R4D_NO(RAD_E_STRIDE);
 
     const long long M = std::min<long long>(yr, r4d_geti_or(a, "M", yr));
@@ -2002,6 +2087,9 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream 
     const long long M = std::min<long long>(ar, r4d_geti_or(a, "M", ar));
     if (M < 1 || M > 16 || asr < M || qr < M || qsr < M || (yptr && yr < M))
         return R4D_NO(RAD_E_SHAPE);
+    if ((uint64_t)(M - 1) * (uint64_t)a_ld + (uint64_t)K + 128ULL > 0xffffffffULL ||
+        ((uint64_t)(M - 1) * (uint64_t)sa_l + (uint64_t)nkb) * 4ULL > 0xffffffffULL)
+        return R4D_NO(RAD_E_STRIDE);
     if (!r4d_aligned(at->data, 8) || (a_ld & 7) || !r4d_aligned(wt->data, 16) ||
         !r4d_aligned(ws->data, 16) || !r4d_aligned(qt->data, 4) || (q_ld & 3))
         return R4D_NO(RAD_E_ALIGN);
