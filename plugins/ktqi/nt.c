@@ -2011,13 +2011,16 @@ int64_t ktqi_nt_pair_scratch(const RadArgs* a) {
     const int64_t k_max = g.M < KTQI_KS_MAX_ROWS ? g.M : KTQI_KS_MAX_ROWS;
     const int mm = g.m0 > g.m1 ? g.m0 : g.m1;
     int64_t need = 0;
-    for (int64_t t = 1; t <= k_max; t = t < 16 ? t + 1 : t + 16) {
+    for (int64_t t = 1; t <= k_max; ) {
         const int s = ks_slices(t, g.N0 + g.N1, g.K, mm, g.cb);
         if (s > 1) {
             const int64_t b0 = ((int64_t)s * t * g.N0 * 4 + 255) / 256 * 256;
             const int64_t b1 = ((int64_t)s * t * g.N1 * 4 + 255) / 256 * 256;
             if (b0 + b1 > need) need = b0 + b1;
         }
+        if (t == k_max) break;
+        const int64_t next = t < 16 ? t + 1 : ((t / 16) + 1) * 16;
+        t = next < k_max ? next : k_max;
     }
     return need;
 }
