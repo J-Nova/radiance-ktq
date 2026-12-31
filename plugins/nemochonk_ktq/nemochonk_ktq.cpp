@@ -2102,7 +2102,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (lane1_win && !tbo_want) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     bool l1_uses_rd = false, l1_uses_ffn_x = false, l1_uses_ffn_q8 = false;
     bool l1_uses_ln_x = false, l1_uses_ln_q8 = false, l1_uses_ln_fp8 = false;
-    bool any_gdp_moe_ov = false, l1_uses_route_q8 = false, l1_uses_lat_fp8 = false;
+    bool any_route_moe_ov = false, any_sdsa_lane1_exch = false;
+    bool l1_uses_route_q8 = false, l1_uses_lat_fp8 = false;
     bool l1_uses_route_inv = false;
     auto make_next_block_read = [&](const Layer& nxt) -> WideWrite::NextRead {
         WideWrite::NextRead nr{};
@@ -2260,8 +2261,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.moe.declare_post_ar(b, nm, nm.ckpt("layers.%d", j), pk_p));
             if (lane1_win && lay.moe.can_overlap()) {
                 m.dual_lane = true;
-                if (bl.mixer == 'M') {
-                    any_gdp_moe_ov = true;
+                const bool sdsa_exch_ov =
+                    (bl.mixer == '*' && lay.sdsa.op_q_exch != 0 && lay.sdsa.op_o_exch != 0);
+                if (bl.mixer == 'M' || sdsa_exch_ov) {
+                    any_route_moe_ov = true;
+                    if (sdsa_exch_ov) any_sdsa_lane1_exch = true;
                     if (lay.moe.fc1.i8) l1_uses_route_q8 = true;
                     if (lay.moe.has_lat_q) l1_uses_lat_fp8 = true;
                     if (lay.moe.moe.scatter_inv) l1_uses_route_inv = true;
@@ -2340,14 +2344,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
     }
-    m.route_marked = m.dual_lane && any_gdp_moe_ov;
+    m.route_marked = m.dual_lane && any_route_moe_ov;
     if (m.dual_lane) {
-        /* Mark only buffers genuinely touched concurrently by lane 1 (Overlap #0 GDP route-ahead,
-         * Overlap #1 mix_write/ffn_read, Overlap #2 lat AR/norm, plus opt-in TBO) to trim VRAM. */
-        rad_buf cbufs[64];
+        /* Mark only buffers genuinely touched concurrently by lane 1 (Overlap #0 GDP/SDSA
+         * route-ahead, SDSA row-sharded q_ahead/o_beside exchanges, Overlap #1 mix_write/ffn_read,
+         * Overlap #2 lat AR/norm, plus opt-in TBO) to trim VRAM while obeying Ctx::lane1_ Rule 3. */
+        rad_buf cbufs[96];
         size_t ncb = 0;
-        if (any_gdp_moe_ov) {
-            /* Overlap #0: only what fc1 and the router actually read and write on GDP+MoE blocks. */
+        if (any_route_moe_ov) {
+            /* Overlap #0: what fc1 and the router read and write across GDP+MoE and SDSA+MoE blocks. */
             const MoeQKTQ::Wire& mw = m.moe_wire.moe;
             for (const rad_buf rb : { m.route.x,
                                       l1_uses_route_q8 ? m.route.q8 : (rad_buf)0,
@@ -2359,6 +2364,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       mw.logits, mw.ids, mw.ew, mw.eoff, mw.sorted,
                                       l1_uses_route_inv ? mw.inv : (rad_buf)0 })
                 if (rb) cbufs[ncb++] = rb;
+        }
+        if (any_sdsa_lane1_exch) {
+            for (const rad_buf sb : { m.sdsa_wire.qkv, m.sdsa_wire.q_sh,
+                                      m.sdsa_wire.o_sh_q8, m.sdsa_wire.o_sh_s8,
+                                      m.sdsa_wire.attn.q8, m.sdsa_wire.attn.s8 })
+                if (sb) cbufs[ncb++] = sb;
         }
         if (m.nt_prep_buf.buf) cbufs[ncb++] = m.nt_prep_buf.buf;
         if (m.aq.buf)          cbufs[ncb++] = m.aq.buf;

@@ -8152,6 +8152,102 @@ void test_tp4_pre_gather_ktqi_rerank_and_couple_depth() {
     std::printf("  -> PR #717 TP4 cross-rank pre-gather exact ktqi_rerank + v2.14.0 couple_state depth OK\n");
 }
 
+void test_issue752_sdsa_lane1_concurrent_and_mixed_quant() {
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    unsetenv("RADIANCE_NEMO_SDSA_ROW_SHARD");
+
+    /* 1. Uniform 8-bit Nano TP2 with SDSA row-sharded q_ahead / o_beside on Lane 1:
+     *    all 6 SDSA exchange transient buffers satisfy Ctx::lane1_ Rule 3, and sizing
+     *    declares (max_tok=1 vs max_tok=4096) keep identical concurrent buffer counts. */
+    {
+        NanoMetaFixture fx(0);
+        RadBuilder b_full{}, b_small{};
+        NanoMetaFixture::fill_encs(b_full, 128, false);
+        NanoMetaFixture::fill_encs(b_small, 128, false);
+        RadBuildCtx ctx{};
+        ctx.world_size = 2;
+        ctx.max_tok = 4096;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 8;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.tp_wire_lossy = 1;
+        assert(nemochonk_ktq::declare(&b_full, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.dual_lane && m.route_marked);
+        assert(m.sdsa_wire.qkv && m.sdsa_wire.q_sh &&
+               m.sdsa_wire.o_sh_q8 && m.sdsa_wire.o_sh_s8 &&
+               m.sdsa_wire.attn.q8 && m.sdsa_wire.attn.s8);
+        for (const rad_buf sb : { m.sdsa_wire.qkv, m.sdsa_wire.q_sh,
+                                  m.sdsa_wire.o_sh_q8, m.sdsa_wire.o_sh_s8,
+                                  m.sdsa_wire.attn.q8, m.sdsa_wire.attn.s8 })
+            assert(buf_is_concurrent(b_full, sb));
+
+        RadBuildCtx ctx_s = ctx;
+        ctx_s.max_tok = 1;
+        assert(nemochonk_ktq::declare(&b_small, &fx.meta, &ctx_s) == RAD_OK);
+        assert(b_small.concurrent.size() == b_full.concurrent.size());
+
+        RadCtx rc = run_nano_tp2(b_full, 1024, 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b_full, { &rc })) == 0);
+    }
+
+    /* 2. Mixed-quant container (want_mtp=false): cub fc1 on all GDP+MoE layers (fc1.i8=false),
+     *    rotated INT8 fc1 on SDSA+MoE layers (bl.mixer == '*', fc1.i8=true) + INT8 attn_output
+     *    so o_beside runs op_o_exch on Lane 1 beside step_route on Lane 0.
+     *    Verify m.route.q8, m.route.s8, and all 6 SDSA exchange buffers are marked concurrent. */
+    {
+        NanoMetaFixture fx(0);
+        fx.kvs.push_back({ "ktq.act.*", "fp8g128" });
+        fx.kvs.push_back({ "ktq.act.output.weight", "f16" });
+        fx.kk.clear();
+        fx.vv.clear();
+        for (const auto& kv : fx.kvs) { fx.kk.push_back(kv.first.c_str()); fx.vv.push_back(kv.second.c_str()); }
+        fx.meta.n_kv = (int)fx.kk.size();
+        fx.meta.kv_key = fx.kk.data();
+        fx.meta.kv_val = fx.vv.data();
+
+        RadEncoding cub_fc1{};
+        assert(ktqi_encoding_make(88, KTQI_CB_CUB, 0, 768, 3072, &cub_fc1) == RAD_OK);
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, false);
+        /* Override default ffn_latent_in.weight to cub (all GDP+MoE layers), while pinning
+         * SDSA+MoE block (sublayer 4 mixer '*', sublayer 5 MoE 'E' in pat="M-ME*EMEM-M")
+         * back to rotated INT8 before the generic substring entry. */
+        const RadEncoding i8_g128 = mk_iq8r(128);
+        for (auto& kv : b.encs)
+            if (kv.first == "ffn_latent_in.weight") kv.second = cub_fc1;
+        b.encs.insert(b.encs.begin(), { "blk.4.ffn_latent_in.weight", i8_g128 });
+
+        RadBuildCtx ctx{};
+        ctx.world_size = 2;
+        ctx.max_tok = 2048;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 4;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.tp_wire_lossy = 1;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        bool saw_gdp_cub_fc1 = false, saw_sdsa_i8_fc1 = false;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            if (lay.bl.mixer == 'M' && lay.moe.fc1.is_ktqi && !lay.moe.fc1.i8) saw_gdp_cub_fc1 = true;
+            if (lay.bl.mixer == '*' && lay.moe.fc1.i8 && lay.sdsa.op_o_exch != 0) saw_sdsa_i8_fc1 = true;
+        }
+        assert(saw_gdp_cub_fc1 && saw_sdsa_i8_fc1);
+        assert(m.route.q8 != 0 && m.route.s8 != 0);
+        assert(buf_is_concurrent(b, m.route.q8) && buf_is_concurrent(b, m.route.s8));
+        for (const rad_buf sb : { m.sdsa_wire.qkv, m.sdsa_wire.q_sh,
+                                  m.sdsa_wire.o_sh_q8, m.sdsa_wire.o_sh_s8,
+                                  m.sdsa_wire.attn.q8, m.sdsa_wire.attn.s8 })
+            assert(buf_is_concurrent(b, sb));
+
+        RadCtx rc = run_nano_tp2(b, 1024, 0);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &rc })) == 0);
+    }
+
+    std::printf("  -> Issue #752 SDSA Lane-1 exchange concurrent buffers + mixed-quant route tracking OK\n");
+}
+
 int main() {
     test_configure_tp_and_pass_rows();
     test_declare_wire_eff_x_omission();
@@ -8192,6 +8288,7 @@ int main() {
     test_heph_experts();
     test_issue573_ktq_aq_kernel_opts_and_parity();
     test_tp4_pre_gather_ktqi_rerank_and_couple_depth();
+    test_issue752_sdsa_lane1_concurrent_and_mixed_quant();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }
