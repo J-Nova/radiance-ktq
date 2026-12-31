@@ -109,6 +109,8 @@ int embed_eblock_device_launch(const RadArgs* a, RadStream s) {
     last_emb_eblock_chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     return RAD_OK;
 }
+/* ktq_gemm_nt_w8_bias's device launcher (gemm_w8_bias.hip; rows.c lists its row) */
+int gemm_w8_bias_device_launch(const RadArgs* a, RadStream s) { (void)a; (void)s; return RAD_OK; }
 int ktqi_a8_actq(const KtqiA8Args* a, void* s) { (void)s; ++n_actq; memcpy(&last_actq, a, sizeof last_actq); return RAD_OK; }
 int ktqi_a8_wdec8(const KtqiA8Args* a, void* s) { (void)s; if (n_wdec < 64) memcpy(&wdec_log[n_wdec], a, sizeof wdec_log[n_wdec]); ++n_wdec; return RAD_OK; }
 int ktqi_a8_gemm(const KtqiA8Args* a, void* s) { (void)s; if (n_gemm < 64) memcpy(&gemm_log[n_gemm], a, sizeof gemm_log[n_gemm]); ++n_gemm; return RAD_OK; }
@@ -1315,9 +1317,9 @@ static void test_row_flags(void) {
     int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, up4 = -1, dg = -1, ur = -1, dr = -1, drg = -1;
     const int n = rad_kernel_count();
 #ifdef KTQ_SKIP_EBLOCK_OP
-    check(n == 31, "rows.c: the table's count (33 - 2 embed_lookup_eblock rows)");
+    check(n == 33, "rows.c: the table's count (35 - 2 embed_lookup_eblock rows)");
 #else
-    check(n == 33, "rows.c: the table's count");
+    check(n == 35, "rows.c: the table's count");
 #endif
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
@@ -1331,6 +1333,8 @@ static void test_row_flags(void) {
         check(!(ok && rad_kernel_reference(i)), "no row is both concurrent and a host reference");
         if (!strcmp(name, "ktqi_moe_down_gather") || !strcmp(name, "ktqi_moe_down_ragged_gather"))
             check(ch == 0, "prefill-only down_gather rows report chain level 0");
+        else if (!strcmp(name, "ktq_gemm_nt_w8_bias_tiled"))
+            check(ch == 0 && i == n - 2 && !ok, "ktq_gemm_nt_w8_bias's device row: next to last, neither chained nor concurrent");
         else if (ki->domain == RAD_DOMAIN_DEVICE) check(ch == 2, "device row reports chain level 2");
         else check(ch == 0, "host reference row reports chain level 0");
         if (!strcmp(name, "ktqi_moe_gate_up")) u = i;

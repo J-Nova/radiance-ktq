@@ -8,6 +8,7 @@
 #include "embed_tq.h"
 #include "embed_packed.h"
 #include "embed_eblock.h"
+#include "gemm_w8_bias.h"
 #include "ktqi_moe.h"
 #include "rad_abi_layout.h"
 
@@ -24,7 +25,7 @@ RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { return &k_info; }
 
 int rad_kernel_schema_count(void) {
-    return ktqi_schema_count() + 6 + ktqi_moe_schema_count() + 2;
+    return ktqi_schema_count() + 6 + ktqi_moe_schema_count() + 3;
 }
 
 const RadOpSchema* rad_kernel_schema_at(int i) {
@@ -40,6 +41,7 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
     if (i == n + 5) return embed_packed_schema();
     if (i < n + 6 + nm) return ktqi_moe_schema_at(i - n - 6);
     if (i == n + 6 + nm) return ktqi_moe_dnrkg_schema();
-    if (i == n + 7 + nm) return embed_eblock_schema();
+    if (i == n + 7 + nm) return gemm_w8_bias_schema();
+    if (i == n + 8 + nm) return embed_eblock_schema();
     return 0;
 }

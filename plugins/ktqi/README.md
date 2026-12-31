@@ -8,7 +8,7 @@ Codebook: **mad** (computed 16-bit hash codebook on the int8 grid, no lookup tab
 
 ## Exported Ops and Kernel Rows
 
-`ktqi.so` exports **18 op schemas** and **29 kernel rows** (`17` device rows, `2` host serving rows, and `10` host reference rows).
+`ktqi.so` exports **20 op schemas** and **35 kernel rows** (`20` device rows, `2` host serving rows, and `13` host reference rows).
 
 ### Dense, Activation Quantization, Rerank, and Embeddings
 
@@ -23,6 +23,7 @@ Codebook: **mad** (computed 16-bit hash codebook on the int8 grid, no lookup tab
 | `embed_tq_gather` / `ref_embed_tq` | `embed_tq` | device / host | Gathers token embeddings from a table-quantized `fwht128` table. |
 | `host_embed_lookup_packed` | `embed_lookup_packed` | host | Serves lossless Huffman-packed host lookup tables (`ktq_hpack`: `i8`/`fp8_e4m3` + scale or bit-exact `bf16`) with zero VRAM. |
 | `host_embed_lookup_eblock` | `embed_lookup_eblock` | host | Serves lossless block-packed BF16 host tables (`ktq_eblock`) in place from the mapped container with zero VRAM. |
+| `ktq_gemm_nt_w8_bias_tiled` / `ref_gemm_nt_w8_bias` | `ktq_gemm_nt_w8_bias` | device / host | Runs stock `gemm_nt_bias` over a weight-only int8 linear (`rtn codes=i8 scale=bf16`, one scale a row or a group of a multiple of 32 columns). The output equals the stock tower GEMM on the dequantized weight bit for bit. Serves the int8 vision tower of `qwen35_ktq`. |
 
 - **INT8 VERIFY (`int8_verify`):** Architecture plugins set per-model defaults in [ktq_kernel_opts.h](../../common/ktq_arch/ktq_kernel_opts.h). When enabled on `mad` + `a8g128` launches of 17 to 128 rows, `ktqi_dense` runs `nt_pass_i8` over `ktqi_actq` planes.
 - **Codebook and activation validation:** `ktqi.so` accepts only codebook `mad`. Per-weight activation modes follow `ktq.act.<weight>` in [ktq_act.h](../../common/ktqimport/include/ktq_act.h) (`f16`, `a8t`, `a8g<N>` with `N` a multiple of 128). `rows.c` enforces `K >= 128`, `N >= 128` (`N >= 256` on `gate_up`), 16-byte AQ padding, and 2 GiB `buffer_rsrc` bounds.
@@ -72,7 +73,7 @@ See [docs/ENVIRONMENT.md](../../docs/ENVIRONMENT.md) for process-level tuning en
 
 ## Kernel Chaining and Load Guard (ABI 53)
 
-- **Kernel chaining (`rad_kernel_chain`):** Returns `2` for 15 of the 17 device rows (`0` for `ktqi_moe_down_gather`, `ktqi_moe_down_ragged_gather`, the 2 host serving rows, and all 10 host reference rows). Chained `r4dchain` forms run at `M <= 128` for `ktqi_gemm_nt`, `ktqi_gemm_nt_a8`, `ktqi_actq`, `ktqi_rerank`, `ktqi_nt_prep`, and `embed_tq_gather`, and at `M <= 64` for `embed_ktqi_gather` and chained MoE kernels. Larger launches run unchained.
+- **Kernel chaining (`rad_kernel_chain`):** Returns `2` for 17 of the 20 device rows (`0` for `ktqi_moe_down_gather`, `ktqi_moe_down_ragged_gather`, `ktq_gemm_nt_w8_bias_tiled`, the 2 host serving rows, and all 13 host reference rows). Chained `r4dchain` forms run at `M <= 128` for `ktqi_gemm_nt`, `ktqi_gemm_nt_a8`, `ktqi_actq`, `ktqi_rerank`, `ktqi_nt_prep`, and `embed_tq_gather`, and at `M <= 64` for `embed_ktqi_gather` and chained MoE kernels. Larger launches run unchained.
 - **Load guard (`rad_plugin_open`):** Checks `/sys/class/kfd/kfd/topology/nodes/*/properties` at load time. Loads when no KFD GPU node exists or at least one `gfx12` node (`120000..129999`) is present. Returns `RAD_E_UNSUPPORTED` when KFD lists only non-`gfx12` GPUs.
 
 ## Adding a New Codebook
