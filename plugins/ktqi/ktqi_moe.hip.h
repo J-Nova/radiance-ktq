@@ -53,6 +53,32 @@
 #define KTQR4D_NT 1
 #endif
 
+/* Pin 32-bit VGPR offsets passed to raw_buffer_load so LLVM keeps them in VGPRs. */
+template <int AUX>
+static __device__ __forceinline__ unsigned ktqi_moe_raw_b32(
+    __amdgpu_buffer_rsrc_t rsrc, unsigned voff, unsigned soff) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("" : "+v"(voff));
+#endif
+  return __builtin_amdgcn_raw_buffer_load_b32(rsrc, voff, soff, AUX);
+}
+template <int AUX>
+static __device__ __forceinline__ v2u ktqi_moe_raw_b64(
+    __amdgpu_buffer_rsrc_t rsrc, unsigned voff, unsigned soff) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("" : "+v"(voff));
+#endif
+  return __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff, soff, AUX);
+}
+template <int AUX>
+static __device__ __forceinline__ v4u ktqi_moe_raw_b128(
+    __amdgpu_buffer_rsrc_t rsrc, unsigned voff, unsigned soff) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("" : "+v"(voff));
+#endif
+  return __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff, soff, AUX));
+}
+
 static inline bool ktqi_chain_unbounded() {
   static std::atomic<int> cached{-1};
   int v = cached.load(std::memory_order_relaxed);
@@ -696,6 +722,7 @@ static __device__ __forceinline__ void ktqi_moe_units_body(const KtqiMoe& q) {
     if (rk_up_wl && o1 > o) {
       const int ce = p.rk.chunk_exp;
       const int ci = (ce == 64) ? (e >> 6) : (e / ce);
+      if ((uint32_t)ci >= (uint32_t)p.rk.n_chunks) continue;
       const int el = e - ci * ce;
       const uint32_t W_e = ((GRkExp)s_rk_meta[ci])[(uint32_t)el].W;
       const uint32_t ncb_e = W_e >> 7;
@@ -1528,9 +1555,9 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
     const unsigned so_ = bso + (unsigned)(ks) * (unsigned)kbytes;                    \
     _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
       if constexpr (R::K4) {                                                         \
-        const unsigned m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * WORDS * 4, so_, kAux); \
-        const unsigned z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * WORDS * 4, so_, kAux); \
-        const unsigned q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * WORDS * 4, so_, kAux); \
+        const unsigned m_ = ktqi_moe_raw_b32<kAux>(wrs, bwm + j * WORDS * 4, so_); \
+        const unsigned z_ = ktqi_moe_raw_b32<kAux>(wrs, bw0 + j * WORDS * 4, so_); \
+        const unsigned q_ = ktqi_moe_raw_b32<kAux>(wrs, bwp + j * WORDS * 4, so_); \
         W_[j][0][0] = m_; W_[j][0][1] = z_; W_[j][1][0] = z_; W_[j][1][1] = q_;      \
       } else {                                                                       \
         _Pragma("unroll") for (int r = 0; r < 2; r++)                                \
@@ -1541,7 +1568,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
             if constexpr (R::JOIN3) {                                                \
               if (r == 0 && x == 2) { W_[j][0][2] = 0u; continue; }                  \
             }                                                                        \
-            W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_, kAux); \
+            W_[j][r][x] = ktqi_moe_raw_b32<kAux>(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_); \
           }                                                                          \
       }                                                                              \
     }                                                                                \
@@ -1641,8 +1668,8 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   do {                                                                               \
     MOE_LOAD_W(ks, W_);                                                              \
     _Pragma("unroll") for (int t = 0; t < MT; t++) {                                 \
-      const v2u x0_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t], (unsigned)(ks) * 32u, 0);       \
-      const v2u x1_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t] + 16u, (unsigned)(ks) * 32u, 0); \
+      const v2u x0_ = ktqi_moe_raw_b64<0>(ars, avo[t], (unsigned)(ks) * 32u);       \
+      const v2u x1_ = ktqi_moe_raw_b64<0>(ars, avo[t] + 16u, (unsigned)(ks) * 32u); \
       const v4u x4_ = {x0_[0], x0_[1], x1_[0], x1_[1]};                              \
       A_[t] = __builtin_bit_cast(v8h, x4_);                                          \
     }                                                                                \
@@ -1684,8 +1711,8 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
           v8h ab[PF];
           auto load1 = [&](int ks_i, unsigned (&W_)[NPW][2][NW], v8h& A_) {
             MOE_LOAD_W(ks_i, W_);
-            const v2u x0_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[0], (unsigned)ks_i * 32u, 0);
-            const v2u x1_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[0] + 16u, (unsigned)ks_i * 32u, 0);
+            const v2u x0_ = ktqi_moe_raw_b64<0>(ars, avo[0], (unsigned)ks_i * 32u);
+            const v2u x1_ = ktqi_moe_raw_b64<0>(ars, avo[0] + 16u, (unsigned)ks_i * 32u);
             const v4u x4_ = {x0_[0], x0_[1], x1_[0], x1_[1]};
             A_ = __builtin_bit_cast(v8h, x4_);
           };
@@ -2016,9 +2043,9 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 #pragma unroll
     for (int j = 0; j < NPW; j++) {
       if constexpr (R::K4) {
-        const unsigned m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * jbytes, so, kAux);
-        const unsigned z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * jbytes, so, kAux);
-        const unsigned q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * jbytes, so, kAux);
+        const unsigned m_ = ktqi_moe_raw_b32<kAux>(wrs, bwm + j * jbytes, so);
+        const unsigned z_ = ktqi_moe_raw_b32<kAux>(wrs, bw0 + j * jbytes, so);
+        const unsigned q_ = ktqi_moe_raw_b32<kAux>(wrs, bwp + j * jbytes, so);
         W[j][0][0] = m_; W[j][0][1] = z_; W[j][1][0] = z_; W[j][1][1] = q_;
       } else {
 #pragma unroll
@@ -2031,7 +2058,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
             if constexpr (R::JOIN3) {
               if (r == 0 && x == 2) { W[j][0][2] = 0u; continue; }
             }
-            W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
+            W[j][r][x] = ktqi_moe_raw_b32<kAux>(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so);
           }
       }
     }
@@ -2127,8 +2154,8 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
             xbs[i] = 0;
             if (g < g_end) {
               const unsigned ro = (unsigned)((size_t)(rc + t) * xr_stride);
-              if (compact_h) xv[i][0] = __builtin_amdgcn_raw_buffer_load_b32(xrs, ro + (unsigned)(kg * 128 + lane * 4), 0u, 0);
-              else xv[i] = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, ro + (unsigned)(kg * 512 + lane * 16), 0u, 0));
+              if (compact_h) xv[i][0] = ktqi_moe_raw_b32<0>(xrs, ro + (unsigned)(kg * 128 + lane * 4), 0u);
+              else xv[i] = ktqi_moe_raw_b128<0>(xrs, ro + (unsigned)(kg * 512 + lane * 16), 0u);
               if (lane == 0) xsa[i] = sa0[(size_t)(rc + t) * xsd4 + kg];
               if (lane < 2) xbs[i] = bs0[(size_t)(rc + t) * xsd4 + 2 * kg + lane];
             }
@@ -2197,7 +2224,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
     auto prefetch_act = [&](int kg, v4u& nxv4, float& nsa, int& nbs) {
       if (!active_w) return;
       const unsigned xoff = (unsigned)((size_t)(rc + w_mat) * xr_stride + (size_t)kg * 512u + (size_t)lane * 16u);
-      nxv4 = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, xoff, 0u, 0));
+      nxv4 = ktqi_moe_raw_b128<0>(xrs, xoff, 0u);
       if (lane == 0) nsa = sa0[ro_w + kg];
       if (lane < 2) nbs = bs0[ro_w + 2 * kg + lane];
     };
@@ -2464,9 +2491,9 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
   auto loadw = [&](int kstep, int j, unsigned (&W)[2][NW]) {
     const unsigned so = bso + (unsigned)kstep * kbytes;
     if constexpr (R::K4) {
-      const unsigned m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * jbytes, so, kAux);
-      const unsigned z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * jbytes, so, kAux);
-      const unsigned q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * jbytes, so, kAux);
+      const unsigned m_ = ktqi_moe_raw_b32<kAux>(wrs, bwm + j * jbytes, so);
+      const unsigned z_ = ktqi_moe_raw_b32<kAux>(wrs, bw0 + j * jbytes, so);
+      const unsigned q_ = ktqi_moe_raw_b32<kAux>(wrs, bwp + j * jbytes, so);
       W[0][0] = m_; W[0][1] = z_; W[1][0] = z_; W[1][1] = q_;
     } else {
 #pragma unroll
@@ -2479,7 +2506,7 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
           if constexpr (R::JOIN3) {
             if (r == 0 && x == 2) { W[0][2] = 0u; continue; }
           }
-          W[r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
+          W[r][x] = ktqi_moe_raw_b32<kAux>(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so);
         }
     }
   };

@@ -92,6 +92,10 @@ constexpr uint32_t arn_pack_max_blks(int n_dim)  { return (n_dim == 3072) ? 25u 
 constexpr unsigned long long kArnSpinMax      = 4000000000ULL;
 constexpr unsigned long long kArnFlagDeadline = 3000000000ULL;
 
+inline bool arn_fits_u32(long long v) {
+    return v >= 0 && v <= 0xffffffffLL;
+}
+
 inline long align16(long v) { return (v + 15L) & ~15L; }
 inline long seq_words(long nbw) { return 2L * nbw + 32L; }
 
@@ -2774,6 +2778,15 @@ static int ar_nrank_wres_write_read_impl(const RadArgs* a, RadStream s, int port
     long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
     unsigned int* const gc_ptr = early ? (sq + 2u * cap_nbw) : nullptr;
 
+    if (!arn_fits_u32(in->slot16) || !arn_fits_u32(tu->stride[0]) || !arn_fits_u32(u2_ld) ||
+        !arn_fits_u32(ts->stride[0]) || !arn_fits_u32(tq1->stride[0]) ||
+        !arn_fits_u32(tc1->stride[0]) || !arn_fits_u32(x1_ld) ||
+        (ports == 2 && (!arn_fits_u32(tq2->stride[0]) || !arn_fits_u32(tc2->stride[0]) ||
+                        !arn_fits_u32(x2_ld))) ||
+        !arn_fits_u32(w_st) || !arn_fits_u32(r_st) || !arn_fits_u32(r1_st) ||
+        (ports == 2 && !arn_fits_u32(r2_st)))
+        return R4D_NO(RAD_E_UNSUPPORTED);
+
     ArnWrRdKargs ka{};
     std::memset(&ka, 0, sizeof(ka));
     ka.u = (const uint16_t*)tu->data; ka.u2 = u2ptr; ka.wl = twl->data; ka.rl = trl->data;
@@ -3162,6 +3175,13 @@ extern "C" int r4d_rad_nemo_ar_nrank_wres_write_read_moe_gather_i8g(const RadArg
     const long early = in->host ? 0L : gate;
     long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
     unsigned int* const gc_ptr = early ? (sq + 2u * cap_nbw) : nullptr;
+
+    if (!arn_fits_u32(in->slot16) || !arn_fits_u32(tu->stride[0]) || !arn_fits_u32(ts->stride[0]) ||
+        !arn_fits_u32(tq1->stride[0]) || !arn_fits_u32(tc1->stride[0]) || !arn_fits_u32(x1_ld) ||
+        !arn_fits_u32(tedn->stride[0]) || !arn_fits_u32(tew->stride[0]) ||
+        !arn_fits_u32(tlnq->stride[0]) || !arn_fits_u32(tlns->stride[0]) ||
+        !arn_fits_u32(w_st) || !arn_fits_u32(r_st) || !arn_fits_u32(r1_st))
+        return R4D_NO(RAD_E_UNSUPPORTED);
 
     ArnPackKargs ka{};
     std::memset(&ka, 0, sizeof(ka));
@@ -3981,6 +4001,11 @@ extern "C" int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_i8g(const RadArgs* a, Rad
     const long early = in->host ? 0L : gate;
     long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
     unsigned int* const gc_ptr = early ? (sq + 2u * cap_nbw) : nullptr;
+
+    if (!arn_fits_u32(in->slot16) || !arn_fits_u32(tx->stride[0]) || !arn_fits_u32(tq->stride[0]) ||
+        !arn_fits_u32(ts8->stride[0]) || (res_ptr && !arn_fits_u32(trs->stride[0])) ||
+        (ob_ptr && !arn_fits_u32(tob->stride[0])))
+        return R4D_NO(RAD_E_UNSUPPORTED);
 
     ArnRmsHqKargs ka{};
     std::memset(&ka, 0, sizeof(ka));

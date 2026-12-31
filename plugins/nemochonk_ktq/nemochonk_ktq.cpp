@@ -2839,6 +2839,21 @@ static void step_tbo(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* 
     }
 }
 
+static int64_t nemo_dual_lane_min_t() {
+    static const int64_t v = []() -> int64_t {
+        const char* e = std::getenv("RADIANCE_NEMO_DUAL_LANE_MIN_T");
+        if (!e || !*e) e = std::getenv("RADIANCE_ML5_DUAL_LANE_MIN_T");
+        if (e && *e) {
+            char* end = nullptr;
+            const long long parsed = std::strtoll(e, &end, 10);
+            if (end && end != e && parsed >= 65) return (int64_t)parsed;
+            if (end && end != e && parsed >= 1) return 65;
+        }
+        return 256;
+    }();
+    return v;
+}
+
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
@@ -2907,19 +2922,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
         /* Overlap #0: the routed arm's fc1 + router, which read the block input alone, beside the
          * mixer: a prefill's on lane 1 beside gdp_chunk or on lane 0 beside the sparse attention's
          * exchange, a small decode step's on lane 0 between the mixer's launches. */
+        const int64_t dual_lane_min_t = nemo_dual_lane_min_t();
         RouteAhead ra{ &l, batch, false };
         const bool route_ahead = m.route_marked && l.bl.ffn == 'E' && l.moe.can_route_ahead(T) &&
                                  (T <= kRouteAheadDecodeRows ||
-                                  (T > 64 && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)));
+                                  (T >= dual_lane_min_t && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)));
         if (l.bl.mixer == 'M')
             l.gdp.step(c, batch, route_ahead ? &RouteAhead::issue : nullptr, &ra);
         else
-            l.sdsa.step(c, batch, route_ahead && T > 64 ? &RouteAhead::issue_here : nullptr, &ra,
+            l.sdsa.step(c, batch, route_ahead && T >= dual_lane_min_t ? &RouteAhead::issue_here : nullptr, &ra,
                         route_ahead && T <= kRouteAheadDecodeRows ? &RouteAhead::issue_part : nullptr);
-        if (ra.routed && T > 64 && l.bl.mixer == 'M') rad_lane_join(c, 1, 0);
+        if (ra.routed && T >= dual_lane_min_t && l.bl.mixer == 'M') rad_lane_join(c, 1, 0);
         if (l.bl.ffn == 'E') {
-            if (m.dual_lane && T > 64 && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)) {
-                /* Dual-lane prefill overlap (T > 64 only; decode stays 100% single-lane):
+            if (m.dual_lane && T >= dual_lane_min_t && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)) {
+                /* Dual-lane prefill overlap (T >= dual_lane_min_t, default 256; smaller batches stay single-lane
+                 * to avoid the CWSR/MES REMOVE_QUEUE deadlock window on bare chains):
                  * Overlap #1: mixer wide-residual write (+ read) on lane 1 beside routed compute
                  * (fc1 + router + routed experts over m.route) on lane 0.
                  * Overlap #2: latent AR + norm on lane 1 beside shared expert on lane 0. */

@@ -2087,7 +2087,9 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream 
     const long long M = std::min<long long>(ar, r4d_geti_or(a, "M", ar));
     if (M < 1 || M > 16 || asr < M || qr < M || qsr < M || (yptr && yr < M))
         return R4D_NO(RAD_E_SHAPE);
-    if ((uint64_t)(M - 1) * (uint64_t)a_ld + (uint64_t)K + 128ULL > 0xffffffffULL ||
+    if (a_ld > 0xffffffffLL || sa_l > 0xffffffffLL ||
+        q_ld > 0xffffffffLL || s_ld > 0xffffffffLL || (yptr && y_ld > 0xffffffffLL) ||
+        (uint64_t)(M - 1) * (uint64_t)a_ld + (uint64_t)K + 128ULL > 0xffffffffULL ||
         ((uint64_t)(M - 1) * (uint64_t)sa_l + (uint64_t)nkb) * 4ULL > 0xffffffffULL)
         return R4D_NO(RAD_E_STRIDE);
     if (!r4d_aligned(at->data, 8) || (a_ld & 7) || !r4d_aligned(wt->data, 16) ||

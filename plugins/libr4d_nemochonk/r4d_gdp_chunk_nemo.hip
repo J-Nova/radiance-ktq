@@ -1909,8 +1909,10 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
     const long long ap = chunk_rows(ga, T, H);
     const long long bp = chunk_rows(gb, T, H * n);
     const long long op = chunk_rows(o, T, H * V);
+    const long long max_qkv_p = std::max(qp, std::max(kp, vp));
     if (!chunk_fits_i32(qp) || !chunk_fits_i32(kp) || !chunk_fits_i32(vp) ||
-        !chunk_fits_i32(ap) || !chunk_fits_i32(bp) || !chunk_fits_i32(op))
+        !chunk_fits_i32(ap) || !chunk_fits_i32(bp) || !chunk_fits_i32(op) ||
+        22ULL * (uint64_t)max_qkv_p * 2ULL + 2048ULL > 0xffffffffULL)
         return R4D_NO(RAD_E_STRIDE);
     if (!chunk_al(q->data, 16u) || !chunk_al(k->data, 16u) || (qp & 7) || (kp & 7))
         return R4D_NO(RAD_E_STRIDE);
