@@ -2,6 +2,70 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.14.0-r0.7.20 (2027-01-01)
+
+> **Drop-in performance, VRAM, and feature upgrade for `stilldeadcode/radiance:2.14.0` (Plugin ABI 54):** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Replace your plugin folder or tarball and restart. Note: the Hy4 architecture plugin was renamed from `hyv4flash.so` to `hyv4flash_ktq.so` to avoid shadowing built-in Hy4 plugins in upcoming Radiance releases; if updating an existing plugin folder in place, remove the old `architectures/hyv4flash.so`. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
+
+### Highlights
+
+- **Faster and leaner NemoChonk Flash-422B and Nano serving:** Balances multi-card expert projections more evenly, reuses per-layer temporary buffers to free VRAM on every card, speeds up HEPH and MXFP4 expert execution, and improves prefill expert prefetching and kernel chaining.
+- **Control vector support for Muse Glimmer:** Enables Radiance control vectors on Muse Glimmer models, including per-request toggling on a single running server while keeping full multi-card prompt speed on unsteered requests.
+- **Faster Muse Glimmer prompt and two-card serving:** Widens gated attention fusion for longer prompts, improves two-card collective memory staging, and keeps paired projection chaining in its fastest batch range.
+- **Compact int8 vision tower support for Qwen 3.5:** Adds serving support for weight-only int8 vision towers on Qwen 3.5 models.
+- **Hy4 plugin rename and fleet stability hardening:** Renames the Hy4 architecture plugin so it will not shadow built-in Radiance plugins, adds numerical overflow guards across shared quantization helpers, and updates the model catalog and Flash-422B serving configs.
+
+### Added
+
+- **Control vector support for `museglimmer_ktq` (PR #788, Closes #782):**
+  - Advertises `control_vector_ok = 1` in `rad_arch_probe`, wires per-layer `HcProject` (`projection_on` mask, `cvec_row_gates`, and `l.proj.step()`), disables inter-layer FFN-to-next-Attention sandwich fusion on steered layers and FV-A3 row elision when the last layer is steered, and falls back from 2-lane TP prefill overlap to serial execution when `control_vector` or PID token gating is active while keeping overlap enabled on unsteered requests. Added `test_control_vector()` and `museglimmer_ktq_claim_test` checks.
+- **Weight-only int8 vision tower support for `qwen35_ktq` and `ktqi` (PR #773, backported in PR #787, `@Hero422`):**
+  - Added `ktq_gemm_nt_w8_bias` (`plugins/ktqi/gemm_w8_bias.{h,cpp,hip}` + `gemm_w8_bias_gpu_test`) and `plugins/qwen35_ktq/rad_block_vit_ktq.h` to serve weight-only int8 vision tower linears cleanly.
+- **Wave 4 Option-A model catalog and Flash-422B TP4 serving configs (PR #761, PR #767):**
+  - Updated `model-catalog.json` and `README.md` with Wave 4 Option-A dense models and refreshed `examples/nemochonk-flash-422b-tp4-*.yaml` serving presets.
+- **Dual-repo `vendored_headers` tracking in `tools/upstream_watch.py` (PR #771):**
+  - Added `source: core|community` support in `radiance-target.json` and `--community-dir` / `RADIANCE_COMMUNITY_*` overrides in `tools/upstream_watch.py` ahead of Radiance's Core/Community repository split.
+
+### Performance
+
+- **TP2/TP4 `ktqi` `fc2` sharding and per-layer transient wire reuse in `nemochonk_ktq` and `ktqi` (PR #778, backported in PR #787):**
+  - Shards TP2/TP4 `ktqi` `fc2` expert work across ranks (`1.72x-2.74x` faster on `fc2`) and reuses per-layer transient wires (`+3.5..6.9 GiB/card` VRAM headroom on Flash-422B).
+- **Flash-422B `ktqi_heph` and `MXFP4` crossover optimizations (PR #781, PR #785, backported in PR #787):**
+  - Improved Flash-422B `ktqi_heph` throughput (`+19.1%` at `M=128`), fixed the `MXFP4` `M=16` decode/prefill crossover in `libr4d_nemochonk`, added `heph_moe_bank_test`, and raised `ktqi_heph_gpu_test` CTest timeout to `1200s` for the expanded Flash-422B test matrix.
+- **NemoChonk mixer-window expert prefetch (ML5-3) and chained GDP prep+scan (ML5-2) (PR #776, backported in PR #787, `@goodman-b`):**
+  - Added mixer-window expert prefetching and chained GDP prep+scan in `nemochonk_ktq` and `libr4d_nemochonk`, verified on Flash-422B TP4 and Nano TP2.
+- **Muse Glimmer TP2 P2P MALL staging, `q_len <= 256` gated attention, and `M <= 64` pair chaining (PR #762, PR #777, backported in PR #787, `@goodman-b`):**
+  - Staged TP2 P2P AR peer reads in MALL (`RADIANCE_MUSE_TP2_MALL`) in `libr4d_museglimmer`, lifted `muse_attn_paged_gate[_rot]` `q_len` cap from `64` to `256`, and pinned `ktqi_dense_pair` AQL-chaining to `M <= 64`.
+
+### Fixed
+
+- **Hardened NemoChonk dual-lane `T >= 256`, `wht6` VOPD, and bounds checks (PR #779, backported in PR #787):**
+  - Tightened dual-lane thresholds (`T >= dual_lane_min_t`), fixed `wht6` VOPD emission (`radisa` 0 warnings), and hardened bounds checks across `nemochonk_ktq`, `libr4d_nemochonk`, and `ktqi`.
+- **Guarded subnormal `1/sc` overflow and deduplicated `kR4dChainMaxRows` (PR #780, PR #783, backported in PR #787):**
+  - Added `isfinite(inv)` NaN guards in `r4d_q8.h` and `plugins/libr4d_hy4flash/r4d_row_i8.h`, added `r4d_chain_rows_ok` row-cap checks in `common/r4d_chain.h`, and removed duplicate `kR4dChainMaxRows` definitions across plugin headers.
+- **Avoided shadowing built-in `hyv4flash.so` (PR #768, backported in PR #787, `@goodman-b`):**
+  - Renamed the OOT Hy4 architecture plugin from `hyv4flash.so` to `hyv4flash_ktq.so` and restricted claims to `ktq` and `exl3` so unmodified stock/community `hyv4flash.so` is never shadowed.
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.14.0` SDK (Plugin ABI 54, `gfx1201;gfx12-generic`, `/opt/rocm-repeatable` LLVM 24 `RAD_HIP_VOPD_REPEATABLE=ON`):**
+  - `24/24` shipped OOT plugins + `60/60` host CTests + `114/114` Python tool tests pass; `tools/lint_repo.py --privacy` and `tools/validate_ci_configs.py` clean; `rad-info --plugins` (`24/24` OOT plugins loaded, `0` errors) and `rad-schemas` (`445` ops, `0` disagree).
+  - `tools/spill_audit_oot.py`: `15,305` kernels across `152` binaries, `0` spills, `0` private scratch.
+  - `tools/chain_scalar_audit_oot.py --check` (`3,477` chained kernels, `0` Rule-1, `0` Rule-2 violations) and `tools/radisa_audit_oot.py --strict` (`11/11` binaries, `89` unique ELF objects, `7,597` kernels, `33,998,529/33,998,529` instructions decoded, `0` errors, `0` warnings, `0` incomplete).
+  - Live `gfx1201` GPU CTests on R9700 (`DMESG_AMDGPU_DELTA=0`): `ktqi_gpu_test`, `ktqi_twopass`, `ktqi_heph_gpu_test` (`729s`, 100% PASS), `gemm_w8_bias_gpu_test`, `libr4d_hy4flash_gpu_test`, `libr4d_museglimmer_gpu_test`, and `libr4d_nemochonk_gpu_test` ALL PASS.
+  - Docker packaging smoke (`tools/smoke_docker_oot.sh --tarball`): `bind-tarball` and `overlay-tarball` PASS under default uid and `--user 1000:1000`.
+
+### Contributors
+Thank you to everyone who contributed code, audits, bug reports, and testing for this release:
+
+- **[@goodman-b](https://git.stilldeadco.de/goodman-b)**: Contributed two-card MALL collective staging for Muse Glimmer (#762), the Hy4 plugin rename to avoid shadowing built-in plugins (#768), NemoChonk mixer-window expert prefetch and chained GDP execution (#776), and wider Muse Glimmer gated attention and paired projection chaining (#777).
+- **[@Hero422](https://codeberg.org/Hero422)**: Contributed weight-only int8 vision tower support for Qwen 3.5 (#773) and led the RDNA 4 silicon address-flip investigation tracked alongside NemoChonk hardening (#672, #748).
+- **[@keptn42](https://codeberg.org/keptn42)**: Implemented multi-card NemoChonk expert sharding and wire reuse (#778), Flash-422B HEPH and MXFP4 crossover optimizations (#781, #785), NemoChonk dual-lane and `wht6` hardening (#779), quantization overflow guards and header cleanup (#780, #783), Muse Glimmer control vector support (#788, Closes #782), Wave 4 catalog and Flash-422B serving configs (#761, #767), dual-repo header watch tooling (#771), and verified and packaged `ktq-2.14.0-r0.7.20` (#787).
+- **[@vishnudasvr07](https://git.stilldeadco.de/vishnudasvr07)**: Reported missing control vector support in the Muse Glimmer KTQ plugin and pointed to the matching upstream support (#782).
+- **[@Hudendudel](https://git.stilldeadco.de/Hudendudel)**: Reported NemoChonk `m382` TP2 memory fault logs used to track and verify the `r0.7.18` to `r0.7.20` NemoChonk hardening (#748).
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.14.0-r0.7.19...ktq-2.14.0-r0.7.20
+
 ## ktq-2.14.0-r0.7.19 (2026-12-31)
 
 > **Drop-in stability and multi-card upgrade for `stilldeadcode/radiance:2.14.0` (Plugin ABI 54):** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
