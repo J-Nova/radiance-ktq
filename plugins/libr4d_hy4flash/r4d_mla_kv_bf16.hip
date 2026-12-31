@@ -670,10 +670,21 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
                 r4d_fwht_wave<kQG>(v, lane);
                 float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
                 mx = r4d_wave_max(mx);
-                const float s = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+                float s = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+                float inv = 0.0f;
+                if (!(s > 0.0f) || !isfinite(s)) {
+                    s = 1.0f;
+                    inv = 0.0f;
+                } else {
+                    inv = 1.0f / s;
+                    if (!isfinite(inv)) {
+                        s = 1.0f;
+                        inv = 0.0f;
+                    }
+                }
                 if (lane == 0) sc[t * m.sr + head * 2 + blockIdx.x] = s;
                 *(uint32_t*)(q + t * m.qr + (long)head * kVd + (long)blockIdx.x * kQG + lane * 4) =
-                    q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / s);
+                    q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
             }
         }
         if (r + 1 < MB) __syncthreads();  /* quantisation reads ag before the next token tile */
