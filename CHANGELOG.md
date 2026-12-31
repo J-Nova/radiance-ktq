@@ -2,6 +2,68 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.14.0-r0.7.19 (2026-12-31)
+
+> **Drop-in stability and multi-card upgrade for `stilldeadcode/radiance:2.14.0` (Plugin ABI 54):** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
+
+### Highlights
+
+- **Hardened NemoChonk stability and correctness:** Fixes a multi-request prompt corruption race in NemoChonk linear attention, closes a dual-lane buffer marking gap in sparse attention, and eliminates remaining address-carry failure paths across NemoChonk prefill and decode kernels.
+- **Faster fused attention projections for Muse Glimmer:** Combines paired attention weight projections during decode and short prompt batches on lossless dense containers to reduce GPU launch overhead while staying within RDNA 4 stability limits.
+- **Smoother four-card serving for Muse Glimmer and NemoChonk:** Widens single-step four-card collective communication for Muse Glimmer speculative verification and keeps NemoChonk four-card execution graphs consistent across batch sizes.
+- **Lossless four-card HEPH container repacking:** Adds a standalone repacking tool that converts existing HEPH expert containers between two-card and four-card width layouts without re-quantizing.
+
+### Added
+
+- **Lossless HEPH segment repacker `tools/heph_repack_seg.py` (PR #742, `@goodman-b`):**
+  - Repacks existing `ktqi_heph` containers losslessly between `e2s2048` and `e2s1024` segment geometries for TP4 width-split serving without re-quantizing (`tools/tests/test_heph_repack_seg.py`, `2/2` PASS).
+
+### Performance
+
+- **Fused `cub` Q+GATE and K+V pair GEMM kernels up to `M=128` in `ktqi` and `museglimmer_ktq` (PR #718, `@goodman-b`):**
+  - Added `ktqi_gemm_nt_pair` across three parallel HIP translation units (`ktqi_nt_cub_pair_{same,mix0,mix1}.hip` + `ktqi_nt_cub_pair.hip.h`) with a compact `464 B` COv5 kernarg footprint (`KtqiCubPairArgs = 200 B`, guarded by `static_assert`), 1D flattened launch grids, `amdgpu_waves_per_eu(8, 8)` (`MAX_VGPR=144 <= 192`, `0` spills/scratch/waterfalls/`ttmp7`), and explicit post-`r4d_chain_wait()` `address_space(4)` loads (`96/96` chained pair kernels keep `s_dcache_inv`, `0` Rule-1/Rule-2 violations).
+  - Wired optional `op_q_gate` and `op_k_v` dispatch (`RAD_OP_OPT`, sizing-declare invariant, runtime kill-switch `RADIANCE_MUSE_QG_PAIR=0`) in `museglimmer_ktq.cpp` with chain-safe fallback to individual `ktqi_launch_nt_cub` launches for uncovered rate pairs.
+- **Widened TP4 one-shot P2P sandwich all-reduce to `M <= 16` in `libr4d_museglimmer.so` (PR #746, `@goodman-b`):**
+  - Extended the single-step TP4 P2P sandwich AR launch gate in `plugins/libr4d_museglimmer/` to cover `M <= 16` DFlash-2 verify batches with zero TP1/TP2 diff.
+
+### Fixed
+
+- **Fixed cross-wave LDS WAR race in `nemo_gdp_scan3_body` `HALVES == 1` (PR #754, Closes #751, Ref #672):**
+  - Added the missing post-Phase-3 `if constexpr (HALVES == 1) lds_barrier();` in `plugins/libr4d_nemochonk/r4d_gdp_scan3.h` so faster waves cannot overwrite `sm.kr` in the next loop iteration while lagging waves still read it during multi-sequence prefill (`N >= 2, T > 21`), plus a multi-sequence `HALVES == 1` GPU regression test (`Part B3`) in `libr4d_nemochonk_gpu_test.hip`.
+- **Marked SDSA Lane-1 exchange buffers concurrent and tracked mixed-quant route buffers in `nemochonk_ktq` (PR #755, Closes #752, Ref #672):**
+  - Registered the six SDSA row-sharded `q_ahead` / `o_beside` transient buffers (`w.qkv`, `w.q_sh`, `w.o_sh_q8`, `w.o_sh_s8`, `w.attn.q8`, `w.attn.s8`) with `rad_buf_concurrent` (`Ctx::lane1_` Rule 3 compliance) and extended `l1_uses_route_q8`, `l1_uses_lat_fp8`, and `l1_uses_route_inv` to cover SDSA+MoE layers in `nemochonk_ktq.cpp` with unit test coverage in `nemochonk_ktq_test.cpp`.
+- **Eliminated remaining LSR 64-bit VGPR pointer-carry loops in `libr4d_nemochonk.so` (PR #756, Closes #753, Ref #672, #739, #748):**
+  - Extended SGPR-base + 32-bit `uint32_t voff` addressing with `< 4 GiB` launcher guards to `nemo_gemm_8a8_prefill_body` (`RADIANCE_NEMO_I8PREFILL`), `nemo_saload`, `bload`, `sbload` in `r4d_gemm_i8a8_nemo.hip`, and the `BT=128` tile loop in `r4d_ple_conv_w4_bf16.hip` (`0` remaining 64-bit VGPR global loads inside inner K-loops; `nemo_gemm_8a8_prefill_kernel` `v64` `210 -> 24`, `nemo_gemm_i8_kpar2_dyn_kernel` `v64` `2,594 -> 300`).
+- **Fixed `ktqi_nt_pair_scratch` non-16 `M > 16` scratch sizing and K-split test parity (PR #759, Closes #758, Ref #718):**
+  - Fixed K-split partial-sum scratch sizing in `plugins/ktqi/nt.c` for non-multiple-of-16 `M > 16` batches (such as `M = 33`), added a host regression test in `ktqi_twopass_host_test.c`, and updated `test_nt_pair()` in `test_twopass.hip` to verify bit-exact parity at pinned equal K-split (`1, 2`) and `<= 1` BF16 ULP under auto `ks_slices` (`0`).
+- **Preserved TP4 `WideWrite` and TBO op-graph invariance across sizing declare in `nemochonk_ktq` (PR #744, `@goodman-b`):**
+  - Kept TP4 `n=3072` `nrank` claim coverage and `max_tok`-invariant sizing declarations consistent in `nemochonk_ktq` with zero TP1/TP2 diff.
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.14.0` SDK (Plugin ABI 54, `gfx1201`, `/opt/rocm-repeatable` LLVM 24 `RAD_HIP_VOPD_REPEATABLE=ON`):**
+  - `24/24` shipped OOT plugins + `59/59` host CTests + `112/112` Python tool tests pass; `tools/lint_repo.py --privacy` and `tools/validate_ci_configs.py` clean; `rad-info --plugins` (`24/24` OOT plugins loaded, `0` errors) and `rad-schemas` (`445` ops, `0` disagree).
+  - `tools/spill_audit_oot.py --check --check-scratch --check-waterfall --max-vgpr 192 --check-ttmp7`: `0` spills, `0` private scratch, `0` over-192 VGPRs, `0` waterfalls, and `0` `ttmp7` across all pure OOT kernel plugins (including `989` kernels in `libr4d_nemochonk.so` and `192` new pair kernels in `ktqi.so`).
+  - `tools/chain_scalar_audit_oot.py --check` (`3,469` chained kernels, `0` Rule-1, `0` Rule-2 violations) and `tools/radisa_audit_oot.py` (`100.0%` decoded, `0` errors, `0` incomplete across all `11/11` binaries).
+  - Live `gfx1201` GPU CTests on `2x R9700`: `libr4d_nemochonk_gpu_test` (2-GPU P2P + new `Part B3` multi-seq `HALVES == 1` test) ALL PASS; `ktqi_twopass` (`3,548/3,548`) and `ktqi_twopass_nofuse` (`3,548/3,548`) 100% PASS.
+  - Live `stilldeadcode/radiance:2.14.0` NemoChonk-Nano 95B `m382` TP2 gate (default TP2 and `RADIANCE_NEMO_I8PREFILL=1`): `c=1`, single-step `N=4`, multi-step `c=4`, and `23,439`-token needle (`14,753..14,755 tok/s`) 100% exact, `0` `dmesg` errors.
+  - Docker packaging smoke (`tools/smoke_docker_oot.sh --tarball`): `bind-tarball` and `overlay-tarball` PASS under default uid and `--user 1000:1000`.
+
+### Contributors
+Thank you to everyone who contributed code, audits, bug reports, and testing for this release:
+
+- **[@goodman-b](https://git.stilldeadco.de/goodman-b)**: Contributed the lossless HEPH segment repacker for TP4 width-split serving (PR #742), TP4 `WideWrite` and TBO sizing-declare invariance fixes for NemoChonk (PR #744), TP4 one-shot P2P sandwich AR widening for Muse Glimmer (PR #746), and fused `cub` Q+GATE and K+V pair GEMM kernels up to `M=128` for `ktqi` and `museglimmer_ktq` (PR #718).
+- **[@keptn42](https://codeberg.org/keptn42)**: Audited NemoChonk dual-lane and `r4dchain` overlap paths, fixed the `HALVES == 1` multi-sequence prefill LDS race (PR #754, Closes #751), fixed SDSA Lane-1 concurrent buffer registration (PR #755, Closes #752), eliminated remaining 64-bit VGPR pointer-carry loops across NemoChonk prefill, `kpar2`, and `ple_conv_w4` kernels (PR #756, Closes #753), fixed non-16 `M > 16` pair K-split scratch sizing and GPU parity tests (PR #759, Closes #758), and verified and packaged `ktq-2.14.0-r0.7.19`.
+- **[@Hero422](https://codeberg.org/Hero422)**: Bisected NemoChonk `r0.7.10`..`r0.7.17` faults and surfaced the multi-sequence prefill wrong-answer reproducer on `main + #739` that led to the `scan3` barrier fix (Issue #751, PR #754, Ref #672).
+- **[Code000](https://github.com/Code000-211)**: Audited NemoChonk `r0.7.10`..`r0.7.16` kernel overlap paths and prompted the full dual-lane and `r4dchain` protocol audit that uncovered Issues #751 and #752 (Ref #672).
+- **`GENKI`**: Reported the `RADIANCE_NEMO_I8PREFILL` prefill fault leading to the `nemo_gemm_8a8_prefill` SGPR-base hardening (Issue #753, PR #756, Ref #672).
+- **[@Hudendudel](https://git.stilldeadco.de/Hudendudel)**: Reported `r0.7.17` NemoChonk `m382` TP2 fault logs isolating the remaining `kpar2` and `r4dchain_prefetch` pointer-carry paths (Issue #748, Ref #756).
+- **`shadily_subtype677`**: Reported the `r0.7.16` stock-voltage `cwsr_enable=1` fault and freeze confirming the need for the `r0.7.17`..`r0.7.19` NemoChonk stability fixes (Ref #672).
+- **[@primitive](https://git.stilldeadco.de/primitive)**, **[@vishnudasvr07](https://git.stilldeadco.de/vishnudasvr07)**, and **[@neuvoai-org](https://git.stilldeadco.de/neuvoai-org)**: Reported NemoChonk host page-cache prefill behavior (Issue #735), Muse Glimmer `f16` prefill feedback (Issue #750), and Radiance `2.14.0` core findings (Issue #757).
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://git.stilldeadco.de/ktquant/radiance-ktq/compare/ktq-2.14.0-r0.7.18...ktq-2.14.0-r0.7.19
+
 ## ktq-2.14.0-r0.7.18 (2026-12-30)
 
 > **Drop-in performance and stability upgrade for `stilldeadcode/radiance:2.14.0` (Plugin ABI 54):** Targets unmodified `stilldeadcode/radiance:2.14.0` (Plugin ABI 54) across all 24 plugins. Replace your plugin folder or tarball and restart. Current KTQ-v1 models, HEPH models, and legacy EXL3-V3 `.rad` models load unchanged; no model re-conversion is required.
