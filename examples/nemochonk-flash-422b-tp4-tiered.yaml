@@ -1,18 +1,29 @@
-# mistralai/NemoChonk-Flash-422B-A15B-Preview KTQ-v1 on 4x RDNA 4 32 GiB + Host RAM
-# Expert-Tiered TP4 Fast Serving Profile (coupled MTP 1..5, FP8 KV + FP8 MTP KV, Vision and Embed in RAM).
+# mistralai/NemoChonk-Flash-422B-A24B-Preview KTQ-v1 on 4x RDNA 4 32 GiB (128 GiB VRAM) + Host RAM
+# Expert-Tiered TP4 High-Throughput Serving Profile (coupled MTP 1..5, FP8 KV + FP8 MTP KV, Vision and Embed in RAM).
 #
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
 #     radiance --config examples/nemochonk-flash-422b-tp4-tiered.yaml
 #
 # Notes:
-#   - `server.kernels:` is omitted so Radiance auto-loads `libr4d_nemochonk` and `ktqi` ahead of
-#     stock `libr4d` under `RADIANCE_HOME`.
-#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.9+.
-#   - `placement: expert_tiered` with `expert-split: experts` pins hot routed experts in VRAM and
-#     streams cold experts from pinned host RAM (`host-pool-mib`). Tune `host-pool-mib` to your host RAM.
+#   - `server.kernels:` is omitted so Radiance auto-loads `libr4d_nemochonk`, `libr4d_gemma4`,
+#     `ktqi_heph`, and `ktqi` ahead of stock `libr4d` under `RADIANCE_HOME`.
+#   - Requires official stilldeadcode/radiance:2.14.0 + radiance-ktq ktq-2.14.0-r0.7.19+.
+#   - `placement: expert_tiered` with `expert-split: width` runs balanced WS4 (1792/rank) on L33..L86
+#     while Ragged-KTQ-v1 layers (L05..L30) automatically serve whole-expert EP4 chunks.
+#   - Size `host-pool-mib` (total pinned host RAM across all 4 ranks) for your container and host RAM:
+#       * m264 (129.8 GiB, 128 GiB host RAM): host-pool-mib: 65536  (set copyless-residents: false)
+#       * m289 (141.9 GiB, 192 GiB host RAM): host-pool-mib: 98304  (or 73728 with copyless-residents: false)
+#       * m316 (155.2 GiB, 256 GiB host RAM): host-pool-mib: 147456 (copyless-residents: true)
+#       * m376 (184.4 GiB, 256 GiB host RAM): host-pool-mib: 163840 (copyless-residents: true)
+#   - Keep `state-cache-dtype: f32` and do not set `checkpoint-dtype: bf16` so recurrent GDP state
+#     remains exact f32 across prefix-cache snapshots and resumes.
+#   - `prefill-staging: off` avoids reserving a multi-GiB per-card VRAM staging ring and speeds up
+#     expert-tiered TP4 prefill.
 #   - In Docker, pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` for pinned host RAM and io_uring.
 #   - Non-P2P rigs (no direct PCIe peer access): set `p2p: off` (host-mailbox AR twins select automatically).
+#   - TP8 (`tp: 8` on 8x 32 GiB `all_vram`): `ktqi` WHT128 requires 128-aligned shards, so TP8 containers
+#     must encode `gdp_in` as `i8a8h` and keep `gdp_out` in BF16.
 
 server:
   host: "127.0.0.1"
@@ -23,12 +34,14 @@ memory:
 
 models:
   nemochonk-flash-422b-tp4-tiered:
-    model: /rad/nemochonk-flash-422b-a15b-preview-ktq-v1.rad
+    model: /rad/nemochonk-flash-422b-a24b-preview-ktq-v1-m316.rad
     tp: 4
     p2p: on
     tp-wire: exact   # opt-in: set wht6 for 5-8% faster PCIe prompts at higher long-text KL
     placement: expert_tiered
-    host-pool-mib: 163840
+    copyless-residents: true
+    weights-disk-tier: false
+    host-pool-mib: 147456
     kv-cache-dtype: fp8
     state-cache-dtype: f32
     embedding-placement: ram
@@ -41,15 +54,19 @@ models:
     draft-depth-max: 5
     draft-depth-min: 1
     draft-depth-lag: 1
-    draft-depth-stop: 0.30
+    draft-depth-stop: 0.22
     draft-depth-load: on
+    draft-depth-load-from: 2
     draft-suffix: on
     draft-suffix-max: 6
     draft-hybrid: off
+    weight-prefetch: off
+    prefill-staging: off
     prefill-span: 2
     prefill-span-pass: step
     prefill-span-first: on
-    prefill-tail-snapshot: off
+    prefill-span-min: 0
+    prefill-tail-snapshot: on
     checkpoint-interval: 2048
     checkpoint-slots: 32
     max-model-len: 262144
@@ -61,7 +78,7 @@ models:
     reasoning-effort: high
     plugin-options:
       nemochonk_ktq:
-        expert-split: experts
+        expert-split: width
         mtp-kv-fp8: true
       ktqi:
         moe-h-a8: on

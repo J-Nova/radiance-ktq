@@ -1,17 +1,20 @@
-# mistralai/NemoChonk-Flash-422B-A15B-Preview KTQ-v1 on 4x RDNA 4 32 GiB (128 GiB VRAM)
-# All-VRAM TP4 Fast Serving Profile (coupled MTP 1..5, FP8 KV + FP8 MTP KV, Vision and Embed in RAM).
+# mistralai/NemoChonk-Flash-422B-A24B-Preview KTQ-v1 on 4x RDNA 4 32 GiB (128 GiB VRAM)
+# All-VRAM TP4 High-Throughput Serving Profile (coupled MTP 1..5, FP8 KV + FP8 MTP KV, Vision and Embed in RAM).
 #
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
 #     radiance --config examples/nemochonk-flash-422b-tp4-allvram.yaml
 #
 # Notes:
-#   - `server.kernels:` is omitted so Radiance auto-loads `libr4d_nemochonk` and `ktqi` ahead of
-#     stock `libr4d` under `RADIANCE_HOME`.
-#   - Requires official stilldeadcode/radiance:2.13.0 + radiance-ktq ktq-2.13.0-r0.7.9+.
-#   - `expert-split: width` shards routed experts by intermediate width across all 4 ranks (all-VRAM).
-#   - For higher-bpw Flash containers that exceed 128 GiB total VRAM, use
+#   - `server.kernels:` is omitted so Radiance auto-loads `libr4d_nemochonk`, `libr4d_gemma4`,
+#     `ktqi_heph`, and `ktqi` ahead of stock `libr4d` under `RADIANCE_HOME`.
+#   - Requires official stilldeadcode/radiance:2.14.0 + radiance-ktq ktq-2.14.0-r0.7.19+.
+#   - `expert-split: width` shards WS4 routed experts (1792/rank) across all 4 ranks while Ragged-KTQ-v1
+#     layers serve whole-expert EP4 chunks in VRAM (for compact sub-120 GiB containers such as m219).
+#   - For higher-bpw Flash containers (m264, m289, m316, m376) that exceed 128 GiB total VRAM, use
 #     examples/nemochonk-flash-422b-tp4-tiered.yaml instead.
+#   - Keep `state-cache-dtype: f32` and do not set `checkpoint-dtype: bf16` so recurrent GDP state
+#     remains exact f32 across prefix-cache snapshots and resumes.
 #   - Non-P2P rigs (no direct PCIe peer access): set `p2p: off` (host-mailbox AR twins select automatically).
 
 server:
@@ -23,7 +26,7 @@ memory:
 
 models:
   nemochonk-flash-422b-tp4-allvram:
-    model: /rad/nemochonk-flash-422b-a15b-preview-ktq-v1.rad
+    model: /rad/nemochonk-flash-422b-a24b-preview-ktq-v1-m219.rad
     tp: 4
     p2p: on
     tp-wire: exact   # opt-in: set wht6 for 5-8% faster PCIe prompts at higher long-text KL
@@ -41,15 +44,19 @@ models:
     draft-depth-max: 5
     draft-depth-min: 1
     draft-depth-lag: 1
-    draft-depth-stop: 0.30
+    draft-depth-stop: 0.22
     draft-depth-load: on
+    draft-depth-load-from: 2
     draft-suffix: on
     draft-suffix-max: 6
     draft-hybrid: off
+    weight-prefetch: off
     prefill-span: 2
     prefill-span-pass: step
     prefill-span-first: on
-    prefill-tail-snapshot: off
+    prefill-span-min: 0
+    prefill-tail-snapshot: on
+    checkpoint-interval: 2048
     checkpoint-slots: 32
     max-model-len: 262144
     max-num-seqs: 8
