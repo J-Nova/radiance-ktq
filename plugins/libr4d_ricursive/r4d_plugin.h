@@ -21,8 +21,11 @@ enum {
 };
 
 /* Chained launch cap for libr4d_ricursive: up to 64 token rows. */
+#ifndef R4D_CHAIN_MAX_ROWS_DEFINED
+#define R4D_CHAIN_MAX_ROWS_DEFINED 1
 constexpr long long kR4dChainMaxRows = 64;
 inline bool r4d_chain_rows_ok(long long rows) { return rows <= kR4dChainMaxRows; }
+#endif
 
 extern "C" {
 
