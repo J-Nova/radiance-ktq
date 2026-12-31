@@ -98,6 +98,13 @@ int muse_ar_max_blocks(int world) {
                ? kArMaxBlocksUnbound
                : (world == 2 ? kArMaxBlocks2Rank : kArMaxBlocks4Rank);
 }
+/* TP2 MALL staging (gemma4 a368306e): stage the peer readback in a coarse-grained
+ * MALL-cached mirror on both ranks, P2P included. RADIANCE_MUSE_TP2_MALL=0 reverts
+ * to direct peer_x reads for A/B testing. */
+bool muse_tp2_mall() {
+    const char* e = std::getenv("RADIANCE_MUSE_TP2_MALL");
+    return !e || std::atoi(e) != 0;
+}
 constexpr uint32_t kHop1PfCapBytes = 256u * 1024u; /* hop-1 warm cap (align16 down, << 64 MiB Infinity Cache) */
 /* Wave15 proposal check -- NO chunk-split of one row across blocks at M<=4:
  * grid_blks already gives one 256-thread block per row (grid_blks=min(Mx,
@@ -194,6 +201,7 @@ struct MuseArInst {
     long      my_seq       = 0;
     long      gate_ctr     = 0;
     long      my_stage     = 0;
+    long      peer_stage   = 0;  /* TP2 only: peer's my_stage, exchanged for symmetry/validation */
     long      peer_scratch[kMaxArPeers] = { 0, 0, 0 };
     long      peer_flags[kMaxArPeers]   = { 0, 0, 0 };
     int       peer_rank[kMaxArPeers]    = { 0, 0, 0 };
@@ -209,6 +217,7 @@ struct Rendezvous {
     int      failed_epoch = -1;
     long     scratch[4]   = { 0, 0, 0, 0 };
     long     flags[4]     = { 0, 0, 0, 0 };
+    long     stage[4]     = { 0, 0, 0, 0 };
     int      dev[4]       = { 0, 0, 0, 0 };
 };
 
@@ -297,6 +306,7 @@ void free_inst(MuseArInst* in) {
     muse_ipc_free(in->my_seq);
     muse_ipc_free(in->my_stage);
     in->my_scratch = in->my_flags = in->my_seq = in->gate_ctr = in->my_stage = 0;
+    in->peer_stage = 0;
 }
 
 int build_inst(MuseArInst* in, long long group, int world, int rank,
@@ -327,11 +337,15 @@ int build_inst(MuseArInst* in, long long group, int world, int rank,
         if (host) {
             in->my_scratch = muse_host_alloc(scratch_bytes);
             in->my_flags   = muse_host_alloc(flag_bytes);
-            if (world == 2) in->my_stage = muse_ipc_alloc(scratch_bytes, 0);
         } else {
             in->my_scratch = muse_ipc_alloc(scratch_bytes, 1);
             in->my_flags   = muse_ipc_alloc(flag_bytes, 1);
         }
+        /* Coarse-grained MALL-cached mirror for TP2 on both ranks (P2P or host
+         * mailbox): the archk keep/moved staging reads the peer payload from
+         * my_stage after the checksum pass instead of re-reading the fine-grained
+         * my_scratch / pinned host mailbox. */
+        if (world == 2 && muse_tp2_mall()) in->my_stage = muse_ipc_alloc(scratch_bytes, 0);
         in->my_seq   = muse_ipc_alloc(seq_words(in->max_blocks) * 4L, 0);
         in->gate_ctr = in->my_seq + 2L * (long)in->max_blocks * 4L;
     } catch (const std::exception& e) {
@@ -343,12 +357,14 @@ int build_inst(MuseArInst* in, long long group, int world, int rank,
         std::lock_guard<std::mutex> lk(rv.m);
         rv.scratch[rank] = in->my_scratch;
         rv.flags[rank]   = in->my_flags;
+        rv.stage[rank]   = in->my_stage;
         rv.dev[rank]     = dev;
     }
     auto clear_rv = [&]() {
         std::lock_guard<std::mutex> lk(rv.m);
         if (rv.scratch[rank] == in->my_scratch) rv.scratch[rank] = 0;
         if (rv.flags[rank] == in->my_flags)     rv.flags[rank] = 0;
+        if (rv.stage[rank] == in->my_stage)     rv.stage[rank] = 0;
     };
     int rc = rv_barrier(rv, rank);
     if (rc != RAD_OK) { guard.disarm(); clear_rv(); return rc; }
@@ -360,6 +376,7 @@ int build_inst(MuseArInst* in, long long group, int world, int rank,
         in->peer_scratch[pi] = rv.scratch[r];
         in->peer_flags[pi]   = rv.flags[r];
         in->peer_rank[pi]    = r;
+        if (world == 2) in->peer_stage = rv.stage[r];
         ++pi;
         if (!host && rv.dev[r] != dev) {
             const int prc = muse_enable_peer(rv.dev[r]);
@@ -370,6 +387,10 @@ int build_inst(MuseArInst* in, long long group, int world, int rank,
                 return prc;
             }
         }
+    }
+    if (world == 2 && muse_tp2_mall() && (!in->my_stage || !in->peer_stage)) {
+        clear_rv();
+        return RAD_E_STATE;
     }
     rc = rv_barrier(rv, rank);
     guard.disarm();
@@ -1043,7 +1064,7 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_exact_kernel(
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
-    long long* gate, unsigned int* gate_ctr) {
+    int host, long long* gate, unsigned int* gate_ctr) {
 #if defined(__HIP__) && defined(__GFX12__) && !defined(R4D_CHAIN_SURVEY_NO_SCALAR)
     if constexpr (CH::on) {
         r4d_chain_flush_scalar();
@@ -1052,7 +1073,7 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_exact_kernel(
         if (__builtin_expect(r4d_z_ != 0u, 0)) return;
     }
 #endif
-    if (!stage && threadIdx.x == 0u)
+    if (!host && threadIdx.x == 0u)
         __hip_atomic_store(&peer_flags[3u * nbw], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     if constexpr (CH::on) r4d_chain_wait();
     muse_ar_sandwich_exact_body<WITH_PRE, VEC8, ROT>(
@@ -1419,7 +1440,7 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_wht6_kernel(
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
-    long long* gate, unsigned int* gate_ctr) {
+    int host, long long* gate, unsigned int* gate_ctr) {
 #if defined(__HIP__) && defined(__GFX12__) && !defined(R4D_CHAIN_SURVEY_NO_SCALAR)
     if constexpr (CH::on) {
         r4d_chain_flush_scalar();
@@ -1428,7 +1449,7 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_wht6_kernel(
         if (__builtin_expect(r4d_z_ != 0u, 0)) return;
     }
 #endif
-    if (!stage && threadIdx.x == 0u)
+    if (!host && threadIdx.x == 0u)
         __hip_atomic_store(&peer_flags[3u * nbw], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     if constexpr (CH::on) r4d_chain_wait();
     muse_ar_sandwich_wht6_body<WITH_PRE, VEC8, ROT>(
@@ -2038,7 +2059,7 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre, bool w
              with_pre ? twg->data : nullptr, h_ptr, rot,                                       \
              (uint32_t)Mx, (uint32_t)n, (uint32_t)x_ld, (uint32_t)br_ld, (uint32_t)h_ld,       \
              post_eps, pre_eps, wadd, wp_f32, wg_f32,                                          \
-             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, gate_p, gctr_p)
+             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, in->host, gate_p, gctr_p)
         if (with_rot) {
             if (vec8) rc = chain ? EMIT_W6(true, true, true, r4dchain)  : EMIT_W6(true, true, true, R4dUnchained);
             else      rc = chain ? EMIT_W6(true, false, true, r4dchain) : EMIT_W6(true, false, true, R4dUnchained);
@@ -2060,7 +2081,7 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre, bool w
              with_pre ? twg->data : nullptr, h_ptr, rot,                                       \
              (uint32_t)Mx, (uint32_t)n, (uint32_t)x_ld, (uint32_t)br_ld, (uint32_t)h_ld,       \
              post_eps, pre_eps, wadd, wp_f32, wg_f32,                                          \
-             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, gate_p, gctr_p)
+             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, in->host, gate_p, gctr_p)
     if (with_rot) {
         if (vec8) rc = chain ? EMIT_EX(true, true, true, r4dchain)  : EMIT_EX(true, true, true, R4dUnchained);
         else      rc = chain ? EMIT_EX(true, false, true, r4dchain) : EMIT_EX(true, false, true, R4dUnchained);
