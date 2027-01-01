@@ -1614,9 +1614,12 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     m.mtp_moe.shared_own_reduce = true;
     m.mtp_moe.fc2_own_reduce = true;
     NemoChonkMoe::Wire mtp_mw = m.mtp_moe_wire;
+    const bool mtp_need_egu =
+        !(m.mtp_moe_is_probed && m.mtp_moe_probed.cfg.expert_heph);
     RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(b, m.mtp.nm, g, m.mtp_moe_shape, mc,
                                                    m.mtp_local_eff_w, ".mtp", &mtp_mw.moe,
-                                                   m.need_moe_eff_x, m.need_moe_mx_act));
+                                                   m.need_moe_eff_x, m.need_moe_mx_act,
+                                                   mtp_need_egu));
     RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.mtp_moe_shape, mc, mtp_mw,
                                    Ml5Mtp::kPre,
                                    m.mtp_moe_is_probed ? &m.mtp_moe_probed : nullptr));
@@ -2200,11 +2203,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 NemoChonkMoe::Wire mw = m.moe_wire;
                 char etag[32] = {};
                 std::snprintf(etag, sizeof etag, ".L%d", j);
+                const bool need_egu =
+                    !(lay.moe_is_probed && lay.moe_probed.cfg.expert_heph);
                 RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(
                     b, nm, g, lay.moe_shape, lay.moe_cfg, lay.local_eff_w, etag, &mw.moe,
-                    m.need_moe_eff_x, m.need_moe_mx_act));
+                    m.need_moe_eff_x, m.need_moe_mx_act, need_egu));
+                const bool first_exp_wire = m.moe_exp_wires.empty();
                 m.moe_exp_wires[lay.local_eff_w] = Model::ExpertWire{ mw.moe.egu, mw.moe.eff };
-                if (!m.moe_wire.moe.egu) {
+                if (first_exp_wire) {
                     m.moe_wire.moe.egu = mw.moe.egu;
                     m.moe_wire.moe.eff = mw.moe.eff;
                 }
