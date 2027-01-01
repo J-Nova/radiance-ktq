@@ -129,8 +129,10 @@ struct GdpQ {
         w->ab   = decl_b(b, nm.f("gdp_ab"),   RAD_BF16, { T, c.ab_dim() });
         w->qkv  = decl_b(b, nm.f("gdp_qkv"),  RAD_BF16, { T, c.conv_dim() });
         w->core = decl_b(b, nm.f("gdp_core"), RAD_BF16, { T, c.z_dim() });
-        w->o.x  = decl_b(b, nm.f("gdp_o"),    RAD_BF16, { T, c.z_dim() });
-        if (!w->in || !w->ab || !w->qkv || !w->core || !w->o.x) return RAD_E_INVAL;
+        /* An int8 `gdp_out` may take its input from a fused post op's q8/s8 pair, with no BF16
+         * `gdp_o` plane at all; declare() adds it only if the unfused path or fused22 needs it. */
+        w->o.x  = i8 ? 0 : decl_b(b, nm.f("gdp_o"), RAD_BF16, { T, c.z_dim() });
+        if (!w->in || !w->ab || !w->qkv || !w->core || (!i8 && !w->o.x)) return RAD_E_INVAL;
         if (!i8 && g.i8_group != 0) return RAD_OK;
         return w->o.declare_qs(b, nm, g, "gdp_o", c.z_dim(), 0, i8, !i8, g8);
     }
@@ -170,11 +172,18 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                 (long long)cfg.head_v, (long long)cfg.householder);
         return RAD_E_UNSUPPORTED;
     }
-    if (!w.h.x || !w.in || !w.ab || !w.qkv || !w.core || !w.o.x || !w.out) return RAD_E_INVAL;
+    if (!w.h.x || !w.in || !w.ab || !w.qkv || !w.core || !w.out) return RAD_E_INVAL;
     const auto grp = grp_layer(l);
     const int64_t H = cfg.n_head, n = cfg.householder;
     const int64_t qd = cfg.q_dim(), kd = cfg.k_dim(), vd = cfg.v_dim(), zd = cfg.z_dim();
     const int64_t conv_dim = cfg.conv_dim(), ab_dim = cfg.ab_dim();
+    auto ensure_o_x = [&]() -> int {
+        if (!w.o.x) {
+            w.o.x = decl_b(b, nm.f("blk.%d.gdp_o", l), RAD_BF16, { g.max_tok, zd });
+            if (!w.o.x) return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    };
     RAD_ARCH_TRY(rad_bind_layer_kv(b, l, state));
     RAD_ARCH_TRY(rad_bind_layer_kv(b, l, conv));
 
@@ -358,6 +367,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         w.o.q8_fed = true;
         w.o.q8_rot = true;
     } else {
+        RAD_ARCH_TRY(ensure_o_x());
         /* The mamba2 gate (see the header): silu(z) * o, the norm over each head's head_v, the gain. */
         op_gate = rw(b, RAD_OP(b, "act_mul",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
@@ -453,6 +463,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                       RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain));
         }
         if (h22 && rad_op_resolved(b, h22)) {
+            RAD_ARCH_TRY(ensure_o_x());
             f22_bf16_out = !f22_i8_ok;
             op_update_fused22 = f22_bf16_out
                 ? rw(b, h22, { w.in, w.h.x }, { w.o.x })

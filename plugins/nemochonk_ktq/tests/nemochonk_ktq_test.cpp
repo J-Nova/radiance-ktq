@@ -3474,6 +3474,9 @@ void test_nano_gdp_fused22_g128_g256_and_min_seqs_cache() {
         assert(gdp.op_update_fused22 != 0);
         const auto* f22 = b.op_of(gdp.op_update_fused22);
         assert(f22 && f22->op == "nemo_gdp_update_rsplit");
+        /* The fused i8 kernel writes/quantises through the BF16 `gdp_o` scratch. */
+        assert(gdp.w.o.x != 0 &&
+               std::find(f22->writes.begin(), f22->writes.end(), gdp.w.o.x) != f22->writes.end());
         assert(op_param_f(*f22, "decay_lower_bound", 999.0) == 999.0);
         assert(op_param_i(*f22, "group", -1) == -1);
         assert(gdp.w.o.g8 == g8);
@@ -3488,6 +3491,11 @@ void test_nano_gdp_fused22_g128_g256_and_min_seqs_cache() {
         rad_kvgroup kvs = 0, kvc = 0;
         setup_nano_gdp(b256, 256, true, gdp256, kvs, kvc);
         assert(gdp256.op_update_fused22 == 0);
+        /* Issue #816: with only the fused i8 post op (no fused22) the BF16 gdp_o scratch is
+         * never read or written, so it must not be declared. */
+        assert(gdp256.op_post_i8 != 0 && gdp256.w.o.x == 0);
+        for (const auto& rb : b256.bufs)
+            assert(rb.name != "gdp_o" && rb.name != "blk.0.gdp_o");
     }
     {
         RadBuilder b128{};
@@ -3496,6 +3504,35 @@ void test_nano_gdp_fused22_g128_g256_and_min_seqs_cache() {
         setup_nano_gdp(b128, 128, true, gdp128, kvs, kvc);
         assert(gdp128.op_update_fused22 != 0 &&
                b128.op_of(gdp128.op_update_fused22)->op == "gdp_update");
+        assert(gdp128.w.o.x != 0);
+    }
+    /* Fused22 disabled: the fused i8 post op runs alone and no BF16 gdp_o plane is declared. */
+    {
+        setenv("RADIANCE_NEMO_GDP_FUSED22", "0", 1);
+        RadBuilder b_nof{};
+        GdpQ gdp_nof{};
+        rad_kvgroup kvs = 0, kvc = 0;
+        setup_nano_gdp(b_nof, 128, false, gdp_nof, kvs, kvc);
+        unsetenv("RADIANCE_NEMO_GDP_FUSED22");
+        assert(gdp_nof.op_post_i8 != 0 && gdp_nof.op_update_fused22 == 0);
+        assert(gdp_nof.w.o.x == 0);
+        for (const auto& rb : b_nof.bufs)
+            assert(rb.name != "gdp_o" && rb.name != "blk.0.gdp_o");
+
+        int32_t st_idx[4] = {}, ctx_len[1] = { 64 }, n_acc[1] = { 0 }, cu[2] = { 0, 4 };
+        RadKVGroupBatch kvb[2]{};
+        kvb[0].group = kvs; kvb[0].state_index = st_idx; kvb[0].state_index_pitch = 4;
+        kvb[1].group = kvc; kvb[1].state_index = st_idx; kvb[1].state_index_pitch = 1;
+        RadBatch batch{};
+        batch.n_tok = 4; batch.n_seq = 1; batch.phase = RAD_PHASE_DECODE; batch.max_q_len = 4;
+        batch.cu_seqlens = cu; batch.ctx_lens = ctx_len; batch.num_accepted = n_acc;
+        batch.kv = kvb; batch.n_kv_groups = 2;
+        RadCtx ctx{ &b_nof, &batch };
+        gdp_nof.step(&ctx, &batch);
+        assert(ctx.step_fail.empty());
+        int n_post = 0;
+        for (const auto& is : ctx.issues) if (is.op == gdp_nof.op_post_i8) ++n_post;
+        assert(n_post == 1);
     }
 
     /* 3) RADIANCE_NEMO_GDP_FUSED22_MIN_SEQS is cached in GdpQ::declare() (no getenv in step()). */
@@ -8496,6 +8533,95 @@ void test_issue763_ktqi_fc2_sharding_and_per_layer_wires() {
     std::printf("  -> Issue #763 TP2/TP4 ktqi fc2 col-shard + per-layer transient wires + TP8 WHT128 diag OK\n");
 }
 
+void test_issue816_unused_transient_wires() {
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    unsetenv("RADIANCE_NEMO_GDP_FUSED22");
+    unsetenv("RADIANCE_NEMO_GDP_FUSED22_MIN_SEQS");
+    unsetenv("RADIANCE_NEMO_SHARD_SHARED");
+
+    /* 1. declare_expert_wire omits egu only when asked; the legacy default still declares it. */
+    {
+        RadBuilder b{};
+        Names nm{};
+        Geom g{};
+        g.n_embd = 3072; g.max_tok = 128; g.max_seqs = 1;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-5; g.i8_group = 128;
+        NemoChonkFfnShape s{};
+        s.embd = 3072; s.expert_ff = 4096; s.latent = 768; s.experts = 256; s.top_k = 10;
+        NemoChonkMoe::Config cfg{};
+        cfg.rows = 128;
+        MoeQKTQ::Wire m{};
+        assert(NemoChonkMoe::declare_expert_wire(&b, nm, g, s, cfg, 2048, ".L0", &m,
+                                                 false, true, false) == RAD_OK);
+        assert(m.egu == 0 && m.eff.q != 0 && m.eff.s != 0);
+        assert(NemoChonkMoe::declare_expert_wire(&b, nm, g, s, cfg, 2048, ".L1", &m,
+                                                 false, true, true) == RAD_OK);
+        assert(m.egu != 0 && m.eff.q != 0 && m.eff.s != 0);
+    }
+
+    /* 2. Full Nano HEPH model (TP2): per-layer routed experts use HEPH, so no per-layer
+     *    mistrallarge5_moe.egu buffers are declared anywhere (trunk or MTP). */
+    {
+        NanoMetaFixture fx(0);
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, true);
+        RadEncoding hu{}, hd{};
+        assert(heph_encoding_make(13, 4, 4096, 768, &hu) == RAD_OK);
+        assert(heph_encoding_make(14, 2, 768, 4096, &hd) == RAD_OK);
+        b.encs.push_back({ "ffn_up_exps.", hu });
+        b.encs.push_back({ "ffn_down_exps.", hd });
+        RadBuildCtx ctx{};
+        ctx.world_size = 2; ctx.rank = 0; ctx.max_tok = 512; ctx.max_ctx = 4096;
+        ctx.max_seqs = 2; ctx.max_spec = 2; ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        int n_heph_layers = 0;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            assert(lay.moe.moe.c.expert_heph);
+            assert(lay.moe.w.moe.egu == 0 && lay.moe.w.moe.eff.q != 0 && lay.moe.w.moe.eff.s != 0);
+            assert(find_buf(b, lay.moe.w.moe.eff.q) != nullptr);
+            ++n_heph_layers;
+        }
+        assert(n_heph_layers > 0);
+        assert(m.have_mtp && m.mtp_moe.moe.c.expert_heph && m.mtp_moe.w.moe.egu == 0);
+        assert(m.moe_wire.moe.egu == 0);
+        for (const auto& kv : m.moe_exp_wires)
+            assert(kv.second.egu == 0 && kv.second.eff.q != 0 && kv.second.eff.s != 0);
+        for (const auto& rb : b.bufs)
+            assert(rb.name.find("mistrallarge5_moe.egu") == std::string::npos);
+    }
+
+    /* 3. Full Nano model with fused22 off (the fused i8 GDP post path only): no per-layer
+     *    BF16 gdp_o scratch buffers; q8/s8 planes carry the output. */
+    {
+        setenv("RADIANCE_NEMO_GDP_FUSED22", "0", 1);
+        NanoMetaFixture fx(0);
+        RadBuilder b{};
+        NanoMetaFixture::fill_encs(b, 128, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = 2; ctx.rank = 0; ctx.max_tok = 512; ctx.max_ctx = 4096;
+        ctx.max_seqs = 2; ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        int n_gdp = 0;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.mixer != 'M') continue;
+            assert(lay.gdp.op_post_i8 != 0 && lay.gdp.op_update_fused22 == 0);
+            assert(lay.gdp.w.o.x == 0 && lay.gdp.w.o.q8 != 0 && lay.gdp.w.o.s8 != 0);
+            ++n_gdp;
+        }
+        assert(n_gdp > 0);
+        for (const auto& rb : b.bufs) {
+            assert(!(rb.name == "gdp_o" ||
+                     (rb.name.size() > 5 && rb.name.compare(rb.name.size() - 5, 5, "gdp_o") == 0)));
+        }
+        unsetenv("RADIANCE_NEMO_GDP_FUSED22");
+    }
+
+    std::printf("  -> Issue #816 HEPH witness egu omission + fused-i8 GDP gdp_o omission OK\n");
+}
+
 int main() {
     test_configure_tp_and_pass_rows();
     test_declare_wire_eff_x_omission();
@@ -8538,6 +8664,7 @@ int main() {
     test_tp4_pre_gather_ktqi_rerank_and_couple_depth();
     test_issue752_sdsa_lane1_concurrent_and_mixed_quant();
     test_issue763_ktqi_fc2_sharding_and_per_layer_wires();
+    test_issue816_unused_transient_wires();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

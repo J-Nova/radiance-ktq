@@ -678,7 +678,7 @@ struct NemoChonkMoe {
     static int declare_expert_wire(RadBuilder* b, Names& nm, const Geom& g,
                                    const NemoChonkFfnShape& s, const Config& c, int64_t eff_w,
                                    const char* tag, MoeQKTQ::Wire* m, bool need_eff_x = true,
-                                   bool need_mx_act = true) {
+                                   bool need_mx_act = true, bool need_egu = true) {
         if (!b || !m || eff_w <= 0) return RAD_E_INVAL;
         const int64_t slots = pass_rows(g, c) * s.top_k;
         auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
@@ -695,11 +695,14 @@ struct NemoChonkMoe {
             std::snprintf(eff_name, sizeof eff_name, "mistrallarge5_moe.eff");
         }
         /* Ungated: the first GEMM is local expert_ff wide, not twice it. Omit the BF16 eff.x plane
-         * when all MoE layers use fused MXFP4 activation or KTQ (frees ~160-320 MiB/card arena). */
-        m->egu = decl_b(b, nm.f("%s", egu_name), RAD_BF16, { slots, eff_w });
+         * when all MoE layers use fused MXFP4 activation or KTQ (frees ~160-320 MiB/card arena).
+         * HEPH experts read the block's BF16 `h.x` and write only `eff.{q,s}` through
+         * HephMoeBank, so no op touches `egu`: omit it instead of allocating an unused per-layer
+         * plane that cannot alias. */
+        m->egu = need_egu ? decl_b(b, nm.f("%s", egu_name), RAD_BF16, { slots, eff_w }) : 0;
         m->eff = ActQ{};
         m->eff.x = need_eff_x ? decl_b(b, nm.f("%s", eff_name), RAD_BF16, { slots, eff_w }) : 0;
-        if (!m->egu || (need_eff_x && !m->eff.x)) return RAD_E_INVAL;
+        if ((need_egu && !m->egu) || (need_eff_x && !m->eff.x)) return RAD_E_INVAL;
         if (need_mx_act) RAD_ARCH_TRY(decl_exp_act(m->eff, eff_name, eff_w, slots));
         return RAD_OK;
     }
